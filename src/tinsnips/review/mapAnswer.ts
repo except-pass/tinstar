@@ -21,8 +21,8 @@ function mediaState(status: TinsnipsMediaStatus | undefined, access?: 'available
   return 'available'
 }
 
-function destinationOf(card: TinsnipsQueueCard, packet?: ReviewPacket): string {
-  return card.destination ?? packet?.recommendation.destination ?? 'Done'
+function destinationOf(card: TinsnipsQueueCard): string | null {
+  return card.destination
 }
 
 export function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
@@ -126,7 +126,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
     area: answer.record_label ?? (answer.record_kind === 'isolated' ? 'Isolated review record' : 'Review'),
     title: packet.card_title,
     revision: packet.packet_version,
-    destination: packet.recommendation.destination ?? 'Done',
+    destination: packet.recommendation.destination,
     group: packet.recommendation.eligible && answer.verdict_currency === 'current' ? 'recommended' : packet.recommendation.action === 'gathering' ? 'gathering' : 'needs_input',
     batchEligible: packet.recommendation.eligible && answer.verdict_currency === 'current',
     workItem: design?.epic?.title

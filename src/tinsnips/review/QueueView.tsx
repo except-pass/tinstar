@@ -1,5 +1,5 @@
 import { BrandMark, Icon } from './icons'
-import { needsInput, queueCounts, visibleCards } from './queue'
+import { needsInput, queueCounts, recommended, visibleCards } from './queue'
 import { ThumbArt } from './thumb'
 import type { QueueAnswer, QueueCard, QueueFilter } from './types'
 
@@ -32,6 +32,7 @@ export function QueueView({
 }: QueueViewProps) {
   const counts = queueCounts(answer)
   const needs = needsInput(answer.cards)
+  const rec = recommended(answer.cards)
   const visible = visibleCards(answer, filter, search)
   const term = search.trim()
   const showGathering = filter === 'all' && !term && counts.gathering > 0
@@ -63,17 +64,17 @@ export function QueueView({
         </div>
         <div className="line">
           <div className="count">
-            <span className="num mint">{counts.recommended}</span>
+            <span className="num mint">{rec.length}</span>
             Recommended for approval
           </div>
           <div className="actions">
-            <button className="btn" type="button" onClick={onSpotCheck} disabled={counts.recommended === 0}>
+            <button className="btn" type="button" onClick={onSpotCheck} disabled={rec.length === 0}>
               <Icon id="play" size={17} />
               Spot-check
             </button>
-            <button className="btn green" type="button" onClick={onApproveBatch} disabled={counts.recommended === 0}>
+            <button className="btn green" type="button" onClick={onApproveBatch} disabled={rec.length === 0}>
               <Icon id="yes" size={17} />
-              Approve {counts.recommended}
+              Approve {rec.length}
             </button>
           </div>
         </div>

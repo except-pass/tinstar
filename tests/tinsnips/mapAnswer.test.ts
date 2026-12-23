@@ -18,4 +18,14 @@ describe('TinSnips answer mapping', () => {
     expect(mapCardAnswer(missing!, true).card.criteria[0]?.sourceState).toBe('missing')
     expect(mapCardAnswer(closed!, true).card.media.sourceState).toBe('closed')
   })
+
+  it('leaves a missing destination empty instead of inventing Done', () => {
+    const gathering = TINSNIPS_API_FIXTURE_V1.cards.find((card) => card.packet.card_key === 'DEMO-204')
+    expect(gathering?.packet.recommendation.destination).toBeNull()
+    expect(mapCardAnswer(gathering!, true).card.destination).toBeNull()
+    const queueCard = TINSNIPS_API_FIXTURE_V1.queue.cards.find((card) => card.card_key === 'DEMO-204')
+    expect(mapQueueAnswer(TINSNIPS_API_FIXTURE_V1.queue, true).cards.find((card) => card.id === 'DEMO-204')?.destination).toBe(
+      queueCard?.destination ?? null,
+    )
+  })
 })

@@ -14,12 +14,15 @@ export interface PlaybackSnapshot {
 interface DetailViewProps {
   card: CardDetail
   sample: boolean
-  liveActionsEnabled: boolean
+  actionsEnabled: boolean
+  liveActionsNotice: string | null
   position: number
   total: number
   changedMeanwhile: boolean
   stagedApproval: boolean
   restore: PlaybackSnapshot | null
+  busy: boolean
+  actionError: string | null
   onClose: () => void
   onSkip: () => void
   onApprove: () => void
@@ -35,12 +38,15 @@ function stamp(t: number): string {
 export function DetailView({
   card,
   sample,
-  liveActionsEnabled,
+  actionsEnabled,
+  liveActionsNotice,
   position,
   total,
   changedMeanwhile,
   stagedApproval,
   restore,
+  busy,
+  actionError,
   onClose,
   onSkip,
   onApprove,
@@ -48,6 +54,7 @@ export function DetailView({
   onRefreshEvidence,
   onLeaveForEvidence,
 }: DetailViewProps) {
+  const canApprove = actionsEnabled && Boolean(card.destination) && !busy
   const dialogRef = useRef<HTMLDialogElement>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
   const swipeStart = useRef<{ x: number; y: number } | null>(null)
@@ -126,6 +133,7 @@ export function DetailView({
         {changedMeanwhile ? (
           <p className="question">This card changed. Take a fresh look before you decide.</p>
         ) : null}
+        {actionError ? <p className="action-error">{actionError}</p> : null}
         <div className="crumb">
           {card.area}
           {card.workItem ? (
@@ -152,7 +160,7 @@ export function DetailView({
           <figure className="jump" id="visual">
             <div className="ehead">
               <span>{card.media.label}</span>
-              <button className="refresh" type="button" onClick={onRefreshEvidence}>
+              <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={busy}>
                 Refresh evidence
               </button>
             </div>
@@ -312,15 +320,21 @@ export function DetailView({
       <footer>
         <div className="wrap">
           <div className="transit">
-            Approve to <b>{card.destination}</b>
-            {!liveActionsEnabled ? ' · Live actions are switched off.' : ''}
+            {card.destination ? (
+              <>
+                Approve to <b>{card.destination}</b>
+              </>
+            ) : (
+              'No destination is recorded.'
+            )}
+            {!actionsEnabled ? ` · ${liveActionsNotice ?? 'Live actions are switched off.'}` : ''}
             {stagedApproval ? ' · Approval staged. Tap Approve to confirm.' : ''}
           </div>
           <div className="rc">
-            <button className="btn" type="button" onClick={onSkip}>
+            <button className="btn" type="button" onClick={onSkip} disabled={busy || !actionsEnabled}>
               Skip
             </button>
-            <button className="btn green" type="button" onClick={onApprove}>
+            <button className="btn green" type="button" onClick={onApprove} disabled={!canApprove}>
               <Icon id="yes" size={18} />
               Approve
             </button>

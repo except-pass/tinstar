@@ -1,6 +1,7 @@
 export type QueueGroup = 'needs_input' | 'recommended' | 'gathering'
 export type QueueFilter = 'all' | 'needs' | 'recommended'
 export type SourceState = 'available' | 'missing' | 'stale' | 'closed'
+export type ActionResult = 'accepted' | 'skipped' | 'failed' | 'uncertain'
 
 export interface QueueCard {
   id: string
@@ -8,7 +9,7 @@ export interface QueueCard {
   title: string
   group: QueueGroup
   held: boolean
-  destination: string
+  destination: string | null
   batchEligible: boolean
   hasPlayableMedia: boolean
   thumbLabel: string
@@ -81,7 +82,7 @@ export interface CardDetail {
   area: string
   title: string
   revision: string
-  destination: string
+  destination: string | null
   group: QueueGroup
   batchEligible: boolean
   workItem: ContextLink | null
@@ -111,6 +112,8 @@ export interface CardAnswer {
 export interface CardReceipt {
   id: string
   title: string
-  destination: string
-  result: string
+  destination: string | null
+  result: ActionResult
+  reason: string | null
+  receipt: string | null
 }

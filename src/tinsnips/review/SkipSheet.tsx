@@ -5,12 +5,14 @@ export type SkipChoice = 'later' | 'more_evidence' | 'request_changes'
 
 interface SkipSheetProps {
   cardId: string
+  busy: boolean
+  error: string | null
   onCancel: () => void
   onLater: () => void
   onNote: (choice: 'more_evidence' | 'request_changes', note: string) => void
 }
 
-export function SkipSheet({ cardId, onCancel, onLater, onNote }: SkipSheetProps) {
+export function SkipSheet({ cardId, busy, error, onCancel, onLater, onNote }: SkipSheetProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const [mode, setMode] = useState<'menu' | 'more_evidence' | 'request_changes'>('menu')
   const [note, setNote] = useState('')
@@ -30,7 +32,7 @@ export function SkipSheet({ cardId, onCancel, onLater, onNote }: SkipSheetProps)
       aria-labelledby="skip-title"
       onCancel={(event) => {
         event.preventDefault()
-        onCancel()
+        if (!busy) onCancel()
       }}
     >
       <div className="space">
@@ -41,21 +43,22 @@ export function SkipSheet({ cardId, onCancel, onLater, onNote }: SkipSheetProps)
               ? 'What proof is missing?'
               : 'What should change?'}
         </h2>
-        <button className="icon" type="button" aria-label="Close panel" onClick={onCancel}>
+        <button className="icon" type="button" aria-label="Close panel" onClick={onCancel} disabled={busy}>
           <Icon id="close" />
         </button>
       </div>
+      {error ? <p className="action-error">{error}</p> : null}
       {mode === 'menu' ? (
         <>
-          <button className="option" type="button" onClick={onLater}>
+          <button className="option" type="button" onClick={onLater} disabled={busy}>
             Review later
             <small>Keep this card in your queue.</small>
           </button>
-          <button className="option" type="button" onClick={() => setMode('more_evidence')}>
+          <button className="option" type="button" onClick={() => setMode('more_evidence')} disabled={busy}>
             Get more evidence
             <small>Identify the missing check.</small>
           </button>
-          <button className="option" type="button" onClick={() => setMode('request_changes')}>
+          <button className="option" type="button" onClick={() => setMode('request_changes')} disabled={busy}>
             Request changes
             <small>Describe what needs fixing.</small>
           </button>
@@ -68,15 +71,16 @@ export function SkipSheet({ cardId, onCancel, onLater, onNote }: SkipSheetProps)
             placeholder="Add a note for this card"
             value={note}
             onChange={(event) => setNote(event.target.value)}
+            disabled={busy}
           />
           <div className="actions">
-            <button className="btn" type="button" onClick={onCancel}>
+            <button className="btn" type="button" onClick={onCancel} disabled={busy}>
               Cancel
             </button>
             <button
               className="btn green"
               type="button"
-              disabled={!note.trim()}
+              disabled={!note.trim() || busy}
               onClick={() => onNote(mode, note.trim())}
             >
               Save and continue

@@ -1,7 +1,7 @@
 import { TINSNIPS_API_FIXTURE_V1 } from '../../shared/tinsnipsApi.fixture'
 import type { TinsnipsCardAnswer, TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
 import { mapCardAnswer, mapQueueAnswer } from './mapAnswer'
-import type { SkipInput, TinSnipsClient } from './client'
+import type { ApproveIntent, SkipInput, TinSnipsClient } from './client'
 import type { CardAnswer, CardReceipt, QueueAnswer } from './types'
 
 function cloneQueue(): TinsnipsQueueAnswer {
@@ -27,27 +27,37 @@ export class SampleTinSnipsClient implements TinSnipsClient {
     return mapCardAnswer(card, true)
   }
 
-  async refreshEvidence(cardId: string): Promise<CardAnswer> {
+  async refreshEvidence(cardId: string, _operationId: string): Promise<CardAnswer> {
     return this.loadCard(cardId)
   }
 
-  async skip(input: SkipInput): Promise<void> {
+  async skip(input: SkipInput): Promise<CardReceipt> {
     this.queue.cards = this.queue.cards.map((card) =>
       card.card_key === input.cardId
         ? { ...card, skip_path: input.path, hold: input.path === 'later' ? 'Review later' : card.hold, bucket: 'needs_input', eligible: false }
         : card,
     )
     this.recount()
+    return {
+      id: input.cardId,
+      title: this.queue.cards.find((card) => card.card_key === input.cardId)?.card_title ?? input.cardId,
+      destination: null,
+      result: 'skipped',
+      reason: null,
+      receipt: `sample-skip-${input.operationId}`,
+    }
   }
 
-  async approve(cardIds: string[], _snapshotId: string): Promise<CardReceipt[]> {
+  async approve(cardIds: string[], _snapshotId: string, _intent: ApproveIntent): Promise<CardReceipt[]> {
     const receipts = cardIds.map((id) => {
       const card = this.queue.cards.find((item) => item.card_key === id)
       return {
         id,
         title: card?.card_title ?? id,
-        destination: card?.destination ?? 'Done',
-        result: 'Sample approval recorded',
+        destination: card?.destination ?? null,
+        result: 'accepted' as const,
+        reason: null,
+        receipt: 'Sample approval recorded',
       }
     })
     const gone = new Set(cardIds)

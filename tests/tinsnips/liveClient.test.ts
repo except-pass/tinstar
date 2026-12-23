@@ -21,4 +21,37 @@ describe('TinSnips live client', () => {
     expect(queue.sample).toBe(false)
     expect(queue.counts.recommended).toBe(TINSNIPS_API_FIXTURE_V1.queue.counts.recommended)
   })
+
+  it('asks for the operation after a lost approval answer and reuses the same ids', async () => {
+    const calls: string[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      calls.push(`${init?.method ?? 'GET'} ${url}`)
+      if (url.includes('/selection')) {
+        return new Response(JSON.stringify({ ok: true, data: TINSNIPS_API_FIXTURE_V1.selection }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (url.includes('/approve')) {
+        throw new TypeError('Failed to fetch')
+      }
+      if (url.includes('/operation/')) {
+        return new Response(JSON.stringify({ ok: true, data: TINSNIPS_API_FIXTURE_V1.operation }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      throw new Error(`unexpected ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const receipts = await new LiveTinSnipsClient().approve(['DEMO-202'], 'snap-demo-1', {
+      selectionOperationId: 'op-select-1',
+      approveOperationId: 'op-approve-1',
+    })
+    expect(calls.some((call) => call.includes('/operation/op-approve-1'))).toBe(true)
+    expect(calls.filter((call) => call.includes('/approve')).length).toBe(1)
+    expect(receipts[0]?.result).toBe('accepted')
+    expect(receipts[0]?.destination).toBe('Done')
+  })
 })

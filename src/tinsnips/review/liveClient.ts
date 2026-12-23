@@ -7,15 +7,35 @@ import {
   tinsnipsQueueOkSchema,
   tinsnipsReviewOkSchema,
   tinsnipsSelectionOkSchema,
+  type TinsnipsOperationAnswer,
 } from '../../shared/tinsnipsApi'
 import { mapCardAnswer, mapQueueAnswer } from './mapAnswer'
-import type { SkipInput, TinSnipsClient } from './client'
-import type { CardAnswer, CardReceipt, QueueAnswer } from './types'
+import type { ApproveIntent, SkipInput, TinSnipsClient } from './client'
+import type { ActionResult, CardAnswer, CardReceipt, QueueAnswer } from './types'
 
 const UI_HEADERS = { 'X-Tinstar-UI': '1' }
 
+class LostAnswerError extends Error {
+  constructor(message = 'The server answer was lost.') {
+    super(message)
+    this.name = 'LostAnswerError'
+  }
+}
+
+function isLostAnswer(err: unknown): boolean {
+  return err instanceof LostAnswerError || err instanceof TypeError
+}
+
+async function readJson(response: Response): Promise<unknown> {
+  try {
+    return await response.json()
+  } catch {
+    throw new LostAnswerError()
+  }
+}
+
 async function readOk<T>(response: Response, parse: (value: unknown) => T): Promise<T> {
-  const body: unknown = await response.json()
+  const body = await readJson(response)
   if (!response.ok) {
     const message =
       body && typeof body === 'object' && 'error' in body
@@ -26,8 +46,44 @@ async function readOk<T>(response: Response, parse: (value: unknown) => T): Prom
   return parse(body)
 }
 
-function operationId(): string {
-  return `op-${crypto.randomUUID()}`
+function asResult(value: string): ActionResult {
+  if (value === 'accepted' || value === 'skipped' || value === 'failed' || value === 'uncertain') return value
+  return 'uncertain'
+}
+
+function receiptsFrom(operation: TinsnipsOperationAnswer): CardReceipt[] {
+  return operation.items.map((item) => ({
+    id: item.card_key,
+    title: item.card_key,
+    destination: item.destination,
+    result: asResult(item.result),
+    reason: item.reason,
+    receipt: item.receipt,
+  }))
+}
+
+function skipReceiptFrom(operation: TinsnipsOperationAnswer, cardId: string): CardReceipt {
+  const skip = operation.skip
+  if (skip) {
+    return {
+      id: skip.card_key,
+      title: skip.card_key,
+      destination: null,
+      result: asResult(skip.result),
+      reason: skip.reason,
+      receipt: skip.receipt,
+    }
+  }
+  const item = operation.items.find((entry) => entry.card_key === cardId) ?? operation.items[0]
+  if (!item) throw new Error('The skip answer did not include a receipt.')
+  return {
+    id: item.card_key,
+    title: item.card_key,
+    destination: item.destination,
+    result: asResult(item.result),
+    reason: item.reason,
+    receipt: item.receipt,
+  }
 }
 
 export class LiveTinSnipsClient implements TinSnipsClient {
@@ -45,61 +101,119 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     return mapCardAnswer(parsed.data, false)
   }
 
-  async refreshEvidence(cardId: string): Promise<CardAnswer> {
-    const response = await apiFetch(`${TINSNIPS_API_BASE}/review/${encodeURIComponent(cardId)}`, {
-      method: 'POST',
-      headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ operation_id: operationId(), kind: 'refresh' }),
+  async loadOperation(operationId: string): Promise<TinsnipsOperationAnswer | null> {
+    const response = await apiFetch(`${TINSNIPS_API_BASE}/operation/${encodeURIComponent(operationId)}`, {
+      headers: UI_HEADERS,
     })
-    await readOk(response, (value) => tinsnipsReviewOkSchema.parse(value))
-    return this.loadCard(cardId)
+    if (response.status === 404) return null
+    const parsed = await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))
+    return parsed.data
   }
 
-  async skip(input: SkipInput): Promise<void> {
-    const response = await apiFetch(`${TINSNIPS_API_BASE}/skip`, {
-      method: 'POST',
-      headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        operation_id: operationId(),
-        card_key: input.cardId,
-        review_cycle_id: input.reviewCycleId,
-        packet_version: input.packetVersion,
-        path: input.path,
-        reason: input.path === 'request_changes' ? input.note : null,
-        request_text: input.path === 'more_evidence' ? input.note : null,
-      }),
-    })
-    await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))
+  private async recover<T>(
+    operationId: string,
+    retry: () => Promise<T>,
+    take: (operation: TinsnipsOperationAnswer) => T,
+  ): Promise<T> {
+    const recorded = await this.loadOperation(operationId)
+    if (recorded) return take(recorded)
+    return retry()
   }
 
-  async approve(cardIds: string[], snapshotId: string): Promise<CardReceipt[]> {
-    const selectionResponse = await apiFetch(`${TINSNIPS_API_BASE}/selection`, {
-      method: 'POST',
-      headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        operation_id: operationId(),
-        snapshot_id: snapshotId,
-        card_keys: cardIds,
-        filter: { filter: 'recommended' },
-      }),
-    })
-    const selection = await readOk(selectionResponse, (value) => tinsnipsSelectionOkSchema.parse(value))
-    const approveResponse = await apiFetch(`${TINSNIPS_API_BASE}/approve`, {
-      method: 'POST',
-      headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        operation_id: operationId(),
-        selection_id: selection.data.selection_id,
-        confirmed: true,
-      }),
-    })
-    const operation = await readOk(approveResponse, (value) => tinsnipsOperationOkSchema.parse(value))
-    return operation.data.items.map((item) => ({
-      id: item.card_key,
-      title: item.card_key,
-      destination: item.destination ?? 'Done',
-      result: item.receipt ?? item.result,
-    }))
+  async refreshEvidence(cardId: string, operationId: string): Promise<CardAnswer> {
+    const post = async () => {
+      const response = await apiFetch(`${TINSNIPS_API_BASE}/review/${encodeURIComponent(cardId)}`, {
+        method: 'POST',
+        headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operation_id: operationId, kind: 'refresh' }),
+      })
+      await readOk(response, (value) => tinsnipsReviewOkSchema.parse(value))
+      return this.loadCard(cardId)
+    }
+    try {
+      return await post()
+    } catch (err) {
+      if (!isLostAnswer(err)) throw err
+      const recorded = await this.loadOperation(operationId)
+      if (recorded) return this.loadCard(cardId)
+      return post()
+    }
+  }
+
+  async skip(input: SkipInput): Promise<CardReceipt> {
+    const post = async () => {
+      const response = await apiFetch(`${TINSNIPS_API_BASE}/skip`, {
+        method: 'POST',
+        headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operation_id: input.operationId,
+          card_key: input.cardId,
+          review_cycle_id: input.reviewCycleId,
+          packet_version: input.packetVersion,
+          path: input.path,
+          reason: input.path === 'request_changes' ? input.note : null,
+          request_text: input.path === 'more_evidence' ? input.note : null,
+        }),
+      })
+      const operation = await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))
+      return skipReceiptFrom(operation.data, input.cardId)
+    }
+    try {
+      return await post()
+    } catch (err) {
+      if (!isLostAnswer(err)) throw err
+      return this.recover(input.operationId, post, (operation) => skipReceiptFrom(operation, input.cardId))
+    }
+  }
+
+  async approve(cardIds: string[], snapshotId: string, intent: ApproveIntent): Promise<CardReceipt[]> {
+    const select = async () => {
+      const selectionResponse = await apiFetch(`${TINSNIPS_API_BASE}/selection`, {
+        method: 'POST',
+        headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operation_id: intent.selectionOperationId,
+          snapshot_id: snapshotId,
+          card_keys: cardIds,
+          filter: { filter: 'recommended' },
+        }),
+      })
+      return readOk(selectionResponse, (value) => tinsnipsSelectionOkSchema.parse(value))
+    }
+
+    let selection
+    try {
+      selection = await select()
+    } catch (err) {
+      if (!isLostAnswer(err)) throw err
+      const recorded = await this.loadOperation(intent.selectionOperationId)
+      if (recorded?.selection_id) {
+        selection = { data: { selection_id: recorded.selection_id } }
+      } else {
+        selection = await select()
+      }
+    }
+
+    const postApprove = async () => {
+      const approveResponse = await apiFetch(`${TINSNIPS_API_BASE}/approve`, {
+        method: 'POST',
+        headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operation_id: intent.approveOperationId,
+          selection_id: selection.data.selection_id,
+          confirmed: true,
+        }),
+      })
+      const operation = await readOk(approveResponse, (value) => tinsnipsOperationOkSchema.parse(value))
+      return receiptsFrom(operation.data)
+    }
+
+    try {
+      return await postApprove()
+    } catch (err) {
+      if (!isLostAnswer(err)) throw err
+      return this.recover(intent.approveOperationId, postApprove, receiptsFrom)
+    }
   }
 }
 

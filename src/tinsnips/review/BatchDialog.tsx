@@ -5,15 +5,27 @@ import type { CardReceipt, QueueCard } from './types'
 interface BatchDialogProps {
   cards: QueueCard[]
   receipts: CardReceipt[] | null
+  actionsEnabled: boolean
+  liveActionsNotice: string | null
+  busy: boolean
+  error: string | null
   onRemove: (id: string) => void
   onCancel: () => void
   onConfirm: () => void
   onCloseReceipts: () => void
 }
 
+function countResult(receipts: CardReceipt[], result: CardReceipt['result']): number {
+  return receipts.filter((receipt) => receipt.result === result).length
+}
+
 export function BatchDialog({
   cards,
   receipts,
+  actionsEnabled,
+  liveActionsNotice,
+  busy,
+  error,
   onRemove,
   onCancel,
   onConfirm,
@@ -22,6 +34,8 @@ export function BatchDialog({
   const dialogRef = useRef<HTMLDialogElement>(null)
   const n = cards.length
   const done = cards.filter((card) => card.destination === 'Done').length
+  const waiting = cards.filter((card) => card.destination === 'Waiting for Prod Release').length
+  const titles = new Map(cards.map((card) => [card.id, card.title]))
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -38,6 +52,7 @@ export function BatchDialog({
       aria-labelledby="title"
       onCancel={(event) => {
         event.preventDefault()
+        if (busy) return
         if (receipts) onCloseReceipts()
         else onCancel()
       }}
@@ -50,13 +65,18 @@ export function BatchDialog({
               <Icon id="close" />
             </button>
           </div>
-          <h2 id="title">Approved {receipts.length} {receipts.length === 1 ? 'card' : 'cards'}</h2>
+          <h2 id="title">
+            {countResult(receipts, 'accepted')} accepted, {countResult(receipts, 'skipped')} skipped,{' '}
+            {countResult(receipts, 'failed')} failed, {countResult(receipts, 'uncertain')} uncertain
+          </h2>
           {receipts.map((receipt) => (
             <div className="receipt" key={receipt.id}>
-              <strong>{receipt.id}</strong> {receipt.title}
+              <strong>{titles.get(receipt.id) ?? receipt.title}</strong>
               <div>
                 <small>
-                  {receipt.result} · {receipt.destination}
+                  {receipt.result}
+                  {receipt.reason ? ` · ${receipt.reason}` : ''}
+                  {receipt.destination ? ` · ${receipt.destination}` : ''}
                 </small>
               </div>
             </div>
@@ -71,13 +91,17 @@ export function BatchDialog({
         <>
           <div className="space">
             <span className="mint">Recommended for approval</span>
-            <button className="icon" type="button" aria-label="Close" onClick={onCancel}>
+            <button className="icon" type="button" aria-label="Close" onClick={onCancel} disabled={busy}>
               <Icon id="close" />
             </button>
           </div>
           <h2 id="title">
             Approve {n} {n === 1 ? 'card' : 'cards'}?
           </h2>
+          {!actionsEnabled ? (
+            <p className="notice">{liveActionsNotice ?? 'Live actions are switched off.'}</p>
+          ) : null}
+          {error ? <p className="action-error">{error}</p> : null}
           <hr />
           <div className="space">
             <p>Done</p>
@@ -85,7 +109,7 @@ export function BatchDialog({
           </div>
           <div className="space">
             <p>Waiting for Prod Release</p>
-            <strong>{n - done}</strong>
+            <strong>{waiting}</strong>
           </div>
           <hr />
           <details open>
@@ -95,7 +119,7 @@ export function BatchDialog({
                 <span>
                   <small>{card.id}</small> {card.title}
                 </span>
-                <button type="button" onClick={() => onRemove(card.id)}>
+                <button type="button" onClick={() => onRemove(card.id)} disabled={busy}>
                   Remove
                 </button>
               </div>
@@ -103,10 +127,15 @@ export function BatchDialog({
           </details>
           <p className="info">Only these {n} will be approved.</p>
           <div className="actions">
-            <button className="btn" type="button" onClick={onCancel}>
+            <button className="btn" type="button" onClick={onCancel} disabled={busy}>
               Cancel
             </button>
-            <button className="btn green" type="button" onClick={onConfirm} disabled={n === 0}>
+            <button
+              className="btn green"
+              type="button"
+              onClick={onConfirm}
+              disabled={n === 0 || busy || !actionsEnabled}
+            >
               <Icon id="yes" size={17} />
               Approve {n}
             </button>

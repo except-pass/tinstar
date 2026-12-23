@@ -6,13 +6,19 @@ export interface SkipInput {
   packetVersion: string
   path: 'later' | 'more_evidence' | 'request_changes'
   note: string | null
+  operationId: string
+}
+
+export interface ApproveIntent {
+  selectionOperationId: string
+  approveOperationId: string
 }
 
 export interface TinSnipsClient {
   readonly sample: boolean
   loadQueue(): Promise<QueueAnswer>
   loadCard(cardId: string): Promise<CardAnswer>
-  refreshEvidence(cardId: string): Promise<CardAnswer>
-  skip(input: SkipInput): Promise<void>
-  approve(cardIds: string[], snapshotId: string): Promise<CardReceipt[]>
+  refreshEvidence(cardId: string, operationId: string): Promise<CardAnswer>
+  skip(input: SkipInput): Promise<CardReceipt>
+  approve(cardIds: string[], snapshotId: string, intent: ApproveIntent): Promise<CardReceipt[]>
 }
