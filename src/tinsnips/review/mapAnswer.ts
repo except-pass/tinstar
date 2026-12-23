@@ -278,7 +278,9 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
       recommendation: independentCurrent ? rec.text : 'Unverified',
       tone: independentCurrent ? rec.tone : 'gold',
       observation: observationText ?? '',
-      unverifiedNote: independentCurrent ? null : reason ?? 'Not checked yet.',
+      unverifiedNote: independentCurrent ? null : answer.verdict_currency === 'stale'
+        ? supplied(answer.verdict_stale_reason) ?? 'Checked before the card changed.'
+        : reason ?? 'Not checked yet.',
       remainingQuestion: question,
       nextStep: independentCurrent && !answer.hold && answer.verdict?.recommendation.action === 'accept' &&
         answer.bucket === 'recommended' && answer.verdict.recommendation.intent !== reason
@@ -293,7 +295,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     voiceNotice: supplied(answer.voice_notice),
     criteriaIntro: independentCurrent
       ? 'Each check lists the reported evidence and the independent result where available.'
-      : answer.verdict_currency === 'stale' ? 'The independent check belongs to an older version.'
+      : answer.verdict_currency === 'stale' ? 'Only the worker’s reports are shown until the next check.'
       : 'These are the tester’s results. Inspector hasn’t independently verified them.',
     criteria,
     background: [...new Set([

@@ -305,3 +305,18 @@ it('shows the submitted result without form labels or a repeated pull request la
   const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
   expect(dialog.querySelector('.finding-text')).toHaveTextContent(/^The timer stayed visible\. Pull request 17$/)
 })
+
+it('explains a stale check once under Inspector without showing the old recommendation', async () => {
+  const raw = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[0]!)
+  raw.verdict_currency = 'stale'
+  raw.verdict_stale_reason = 'A comment was added after this check.'
+  raw.verdict!.short_reason = 'An older result.'
+  const client = new SampleTinSnipsClient()
+  vi.spyOn(client, 'loadCard').mockResolvedValue(mapCardAnswer(raw))
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByText('Review'))
+  const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
+  expect(dialog.querySelector('.review-note')).toHaveTextContent(raw.verdict_stale_reason)
+  expect(within(dialog).getAllByText(raw.verdict_stale_reason)).toHaveLength(1)
+  expect(dialog).not.toHaveTextContent(/Not checked yet|An older result/)
+})
