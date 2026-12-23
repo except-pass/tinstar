@@ -634,11 +634,12 @@ function openedInspectorEvidenceIds(
   })
 }
 
+const CARD_KEY_PATTERN = /\b[A-Z][A-Z0-9_]*-[1-9]\d*\b/g
+
 function normalizeCardKey(value: string | null | undefined): string | null {
   const trimmed = value?.trim()
   if (!trimmed) return null
-  const match = /\b([A-Z][A-Z0-9_]*-[1-9]\d*)\b/.exec(trimmed)
-  return match ? match[1]! : trimmed.slice(0, 128)
+  return trimmed.match(CARD_KEY_PATTERN)?.[0] ?? trimmed.slice(0, 128)
 }
 
 function normalizeDisclosed(
@@ -1008,8 +1009,7 @@ export async function reviewSinglePacket(
   const omittedCriteriaCaught = new Set<string>(
     draft.omitted_criteria_caught.filter(id => !planIds.has(id)),
   )
-  const unopenedFollowUpCards: string[] = []
-  const openedFollowUpNeedingProof = new Set<string>()
+  let followUpChangedDefect = false
   const limitsNamedByReviewer: Array<{ criterion_id: string; sentences: string[] }> = []
   const stoppedByRemainingGap: Array<{ criterion_id: string; gap: string }> = []
   const untestedCriteria: Array<{ criterion_id: string; summary: string }> = []
@@ -1088,7 +1088,7 @@ export async function reviewSinglePacket(
   for (const finding of draftFindingByCriterion.values()) {
     const id = finding.criterion_id
     if (planIds.has(id) || !/^OMITTED-\d+$/i.test(id) || id.length > 128) continue
-    const description = draft.omitted_criteria_caught.find(text => text === id || text.startsWith(`${id}:`)) ?? id
+    const description = draft.omitted_criteria_caught.find(text => text.startsWith(`${id}:`)) ?? id
     omittedCriteriaCaught.add(description)
     if (finding.state !== 'fail' && finding.disclosed !== 'defect') continue
     omittedFailures.push({
@@ -1398,35 +1398,20 @@ export async function reviewSinglePacket(
     }
 
     // An opened, unfixed follow-up keeps the failure visible while its repair is pending.
-    // Only override model question/reason/next_action when the guard changed a fail/substitute
-    // finding or when the model proposed "return".
-    if (followUpCard && followUpCard !== packet.card_key) {
-      const wasReturnDefect = state === 'fail' || state === 'substitute'
-      const shouldOverrideRequest = wasReturnDefect || draft.proposed_action === 'return'
-      if (!openedCardKeys.has(followUpCard)) {
-        if (shouldOverrideRequest && !unopenedFollowUpCards.includes(followUpCard)) {
-          unopenedFollowUpCards.push(followUpCard)
-        }
-        if (wasReturnDefect) {
-          const cardUnavailable = unavailableSources.some(s => s.source === `card:${followUpCard}`)
-          state = cardUnavailable ? 'inaccessible' : 'unknown'
-          basis = 'reported'
-          const guardMsg = `Follow-up card ${followUpCard} was not opened or could not be read in this run; open ${followUpCard} before judging this fault.`
-          note = note ? `${note} | ${guardMsg}` : guardMsg
-        }
-      } else if (followUpStatus === 'unfixed') {
+    if (followUpCard && followUpCard !== packet.card_key && (state === 'fail' || state === 'substitute')) {
+      if (openedCardKeys.has(followUpCard) && followUpStatus === 'unfixed') {
         if (state === 'fail') trackedFailures.set(criterion.criterion_id, followUpCard)
       } else {
-        const effectiveStatus: 'reported_fixed' | 'unclear' = followUpStatus === 'reported_fixed' ? 'reported_fixed' : 'unclear'
-        if (shouldOverrideRequest) openedFollowUpNeedingProof.add(followUpCard)
-        if (wasReturnDefect) {
-          state = 'unknown'
-          basis = 'reported'
-          const guardMsg = effectiveStatus === 'reported_fixed'
+        followUpChangedDefect = true
+        const opened = openedCardKeys.has(followUpCard)
+        state = !opened && unavailableSources.some(s => s.source === `card:${followUpCard}`) ? 'inaccessible' : 'unknown'
+        basis = 'reported'
+        const guardMsg = !opened
+          ? `Follow-up card ${followUpCard} was not opened or could not be read in this run; open ${followUpCard} before judging this fault.`
+          : followUpStatus === 'reported_fixed'
             ? `Opened follow-up card ${followUpCard} reports this fault fixed; independent proof confirming the fix is still to be confirmed.`
             : `Opened follow-up card ${followUpCard} is unclear on whether this fault is fixed or unfixed; independent proof of the fix is still to be confirmed.`
-          note = note ? `${note} | ${guardMsg}` : guardMsg
-        }
+        note = note ? `${note} | ${guardMsg}` : guardMsg
       }
     }
 
@@ -1683,7 +1668,10 @@ export async function reviewSinglePacket(
     && i.evaluation.status === 'no_quote'
     && unmetIds.includes(i.criterionId),
   )
-  const inferredConfirmation = rawQuestionKind === null && unmetIds.length > 0
+  const omittedOwnerChoice = hasDefect && defects.every(f => !planIds.has(f.criterion_id))
+    && draft.proposed_action === 'needs_owner' && rawQuestionFor === 'owner'
+    && rawQuestionKind !== 'confirms_earlier_answer'
+  const inferredConfirmation = !omittedOwnerChoice && rawQuestionKind === null && unmetIds.length > 0
     && reliesOnRelayedRecord && !missingQuotes.length
   const dropConfirmsQuestion = modelHasOwnerQuestion
     && (rawQuestionKind === 'confirms_earlier_answer' || inferredConfirmation)
@@ -1695,7 +1683,7 @@ export async function reviewSinglePacket(
     !gatheringQuote || !draftFindingByCriterion.get(i.criterionId)?.remaining_gap?.trim(),
   ) ?? null)
 
-  const needsOwner = codeSetHold || (!hasReturnDefect && (
+  const needsOwner = codeSetHold || omittedOwnerChoice || (!hasReturnDefect && (
     allUnprovenOnlyUntested || exceededApproval !== null || missingDetailRelayed !== null
     || (!hasMixedUntestedAndMissingProof && modelHasOwnerQuestion && !dropConfirmsQuestion)
   ))
@@ -1772,13 +1760,37 @@ export async function reviewSinglePacket(
     blockers.push(`Model review hold/doubt: ${modelReason}`)
   }
 
+  const unopened = new Set<string>()
+  const needingProof = new Set<string>()
+  const repairs = new Set(trackedFailures.values())
+  if (action === 'gathering' && (followUpChangedDefect || repairs.size || draft.proposed_action === 'return')) {
+    for (const finding of finalFindings) {
+      const card = finding.follow_up_card
+      if (typeof card !== 'string' || card === packet.card_key || finding.state === 'pass'
+        || finding.state === 'context' || finding.state === 'waived' || settledByRecordedDecisionIds.has(finding.criterion_id)) continue
+      if (!openedCardKeys.has(card)) unopened.add(card)
+      else if (finding.follow_up_status !== 'unfixed') needingProof.add(card)
+    }
+  }
+  const pendingCards = [...unopened, ...needingProof, ...repairs]
   const followUpAction = action === 'gathering' && [
-    unopenedFollowUpCards.length && `Open and verify follow-up card ${unopenedFollowUpCards.join(', ')}`,
-    openedFollowUpNeedingProof.size && `Get independent proof for ${[...openedFollowUpNeedingProof].join(', ')}`,
-    trackedFailures.size && `Wait for ${[...new Set(trackedFailures.values())].join(', ')} and verify the repair`,
+    unopened.size && `Open and verify follow-up card ${[...unopened].join(', ')}`,
+    needingProof.size && `Get independent proof for ${[...needingProof].join(', ')}`,
+    repairs.size && `Wait for ${[...repairs].join(', ')} and verify the repair`,
   ].filter(Boolean).join(', then ').slice(0, 1000)
-  const omittedFailureReason = action === 'return' && omittedDefect
-    ? draftFindingByCriterion.get(omittedDefect.criterion_id)?.note ?? omittedDefect.note
+  const coversFollowUps = (text: string | null) => {
+    if (draft.proposed_action !== 'gathering' || !text) return false
+    const keys = text.match(CARD_KEY_PATTERN)
+    return pendingCards.every(card => keys?.includes(card))
+  }
+  const returnedOmission = action === 'return' ? omittedDefect : undefined
+  const omittedDescription = returnedOmission
+    ? omittedFailures.find(f => f.criterion_id === returnedOmission.criterion_id)?.proof_required
+      .slice(returnedOmission.criterion_id.length + 1).trim()
+    : null
+  const draftQuestion = followUpAction || returnedOmission || omittedOwnerChoice
+    ? formatPlainQuestion(draft.open_question, { criterionIds: planIdList })
+      ?? formatPlainQuestion(draft.key_question, { criterionIds: planIdList })
     : null
   const gapReasonText = stoppedByRemainingGap.map(g => `${g.criterion_id}: ${g.gap}`).join('; ')
   const firstCancelling = cancellingConflicts[0] ?? null
@@ -1786,11 +1798,14 @@ export async function reviewSinglePacket(
     ? (draft.proposed_action === 'accept'
         ? `Cancelled positive proposal due to comment ${firstCancelling.comment_id}: ${firstCancelling.summary}`
         : (draft.short_reason ? modelReason : `Hold due to comment ${firstCancelling.comment_id}: ${firstCancelling.summary}`))
-    : followUpAction || (stoppedByRemainingGap.length > 0 && (draft.proposed_action === 'accept' || dropConfirmsQuestion)
+    : followUpAction && !coversFollowUps(draft.short_reason) ? followUpAction
+      : (stoppedByRemainingGap.length > 0 && (draft.proposed_action === 'accept' || dropConfirmsQuestion)
         ? gapReasonText
         : draft.proposed_action === 'accept' ? blockers[0] ?? modelReason : modelReason)).slice(0, 1000)
 
-  if (omittedFailureReason) shortReason = omittedFailureReason.slice(0, 1000)
+  if (returnedOmission && (draft.proposed_action !== 'return' || !draft.short_reason)) {
+    shortReason = omittedDescription || 'An omitted requirement was violated.'
+  }
   if (action === 'gathering' && untestedUnmet.length > 0) {
     const untestedNames = untestedUnmet.map(u => u.summary).join(', ')
     const alreadyNamed = untestedUnmet.every(u => shortReason.toLowerCase().includes(u.summary.toLowerCase().slice(0, 24)))
@@ -1830,9 +1845,14 @@ export async function reviewSinglePacket(
       ),
     )
     if (followUpAction) {
-      openQuestion = formatPlainQuestion(followUpAction, { criterionIds: planIdList })
-    } else if (omittedFailureReason) {
-      openQuestion = formatPlainQuestion(`Correct the reported violation: ${omittedFailureReason}`, { criterionIds: planIdList })
+      openQuestion = coversFollowUps(draftQuestion) ? draftQuestion : formatPlainQuestion(followUpAction, { criterionIds: planIdList })
+    } else if (returnedOmission) {
+      openQuestion = draft.proposed_action === 'return' && draftQuestion
+        ? draftQuestion
+        : formatPlainQuestion(omittedDescription ? `Correct the reported violation: ${omittedDescription}` : 'Correct the omitted requirement.', { criterionIds: planIdList })
+    } else if (omittedOwnerChoice && !codeSetHold && draftQuestion) {
+      openQuestion = draftQuestion
+      comparison = exceededApproval?.comparison
     } else if (
       action === 'needs_owner'
       && contradictedRelayed
@@ -1913,8 +1933,8 @@ export async function reviewSinglePacket(
   }
 
   let proposedNextAction = draft.proposed_next_action ?? proposedVerb
-  if (followUpAction) proposedNextAction = followUpAction
-  else if (omittedFailureReason || dropConfirmsQuestion) proposedNextAction = proposedVerb
+  if (followUpAction && !coversFollowUps(draft.proposed_next_action)) proposedNextAction = followUpAction
+  else if (returnedOmission || dropConfirmsQuestion) proposedNextAction = proposedVerb
 
   const proofLinks = collectProofLinks(packet)
   return inspectorVerdictSchema.parse({
