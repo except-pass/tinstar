@@ -26,7 +26,6 @@ import {
   formatPlainQuestion,
   questionFragment,
   formatRelevantEvidence,
-  comparisonEvidence,
   MAX_QUESTION_WORDS,
   shortenWordsWithoutCutting,
   stripTechnicalIdsFromQuestion,
@@ -38,6 +37,7 @@ import {
   type EvidenceRequest,
   type FalsifyingCheck,
   type InspectorFinding,
+  type ExceptionRecord,
   type InspectorVerdict,
   type OpenedImageAttachment,
   type OpenedTextAttachment,
@@ -711,24 +711,30 @@ function formatContradictionQuestion(
 function plainApprovalText(text: string, criterionIds: readonly string[], sourceIds: ReadonlySet<string>): string {
   const masked = maskLogSecrets(text)
     .replace(/(?:\b(?:from|in|on|at|see|per)\s+)?\b(?:comments?|attachments?|att|decisions?)[\s_-]*(?:id\s*)?[:=#-]?\s*#?D?\d+\b/gi, ' ')
-    .replace(/\bD\d+\b|#\d+\b/gi, ' ')
-    .replace(/\b\d{4,}\b/g, number => sourceIds.has(number) ? ' ' : number)
-    // The reviewer sometimes appends bare comment numbers as comma-separated citations.
-    .replace(/,\s*\d{5,}\b(?=\s*[,.;)]|\s*$)/g, ' ')
+    .replace(/\bD\d+\b/gi, ' ')
+    .replace(/(?<![\p{L}\p{N}_#/-]|\d[.,:])#?(\d{4,})(?![\p{L}\p{N}_/-]|[.,:]\d)/gu,
+      (token, id: string) => sourceIds.has(id) ? ' ' : token)
     .replace(/\(\s*\)|\[\s*\]/g, ' ')
     .replace(/[,\s]+(?=[.!?]|$)/g, '')
     .replace(/,\s*,/g, ',')
-  return stripTechnicalIdsFromQuestion(masked, criterionIds).replace(/\s+/g, ' ').trim()
+  return stripTechnicalIdsFromQuestion(masked, criterionIds)
+    .replace(/(?<![.!?])([.!?])[.!?]$/, '$1')
+    .replace(/^[\s,.:;!?-]+$/, '')
 }
 
 // Only the comparison needs words granting permission. A status update can be
 // a valid record without authorizing an action.
 function containsApproval(quote: string): boolean {
   return quote.split(/[.!:;]\s+/).some(sentence => {
-    const words = sentence.replace(/^["'“]/, '')
-    return /^(?:yes|ok(?:ay)?|go ahead|(?:you|we) (?:may|can)|(?:please )?(?:skip|use|proceed|ship|allow|go with))\b/i.test(words)
-      || /^(?:i |we |the owner )?(?:approve[ds]?|accept(?:ed|s)?|waive[ds]?|authori[sz]e[ds]?|agree[ds]?)\b/i.test(words)
-      || /\b(?:is|are) (?:approved|allowed|acceptable|authorized)\b/i.test(words)
+    const words = sentence.replace(/^["'“]/, '').trim()
+    if (/\b(?:cannot|not|never|no|\w+n['’]t)\b/i.test(words) || /\?$/.test(words)) return false
+    return /^(?:yes|ok(?:ay)?|sounds good|go ahead)[.!]?$/i.test(words)
+      || /^(?:(?:yes|ok(?:ay)?|sounds good),?\s+)?(?:please |only )?(?:skip|use|proceed|ship|deploy|allow|go with|go ahead)\b/i.test(words)
+      || /^(?:you|we) (?:may|can) (?:skip|use|proceed|ship|deploy|go ahead)\b/i.test(words)
+      || /^(?:(?:(?:i|we)(?:['’]ve| have)?|(?:the )?owner) )?(?:approve[ds]?|accept(?:ed|s)?|waive[ds]?|authori[sz]e[ds]?|agree[ds]?)\b/i.test(words)
+      || /\b(?:is|are) (?:approved|allowed|acceptable|authorized|enough|sufficient)\b/i.test(words)
+      || /\bonly (?:is|are) ok(?:ay)?\b/i.test(words)
+      || /^confirmed for .+\bonly\b|\bruns? (?:the )?check instead of\b/i.test(words)
   })
 }
 
@@ -738,9 +744,10 @@ function formatBeyondWordsQuestion(
   criterionIds: readonly string[],
   modelQuestion: string | null,
   sourceIds: ReadonlySet<string>,
-): { question: string; detailNote: string; showDetail: boolean } {
+): { question: string; comparison?: ExceptionRecord['comparison'] } {
   const clean = (text: string) => plainApprovalText(text, criterionIds, sourceIds)
   const done = clean(whatWasDone)
+  if (!done) return { question: 'Which action needs your approval?' }
   const quote = record ? clean('raw_quote' in record ? record.raw_quote : record.owner_words) : ''
   const approval = containsApproval(quote)
   const action = done.replace(/[.!]$/, '')
@@ -748,32 +755,28 @@ function formatBeyondWordsQuestion(
   const named = `${prefix} “${action}”?`
   const fits = action.length > 0 && action.length <= 140
     && !/[!?;…]|\.\.|\.\s/.test(action) && countQuestionWords(named) <= MAX_QUESTION_WORDS
-  let question = done ? `${prefix} the action shown below?` : 'Do you approve this action?'
+  let question = `${prefix} the action described in this record’s comparison?`
   if (fits) {
     question = named
-  } else if (modelQuestion && approval) {
+  } else if (modelQuestion) {
     const candidate = clean(modelQuestion)
     const subject = /^(?:do|would|can|will) you (?:also )?(?:approve|accept|authori[sz]e) (.+)\?$/i.exec(candidate)?.[1]
-    if (subject && !/[…!?]|\.\./.test(subject)
+    if (subject && (approval || !/\balso\b/i.test(candidate)) && !/[…!?]|\.\./.test(subject)
       && formatPlainQuestion(candidate) === candidate
       && sharesActionOrCriterion(subject, done)) {
       question = candidate
     }
   }
 
-  const actionLine = `What was done: ${done}`
-  if (!record || !approval) {
-    return { question, detailNote: actionLine, showDetail: !fits && Boolean(done) }
+  const comparison: NonNullable<ExceptionRecord['comparison']> = { what_was_done: done }
+  if (record && approval) {
+    comparison.owner = {
+      text: quote,
+      day: formatPlainDay(record.date) ?? 'unknown date',
+      recorder: 'recorder' in record ? clean(sanitizeRecorderName(record.recorder)) || 'a mate' : 'owner',
+    }
   }
-  const day = formatPlainDay(record.date) ?? 'unknown date'
-  const recorder = 'recorder' in record
-    ? clean(sanitizeRecorderName(record.recorder)) || 'a mate'
-    : 'owner'
-  return {
-    question,
-    showDetail: true,
-    detailNote: `What the owner said (${day}, recorded by ${recorder}): ${quote}\n${actionLine}`,
-  }
+  return { question, comparison }
 }
 
 function formatChoiceForSubjectQuestion(
@@ -1394,7 +1397,7 @@ export async function reviewSinglePacket(
         sourceIds,
       )
       exceededApproval ??= issue
-      note = note ? `${note} | ${issue.detailNote}` : issue.detailNote
+      if (issue.comparison) note = [note, issue.comparison.what_was_done].filter(Boolean).join(' | ')
     }
 
     if (
@@ -1790,7 +1793,7 @@ export async function reviewSinglePacket(
       `Contradicted relayed record (${day}, ${sanitizeRecorderName(contradictedRelayed.record.recorder)}): "${maskLogSecrets(contradictedRelayed.record.raw_quote)}" vs "${maskLogSecrets(contradictedRelayed.evaluation.otherText)}"`,
     )
   }
-  if (exceededApproval) blockers.push(exceededApproval.detailNote)
+  if (exceededApproval) blockers.push('Action exceeds the recorded owner decision.')
   if (missingDetailRelayed) {
     const safeRecorder = sanitizeRecorderName(missingDetailRelayed.record.recorder)
     blockers.push(
@@ -1860,7 +1863,7 @@ export async function reviewSinglePacket(
     : `Dry-run hold/exclude: ${packet.card_key} stays out of batch acceptance (${proposedNextStatus}); owner review required. Inspector made zero writes.`
 
   let openQuestion: string | null = null
-  let extraEvidence: string[] = []
+  let comparison: ExceptionRecord['comparison']
   if (!canAccept) {
     const contradictionCommentMatchesConflict = Boolean(
       contradictedRelayed
@@ -1893,10 +1896,8 @@ export async function reviewSinglePacket(
       openQuestion = formatted.question
       appendNoteDetail(finalFindings, unmetIds, formatted.detailNote)
     } else if (action === 'needs_owner' && exceededApproval && !hasConflict) {
-      const { question, detailNote, showDetail } = exceededApproval
-      const comparison = showDetail ? `${question}\n${detailNote}` : question
-      openQuestion = comparison.length <= 1000 ? comparison : question
-      if (openQuestion !== comparison) extraEvidence = comparisonEvidence(detailNote)
+      openQuestion = exceededApproval.question
+      comparison = exceededApproval.comparison
     } else if (action === 'needs_owner' && missingDetailRelayed && !hasConflict) {
       if (missingDetailRelayed.evaluation.status === 'no_date') {
         const formatted = formatMissingDateQuestion(missingDetailRelayed.record, planIdList)
@@ -2006,7 +2007,8 @@ export async function reviewSinglePacket(
     exception_record: {
       needed: !canAccept,
       key_question: openQuestion,
-      relevant_evidence: [...proofLinks.map(formatRelevantEvidence), ...extraEvidence],
+      ...(comparison ? { comparison } : {}),
+      relevant_evidence: proofLinks.map(formatRelevantEvidence),
       proposed_next_action: proposedNextAction,
     },
     evidence_request_resolution: evidenceRequestResolution,

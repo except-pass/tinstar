@@ -103,25 +103,14 @@ export function formatRelevantEvidence({ label, url }: ProofLink): string {
   return `${label.slice(0, 498 - url.length)}: ${url}`
 }
 
-// A comparison can exceed the 1,000-character question limit. Keep its text
-// after the proof links in the exception evidence and reassemble it on the card.
-export function comparisonEvidence(detail: string): string[] {
-  const parts: string[] = []
-  for (let start = 0; start < detail.length;) {
-    let end = Math.min(start + 500, detail.length)
-    // Evidence entries are trimmed by the schema. Keep whitespace inside a part.
-    while (end > start + 1 && end < detail.length && /\s/.test(detail[end - 1]! + detail[end]!)) end--
-    if (end === start + 1) end = Math.min(start + 500, detail.length)
-    parts.push(detail.slice(start, end))
-    start = end
-  }
-  return parts
-}
-
 function formatExceptionQuestion(verdict: InspectorVerdict): string | null {
-  const { key_question, relevant_evidence } = verdict.exception_record
-  const detail = relevant_evidence.slice(verdict.proof_links.length).join('')
-  return key_question && detail ? `${key_question}\n${detail}` : key_question
+  const { key_question, comparison } = verdict.exception_record
+  if (!key_question || !comparison) return key_question
+  const { owner, what_was_done } = comparison
+  const lines = [key_question]
+  if (owner) lines.push(`What the owner said (${owner.day}, recorded by ${owner.recorder}): ${owner.text}`)
+  lines.push(`What was done: ${what_was_done}`)
+  return lines.join('\n')
 }
 
 export interface LoggedRecommendationEntry {
