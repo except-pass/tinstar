@@ -33,18 +33,18 @@ function checkStateFilters(topic: string, filters: EventerPredicateFilter[]): st
         return 'Provide workflow revision filters that agree on at least one published token.'
       }
     }
-    if (filters.some(f => ['status', 'publishedRevision'].includes(stateField(f.field)))) {
-      return 'A workflow branch publishes only revision in its state.'
-    }
     return null
   }
 
   if (!topic.startsWith('tinstar.state.release.')) return null
   if (topic !== releaseTopic) {
-    const hasEquality = (field: string) => filters.some(f => stateField(f.field) === field && f.op === 'eq')
-    return (hasEquality('revision') || hasEquality('publishedRevision')) && !hasEquality('status')
-      ? 'Include a status equality filter to specify which release state should wake this listener.'
-      : null
+    if (!filters.some(f => ['revision', 'publishedRevision'].includes(stateField(f.field)))) return null
+    const statuses = filters.filter(f => stateField(f.field) === 'status')
+    const status = statuses.find(f => f.op === 'eq')?.value
+    if (status === undefined || Array.isArray(status) || !statuses.every(f => matchesValue(f, status))) {
+      return 'Specify one exact release status with an equality filter that agrees with all status filters.'
+    }
+    return null
   }
 
   const values = new Map<string, string>()

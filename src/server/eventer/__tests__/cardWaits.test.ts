@@ -537,6 +537,7 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
   const token = workflowToken(sha.toLowerCase())
   const workflow = `tinstar.coordinator.workflow.${token}.${token}.${token}`
   const release = 'tinstar.state.release.cmsandbox.prod'
+  const otherRelease = 'tinstar.state.release.other'
   const eq = (field: string, value: string) => ({ field, op: 'eq', value })
   const stateWait = (topic: string, ...filters: { field: string; op: string; value?: string | string[] }[]) => ({ type: 'current_state', topic, filters })
   const observe = (s: Awaited<ReturnType<typeof setupStack>>, topic: string, state: Record<string, string>) => {
@@ -607,7 +608,16 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
     ['invalid tag', stateWait(release, eq('status', 'tagged'), eq('revision', 'bad')), /hexadecimal/],
     ['different tags', stateWait(release, eq('status', 'tagged'), eq('revision', token), eq('state.revision', sha.toLowerCase())), /agree/],
     ['ambiguous tag', stateWait(release, eq('revision', sha.toLowerCase())), new RegExp(`status = published, publishedRevision = ${sha.toLowerCase()}`)],
-    ['unknown publication topic', stateWait('tinstar.state.release.other', eq('publishedRevision', sha.toLowerCase())), /status/],
+    ['other release eq', stateWait(otherRelease, eq('publishedRevision', sha.toLowerCase())), /status/],
+    ['other release neq', stateWait(otherRelease, { field: 'revision', op: 'neq', value: token }), /status/],
+    ['other release in', stateWait(otherRelease, { field: 'state.publishedRevision', op: 'in', value: [token] }), /status/],
+    ['other release gt', stateWait(otherRelease, { field: 'state.revision', op: 'gt', value: token }), /status/],
+    ['other release gte', stateWait(otherRelease, { field: 'publishedRevision', op: 'gte', value: token }), /status/],
+    ['other release lt', stateWait(otherRelease, { field: 'revision', op: 'lt', value: token }), /status/],
+    ['other release lte', stateWait(otherRelease, { field: 'state.publishedRevision', op: 'lte', value: token }), /status/],
+    ['other release exists', stateWait(otherRelease, { field: 'publishedRevision', op: 'exists' }), /status/],
+    ['other release contains', stateWait(otherRelease, { field: 'state.revision', op: 'contains', value: token },
+      eq('status', 'tagged'), eq('state.status', 'published')), /status/],
     ['conflicting status', stateWait(release, eq('publishedRevision', sha.toLowerCase()), eq('state.status', 'tagged')), /status/],
   ] as const)('refuses %s before either registration writes anything', async (_case, condition, reason) => {
     const s = await setupStack()
