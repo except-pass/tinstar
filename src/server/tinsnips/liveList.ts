@@ -38,7 +38,7 @@ export async function listLiveReviewCards(sources: ReconciliationSources): Promi
       }
       offset = search.next_offset
     } catch (error) {
-      gaps.add(error instanceof Error ? error.message : 'searchWork paging interrupted')
+      gaps.add('Queue search failed')
       break
     }
   }

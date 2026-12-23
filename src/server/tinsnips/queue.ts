@@ -9,10 +9,12 @@ import {
   tinsnipsCardAnswerSchema,
   tinsnipsQueueAnswerSchema,
   type TinsnipsCardAnswer,
+  type TinsnipsHold,
   type TinsnipsQueueAnswer,
   type TinsnipsQueueCard,
   type TinsnipsReviewRun,
 } from '../../shared/tinsnipsApi'
+import { approvalDestination } from './hold'
 import { TinsnipsNotFoundError } from './errors'
 import { buildPresentationOverlay, cardArea, packetMediaFallback } from './overlay'
 import type { CardSource } from './source'
@@ -59,7 +61,7 @@ export async function buildQueueAnswer(input: {
   for (const target of listed.targets) {
     let packet: ReviewPacket | null = null
     let readStatus: TinsnipsQueueCard['read_status'] = 'found'
-    let hold: string | null = null
+    let hold: TinsnipsHold | null = null
     let readReason: string | null = null
     try {
       packet = await input.source.readPacket(target)
@@ -71,7 +73,7 @@ export async function buildQueueAnswer(input: {
     }
     const facts = input.source.readFacts ? await input.source.readFacts(target).catch(() => null) : null
     const verdict = input.store.latestVerdict(target.key)
-    const ranked = rankReviewQueueCard({ packet, readStatus, verdict, hold })
+    const ranked = rankReviewQueueCard({ packet, readStatus, verdict, hold: hold?.text ?? null })
     const skip = input.store.skip(target.key) as { path?: TinsnipsQueueCard['skip_path'] } | null
     const later = skip?.path === 'later'
     cards.push({
@@ -84,7 +86,7 @@ export async function buildQueueAnswer(input: {
       build_revision: packet?.build.revision ?? null,
       bucket: later ? 'needs_input' : ranked.bucket,
       eligible: later ? false : ranked.eligible,
-      destination: ranked.destination,
+      destination: approvalDestination(ranked.destination),
       remaining_question: packet?.recommendation.remaining_question ?? readReason,
       hold,
       skip_path: skip?.path ?? null,
@@ -138,9 +140,10 @@ export async function buildCardAnswer(input: {
     packet,
     readStatus: 'found',
     verdict,
-    hold,
+    hold: hold?.text ?? null,
   })
   const skip = input.store.skip(target.key) as { path?: TinsnipsCardAnswer['skip_path'] } | null
+  const later = skip?.path === 'later'
   const storedChapters = input.store.chapters(target.key) as TinsnipsCardAnswer['chapters']
   const media = input.source.listMedia
     ? await input.source.listMedia(target, packet)
@@ -162,6 +165,11 @@ export async function buildCardAnswer(input: {
     }),
     verdict,
     verdict_currency: ranked.verdict_currency,
+    bucket: later ? 'needs_input' : ranked.bucket,
+    eligible: later ? false : ranked.eligible,
+    destination: approvalDestination(ranked.destination),
+    hold,
+    coverage: { complete: true, expected: 1, read: 1, reason: null },
     chapters: storedChapters,
     media,
     history: [{

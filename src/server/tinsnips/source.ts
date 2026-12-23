@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import type { ReviewPacket } from '../../shared/reviewPacket'
-import type { TinsnipsMediaDescriptor } from '../../shared/tinsnipsApi'
+import type { TinsnipsHold, TinsnipsMediaDescriptor } from '../../shared/tinsnipsApi'
+import { holdFromCard, holdFromText } from './hold'
 import { InspectorReader, type InspectorCardTarget, type InspectorContractReader } from '../inspector/reader'
 import type { JiraWork } from '../reconciliation/jiraWork'
 import { tinsnipsMediaMaxBytes } from '../reconciliation/jiraWorkRules'
@@ -33,7 +34,7 @@ export interface CardSource {
   readPacket(target: InspectorCardTarget): Promise<ReviewPacket>
   resolveCard?(cardKey: string): Promise<InspectorCardTarget | null>
   readFacts?(target: InspectorCardTarget): Promise<CardFacts>
-  readHold?(target: InspectorCardTarget): Promise<string | null>
+  readHold?(target: InspectorCardTarget): Promise<TinsnipsHold | null>
   listMedia?(target: InspectorCardTarget, packet: ReviewPacket): Promise<TinsnipsMediaDescriptor[]>
   openMedia?(target: InspectorCardTarget, mediaId: string, range?: string, signal?: AbortSignal): Promise<OpenedMedia>
 }
@@ -45,6 +46,8 @@ export class MemoryCardSource implements CardSource {
     readonly label: string | null = kind === 'isolated' ? 'Isolated review record' : null,
     private holds: Record<string, string> = {},
     private mediaBytes: Record<string, Buffer> = {},
+    private mediaMimes: Record<string, string> = {},
+    private coverage: { complete: boolean; reason: string | null } | null = null,
   ) {}
 
   replace(packets: ReviewPacket[]) {
@@ -59,8 +62,8 @@ export class MemoryCardSource implements CardSource {
         title: packet.card_title,
       })),
       expected: this.packets.length,
-      complete: true,
-      reason: null,
+      complete: this.coverage?.complete ?? !(this.kind === 'live' && this.packets.length === 0),
+      reason: this.coverage?.reason ?? (this.kind === 'live' && this.packets.length === 0 ? 'No review source is configured' : null),
     }
   }
 
@@ -79,8 +82,8 @@ export class MemoryCardSource implements CardSource {
     return { area: null, card_url: null, parent: null }
   }
 
-  async readHold(target: InspectorCardTarget): Promise<string | null> {
-    return this.holds[target.key] ?? null
+  async readHold(target: InspectorCardTarget): Promise<TinsnipsHold | null> {
+    return holdFromText(this.holds[target.key] ?? null)
   }
 
   async listMedia(target: InspectorCardTarget, packet: ReviewPacket): Promise<TinsnipsMediaDescriptor[]> {
@@ -90,7 +93,7 @@ export class MemoryCardSource implements CardSource {
         media_id: `${item.evidence_id}-${index + 1}`,
         card_key: packet.card_key,
         filename: entry.caption.slice(0, 256) || item.evidence_id,
-        mime_type: 'application/octet-stream',
+        mime_type: this.mediaMimes[`${target.key}:${item.evidence_id}-${index + 1}`] ?? 'application/octet-stream',
         size_bytes: this.mediaBytes[`${target.key}:${item.evidence_id}-${index + 1}`]?.byteLength ?? 64,
         duration_s: entry.kind === 'video' ? 42 : null,
         access: item.access.status,
@@ -218,15 +221,16 @@ export class JiraCardSource implements CardSource {
     }
   }
 
-  async readHold(target: InspectorCardTarget): Promise<string | null> {
+  async readHold(target: InspectorCardTarget): Promise<TinsnipsHold | null> {
     const result = await this.jira.get(target.id, false)
-    if (result.outcome !== 'available' || !result.card) return 'Card hold could not be read'
-    const card = result.card as { status?: string; blocker?: unknown; follow_on_hold?: string | null }
-    if (card.status === 'Decision') return 'Card is waiting on a decision'
-    if (card.status === 'Waiting For') return 'Card is waiting'
-    if (card.follow_on_hold) return card.follow_on_hold
-    if (card.blocker) return 'Card has an unresolved blocker'
-    return null
+    if (result.outcome !== 'available' || !result.card) return { kind: 'unreadable', text: 'Card hold could not be read' }
+    return holdFromCard(result.card as {
+      status?: string
+      decision_questions?: unknown
+      blocker?: unknown
+      follow_on_hold?: string | null
+      prerequisite?: { state?: string | null } | null
+    })
   }
 }
 
@@ -278,6 +282,16 @@ export class RemoteTinStarSource implements CardSource {
       })
       const records = Array.isArray(search.records) ? search.records as Array<{ card?: { id?: string; source?: { source?: { displayKey?: string } }; properties?: { Name?: { value?: string } } } }> : []
       expected ??= typeof search.total === 'number' ? search.total : records.length
+      const coverage = search.coverage as { intentions?: { status?: string; coverage?: string; sources?: Array<{ source?: string; status?: string; coverage?: string; hasMore?: boolean }> } } | undefined
+      const board = coverage?.intentions
+      if (board && (board.status !== 'fresh' || board.coverage !== 'complete')) {
+        gaps.push(`Board search ${board.status ?? 'unknown'}, coverage ${board.coverage ?? 'unknown'}`)
+      }
+      for (const source of board?.sources ?? []) {
+        if (source.status !== 'fresh' || source.coverage !== 'complete' || source.hasMore) {
+          gaps.push(`${source.source ?? 'source'} search ${source.status ?? 'unknown'}, coverage ${source.coverage ?? 'unknown'}${source.hasMore ? ', more cards available' : ''}`)
+        }
+      }
       for (const row of records) {
         const id = row.card?.id
         const key = row.card?.source?.source?.displayKey
@@ -303,6 +317,21 @@ export class RemoteTinStarSource implements CardSource {
   async resolveCard(cardKey: string): Promise<InspectorCardTarget | null> {
     const listed = await this.listReviewCards()
     return listed.targets.find(item => item.key === cardKey || item.id === cardKey) ?? null
+  }
+
+  async readHold(target: InspectorCardTarget): Promise<TinsnipsHold | null> {
+    const token = await this.token()
+    const record = await mcpCall(this.remote.address, token, this.remote.callerName, 'get_work', {
+      card_id: this.ids.get(target.key) ?? target.id,
+      details: true,
+    })
+    return holdFromCard((record.card ?? null) as {
+      status?: string
+      decision_questions?: unknown
+      blocker?: unknown
+      follow_on_hold?: string | null
+      prerequisite?: { state?: string | null } | null
+    } | null)
   }
 
   async readFacts(target: InspectorCardTarget): Promise<CardFacts> {

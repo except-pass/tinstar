@@ -10,6 +10,7 @@ import type { CardSource } from './source'
 import { SnapshotKeeper } from './snapshot'
 import type { TinsnipsStore } from './store'
 import { loadTinsnipsConfig } from './config'
+import { mediaResponseHeaders } from './mediaHeaders'
 
 const BASE = '/api/tinsnips'
 
@@ -64,7 +65,9 @@ export class TinsnipsApi {
     if (req.method === 'OPTIONS') { res.writeHead(204, headers); res.end(); return true }
     const owner = await authorizeTinsnipsOwner(req, this.root)
     if (!owner) return fail(res, 'FORBIDDEN', 'Authorized tailnet owner required for TinSnips', { headers })
-    if (!hasUiHandshake(req)) return fail(res, 'FORBIDDEN', 'UI handshake required', { headers })
+    const mediaMatch = url.pathname.match(/^\/api\/tinsnips\/media\/([^/]+)\/([^/]+)$/)
+    const mediaRead = Boolean(mediaMatch) && (req.method === 'GET' || req.method === 'HEAD')
+    if (!mediaRead && !hasUiHandshake(req)) return fail(res, 'FORBIDDEN', 'UI handshake required', { headers })
 
     const config = await loadTinsnipsConfig(this.root)
     try {
@@ -93,8 +96,7 @@ export class TinsnipsApi {
         }, { headers })
       }
 
-      const mediaMatch = url.pathname.match(/^\/api\/tinsnips\/media\/([^/]+)\/([^/]+)$/)
-      if ((req.method === 'GET' || req.method === 'HEAD') && mediaMatch) {
+      if (mediaRead && mediaMatch) {
         const scope = (url.searchParams.get('scope') === 'isolated' ? 'isolated' : 'live') as 'live' | 'isolated'
         const source = this.sourceFor(scope)
         const cardKey = decodeURIComponent(mediaMatch[1]!)
@@ -123,8 +125,7 @@ export class TinsnipsApi {
           const mediaHeaders = {
             ...headers,
             ...opened.headers,
-            'Cache-Control': 'no-store',
-            'X-Content-Type-Options': 'nosniff',
+            ...mediaResponseHeaders(opened.headers['Content-Type'] ?? descriptor?.mime_type, descriptor?.filename ?? mediaId),
           }
           res.writeHead(opened.status, mediaHeaders)
           if (req.method === 'HEAD') {

@@ -93,6 +93,40 @@ describe('TinSnips queue and card source', () => {
     expect(body.data.verdict_currency).toBe('current')
     expect(body.data.presentation?.card_key).toBe('DEMO-202')
     expect(body.data.presentation?.context.area).toBe('Not recorded')
+    expect(body.data.bucket).toBe('recommended')
+    expect(body.data.hold).toBeNull()
+    expect(body.data.coverage.complete).toBe(true)
+    expect(body.data.destination).toBe('Done')
+  })
+
+  it('reports an unconfigured live queue as incomplete', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'tinsnips-queue-empty-'))
+    roots.push(root)
+    await writeFile(join(root, 'config.json'), JSON.stringify({
+      ask: { ownerLogins: ['demo-owner'], bridgeToken: 'x'.repeat(32) },
+      tinsnips: { liveActions: false },
+    }))
+    process.env.TINSTAR_CONFIG_HOME = root
+    const store = new TinsnipsStore(join(root, 'tinsnips.sqlite'))
+    stores.push(store)
+    const api = new TinsnipsApi(
+      new MemoryCardSource('live', []),
+      new MemoryCardSource('isolated', []),
+      store,
+      root,
+    )
+    const server = createServer((req, res) => {
+      void api.handle(req, res).then(handled => {
+        if (!handled) { res.writeHead(404); res.end() }
+      })
+    })
+    servers.push(server)
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as { port: number }).port
+    seedOriginAllowlist(port)
+    const live = tinsnipsQueueOkSchema.parse(await (await fetch(`http://127.0.0.1:${port}/api/tinsnips/queue?scope=live`, { headers: ownerHeaders })).json())
+    expect(live.data.coverage.complete).toBe(false)
+    expect(live.data.coverage.reason).toMatch(/source|incomplete|configured/i)
   })
 
   it('moves a later skip out of recommended and keeps counts aligned', async () => {

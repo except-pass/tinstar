@@ -68,6 +68,8 @@ describe('TinSnips media', () => {
     expect(full.status).toBe(200)
     expect(full.headers.get('cache-control')).toBe('no-store')
     expect(full.headers.get('accept-ranges')).toBe('bytes')
+    expect(full.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox")
+    expect(full.headers.get('x-content-type-options')).toBe('nosniff')
     const ranged = await fetch(`${base}/api/tinsnips/media/DEMO-202/ev-202-1?scope=isolated`, {
       headers: { ...ownerHeaders, Range: 'bytes=0-7' },
     })
@@ -81,6 +83,52 @@ describe('TinSnips media', () => {
     expect(head.status).toBe(200)
     expect(head.headers.get('cache-control')).toBe('no-store')
     expect(await head.arrayBuffer()).toEqual(new ArrayBuffer(0))
+  })
+
+  it('plays media for the owner without the UI handshake header', async () => {
+    const base = await startApi()
+    const response = await fetch(`${base}/api/tinsnips/media/DEMO-202/ev-202-1?scope=isolated`, {
+      headers: { 'Tailscale-User-Login': 'demo-owner' },
+    })
+    expect(response.status).toBe(200)
+  })
+
+  it('downloads an HTML attachment instead of serving it inline', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'tinsnips-media-html-'))
+    roots.push(root)
+    await writeFile(join(root, 'config.json'), JSON.stringify({
+      ask: { ownerLogins: ['demo-owner'], bridgeToken: 'x'.repeat(32) },
+      tinsnips: { liveActions: false },
+    }))
+    const store = new TinsnipsStore(join(root, 'tinsnips.sqlite'))
+    stores.push(store)
+    const packets = TINSNIPS_API_FIXTURE_V1.cards.map(card => card.packet)
+    const api = new TinsnipsApi(
+      new MemoryCardSource('live', packets),
+      new MemoryCardSource('isolated', packets, 'Isolated review record', {}, {
+        'DEMO-202:ev-202-1': Buffer.from('<html><body>sample</body></html>'),
+      }, {
+        'DEMO-202:ev-202-1': 'text/html',
+      }),
+      store,
+      root,
+    )
+    const server = createServer((req, res) => {
+      void api.handle(req, res).then(handled => {
+        if (!handled) { res.writeHead(404); res.end() }
+      })
+    })
+    servers.push(server)
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as { port: number }).port
+    seedOriginAllowlist(port)
+    const response = await fetch(`http://127.0.0.1:${port}/api/tinsnips/media/DEMO-202/ev-202-1?scope=isolated`, {
+      headers: { 'Tailscale-User-Login': 'demo-owner' },
+    })
+    expect(response.status).toBe(200)
+    expect(response.headers.get('content-type')).toBe('application/octet-stream')
+    expect(response.headers.get('content-disposition')).toMatch(/^attachment;/)
+    expect(response.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox")
   })
 
   it('keeps an inaccessible source closed', async () => {
