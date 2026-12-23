@@ -190,9 +190,10 @@ function hasFailure(line: string): boolean {
     return /\b(?:tests?|checks?|verification|result|status|outcome|\d+)\s*[:=-]?\s+fail(?:ed)?\b|^\s*fail(?:ed)?\b|\bfailed with\b|\bfailed (?:before|after) (?:the )?(?:fix|change|patch)\b/i.test(results)
   }
 
-  const recovery = /\bFAILED(?:\s+(?:\([^()]*\)|`[^`]*`))?\s+(?:before (?:the )?(?:fix|change|patch)|on the original code)\s*[,;]\s*PASSED(?:\s+(\([^()]*\)|`[^`]*`))?(?: after (?:it|(?:the )?(?:fix|change|patch)))?[.!]?\s*$/.exec(results)
-  return !recovery || (recovery[1] ?? '').match(NEGATED_PASS) !== null
-    || results.match(/\b(?:fail(?:ed)?|not ok)\b/gi)?.length !== 1
+  const recovery = /\bFAILED(?:\s+(?:\([^()]*\)|`[^`]*`))?\s+(?:before (?:the )?(?:fix|change|patch)|on the original code)\s*[,;]\s*PASSED(?:\s+(\([^()]*\)|`[^`]*`))?(?: after (?:it|(?:the )?(?:fix|change|patch))| on (?:PR|pull request) #?\d+)?(?:[.!]?\s*$|\s*;(.*)$)/.exec(results)
+  return !recovery || `${recovery[1] ?? ''} ${recovery[2] ?? ''}`.match(NEGATED_PASS) !== null
+    // A quoted test name may contain "failed" without being a result.
+    || (results.slice(0, recovery.index).replace(/`[^`]*`/g, '') + results.slice(recovery.index)).match(/\b(?:fail(?:ed)?|not ok)\b/gi)?.length !== 1
     || /\b(?:not|never|\w+n['’]t|after (?:the )?(?:fix|change|patch))\b/i.test(results.slice(0, results.lastIndexOf('PASSED')))
 }
 
