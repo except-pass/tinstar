@@ -242,6 +242,16 @@ describe('deterministic detector report over Slice A classification', () => {
     input.intentions.data!.cards.reverse(); input.fleet.reverse()
     expect(JSON.stringify(buildWorkerLinkReport(input))).toBe(before)
   })
+  it('distinguishes a named orphan from an absent declaration on the same card and home', () => {
+    const input = source()
+    declare(input, [link(input, { task_id: 'orphan' }), link(input, { task_id: 'missing' })])
+    const data = input.fleet[0]!.observation.data!
+    data.tasks = []
+    data.main_inventory.orphan_in_flight = ['orphan']
+    const tiers = buildWorkerLinkReport(input).homes[0]!.tiers
+    expect(tiers.unavailable.map(row => row.task_id)).toEqual(['orphan'])
+    expect(tiers.conflicts.map(row => row.task_id)).toEqual(['missing'])
+  })
   it('reports absence only for a complete fresh home and current paginated Notion', () => {
     const input = source()
     declare(input, [link(input)])

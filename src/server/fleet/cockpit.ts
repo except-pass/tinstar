@@ -58,6 +58,11 @@ export interface CockpitWorker {
 const str = (value: unknown, fallback = 'unknown'): string => typeof value === 'string' && value.trim() ? value : fallback
 const homeNoteId = (identity: string) => `${identity.slice(0, 8)}-${identity.slice(8, 12)}-5${identity.slice(13, 16)}-a${identity.slice(17, 20)}-${identity.slice(20, 32)}`
 
+export function watchdogCoordinatorHome(homes = loadReviewHomes(getConfigRoot())): string | null {
+  const explicit = homes.filter(row => mainHomeLabel(row.label))
+  return resolveReviewHome(explicit.length ? explicit : homes.filter(row => mainHomeLabel(homeLabel(row))), undefined)
+}
+
 export interface WatchdogFindingNote {
   finding_key: string
   first_seen_at: number
@@ -204,7 +209,7 @@ export class CockpitFleet {
       : null
     const linked = (worker_homes ?? []).filter(path => homes.some(row => row.home === path)).sort()
     const linkedHome = ownerHome && linked.includes(ownerHome) ? ownerHome : linked[0]
-    const coordinator = this.watchdogCoordinatorHome(homes)
+    const coordinator = watchdogCoordinatorHome(homes)
     const ownerSource = homes.filter(row => row.home === (linkedHome ?? ownerHome ?? coordinator)).at(-1)
     const text = `${caller}:\nOwning home: ${ownerSource ? homeLabel(ownerSource) : 'Coordinator'}\n${subject}\n\n${body}`
     try {
@@ -214,13 +219,8 @@ export class CockpitFleet {
     }
   }
 
-  private watchdogCoordinatorHome(homes = loadReviewHomes(getConfigRoot())): string | null {
-    const explicit = homes.filter(row => mainHomeLabel(row.label))
-    return resolveReviewHome(explicit.length ? explicit : homes.filter(row => mainHomeLabel(homeLabel(row))), undefined)
-  }
-
   async watchdogBridgeWork() {
-    if (!this.watchdogCoordinatorHome()) return []
+    if (!watchdogCoordinatorHome()) return []
     return this.outbox.watchdogBridgeWork().catch(() => {
       log.warn('fleet', 'Watchdog outbox unavailable; coordinator notes will retry')
       return []
@@ -233,7 +233,7 @@ export class CockpitFleet {
   }
 
   async acknowledgeWatchdogFinding(update: BridgeUpdate): Promise<boolean> {
-    const coordinator = this.watchdogCoordinatorHome()
+    const coordinator = watchdogCoordinatorHome()
     return !!coordinator && this.outbox.acknowledgeWatchdogFinding(coordinator, update)
   }
 

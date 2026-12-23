@@ -120,11 +120,17 @@ export function fleetObservation(source: FleetSource) {
       backlog: { ...fields(task.backlog, ['id', 'title', 'state', 'hold_reason', 'blocked_by', 'hold_until']), ...readinessFields(task.backlog) },
     }))
     const backlog = snapshot.backlog?.records
+    const inventory = record(snapshot.main_inventory)
+    const ids = inventory.orphan_in_flight
+    const orphans = Array.isArray(ids) && ids.every((id): id is string => typeof id === 'string' && !!id.trim()) ? ids : []
+    // Named in-flight items can run elsewhere. They do not hide other local task records.
+    const namedOnly = inventory.valid === false && inventory.reason === 'in-flight backlog item has no child metadata' &&
+      Array.isArray(backlog) && orphans.length > 0 && orphans.every(id => backlog.some(row => record(row).id === id && record(row).state === 'in_flight'))
     const spawned = tasks.filter(task => task.kind !== 'secondmate')
     // Duplicate backlog IDs can hide contradictory dispatch notes behind a first-match join.
     // Second-mate rows stay in the snapshot and do not count against task-link completeness.
     const complete = Array.isArray(backlog) && snapshot.backlog?.present === true &&
-      record(snapshot.main_inventory).valid === true && backlog.every(row => !!text(record(row).id)) &&
+      (inventory.valid === true || namedOnly) && backlog.every(row => !!text(record(row).id)) &&
       new Set(backlog.map(row => text(record(row).id))).size === backlog.length &&
       tasks.every(task => !!task.identity.task_id) &&
       spawned.every(task => !!task.identity.spawn_gen) &&
@@ -136,7 +142,8 @@ export function fleetObservation(source: FleetSource) {
         ...parentResolutionsField(snapshot.parent_resolutions),
         schema: snapshot.schema, fm_home: source.home, generated: snapshot.generated,
         coverageScope: 'home-task-metadata-and-backlog; child homes and runtime liveness are independent',
-        main_inventory: fields(snapshot.main_inventory, ['valid', 'reason', 'unstructured_current_count']),
+        main_inventory: { ...fields(inventory, ['valid', 'reason', 'unstructured_current_count']),
+          ...(orphans.length ? { orphan_in_flight: orphans } : {}) },
         backlogPresent: typeof snapshot.backlog?.present === 'boolean' ? snapshot.backlog.present : null,
         ledger: { role: 'change-signal-only', cursor: ledger, scope: source.snapshotFile ? 'not-collected' : 'local-file-stat' },
         tasks, backlog: Array.isArray(backlog) ? backlog.map(row => ({ ...queueSignals(row), ...readinessFields(row), ...collectedDispatch(row, 'backlog.body_lines'), ...fields(row, [
