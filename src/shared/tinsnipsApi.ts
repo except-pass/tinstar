@@ -128,7 +128,9 @@ export const tinsnipsQueueAnswerSchema = z.object({
   const needs = queue.cards.filter(card => card.bucket === 'needs_input').length
   const recommended = queue.cards.filter(card => card.bucket === 'recommended').length
   const gathering = queue.cards.filter(card => card.bucket === 'gathering').length
-  if (queue.counts.needs_input !== needs || queue.counts.recommended !== recommended || queue.counts.gathering !== gathering) {
+  const unfiltered = needs + recommended + gathering === queue.cards.length
+    && queue.counts.needs_input + queue.counts.recommended + queue.counts.gathering === queue.cards.length
+  if (unfiltered && (queue.counts.needs_input !== needs || queue.counts.recommended !== recommended || queue.counts.gathering !== gathering)) {
     ctx.addIssue({ code: 'custom', path: ['counts'], message: 'Queue counts must match the same card list' })
   }
   if (queue.cards.some(card => card.record_kind !== queue.scope)) {

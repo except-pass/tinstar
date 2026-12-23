@@ -1,0 +1,138 @@
+import { mkdirSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
+import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
+import { getConfigRoot } from '../configRoot'
+import type { ReviewerVerdictRef } from '../../shared/reviewPacket'
+import type { TinsnipsReviewRun } from '../../shared/tinsnipsApi'
+
+const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
+
+export function tinsnipsStorePath(root = getConfigRoot()): string {
+  return join(root, 'tinsnips', 'tinsnips.sqlite')
+}
+
+export class TinsnipsStore {
+  readonly db: SqliteDatabase
+
+  constructor(path = tinsnipsStorePath()) {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+    this.db = new DatabaseSync(path)
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS verdicts (
+        card_key TEXT NOT NULL,
+        review_cycle_id TEXT NOT NULL,
+        packet_version TEXT NOT NULL,
+        logged_at TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (card_key, review_cycle_id, packet_version)
+      );
+      CREATE TABLE IF NOT EXISTS review_runs (
+        card_key TEXT PRIMARY KEY,
+        payload TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS skips (
+        card_key TEXT PRIMARY KEY,
+        payload TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS selections (
+        selection_id TEXT PRIMARY KEY,
+        payload TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS operations (
+        operation_id TEXT PRIMARY KEY,
+        payload TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS chapters (
+        card_key TEXT NOT NULL,
+        chapter_id TEXT NOT NULL,
+        packet_version TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (card_key, chapter_id)
+      );
+    `)
+  }
+
+  close() {
+    this.db.close()
+  }
+
+  saveVerdict(cardKey: string, verdict: ReviewerVerdictRef) {
+    this.db.prepare(`
+      INSERT INTO verdicts (card_key, review_cycle_id, packet_version, logged_at, payload)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(card_key, review_cycle_id, packet_version) DO UPDATE SET
+        logged_at = excluded.logged_at,
+        payload = excluded.payload
+    `).run(cardKey, verdict.review_cycle_id, verdict.packet_version, verdict.logged_at, JSON.stringify(verdict))
+  }
+
+  latestVerdict(cardKey: string): ReviewerVerdictRef | null {
+    const row = this.db.prepare(`
+      SELECT payload FROM verdicts WHERE card_key = ? ORDER BY logged_at DESC LIMIT 1
+    `).get(cardKey) as { payload: string } | undefined
+    return row ? JSON.parse(row.payload) as ReviewerVerdictRef : null
+  }
+
+  saveReviewRun(run: TinsnipsReviewRun) {
+    this.db.prepare(`
+      INSERT INTO review_runs (card_key, payload) VALUES (?, ?)
+      ON CONFLICT(card_key) DO UPDATE SET payload = excluded.payload
+    `).run(run.card_key, JSON.stringify(run))
+  }
+
+  reviewRun(cardKey: string): TinsnipsReviewRun | null {
+    const row = this.db.prepare('SELECT payload FROM review_runs WHERE card_key = ?').get(cardKey) as { payload: string } | undefined
+    return row ? JSON.parse(row.payload) as TinsnipsReviewRun : null
+  }
+
+  saveSkip(cardKey: string, payload: unknown) {
+    this.db.prepare(`
+      INSERT INTO skips (card_key, payload) VALUES (?, ?)
+      ON CONFLICT(card_key) DO UPDATE SET payload = excluded.payload
+    `).run(cardKey, JSON.stringify(payload))
+  }
+
+  skip(cardKey: string): unknown | null {
+    const row = this.db.prepare('SELECT payload FROM skips WHERE card_key = ?').get(cardKey) as { payload: string } | undefined
+    return row ? JSON.parse(row.payload) : null
+  }
+
+  saveSelection(selectionId: string, payload: unknown) {
+    this.db.prepare(`
+      INSERT INTO selections (selection_id, payload) VALUES (?, ?)
+      ON CONFLICT(selection_id) DO UPDATE SET payload = excluded.payload
+    `).run(selectionId, JSON.stringify(payload))
+  }
+
+  selection(selectionId: string): unknown | null {
+    const row = this.db.prepare('SELECT payload FROM selections WHERE selection_id = ?').get(selectionId) as { payload: string } | undefined
+    return row ? JSON.parse(row.payload) : null
+  }
+
+  saveOperation(operationId: string, payload: unknown) {
+    this.db.prepare(`
+      INSERT INTO operations (operation_id, payload) VALUES (?, ?)
+      ON CONFLICT(operation_id) DO UPDATE SET payload = excluded.payload
+    `).run(operationId, JSON.stringify(payload))
+  }
+
+  operation(operationId: string): unknown | null {
+    const row = this.db.prepare('SELECT payload FROM operations WHERE operation_id = ?').get(operationId) as { payload: string } | undefined
+    return row ? JSON.parse(row.payload) : null
+  }
+
+  saveChapter(cardKey: string, chapterId: string, packetVersion: string, payload: unknown) {
+    this.db.prepare(`
+      INSERT INTO chapters (card_key, chapter_id, packet_version, payload) VALUES (?, ?, ?, ?)
+      ON CONFLICT(card_key, chapter_id) DO UPDATE SET
+        packet_version = excluded.packet_version,
+        payload = excluded.payload
+    `).run(cardKey, chapterId, packetVersion, JSON.stringify(payload))
+  }
+
+  chapters(cardKey: string): unknown[] {
+    const rows = this.db.prepare('SELECT payload FROM chapters WHERE card_key = ?').all(cardKey) as Array<{ payload: string }>
+    return rows.map(row => JSON.parse(row.payload))
+  }
+}

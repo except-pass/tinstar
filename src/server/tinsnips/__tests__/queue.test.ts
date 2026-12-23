@@ -1,0 +1,99 @@
+import { createServer, type Server } from 'node:http'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { TINSNIPS_API_FIXTURE_V1 } from '../../../shared/tinsnipsApi.fixture'
+import { tinsnipsCardOkSchema, tinsnipsQueueOkSchema } from '../../../shared/tinsnipsApi'
+import { seedOriginAllowlist } from '../../api/originAllowlist'
+import { TinsnipsApi } from '../api'
+import { MemoryCardSource } from '../source'
+import { TinsnipsStore } from '../store'
+
+const roots: string[] = []
+const servers: Server[] = []
+const stores: TinsnipsStore[] = []
+
+afterEach(async () => {
+  await Promise.all(servers.splice(0).map(server => new Promise<void>(resolve => server.close(() => resolve()))))
+  for (const store of stores.splice(0)) store.close()
+  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
+})
+
+async function startApi() {
+  const root = await mkdtemp(join(tmpdir(), 'tinsnips-queue-'))
+  roots.push(root)
+  await writeFile(join(root, 'config.json'), JSON.stringify({
+    ask: { ownerLogins: ['demo-owner'], bridgeToken: 'x'.repeat(32) },
+    tinsnips: { liveActions: false },
+  }))
+  process.env.TINSTAR_CONFIG_HOME = root
+  const store = new TinsnipsStore(join(root, 'tinsnips.sqlite'))
+  stores.push(store)
+  for (const card of TINSNIPS_API_FIXTURE_V1.cards) {
+    if (card.verdict) store.saveVerdict(card.packet.card_key, card.verdict)
+  }
+  const livePackets = TINSNIPS_API_FIXTURE_V1.cards.map(card => card.packet)
+  const api = new TinsnipsApi(
+    new MemoryCardSource('live', livePackets),
+    new MemoryCardSource('isolated', livePackets),
+    store,
+    root,
+  )
+  const server = createServer((req, res) => {
+    void api.handle(req, res).then(handled => {
+      if (!handled) { res.writeHead(404); res.end() }
+    })
+  })
+  servers.push(server)
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as { port: number }).port
+  seedOriginAllowlist(port)
+  return { base: `http://127.0.0.1:${port}`, root }
+}
+
+const ownerHeaders = {
+  'Tailscale-User-Login': 'demo-owner',
+  'X-Tinstar-UI': '1',
+}
+
+describe('TinSnips queue and card source', () => {
+  it('ranks isolated cards from one scope and keeps live actions off', async () => {
+    const { base } = await startApi()
+    const response = await fetch(`${base}/api/tinsnips/queue?scope=isolated`, { headers: ownerHeaders })
+    expect(response.status).toBe(200)
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    const body = tinsnipsQueueOkSchema.parse(await response.json())
+    expect(body.data.scope).toBe('isolated')
+    expect(body.data.live_actions_enabled).toBe(false)
+    expect(body.data.cards.every(card => card.record_kind === 'isolated')).toBe(true)
+    expect(body.data.cards.find(card => card.card_key === 'DEMO-202')?.bucket).toBe('recommended')
+    expect(body.data.cards.find(card => card.card_key === 'DEMO-201')?.bucket).toBe('needs_input')
+    expect(body.data.cards.find(card => card.card_key === 'DEMO-204')?.bucket).toBe('gathering')
+    expect(body.data.counts.needs_input + body.data.counts.recommended + body.data.counts.gathering).toBe(body.data.cards.length)
+  })
+
+  it('does not mix live and isolated lists', async () => {
+    const { base } = await startApi()
+    const live = tinsnipsQueueOkSchema.parse(await (await fetch(`${base}/api/tinsnips/queue?scope=live`, { headers: ownerHeaders })).json())
+    const isolated = tinsnipsQueueOkSchema.parse(await (await fetch(`${base}/api/tinsnips/queue?scope=isolated`, { headers: ownerHeaders })).json())
+    expect(live.data.cards.every(card => card.record_kind === 'live')).toBe(true)
+    expect(isolated.data.cards.every(card => card.record_kind === 'isolated')).toBe(true)
+  })
+
+  it('returns a card packet with the stored verdict', async () => {
+    const { base } = await startApi()
+    const response = await fetch(`${base}/api/tinsnips/card/DEMO-202?scope=isolated`, { headers: ownerHeaders })
+    expect(response.status).toBe(200)
+    const body = tinsnipsCardOkSchema.parse(await response.json())
+    expect(body.data.packet.card_key).toBe('DEMO-202')
+    expect(body.data.verdict_currency).toBe('current')
+  })
+
+  it('refuses callers without owner login or UI handshake', async () => {
+    const { base } = await startApi()
+    expect((await fetch(`${base}/api/tinsnips/queue`)).status).toBe(403)
+    expect((await fetch(`${base}/api/tinsnips/queue`, { headers: { 'Tailscale-User-Login': 'demo-owner' } })).status).toBe(403)
+    expect((await fetch(`${base}/api/tinsnips/queue`, { headers: { 'X-Tinstar-UI': '1', 'Tailscale-User-Login': 'other' } })).status).toBe(403)
+  })
+})
