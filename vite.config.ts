@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite'
 import type { InlineConfig } from 'vitest'
 import react from '@vitejs/plugin-react'
+import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 function devTitle(): import('vite').Plugin {
@@ -31,7 +32,15 @@ const testConfig = {
   setupFiles: ['./tests/setup.ts'],
 } satisfies InlineConfig
 
-export default defineConfig({
+function buildSha() {
+  try {
+    return execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+  } catch {
+    return null // Packaged source may lack Git.
+  }
+}
+
+export default defineConfig(({ command }) => ({
   // vitest 2 nests its own vite 5, so its `test` augmentation never reaches
   // the root vite 6 UserConfig. Spreading skips the excess-property check
   // (TS2769); `satisfies InlineConfig` above keeps the test config typed.
@@ -46,6 +55,7 @@ export default defineConfig({
     outDir: 'dist/client',
   },
   define: {
+    __TINSTAR_BUILD_SHA__: JSON.stringify(command === 'build' ? buildSha() : null),
     // Expose backend port so the SSE EventSource can connect directly,
     // bypassing the Vite proxy (which blocks other requests while SSE is active)
     '__TINSTAR_BACKEND_PORT__': JSON.stringify(backendPort),
@@ -70,4 +80,4 @@ export default defineConfig({
       },
     },
   },
-})
+}))
