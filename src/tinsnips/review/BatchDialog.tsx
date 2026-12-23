@@ -90,7 +90,7 @@ export function BatchDialog({
       ) : (
         <>
           <div className="space">
-            <span className="mint">Recommended for approval</span>
+            <span className="mint">Inspector’s recommendations</span>
             <button className="icon" type="button" aria-label="Close" onClick={onCancel} disabled={busy}>
               <Icon id="close" />
             </button>

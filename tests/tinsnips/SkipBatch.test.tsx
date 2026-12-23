@@ -51,4 +51,15 @@ describe('TinSnips skip and batch', () => {
     expect(within(receipts).getByText(/accepted · Waiting for Prod Release/)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument()
   })
+
+  it('includes earlier open recommendations when spot-checking the second row', async () => {
+    render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
+    fireEvent.click(await screen.findByText('Hold sample checkout until production verification'))
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve all 2' }))
+    const dialog = screen.getByRole('dialog', { name: 'Approve 2 cards?' })
+    expect(within(dialog).getByText('Inspector’s recommendations')).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve 2' }))
+    await screen.findByText(/2 accepted/)
+    expect(screen.queryByText('2 of 2')).not.toBeInTheDocument()
+  })
 })

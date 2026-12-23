@@ -60,6 +60,11 @@ dialog .actions{margin-top:18px}
 dialog .btn{flex:1}
 dialog .meta{gap:7px;font-size:.86rem;font-weight:550}
 dialog .info{font-size:.88rem;color:var(--dim);line-height:1.5}
+details{font-size:.9rem;color:#c6cbd5;margin:12px 0}
+summary{cursor:pointer;padding:8px 0}
+details div{padding:7px 0;border-bottom:1px solid var(--line)}
+.thumb img,.thumb video{display:block;width:100%;aspect-ratio:16/9;object-fit:cover}
+.reading .rc .approveRest{min-width:110px;width:auto;white-space:nowrap;margin:0;color:var(--mint)}
 .empty{padding:30px 10px;color:var(--dim);text-align:center}
 [hidden]{display:none!important}
 @media(max-width:620px){
@@ -190,6 +195,7 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 .reading .story p{display:inline}
 .reading .story strong::after{content:"."}
 .reading .rc{gap:7px}
+.reading .rc .approveRest{font-size:.82rem;min-width:auto}
 .reading .rc .btn{padding:0 10px}
 }
 .reading summary small{white-space:nowrap}

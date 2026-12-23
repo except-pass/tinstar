@@ -44,10 +44,38 @@ describe('TinSnips answer mapping', () => {
     const card = TINSNIPS_API_FIXTURE_V1.cards.find((item) => item.packet.card_key === 'DEMO-201')
     const mapped = mapCardAnswer(card!, true).card
     expect(mapped.area).toBe(card!.presentation?.context.area)
-    expect(mapped.problem).toBe(card!.presentation?.context.problem)
+    expect(mapped.problem).toBe('Not recorded')
     expect(mapped.askedFor).toBe(card!.presentation?.context.original_design_intent)
     expect(mapped.problem).not.toBe(card!.packet.card_title)
     expect(mapped.area).not.toBe('Isolated review record')
     expect(mapped.chapters[0]?.blocks[0]?.format).toBe('demonstration')
+  })
+
+  it('keeps holds, non-approval destinations and worker-only passes out of approval', () => {
+    const answer = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[1]!)
+    answer.hold = { kind: 'decision', text: 'Choose a layout.' }
+    answer.bucket = 'needs_input'
+    answer.eligible = false
+    answer.destination = 'Queued'
+    answer.packet.findings[0]!.basis = 'reported'
+    const card = mapCardAnswer(answer, false).card
+    expect(card.destination).toBeNull()
+    expect(card.finding.remainingQuestion).toBe(answer.hold.text)
+    expect(card.finding.nextStep).toBeNull()
+    expect(card.criteria[0]).toMatchObject({ statusLabel: 'Reported pass', gap: 'Not checked independently.' })
+  })
+
+  it('prefers a recording over a picture and ignores non-media attachments', () => {
+    const answer = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[1]!)
+    const video = answer.media[0]!
+    const image = { ...video, mime_type: 'image/png', media_url: '/picture' }
+    const log = { ...video, mime_type: 'text/plain', media_url: '/log' }
+    answer.chapters = []
+    answer.media = [log, image, video]
+    expect(mapCardAnswer(answer, true).card.media).toMatchObject({ kind: 'video', label: video.filename })
+    answer.media.pop()
+    expect(mapCardAnswer(answer, true).card.media.kind).toBe('image')
+    answer.media.pop()
+    expect(mapCardAnswer(answer, true).card.media).toMatchObject({ kind: 'none', label: 'No media' })
   })
 })

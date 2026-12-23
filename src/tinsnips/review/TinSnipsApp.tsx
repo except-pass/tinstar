@@ -300,10 +300,13 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     )
   }
 
+  const remaining = recommended(liveQueue.cards).filter(card =>
+    flow.some(item => item.id === card.id && item.packetVersion === card.packetVersion))
   return (
     <>
       {queueError && <p role="alert">{queueError} <button onClick={() => void refreshQueue()}>Retry</button></p>}
       <QueueView
+        client={client}
         answer={liveQueue}
         filter={filter}
         searchOpen={searchOpen}
@@ -394,16 +397,12 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             })
           }}
           onRestoreUsed={onRestoreUsed}
-          remainingApprovals={
-            flow.every((card) => card.group === 'recommended')
-              ? flow.slice(pos).filter((card) => card.batchEligible).length
-              : 0
-          }
+          remainingApprovals={remaining.length === 1 && remaining[0]?.id === current?.id ? 0 : remaining.length}
           onApproveRest={() => {
             setReceipts(null)
             setBatchError(null)
             batchIntent.current = null
-            setBatchCards(flow.slice(pos).filter((card) => card.batchEligible))
+            setBatchCards(remaining)
           }}
         />
       ) : null}

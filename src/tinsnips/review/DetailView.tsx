@@ -2,8 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { FormatStage } from './FormatStage'
 import { readSwipe, swipeAllowed } from './gestures'
 import { Icon } from './icons'
-import { ContextAnchor, sameOriginMediaUrl, sourceStateLabel } from './links'
-import { ThumbArt } from './thumb'
+import { ContextAnchor, isSafeHttpUrl, sameOriginMediaUrl, sourceStateLabel } from './links'
 import type { CardDetail } from './types'
 
 export interface PlaybackSnapshot {
@@ -78,12 +77,16 @@ export function DetailView({
   const [chapterId, setChapterId] = useState(restore?.chapterId ?? card.chapters[0]?.id ?? null)
   const [playback, setPlayback] = useState<'original' | 'clip'>(restore?.playback ?? (card.media.originalSrc ? 'original' : 'clip'))
   const [timeS, setTimeS] = useState(restore?.timeS ?? 0)
+  const [zoomed, setZoomed] = useState(false)
   const [enlarge, setEnlarge] = useState<{ src: string; label: string } | null>(null)
+  const [picture, setPicture] = useState(0)
   const [paused, setPaused] = useState(true)
   const activeChapter = card.chapters.find(chapter => chapter.id === chapterId)
   const originalSrc = sameOriginMediaUrl(activeChapter ? activeChapter.originalSrc : card.media.originalSrc)
   const clipSrc = sameOriginMediaUrl(activeChapter ? activeChapter.clipSrc : card.media.clipSrc)
   const mediaSrc = playback === 'clip' ? clipSrc ?? originalSrc : originalSrc ?? clipSrc
+  const [failure, setFailure] = useState<{ src: string; reason: string } | null>(null)
+  const failed = failure && failure.src === mediaSrc ? failure.reason : null
   const sourceNotice = sourceStateLabel(card.media.sourceState)
   const fileFor = (chapter: CardDetail['chapters'][number]) =>
     (playback === 'clip' && chapter.clipSrc) || !chapter.originalSrc ? 'clip' : 'original'
@@ -100,12 +103,15 @@ export function DetailView({
   )
   const localTime = Math.max(0, timeS - (activeChapter ? chapterTime(activeChapter) : 0))
 
+  const pictures = card.pictures.filter(item => sameOriginMediaUrl(item.src))
+  const shot = pictures[picture] ?? pictures[0]
+  const shotSrc = sameOriginMediaUrl(shot?.src ?? null)
   const snapshot = (): PlaybackSnapshot => {
     const video = videoRef.current
     return {
       chapterId,
       playback,
-      timeS: video?.currentTime ?? restore?.timeS ?? 0,
+      timeS: video?.currentTime ?? timeS,
       playing: video ? !video.paused : Boolean(restore?.playing),
     }
   }
@@ -138,6 +144,7 @@ export function DetailView({
   }
 
   const jump = (startS: number, id: string, file = playback, play = true) => {
+    setFailure(null)
     setPlayback(file)
     setChapterId(id)
     setTimeS(startS)
@@ -220,10 +227,8 @@ export function DetailView({
         <div className="demo">
           <figure className="jump" id="visual">
             <div className="ehead">
-              <span>{playback === 'clip' && clipSrc ? 'Narrated clip' : card.media.label}</span>
-              <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={busy}>
-                {busy ? 'Refreshing evidence…' : 'Refresh evidence'}
-              </button>
+              <span>{failed ? 'No media' : playback === 'clip' && clipSrc ? 'Narrated clip' : card.media.label}</span>
+              <span>{card.environment}</span>
             </div>
             {runLabel(card, busy) ? <p className="source-state">{runLabel(card, busy)}</p> : null}
             {card.voiceNotice ? <p className="source-state">{card.voiceNotice}</p> : null}
@@ -247,8 +252,20 @@ export function DetailView({
                     </button>
                   </div>
                 ) : null}
-                <div className="viewer">
+                {failed ? (
+                  <p className="source-state" role="alert">
+                    {failed}{' '}
+                    {originalSrc && <a href={originalSrc} target="_blank" rel="noopener noreferrer"
+                      onClick={() => onLeaveForEvidence(snapshot())}>Open original</a>}
+                  </p>
+                ) : <div className="viewer">
                   <video
+                    onError={event => {
+                      const code = event.currentTarget.error?.code
+                      const reason = code === 2 ? 'The recording could not be downloaded.' :
+                        code === 3 ? 'This device could not decode the recording.' : 'The recording is missing or cannot be opened.'
+                      setFailure({ src: mediaSrc, reason: card.media.sourceNote ?? reason })
+                    }}
                     ref={videoRef}
                     playsInline
                     controls
@@ -260,7 +277,7 @@ export function DetailView({
                     onPlay={() => setPaused(false)}
                     onPause={() => setPaused(true)}
                   />
-                </div>
+                </div>}
                 {card.chapters.length > 0 ? (
                   <div className="chapters">
                     {card.chapters.map((chapter) => (
@@ -279,16 +296,24 @@ export function DetailView({
                 ) : null}
               </>
             ) : null}
-            {card.media.kind === 'image' ? (
-              <div className="viewer">
-                {mediaSrc ? (
-                  <button className="shot" type="button" aria-label="Enlarge evidence" onClick={() => setEnlarge({ src: mediaSrc, label: card.media.label })}>
-                    <img alt={card.media.label} src={mediaSrc} />
+            {shot && shotSrc && card.media.sourceState === 'available' ? (
+              <>
+                {pictures.length > 1 && <div className="choices">
+                  {pictures.map((item, i) => (
+                    <button key={item.src} type="button" aria-pressed={i === picture}
+                      className={i === picture ? 'active' : ''} onClick={() => setPicture(i)}>{item.label}</button>
+                  ))}
+                </div>}
+                <div className="viewer">
+                  <button className="shot" type="button" aria-label="Enlarge evidence" onClick={() => setEnlarge({ src: shotSrc, label: shot.label })}>
+                    <img alt={shot.label} src={shotSrc} />
                   </button>
-                ) : (
-                  <ThumbArt seed={card.id} label={card.area} />
-                )}
-              </div>
+                </div>
+                <div className="ehead">
+                  <span>{shot.label}</span>
+                  <button type="button" className="mint" onClick={() => setEnlarge({ src: shotSrc, label: shot.label })}>Enlarge</button>
+                </div>
+              </>
             ) : null}
             {card.media.kind === 'metrics' && card.media.metrics ? (
               <div className="viewer metrics">
@@ -304,7 +329,7 @@ export function DetailView({
             {card.media.kind === 'none' || sourceNotice ? (
               <p className="source-state">{sourceNotice ?? card.media.sourceNote ?? 'No media is available for this card.'}</p>
             ) : null}
-            {subtitle ? <div className="subtitle">{subtitle}</div> : null}
+            {subtitle && !failed ? <div className="subtitle">{subtitle}</div> : null}
             {card.media.sourceNote && !sourceNotice ? <div className="subtitle">{card.media.sourceNote}</div> : null}
             <FormatStage
               blocks={formatBlocks}
@@ -314,8 +339,22 @@ export function DetailView({
                 const origin = activeChapter ? chapterTime(activeChapter) : 0
                 jump(origin + next, activeChapter?.id ?? '')
               }}
-              onOpenOriginal={() => switchFile('original')}
-              onEnlarge={(src, label) => setEnlarge({ src, label })}
+              onOpenOriginal={block => {
+                const source = block.format === 'evidence_summary' ? block.sources[0]?.url :
+                  block.format === 'measurement' ? block.rows.find(row => row.source_url)?.source_url :
+                  block.format === 'before_after' ? block.after.media_url :
+                  block.format === 'reference_actual' ? block.actual.media_url :
+                  block.format === 'demonstration' ? block.jump_to_original_url : null
+                if (source && isSafeHttpUrl(source)) {
+                  onLeaveForEvidence(snapshot())
+                  window.open(source, '_blank', 'noopener,noreferrer')
+                } else if (originalSrc) switchFile('original')
+                else dialogRef.current?.querySelector('details')?.setAttribute('open', '')
+              }}
+              onEnlarge={(src, label) => {
+                const safe = sameOriginMediaUrl(src)
+                if (safe) setEnlarge({ src: safe, label })
+              }}
             />
           </figure>
           <aside className="finding">
@@ -360,8 +399,11 @@ export function DetailView({
         </div>
         <details>
           <summary>
-            Acceptance criteria and evidence <small>{card.criteria.length} checks</small>
+            Acceptance criteria and evidence <small>{card.criteria.length} {card.criteria.length === 1 ? 'check' : 'checks'}</small>
           </summary>
+          <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={busy || card.reviewRun.state === 'running'}>
+            Refresh evidence
+          </button>
           <p>{card.criteriaIntro}</p>
           {card.criteria.map((item) => (
             <div className="check" key={item.id}>
@@ -395,7 +437,7 @@ export function DetailView({
                       Play at {stamp(item.citedTimeS)}
                     </button>
                   ) : null}
-                  {item.sourceUrl && sameOriginMediaUrl(item.sourceUrl) === null && item.sourceUrl.startsWith('http') ? (
+                  {item.sourceUrl && item.sourceState === 'available' && isSafeHttpUrl(item.sourceUrl) ? (
                     <a
                       rel="noopener noreferrer"
                       target="_blank"
@@ -452,7 +494,7 @@ export function DetailView({
           </div>
           <div className="rc">
             {remainingApprovals > 0 ? (
-              <button className="btn" type="button" onClick={onApproveRest} disabled={busy || !actionsEnabled}>
+              <button className="approveRest" type="button" onClick={onApproveRest} disabled={busy || !actionsEnabled}>
                 Approve all {remainingApprovals}
               </button>
             ) : null}
@@ -470,7 +512,7 @@ export function DetailView({
         <dialog
           id="sheet"
           className="zoom"
-          open
+          ref={node => { if (node && !node.open) node.showModal() }}
           aria-label={enlarge.label}
           onCancel={(event) => {
             event.preventDefault()
@@ -483,7 +525,7 @@ export function DetailView({
               <Icon id="close" />
             </button>
           </div>
-          <img src={enlarge.src} alt={enlarge.label} />
+          <img className={zoomed ? 'big' : ''} src={enlarge.src} alt={enlarge.label} onClick={() => setZoomed(!zoomed)} />
         </dialog>
       ) : null}
     </dialog>

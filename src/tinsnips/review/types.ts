@@ -13,7 +13,7 @@ export interface QueueCard {
   held: boolean
   destination: string | null
   batchEligible: boolean
-  hasPlayableMedia: boolean
+  hasEvidence?: boolean
   thumbLabel: string
   packetVersion: string | null
   reviewCycleId: string | null
@@ -121,6 +121,8 @@ export interface CardDetail {
   related: ContextLink[]
   problem: string
   askedFor: string
+  environment: string | null
+  pictures: Array<{ src: string; label: string }>
   media: MediaView
   chapters: ChapterView[]
   finding: FindingView

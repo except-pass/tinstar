@@ -1,3 +1,5 @@
+import { useState } from 'react'
+import { sameOriginMediaUrl } from './links'
 import { BeforeAfterView } from '../player/formats/BeforeAfterView'
 import { DemonstrationView } from '../player/formats/DemonstrationView'
 import { EvidenceSummaryView } from '../player/formats/EvidenceSummaryView'
@@ -37,10 +39,32 @@ export function FormatStage({
   onOpenOriginal,
   onEnlarge,
 }: FormatStageProps) {
+  const [tab, setTab] = useState(0)
+  const [after, setAfter] = useState(true)
+  const choices = blocks.filter(block => block.tab_label)
+  const selected = choices[tab] ?? choices[0]
   if (blocks.length === 0) return null
   return (
     <div className="formats">
-      {blocks.map((block) => {
+      {choices.length > 1 && <div className="choices">
+        {choices.map((item, index) => <button key={item.block_id} type="button" aria-pressed={item === selected}
+          className={item === selected ? 'active' : ''} onClick={() => setTab(index)}>{item.tab_label}</button>)}
+      </div>}
+      {blocks.filter(block => !block.tab_label || block === selected).map((block) => {
+        if (block.format === 'before_after' && block.before.media_kind === 'image' && block.after.media_kind === 'image') {
+          const side = after ? block.after : block.before
+          const src = sameOriginMediaUrl(side.media_url)
+          return <div key={block.block_id}>
+            <div className="choices">
+              {[false, true].map(value => <button type="button" key={String(value)} aria-pressed={after === value}
+                className={after === value ? 'active' : ''} onClick={() => setAfter(value)}>{value ? 'After' : 'Before'}</button>)}
+            </div>
+            {src ? <div className="viewer"><button className="shot" type="button" aria-label="Enlarge evidence"
+              onClick={() => onEnlarge(src, side.label)}><img src={src} alt={side.label} /></button></div> :
+              <p className="source-state">This source cannot be opened.</p>}
+            <div className="ehead">{side.label}{src && <button type="button" className="mint" onClick={() => onEnlarge(src, side.label)}>Enlarge</button>}</div>
+          </div>
+        }
         const image = imageFrom(block)
         return (
           <div key={block.block_id}>
@@ -65,7 +89,17 @@ export function FormatStage({
               <ReferenceActualView block={block} onOpenOriginal={onOpenOriginal} />
             ) : null}
             {block.format === 'measurement' ? (
-              <MeasurementView block={block} onOpenOriginal={onOpenOriginal} />
+              <>
+                <div className="viewer metrics">
+                  {block.rows.map(row => <span key={row.metric_id}>
+                    <strong className={row.status === 'exceeded' ? 'gold' : ''}>{row.observed} {row.unit}</strong>{row.label}
+                  </span>)}
+                  <span className="wide">{block.summary}</span>
+                </div>
+                <details><summary>Measurement details</summary>
+                  <MeasurementView block={block} onOpenOriginal={onOpenOriginal} />
+                </details>
+              </>
             ) : null}
             {block.format === 'sequence' ? (
               <SequenceView

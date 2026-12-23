@@ -1,9 +1,11 @@
 import { BrandMark, Icon } from './icons'
 import { needsInput, queueCounts, recommended, visibleCards } from './queue'
-import { ThumbArt } from './thumb'
+import { CardThumb } from './thumb'
+import type { TinSnipsClient } from './client'
 import type { QueueAnswer, QueueCard, QueueFilter } from './types'
 
 interface QueueViewProps {
+  client: TinSnipsClient
   answer: QueueAnswer
   filter: QueueFilter
   searchOpen: boolean
@@ -18,6 +20,7 @@ interface QueueViewProps {
 }
 
 export function QueueView({
+  client,
   answer,
   filter,
   searchOpen,
@@ -45,12 +48,9 @@ export function QueueView({
           TinSnips
         </div>
         <div className="actions">
-          {answer.sample ? <span className="tag">Sample</span> : null}
+          {answer.sample ? <span className="tag">Sample</span> : !answer.liveActionsEnabled && <span className="tag">Live actions off</span>}
         </div>
       </header>
-      {!answer.liveActionsEnabled ? (
-        <p className="notice">{answer.liveActionsNotice ?? 'Live actions are switched off.'}</p>
-      ) : null}
       <section className="summary" aria-label="Review options">
         <div className="line">
           <div className="count">
@@ -123,14 +123,7 @@ export function QueueView({
             const tone = ask ? 'gold' : 'mint'
             return (
               <button key={card.id} className="row" type="button" onClick={() => onOpenCard(card)}>
-                <span className="thumb">
-                  <ThumbArt seed={card.id} label={card.thumbLabel} />
-                  {card.hasPlayableMedia ? (
-                    <span className="play">
-                      <Icon id="play" size={16} />
-                    </span>
-                  ) : null}
-                </span>
+                <CardThumb card={card} client={client} />
                 <span>
                   <span className="meta">
                     <span className={tone}>{card.id}</span> · {card.area}

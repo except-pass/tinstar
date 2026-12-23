@@ -1,4 +1,4 @@
-import type { ReviewFinding, ReviewPacket } from '../../shared/reviewPacket'
+import type { FindingState, ReviewFinding, ReviewPacket } from '../../shared/reviewPacket'
 import type {
   TinsnipsCardAnswer,
   TinsnipsMediaStatus,
@@ -39,7 +39,7 @@ export function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     held: Boolean(card.hold) || card.skip_path === 'later',
     destination: approvalDestination(card.destination),
     batchEligible: card.eligible && !card.hold && Boolean(approvalDestination(card.destination)),
-    hasPlayableMedia: card.media_status === 'available',
+    hasEvidence: card.media_status === 'available',
     thumbLabel: card.card_key,
     packetVersion: card.packet_version,
     reviewCycleId: card.review_cycle_id,
@@ -84,6 +84,12 @@ function recommendationLabel(answer: TinsnipsCardAnswer): { text: string; tone: 
   return { text: 'Needs your input', tone: 'gold' }
 }
 
+const labels: Record<FindingState, string> = {
+  pass: 'Verified', fail: 'Failed', missing: 'Missing proof', not_generated: 'Not generated',
+  inaccessible: 'Cannot be opened', stale: 'Stale', blocked: 'Blocked',
+  substitute: 'Substitute evidence', waived: 'Waived', unknown: 'Not checked',
+}
+
 function criterionFromDetail(
   packet: ReviewPacket,
   answer: TinsnipsCardAnswer,
@@ -101,7 +107,7 @@ function criterionFromDetail(
     expected,
     workerReport: recorded(detail?.worker_observation, worker?.note || evidence?.observation || 'No worker report is recorded.'),
     independentResult: inspector ? recorded(detail?.inspector_result, inspector.note) : '',
-    statusLabel: !inspector && worker?.state === 'pass' ? 'Reported pass' : (inspector ?? worker)?.state ?? 'unknown',
+    statusLabel: !inspector && worker?.state === 'pass' ? 'Reported pass' : labels[(inspector ?? worker)?.state ?? 'unknown'],
     gap: !inspector && worker?.state === 'pass' ? 'Not checked independently.' :
       detail?.gap ?? ((inspector ?? worker)?.state === 'pass' ? null : (inspector ?? worker)?.note ?? 'Proof is missing.'),
     sourceLabel: detail?.source_label ?? evidence?.source.kind ?? 'Source',
@@ -120,22 +126,18 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
   const context = presentation?.context
   const chapter = answer.chapters[0]
   const media = ['video/', 'image/'].map(prefix =>
-    answer.media.find(item => item.access === 'available' && item.mime_type.startsWith(prefix)),
+    answer.media.find(item => item.current && item.access === 'available' && item.mime_type.startsWith(prefix)),
   ).find(Boolean) ?? answer.media.find(item => /^(video|image)\//.test(item.mime_type))
   const rec = recommendationLabel(answer)
   const independent = packet.findings.filter((finding) => finding.basis === 'independent')
   const reported = packet.findings.filter((finding) => finding.basis === 'reported')
-  const observation =
-    context?.takeaway_observed ??
-    answer.verdict?.recommendation.intent ??
-    independent[0]?.note ??
-    packet.recommendation.intent
+  const observation = independent[0]?.note ?? answer.verdict?.recommendation.intent ?? ''
   const nonBlockingGap =
-    packet.recommendation.eligible
+    answer.eligible
       ? packet.findings.find((finding) => finding.state !== 'pass')?.note ?? null
       : null
   const sourceState = mediaState(
-    media?.access === 'inaccessible' ? 'inaccessible' : chapter?.fallback_reason === 'stale_build' ? 'stale' : chapter?.current === false ? 'missing' : 'available',
+    media?.access === 'inaccessible' ? 'inaccessible' : chapter?.fallback_reason === 'stale_build' || (!chapter && media?.current === false) ? 'stale' : chapter?.current === false ? 'missing' : 'available',
     media?.access,
   )
 
@@ -149,11 +151,12 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
     ),
   )
 
-  const independentCurrent = answer.verdict_currency === 'current' && independent.length > 0
-  const testerSaw = reported.map((finding) => finding.note).filter(Boolean).join(' ') || packet.recommendation.intent
-  const requestNote =
-    answer.evidence_requests.find((item) => item.text)?.text ??
-    (answer.skip_path === 'more_evidence' || answer.skip_path === 'request_changes' ? packet.recommendation.remaining_question : null)
+  const independentCurrent = answer.verdict_currency === 'current' && Boolean(answer.verdict) && independent.length > 0
+  const question = answer.hold?.text ?? answer.verdict?.recommendation.remaining_question ?? packet.recommendation.remaining_question
+  const testerSaw = reported.map(finding => finding.note).filter(note => note && note !== question).join(' ') ||
+    packet.evidence[0]?.observation || 'No worker report is recorded.'
+  const requestNote = answer.evidence_requests.find(item => item.text && item.text !== question)?.text ?? null
+  const unchecked = criteria.filter(item => !item.independentResult).map(item => item.expected)
   const originalSrc = sourceState === 'available' ? chapter ? chapter.original_url : media?.media_url ?? null : null
   const clipSrc = sourceState === 'available' && chapter?.voice_available && answer.voice_available ? chapter?.media_url ?? null : null
   const workItem = context?.work_item
@@ -174,15 +177,18 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
     cardLink: {
       label: packet.card_key,
       url: context?.card_url ?? null,
-      unavailableReason: context?.card_url ? null : 'No card link is recorded.',
+      unavailableReason: null,
     },
     related: (context?.related_work ?? []).map((item) => ({
       label: item.label,
       url: item.url,
       unavailableReason: item.url ? null : item.relationship,
     })),
-    problem: recorded(context?.problem, 'The problem is not recorded.'),
+    problem: context?.problem === question ? 'Not recorded' : recorded(context?.problem, 'Not recorded'),
     askedFor: recorded(context?.original_design_intent, 'The request is not recorded.'),
+    environment: context?.site_or_env ?? null,
+    pictures: answer.media.filter(item => item.current && item.access === 'available' && item.mime_type.startsWith('image/'))
+      .map(item => ({ src: item.media_url, label: item.filename })),
     media: {
       kind: !originalSrc && !clipSrc ? 'none' : !chapter && media?.mime_type.startsWith('image/') ? 'image' : 'video',
       src: originalSrc ?? clipSrc,
@@ -221,9 +227,11 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
       testerSaw: independentCurrent ? null : testerSaw,
       unverifiedNote: independentCurrent
         ? null
-        : recorded(context?.unresolved_summary, 'Inspector has not independently verified this card.'),
-      remainingQuestion: answer.hold?.text ?? packet.recommendation.remaining_question,
-      nextStep: chapter?.proposed_action ?? packet.recommendation.intent,
+        : unchecked.length ? `Not checked independently: ${unchecked.join(' ')}` : 'Independent review is missing.',
+      remainingQuestion: question,
+      nextStep: independentCurrent && !answer.hold && answer.verdict?.recommendation.action === 'accept' &&
+        answer.bucket === 'recommended' && answer.verdict.recommendation.intent !== observation
+        ? answer.verdict.recommendation.intent : null,
       testGap: nonBlockingGap,
       requestNote,
     },
@@ -237,11 +245,11 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
         ? 'Worker reports and independent results are listed separately for each check.'
         : recorded(context?.basis_summary, 'Independent review is missing or stale. Missing proof is shown as recorded.'),
     criteria,
-    background: [
+    background: [...new Set([
       context?.broader_objective,
       context?.background,
       packet.build.revision ? `Build ${packet.build.revision}` : null,
-    ].filter((line): line is string => Boolean(line)),
+    ].filter((line): line is string => Boolean(line)))],
     sources: (context?.takeaway_primary_links ?? []).map((item) => ({
       label: item.label,
       url: item.url,
