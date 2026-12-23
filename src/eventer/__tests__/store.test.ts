@@ -107,11 +107,12 @@ function advance(state: EventerMonitorState, changes: EventerDelta['changes'], n
 describe('EventerMonitor pure store', () => {
   const initial = applySnapshot(createInitialMonitorState(), bundle.snapshot, T0).state
 
-  it('preserves known sources when catch-up omits source details', () => {
+  it('does not treat history rows as applied feed changes', () => {
     const { state } = applyHistoryResume(initial, bundle.resume_examples[0], T0)
     expect(state.sources).toEqual(initial.sources)
     expect(state.coverage?.sources).toEqual(initial.sources)
-    expect(state.history).toHaveLength(7)
+    expect(state.cursor).toBe(initial.cursor)
+    expect(state.history).toEqual(initial.history)
   })
 
   it('pages gap rows without counting them as logged or newly arrived events', () => {
@@ -122,9 +123,65 @@ describe('EventerMonitor pure store', () => {
       outcome_summary: 'coverage_gap', evaluation_status: 'partial_coverage',
     }
     const paused = setFollowingLatest({ ...initial, visibleLogLimit: 2 }, false)
-    const { state } = applyHistoryResume(paused, { ...resume, entries: [gap, makeEntry(8)] }, T0)
+    const { state, action } = applyHistoryResume(paused, {
+      ...resume, rebuild_required: false, entries: [gap, makeEntry(8)],
+    }, T0)
+    expect(action).toBe('rebuild_snapshot')
+    expect(state.cursor).toBeNull()
     expect(state.history).toHaveLength(8)
     expect(deriveSummaryCounts(state)).toMatchObject({ totalRetained: 7, newSincePause: 1, visibleLogStart: 4 })
+  })
+
+  it('keeps a reported gap, older rows and the paused window when rebuilding from a shorter snapshot', () => {
+    const selection = { kind: 'event', cursor: initial.history[0]!.cursor, replay: true } as const
+    const paused = selectMonitorItem({ ...initial, visibleLogLimit: 6 }, selection)
+    const gap = applyHistoryResume(paused, bundle.resume_examples[1], T0).state
+    const snap = {
+      ...bundle.snapshot,
+      snapshot_watermark: { ...bundle.snapshot.snapshot_watermark, sequence: 7, cursor: 'ev:seq:7' },
+      recent_history: [makeEntry(7)],
+      deliveries: [], listeners: [], targets: [], cards: [],
+    }
+    const rebuilt = applySnapshot(gap, snap, T0).state
+    expect(rebuilt.gaps).toEqual(gap.gaps)
+    expect(rebuilt.coverage?.status).toBe('coverage_gap')
+    expect(rebuilt.history).toEqual([...initial.history, makeEntry(7)])
+    expect(rebuilt.selection).toEqual(selection)
+    expect(rebuilt.visibleLogLimit).toBe(7)
+    expect(rebuilt.newSincePause).toBe(1)
+    expect(rebuilt.deliveries).toEqual(initial.deliveries)
+    const recipients = Object.values(initial.deliveries).map(delivery => delivery.recipient)
+    expect(rebuilt.targets).toEqual([...new Map(recipients.map(target => [target.target_id, target])).values()])
+    const uninterrupted = advance(paused, [{ kind: 'event_evaluated', entry: makeEntry(7) }])
+    const verdict = formatEntryVerdict(uninterrupted.history[5]!, uninterrupted)
+    expect(verdict.text).toContain('accepted')
+    expect(formatEntryVerdict(rebuilt.history[5]!, rebuilt)).toEqual(verdict)
+  })
+
+  it.each(['unknown', 'rollback'])('replaces the prior timeline after %s', reason => {
+    const paused = selectMonitorItem({
+      ...initial, retentionEvictedCount: 3, visibleLogLimit: 6, newSincePause: 2,
+    }, { kind: 'event', cursor: 'ev:seq:2', replay: true })
+    const gap = applyHistoryResume(paused, bundle.resume_examples[1], T0).state
+    const pending = reason === 'unknown' ? applyHistoryResume(gap, {
+      schema: bundle.snapshot.schema, status: 'unknown', server_time: bundle.snapshot.server_time,
+      reason: 'Unknown cursor',
+    }, T0).state : gap
+    if (reason === 'unknown') {
+      expect(pending.status).toBe('stale')
+      expect(pending.retentionNotice).toBeNull()
+      expect(pending.lastReliableAt).toBe(gap.lastReliableAt)
+      expect(pending.history).toEqual(gap.history)
+    }
+    const sequence = reason === 'unknown' ? 6 : 2
+    const snap = {
+      ...bundle.snapshot,
+      snapshot_watermark: { ...bundle.snapshot.snapshot_watermark, sequence, cursor: `ev:seq:${sequence}` },
+      recent_history: [makeEntry(2, true)], listeners: [], cards: [], deliveries: [], targets: [],
+    }
+    const fresh = applySnapshot(createInitialMonitorState(), snap, T0)
+    expect(fresh.ok).toBe(true)
+    expect(applySnapshot(pending, snap, T0)).toEqual(fresh)
   })
 
   it('keeps the expiry notice across the required snapshot rebuild', () => {
@@ -144,13 +201,18 @@ describe('EventerMonitor pure store', () => {
     expect(applySnapshot(selected, empty, T0).state.selection.kind).toBe('none')
   })
 
-  it('counts unique delta and catch-up events while paused at capacity', () => {
+  it('counts unique events across a snapshot rebuild while paused at capacity', () => {
     const history = Array.from({ length: MAX_RETAINED_EVENTS }, (_, i) => makeEntry(i + 1))
     let state = setFollowingLatest({ ...initial, history }, false)
     const next = makeEntry(MAX_RETAINED_EVENTS + 1)
     state = advance(state, [{ kind: 'event_evaluated', entry: next }])
     const last = makeEntry(next.sequence + 1)
-    state = applyHistoryResume(state, { ...bundle.resume_examples[0], entries: [next, last], next_cursor: last.cursor }, T0).state
+    const expired = applyHistoryResume(state, bundle.resume_examples[2], T0).state
+    state = applySnapshot(expired, {
+      ...bundle.snapshot, recent_history: [next, last],
+      snapshot_watermark: { ...bundle.snapshot.snapshot_watermark, sequence: last.sequence, cursor: last.cursor },
+    }, T0).state
+    expect(state.history).toHaveLength(MAX_RETAINED_EVENTS)
     expect(deriveSummaryCounts(state).newSincePause).toBe(2)
     expect(deriveSummaryCounts(setFollowingLatest(state, true)).newSincePause).toBe(0)
   })
@@ -186,9 +248,7 @@ describe('EventerMonitor pure store', () => {
     expect(state.cards.at(-1)?.card.card_id).toBe('old-336')
     expect(state.targets.filter(t => t.target_id.startsWith('linked-'))).toHaveLength(336)
     const entries = Array.from({ length: MAX_RETAINED_EVENTS }, (_, i) => makeEntry(state.sequence! + i + 1))
-    state = applyHistoryResume(state, {
-      ...bundle.resume_examples[0], cursor: state.cursor, next_cursor: entries.at(-1)!.cursor, entries,
-    }, T0 + 15 * 86400000).state
+    state = advance(state, entries.map(entry => ({ kind: 'event_evaluated', entry })), T0 + 15 * 86400000)
     expect(state.deliveries['match-336']).toBeUndefined()
     expect(state.targets.some(t => t.target_id === 'linked-1')).toBe(false)
     expect(state.targets.some(t => t.target_id === 'linked-336')).toBe(true)
@@ -205,10 +265,10 @@ describe('EventerMonitor pure store', () => {
     expect(state.cards.map(c => c.card.card_id)).toEqual(cards.slice(0, -1).map(c => c.card_id))
   })
 
-  it('retains timeout evidence through unrelated deltas and catch-up', () => {
+  it('retains timeout evidence through unrelated deltas', () => {
     const delivery = { ...bundle.snapshot.deliveries[0]!, cause: 'timeout' as const, delivery_id: 'timeout', match_event_id: null }
     const updated = advance(initial, [{ kind: 'delivery_updated', delivery }])
-    const { state } = applyHistoryResume(advance(updated, []), bundle.resume_examples[0], T0)
+    const state = advance(updated, [])
     expect(state.deliveries.timeout).toEqual(delivery)
   })
 
@@ -312,7 +372,7 @@ describe('EventerMonitor pure store', () => {
     expect(formatEntryVerdict(bundle.snapshot.recent_history[5]!, state).text).toContain('accepted')
   })
 
-  it('distinguishes not_evaluated from no_match on delta arrival and requests history on cursor mismatch', () => {
+  it('distinguishes not_evaluated from no_match on delta arrival and requests reconnect on cursor mismatch', () => {
     const { state: s1 } = applySnapshot(createInitialMonitorState(), bundle.snapshot, T0)
 
     // Matching previous_cursor applies cleanly
@@ -323,7 +383,7 @@ describe('EventerMonitor pure store', () => {
     expect(counts.unmatchedRetained).toBe(2)
     expect(counts.notEvaluatedRetained).toBe(1)
 
-    // Out-of-order delta (previous_cursor !== current cursor) refuses to apply and requests history catch-up
+    // Out-of-order delta (previous_cursor !== current cursor) refuses to apply and requests reconnect
     const gapDelta: EventerDelta = {
       ...bundle.deltas[0]!,
       previous_cursor: 'ev:seq:99',
@@ -331,7 +391,7 @@ describe('EventerMonitor pure store', () => {
       sequence: 100,
     }
     const resGap = applyDelta(s2, gapDelta, T0 + 40_000)
-    expect(resGap.action).toBe('need_history')
+    expect(resGap.action).toBe('reconnect')
     expect(resGap.state.cursor).toBe('ev:seq:7')
   })
 
@@ -387,7 +447,6 @@ describe('EventerMonitor pure store', () => {
     expect(badDelta.state.cards).toHaveLength(7)
     expect(badDelta.state.parseWarnings).toHaveLength(2)
 
-    // History gap resume records gap and requests snapshot rebuild when rebuild_required is true
     const gapResume = applyHistoryResume(s1, bundle.resume_examples[1], T0 + 3000)
     expect(gapResume.action).toBe('rebuild_snapshot')
     expect(gapResume.state.gaps).toHaveLength(1)
