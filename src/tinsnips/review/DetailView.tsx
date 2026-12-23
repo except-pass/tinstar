@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { readSwipe } from './gestures'
+import { readSwipe, swipeAllowed } from './gestures'
 import { Icon } from './icons'
 import { ContextAnchor, sameOriginMediaUrl, sourceStateLabel } from './links'
 import { ThumbArt } from './thumb'
@@ -29,6 +29,7 @@ interface DetailViewProps {
   onStageApproval: () => void
   onRefreshEvidence: () => void
   onLeaveForEvidence: (snapshot: PlaybackSnapshot) => void
+  onRestoreUsed: () => void
 }
 
 function stamp(t: number): string {
@@ -53,6 +54,7 @@ export function DetailView({
   onStageApproval,
   onRefreshEvidence,
   onLeaveForEvidence,
+  onRestoreUsed,
 }: DetailViewProps) {
   const canApprove = actionsEnabled && Boolean(card.destination) && !busy
   const dialogRef = useRef<HTMLDialogElement>(null)
@@ -83,8 +85,9 @@ export function DetailView({
       video.currentTime = restore.timeS
       if (restore.playing) void video.play().catch(() => undefined)
       else video.pause()
+      onRestoreUsed()
     }
-  }, [card.id, card.chapters, restore])
+  }, [card.id, card.chapters, restore, onRestoreUsed])
 
   const jump = (startS: number, id: string) => {
     setChapterId(id)
@@ -104,12 +107,17 @@ export function DetailView({
         onClose()
       }}
       onPointerDown={(event) => {
+        if (!swipeAllowed(event.target, event.pointerType)) {
+          swipeStart.current = null
+          return
+        }
         swipeStart.current = { x: event.clientX, y: event.clientY }
       }}
       onPointerUp={(event) => {
         const start = swipeStart.current
         swipeStart.current = null
         if (!start) return
+        if (!swipeAllowed(event.target, event.pointerType)) return
         const swipe = readSwipe(start.x, start.y, event.clientX, event.clientY)
         if (swipe === 'left') onSkip()
         if (swipe === 'right') onStageApproval()

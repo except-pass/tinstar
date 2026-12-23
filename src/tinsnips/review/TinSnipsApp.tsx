@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BatchDialog } from './BatchDialog'
 import type { ApproveIntent, TinSnipsClient } from './client'
 import { DetailView, type PlaybackSnapshot } from './DetailView'
@@ -43,6 +43,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const refreshIntent = useRef<string | null>(null)
   const batchIntent = useRef<ApproveIntent | null>(null)
   const versionReloadFor = useRef<string | null>(null)
+  const onRestoreUsed = useCallback(() => setRestore(null), [])
 
   const reloadQueue = async () => {
     const next = await client.loadQueue()
@@ -92,6 +93,27 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     })
     clearReturnState()
   }, [client, queue])
+
+  useEffect(() => {
+    if (!current) return
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return
+      void client.loadCard(current.id).then((answer) => {
+        setDetail((previous) => {
+          if (previous && previous.id === answer.card.id && previous.packetVersion !== answer.card.packetVersion) {
+            setChangedMeanwhile(true)
+          }
+          return answer.card
+        })
+        const queued = queue?.cards.find((item) => item.id === current.id) ?? current
+        if (versionsDiffer(queued, answer.card)) setChangedMeanwhile(true)
+      }).catch((err: unknown) => {
+        setCardError(errorMessage(err, 'Could not load this card.'))
+      })
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
+  }, [client, current, queue])
 
   useEffect(() => {
     approveIntent.current = null
@@ -146,6 +168,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     setDetail(null)
     setCardError(null)
     setSkipError(null)
+    setRestore(null)
+    clearReturnState()
   }
 
   const advance = () => {
@@ -153,6 +177,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     setStagedApproval(false)
     setSkipError(null)
     setCardError(null)
+    setRestore(null)
+    clearReturnState()
     if (pos + 1 >= flow.length) {
       closeDetail()
       return
@@ -284,6 +310,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       ) : null}
       {detailReady && detail ? (
         <DetailView
+          key={detail.id}
           card={detail}
           sample={liveQueue.sample}
           actionsEnabled={actionsEnabled}
@@ -325,10 +352,12 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               revision: detail.revision,
             })
           }}
+          onRestoreUsed={onRestoreUsed}
         />
       ) : null}
       {skipOpen && detailReady && detail ? (
         <SkipSheet
+          key={detail.id}
           cardId={detail.id}
           busy={busy}
           error={skipError}
