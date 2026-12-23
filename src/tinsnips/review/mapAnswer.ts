@@ -42,7 +42,7 @@ export function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     held: Boolean(card.hold) || card.skip_path === 'later',
     destination: approvalDestination(card.destination),
     batchEligible: card.eligible && !card.hold && Boolean(approvalDestination(card.destination)),
-    poster: typeof card.poster_url === 'string' ? card.poster_url : null,
+    poster: card.poster_url ?? null,
     packetVersion: card.packet_version,
     reviewCycleId: card.review_cycle_id,
   }
@@ -190,7 +190,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
 
   const detail: CardDetail = {
     id: packet.card_key,
-    area: recorded(context?.area, 'Not recorded'),
+    area: answer.area ?? recorded(context?.area, 'Not recorded'),
     title: packet.card_title,
     revision: packet.packet_version,
     destination: approvalDestination(answer.destination),

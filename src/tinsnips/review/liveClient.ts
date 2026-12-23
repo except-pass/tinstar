@@ -91,7 +91,7 @@ function skipReceiptFrom(operation: TinsnipsOperationAnswer, cardId: string): Ca
 }
 
 export class LiveTinSnipsClient implements TinSnipsClient {
-  constructor(private scope: 'live' | 'isolated' = 'live') {}
+  constructor(private readonly scope: 'live' | 'isolated' = 'live') {}
 
   get sample() {
     return this.scope === 'isolated'
@@ -107,13 +107,15 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     }
     const response = await fetch(url, { headers: UI_HEADERS })
     const parsed = await readOk(response, (value) => tinsnipsQueueOkSchema.parse(value))
-    this.scope = parsed.data.scope
+    // A mismatched response could show test records on the live page or vice versa.
+    if (parsed.data.scope !== this.scope) throw new Error('The queue returned the wrong record set. Reload the page.')
     return mapQueueAnswer(parsed.data, false)
   }
 
   async loadCard(cardId: string): Promise<CardAnswer> {
     const response = await fetch(`${TINSNIPS_API_BASE}/card/${encodeURIComponent(cardId)}?scope=${this.scope}`, { headers: UI_HEADERS })
     const parsed = await readOk(response, (value) => tinsnipsCardOkSchema.parse(value))
+    if (parsed.data.record_kind !== this.scope) throw new Error('This card belongs to a different record set.')
     return mapCardAnswer(parsed.data, false)
   }
 

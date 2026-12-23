@@ -14,8 +14,15 @@ it('serves six isolated formats with generated media and an owner-only page', as
     const url = 'http://127.0.0.1:' + (server.address() as { port: number }).port
     const headers = { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1' }
     expect((await fetch(url)).status).toBe(403)
-    expect((await fetch(url, { headers })).url).toContain('scope=isolated')
+    for (const path of ['/', '/tinsnips.html']) {
+      expect((await fetch(url + path, { headers })).url).toBe(url + '/tinsnips.html?scope=live')
+      expect((await fetch(url + path + '?scope=isolated', { headers })).url).toBe(url + '/tinsnips.html?scope=isolated')
+    }
+    const live = tinsnipsQueueOkSchema.parse(await (await fetch(url + '/api/tinsnips/queue', { headers })).json()).data
+    expect(live.scope).toBe('live')
+    expect(live.cards).toHaveLength(0)
     const queue = tinsnipsQueueOkSchema.parse(await (await fetch(url + '/api/tinsnips/queue?scope=isolated', { headers })).json()).data
+    expect(queue.scope).toBe('isolated')
     expect(queue.live_actions_enabled).toBe(true)
     const formats = new Set<string>()
     for (const row of queue.cards) {

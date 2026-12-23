@@ -16,7 +16,7 @@ describe('TinSnips queue screen', () => {
     expect(screen.getByRole('button', { name: 'Needs input' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Recommended' })).toBeInTheDocument()
     expect(screen.getByText('4 cards still gathering evidence')).toBeInTheDocument()
-    expect(screen.getByText('Sample')).toBeInTheDocument()
+    expect(screen.getByText('TEST RECORDS')).toBeInTheDocument()
     expect(screen.queryByText('Live actions are switched off.')).not.toBeInTheDocument()
     expect(screen.queryByText('Prototype')).not.toBeInTheDocument()
     expect(screen.queryByText('Reset')).not.toBeInTheDocument()

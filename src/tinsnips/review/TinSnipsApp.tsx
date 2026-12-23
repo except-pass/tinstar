@@ -7,6 +7,7 @@ import { ContextAnchor } from './links'
 import { QueueView } from './QueueView'
 import { needsInput, recommended } from './queue'
 import { clearReturnState, loadReturnState, saveReturnState } from './returnState'
+import { TestRecordsBand } from './TestRecordsBand'
 import { SkipSheet } from './SkipSheet'
 import type { CardDetail, CardReceipt, QueueAnswer, QueueCard, QueueFilter } from './types'
 import './tinsnips.css'
@@ -351,6 +352,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   if (queueError && !liveQueue) {
     return (
       <main>
+        {client.sample && <TestRecordsBand />}
         <p className="empty">{queueError}</p>
       </main>
     )
@@ -359,6 +361,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   if (!liveQueue) {
     return (
       <main>
+        {client.sample && <TestRecordsBand />}
         <div className="queue-loading" role="status">
           {readingCount === null ? 'Reading the review queue' : `Reading ${readingCount} ${readingCount === 1 ? 'card' : 'cards'}`}
           <progress aria-label="Reading the review queue" />
@@ -375,6 +378,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     flow.some(item => item.id === card.id && item.packetVersion === card.packetVersion))
   return (
     <>
+      {!current && liveQueue.sample && <TestRecordsBand />}
       {!current && message && <div className="toast" role="status">{message}</div>}
       {queueError && <p role="alert">{queueError} <button onClick={() => void refreshQueue()}>Retry</button></p>}
       <QueueView
@@ -411,6 +415,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         <dialog className="reading" ref={node => { if (node && !node.open) node.showModal() }}
           aria-label={cardError ? current.title : 'Loading card'} onCancel={closeDetail}>
           <nav>
+            {liveQueue.sample && <TestRecordsBand />}
             <div className="wrap">
               <button type="button" onClick={closeDetail}>
                 Queue

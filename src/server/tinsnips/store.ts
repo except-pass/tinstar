@@ -19,6 +19,7 @@ export class TinsnipsStore {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(path)
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS posters (version TEXT PRIMARY KEY, bytes BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS verdicts (
         card_key TEXT NOT NULL,
         review_cycle_id TEXT NOT NULL,

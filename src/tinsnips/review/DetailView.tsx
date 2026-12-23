@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { TestRecordsBand } from './TestRecordsBand'
 import { FindingText } from './FindingText'
 import { FormatStage } from './FormatStage'
 import { readSwipe, swipeAllowed } from './gestures'
@@ -244,6 +245,7 @@ export function DetailView({
     >
       {receiptMessage && <div className="toast" role="status">{receiptMessage}</div>}
       <nav>
+        {sample && <TestRecordsBand />}
         <div className="wrap">
           <button type="button" disabled={busy} onClick={onClose}>
             <Icon id="close" size={18} /> Queue
@@ -251,7 +253,7 @@ export function DetailView({
           <span className="progress">
             {position} of {total}
           </span>
-          {sample ? <small>Sample</small> : <small />}
+          <small />
         </div>
       </nav>
       <section className="wrap body">

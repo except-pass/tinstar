@@ -49,7 +49,7 @@ export function QueueView({
           TinSnips
         </div>
         <div className="actions">
-          {answer.sample ? <span className="tag">Sample</span> : !answer.liveActionsEnabled && <span className="tag">Live actions off</span>}
+          {!answer.sample && !answer.liveActionsEnabled && <span className="tag">Live actions off</span>}
         </div>
       </header>
       <section className="summary" aria-label="Review options">

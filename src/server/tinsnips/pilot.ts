@@ -32,7 +32,7 @@ export async function startPilot(page: string, port: number, results?: string, r
       }
       const url = new URL(req.url ?? '/', 'http://local')
       if (url.pathname === '/' || (url.pathname === '/tinsnips.html' && !url.searchParams.has('scope'))) {
-        if (!url.searchParams.has('scope')) url.searchParams.set('scope', 'isolated')
+        if (!url.searchParams.has('scope')) url.searchParams.set('scope', 'live')
         res.writeHead(302, { Location: '/tinsnips.html' + url.search }).end()
         return
       }
@@ -55,11 +55,12 @@ export async function startPilot(page: string, port: number, results?: string, r
   })
   // Serve the page immediately. Only API requests need the local records to be ready.
   ready = (async () => {
-    const imported: string[] = []
-    if (results && config.remote) console.info('Saved reviews', await importVerdicts(results, live, key => imported.push(key)))
+    if (results && config.remote) console.info('Saved reviews', await importVerdicts(results, live))
     const sample = await createSamples(root, isolated)
     const api = new TinsnipsApi(source, sample, live, root, isolated)
-    for (const key of imported) void api.clips.request(key)
+    if (config.remote && live.db.prepare('SELECT 1 FROM verdicts LIMIT 1').get()) {
+      void api.resumeClips().catch(() => console.error('Could not resume saved review clips.'))
+    }
     return api
   })()
   try {

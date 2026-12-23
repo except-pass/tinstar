@@ -128,3 +128,17 @@ it('keeps one project label and omits missing context and narration on a picture
   expect(dialog.querySelector('.viewer img')).toBeInTheDocument()
   expect(dialog).not.toHaveTextContent('No narration available.')
 })
+
+it.each([true, false])('marks only isolated records on the queue and opened card (isolated %s)', async isolated => {
+  const client = new SampleTinSnipsClient()
+  const queue = await client.loadQueue()
+  queue.sample = isolated
+  vi.spyOn(client, 'loadQueue').mockResolvedValue(queue)
+  render(<TinSnipsApp client={client} />)
+  const review = await screen.findByText('Review')
+  expect(screen.queryAllByText('TEST RECORDS')).toHaveLength(isolated ? 1 : 0)
+  fireEvent.click(review)
+  await screen.findByRole('button', { name: 'Skip' })
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.queryAllByText('TEST RECORDS')).toHaveLength(isolated ? 1 : 0)
+})

@@ -79,3 +79,14 @@ describe('TinSnips answer mapping', () => {
     expect(mapCardAnswer(answer, true).card.media).toMatchObject({ kind: 'none', label: 'No media' })
   })
 })
+
+it('uses queue posters and preserves an explicitly empty area on a card', () => {
+  const answer = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[0]!)
+  const queue = structuredClone(TINSNIPS_API_FIXTURE_V1.queue)
+  queue.cards[0]!.poster_url = '/media/poster'
+  expect(mapQueueAnswer(queue, false).cards[0]?.poster).toBe('/media/poster')
+  answer.area = 'Review tools'
+  expect(mapCardAnswer(answer, false).card.area).toBe('Review tools')
+  answer.area = ''
+  expect(mapCardAnswer(answer, false).card.area).toBe('')
+})

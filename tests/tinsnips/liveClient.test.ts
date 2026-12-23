@@ -91,4 +91,14 @@ describe('TinSnips live client', () => {
       ['/api/tinsnips/queue?scope=isolated', 'GET'],
     ])
   })
+
+  it('refuses isolated answers on a plain live page', async () => {
+    const client = new LiveTinSnipsClient()
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ ok: true, data: TINSNIPS_API_FIXTURE_V1.queue }))
+      .mockResolvedValueOnce(Response.json({ ok: true, data: TINSNIPS_API_FIXTURE_V1.cards[0] })))
+    await expect(client.loadQueue()).rejects.toThrow('wrong record set')
+    await expect(client.loadCard('DEMO-201')).rejects.toThrow('different record set')
+    expect(client.sample).toBe(false)
+  })
 })

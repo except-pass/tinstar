@@ -221,3 +221,6 @@ body,button,dialog{overflow-wrap:anywhere}
 .row:not(:has(.thumb)){grid-template-columns:minmax(0,1fr) auto}
 .card-key{white-space:nowrap;flex:none}
 @media(max-width:620px){.row:not(:has(.thumb)){grid-template-columns:minmax(0,1fr)}}
+.test-records{position:sticky;top:0;z-index:5;background:var(--gold);color:#101216;font-size:.82rem;font-weight:750;letter-spacing:.09em;text-align:center;padding:calc(6px + env(safe-area-inset-top)) 12px 6px}
+.reading nav .test-records{position:static}
+.reading:has(.test-records) .jump{scroll-margin-top:calc(100px + env(safe-area-inset-top))}
