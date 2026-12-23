@@ -1,11 +1,9 @@
 import { BrandMark, Icon } from './icons'
 import { needsInput, queueCounts, recommended, visibleCards } from './queue'
 import { CardThumb } from './thumb'
-import type { TinSnipsClient } from './client'
 import type { QueueAnswer, QueueCard, QueueFilter } from './types'
 
 interface QueueViewProps {
-  client: TinSnipsClient
   selectedCount: number
   onResetSelection: () => void
   answer: QueueAnswer
@@ -22,7 +20,6 @@ interface QueueViewProps {
 }
 
 export function QueueView({
-  client,
   answer,
   selectedCount,
   onResetSelection,
@@ -130,10 +127,10 @@ export function QueueView({
             const tone = ask ? 'gold' : 'mint'
             return (
               <button key={card.id} className="row" type="button" onClick={() => onOpenCard(card)}>
-                <CardThumb card={card} client={client} />
+                <CardThumb card={card} sample={answer.sample} />
                 <span>
                   <span className="meta">
-                    <span className={tone}>{card.id}</span>
+                    <span className={`card-key ${tone}`}>{card.id}</span>
                     {card.area && card.area !== 'Not recorded' && ` · ${card.area}`}
                     {card.evidenceRequested ? ' · Evidence requested' : card.held ? ' · Held' : ''}
                   </span>

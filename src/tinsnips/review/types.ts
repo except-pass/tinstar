@@ -16,8 +16,7 @@ export interface QueueCard {
   evidenceRequested: boolean
   destination: string | null
   batchEligible: boolean
-  hasEvidence?: boolean
-  thumbLabel: string
+  poster: string | null
   packetVersion: string | null
   reviewCycleId: string | null
 }
@@ -71,6 +70,11 @@ export interface ChapterView {
   title: string
   startS: number
   originalStartS: number | null
+  originalEndS: number | null
+  originalOffsetS: number
+  poster: string | null
+  fallbackText: string | null
+  narrated: boolean
   criterionIds: string[]
   captions: TimedText[]
   narrationCues: TimedText[]
@@ -129,6 +133,7 @@ export interface CardDetail {
   pictures: Array<{ src: string; label: string }>
   media: MediaView
   chapters: ChapterView[]
+  chapterNotes: string[]
   finding: FindingView
   reviewRun: ReviewRunView
   voiceNotice: string | null

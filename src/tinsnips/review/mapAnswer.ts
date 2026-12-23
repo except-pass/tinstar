@@ -42,8 +42,7 @@ export function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     held: Boolean(card.hold) || card.skip_path === 'later',
     destination: approvalDestination(card.destination),
     batchEligible: card.eligible && !card.hold && Boolean(approvalDestination(card.destination)),
-    hasEvidence: card.media_status === 'available',
-    thumbLabel: card.card_key,
+    poster: typeof card.poster_url === 'string' ? card.poster_url : null,
     packetVersion: card.packet_version,
     reviewCycleId: card.review_cycle_id,
   }
@@ -141,7 +140,9 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
   const packet = answer.packet
   const presentation: PacketPresentationOverlay | null = answer.presentation
   const context = presentation?.context
-  const chapter = answer.chapters[0]
+  const chapter = answer.chapters.find(item => item.current && item.media_url)
+    ?? answer.chapters.find(item => item.original_url && (item.current || item.fallback_reason === 'render_failed'))
+    ?? answer.chapters[0]
   const media = ['video/', 'image/'].map(prefix =>
     answer.media.find(item => item.current && item.access === 'available' && item.mime_type.startsWith(prefix)),
   ).find(Boolean) ?? answer.media.find(item => /^(video|image)\//.test(item.mime_type))
@@ -154,9 +155,14 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
     answer.eligible
       ? packet.findings.find((finding) => finding.state !== 'pass')?.note ?? null
       : null
+  const originalMedia = chapter?.original_url
+    ? answer.media.find(item => item.media_url === chapter.original_url) : media
+  const originalPicture = originalMedia?.mime_type.startsWith('image/')
   const sourceState = mediaState(
-    media?.access === 'inaccessible' || chapter?.fallback_reason === 'access_denied' ? 'inaccessible' : chapter?.fallback_reason === 'stale_build' || (!chapter && media?.current === false) ? 'stale' : chapter?.current === false ? 'missing' : 'available',
-    media?.access,
+    chapter?.fallback_reason === 'access_denied' ? 'inaccessible'
+      : chapter?.fallback_reason === 'stale_build' || originalMedia?.current === false ? 'stale'
+      : chapter?.current === false && !chapter.original_url ? 'missing' : 'available',
+    originalMedia?.access,
   )
 
   const criteria: CriterionView[] = packet.plan.map((criterion) =>
@@ -178,7 +184,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
     .sort((a, b) => b.requested_at.localeCompare(a.requested_at))[0]?.text ?? null
   const unchecked = criteria.filter(item => !item.independentResult).map(item => item.expected)
   const originalSrc = sourceState === 'available' ? chapter ? chapter.original_url : media?.media_url ?? null : null
-  const clipSrc = sourceState === 'available' && chapter?.voice_available && answer.voice_available ? chapter?.media_url ?? null : null
+  const clipSrc = sourceState === 'available' && chapter?.current ? chapter.media_url : null
   const workItem = context?.work_item
   const parentAssigned = Boolean(workItem && workItem.key !== 'not-recorded' && workItem.label !== 'Not recorded')
 
@@ -205,27 +211,35 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer, sample: boolean): Card
       unavailableReason: item.url ? null : item.relationship,
     })),
     problem: context?.problem === question ? 'Not recorded' : recorded(context?.problem, 'Not recorded'),
-    askedFor: recorded(context?.original_design_intent, 'The request is not recorded.'),
+    askedFor: recorded(context?.original_design_intent, 'Not recorded'),
     environment: context?.site_or_env?.trim().toLowerCase() === 'unspecified' ? null : context?.site_or_env ?? null,
     recordings: answer.media.filter(item => item.current && item.access === 'available' && item.mime_type.startsWith('video/'))
       .map(item => ({ src: item.media_url, label: item.filename })),
     pictures: answer.media.filter(item => item.current && item.access === 'available' && item.mime_type.startsWith('image/'))
       .map(item => ({ src: item.media_url, label: item.filename })),
     media: {
-      kind: !originalSrc && !clipSrc ? 'none' : !chapter && media?.mime_type.startsWith('image/') ? 'image' : 'video',
-      src: originalSrc ?? clipSrc,
+      kind: clipSrc ? 'video' : !originalSrc ? 'none' : originalPicture ? 'image' : 'video',
+      src: clipSrc ?? originalSrc,
       originalSrc,
       clipSrc,
-      poster: null,
-      label: !originalSrc && !clipSrc ? 'No media' : chapter?.original_url ? 'Full recording · Original audio' : media?.filename ?? chapter?.title ?? 'Evidence',
+      poster: chapter?.poster_url ?? null,
+      label: !originalSrc && !clipSrc ? 'No media' : chapter?.original_url && !originalPicture ? 'Full recording · Original audio' : media?.filename ?? chapter?.title ?? 'Evidence',
       caption: chapter?.decisive_moment ?? media?.access_reason ?? null,
       sourceState,
-      sourceNote: media?.access_reason ?? (chapter?.fallback_reason === 'render_failed' ? 'The clip could not be generated.' : null),
+      sourceNote: originalMedia?.access_reason ?? null,
     },
+    chapterNotes: answer.chapter_notes ?? [],
     chapters: answer.chapters.map((item) => ({
       id: item.chapter_id,
-      originalSrc: item.current ? item.original_url : null,
-      clipSrc: item.current && item.voice_available && answer.voice_available ? item.media_url : null,
+      originalSrc: (item.current || item.fallback_reason === 'render_failed') &&
+        !answer.media.some(media => media.media_url === item.original_url && media.mime_type.startsWith('image/'))
+        ? item.original_url : null,
+      clipSrc: item.current ? item.media_url : null,
+      narrated: item.voice_available,
+      poster: item.poster_url ?? null,
+      fallbackText: item.fallback_text ?? null,
+      originalOffsetS: item.original_offset_s ?? item.start_s,
+      originalEndS: item.original_end_s ?? null,
       durationS: item.duration_s,
       decisiveMoment: item.decisive_moment,
       title: item.title,

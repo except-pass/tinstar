@@ -378,7 +378,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       {!current && message && <div className="toast" role="status">{message}</div>}
       {queueError && <p role="alert">{queueError} <button onClick={() => void refreshQueue()}>Retry</button></p>}
       <QueueView
-        client={client}
         answer={liveQueue}
         selectedCount={selected.length}
         onResetSelection={() => setSelection(null)}

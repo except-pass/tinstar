@@ -4,7 +4,7 @@ import { FormatStage } from './FormatStage'
 import { readSwipe, swipeAllowed } from './gestures'
 import { Icon } from './icons'
 import { ContextAnchor, isSafeHttpUrl, sameOriginMediaUrl, sourceStateLabel } from './links'
-import type { CardDetail } from './types'
+import type { CardDetail, ChapterView } from './types'
 
 export interface PlaybackSnapshot {
   chapterId: string | null
@@ -74,14 +74,19 @@ export function DetailView({
   remainingApprovals,
   onApproveRest,
 }: DetailViewProps) {
-  const showArea = card.area && card.area !== 'Not recorded'
+  const showArea = card.area && card.area !== 'Not recorded' &&
+    card.area.trim().toLowerCase() !== card.workItem?.label.trim().toLowerCase()
+  const showProblem = card.problem && card.problem !== 'Not recorded'
+  const showRequest = card.askedFor && card.askedFor !== 'Not recorded'
   const canApprove = actionsEnabled && !card.hold && Boolean(card.destination) && !busy
   const dialogRef = useRef<HTMLDialogElement>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
   const swipeStart = useRef<{ x: number; y: number } | null>(null)
-  const [chapterId, setChapterId] = useState(restore?.chapterId ?? card.chapters[0]?.id ?? null)
-  const [playback, setPlayback] = useState<'original' | 'clip'>(restore?.playback ?? (card.media.originalSrc ? 'original' : 'clip'))
-  const initialTime = restore?.timeS ?? card.chapters[0]?.originalStartS ?? card.chapters[0]?.startS ?? 0
+  const first = card.chapters.find(chapter => chapter.clipSrc) ?? card.chapters.find(chapter => chapter.originalSrc) ?? card.chapters[0]
+  const defaultFile = first?.clipSrc ? 'clip' : 'original'
+  const [chapterId, setChapterId] = useState(restore?.chapterId ?? first?.id ?? null)
+  const [playback, setPlayback] = useState<'original' | 'clip'>(restore?.playback ?? defaultFile)
+  const initialTime = restore?.timeS ?? (first?.clipSrc ? first.startS : first?.originalStartS ?? 0)
   const [timeS, setTimeS] = useState(initialTime)
   const [seek, setSeek] = useState<{ time: number; play: boolean } | null>(
     restore ? null : { time: initialTime, play: false },
@@ -105,12 +110,19 @@ export function DetailView({
     (playback === 'clip' && chapter.clipSrc) || !chapter.originalSrc ? 'clip' : 'original'
   const chapterTime = (chapter: CardDetail['chapters'][number]) =>
     fileFor(chapter) === 'original' ? (chapter.originalStartS ?? chapter.startS) : chapter.startS
-  const clipTime = activeChapter ? timeS - chapterTime(activeChapter) + activeChapter.startS : timeS
+  const containsTime = (chapter: ChapterView, time: number) => {
+    const start = chapterTime(chapter)
+    const end = fileFor(chapter) === 'original' && chapter.originalEndS !== null
+      ? chapter.originalEndS : start + chapter.durationS
+    return time >= start && time < end
+  }
+  const clipTime = activeChapter && playback === 'original'
+    ? timeS - (activeChapter.originalStartS ?? activeChapter.startS) + activeChapter.originalOffsetS : timeS
   const atTime = (item: { startS: number; endS: number }) => clipTime >= item.startS && clipTime < item.endS
   const silent = activeChapter?.silentStretches.find(atTime)
   const caption = activeChapter?.captions.find(atTime)?.text
   const cue = !silent ? activeChapter?.narrationCues.find(atTime)?.text : null
-  const inChapter = activeChapter && clipTime >= activeChapter.startS && clipTime < activeChapter.startS + activeChapter.durationS
+  const inChapter = activeChapter && containsTime(activeChapter, timeS)
   const subtitle = playHint ? 'Press Play to listen.' : recording || (!inChapter && activeChapter)
     ? null : cue ?? caption ?? silent?.reason ?? activeChapter?.decisiveMoment ?? card.media.caption
   const formatBlocks = (activeChapter?.blocks ?? []).filter(
@@ -119,8 +131,12 @@ export function DetailView({
   const localTime = Math.max(0, timeS - (activeChapter ? chapterTime(activeChapter) : 0))
 
   const pictures = card.pictures.filter(item => sameOriginMediaUrl(item.src))
+  const clipLabel = activeChapter?.narrated ? 'Narrated clip' : 'Clip'
+  const filename = recordings[recordingIndex]?.label
+  const noClip = activeChapter?.fallbackText ?? (!clipSrc && filename
+    ? card.chapterNotes.find(note => note.includes(filename)) ?? card.chapterNotes[0] : null)
   const mediaLabel = failed ? 'No media'
-    : playback === 'clip' && clipSrc ? 'Narrated clip'
+    : playback === 'clip' && clipSrc ? clipLabel
     : recordings.length > 1 ? 'Recording'
     : pictures.length > 1 && card.media.kind === 'image' ? 'Picture' : card.media.label
   const shot = pictures[picture] ?? pictures[0]
@@ -145,8 +161,8 @@ export function DetailView({
     }
     if (restore) {
       setRecording(restore.recording ?? null)
-      setChapterId(restore.recording ? null : restore.chapterId ?? card.chapters[0]?.id ?? null)
-      setPlayback(restore.playback ?? (card.media.originalSrc ? 'original' : 'clip'))
+      setChapterId(restore.recording ? null : restore.chapterId ?? first?.id ?? null)
+      setPlayback(restore.playback ?? defaultFile)
       setTimeS(restore.timeS)
       setSeek({ time: restore.timeS, play: restore.playing })
       onRestoreUsed()
@@ -168,7 +184,7 @@ export function DetailView({
     setTimeS(next)
     const match = card.chapters.filter(chapter =>
       sameOriginMediaUrl(playback === 'clip' ? chapter.clipSrc : chapter.originalSrc) === mediaSrc &&
-      next >= chapterTime(chapter) && next < chapterTime(chapter) + chapter.durationS,
+      containsTime(chapter, next),
     ).sort((a, b) => chapterTime(b) - chapterTime(a))[0]
     if (match) setChapterId(match.id)
   }
@@ -183,9 +199,12 @@ export function DetailView({
   }
 
   const switchFile = (file: 'clip' | 'original') => {
-    if (!activeChapter) return
-    const origin = file === 'clip' ? activeChapter.startS : activeChapter.originalStartS ?? activeChapter.startS
-    jump(origin + localTime, activeChapter.id, file, !paused)
+    if (!activeChapter || playback === file) return
+    const at = videoRef.current?.currentTime ?? timeS
+    const start = activeChapter.originalStartS ?? activeChapter.startS
+    const offset = activeChapter.originalOffsetS
+    const target = file === 'original' ? start + Math.max(0, at - offset) : offset + at - start
+    jump(Math.max(0, target), activeChapter.id, file, !paused)
   }
 
   const skip = () => {
@@ -249,21 +268,21 @@ export function DetailView({
             </>
           ) : null}
           {(showArea || card.workItem) && <span> · </span>}
-          <ContextAnchor link={card.cardLink} onLeave={leaveForEvidence} />
+          <span className="card-key"><ContextAnchor link={card.cardLink} onLeave={leaveForEvidence} /></span>
         </div>
         <h2 id="title">{card.title}</h2>
-        <div className="story">
-          {card.problem && card.problem !== 'Not recorded' && (
-            <div>
+        {(showProblem || showRequest) && (
+          <div className="story">
+            {showProblem && <div>
               <strong>The problem</strong>
               <p>{card.problem}</p>
-            </div>
-          )}
-          <div>
-            <strong>What we asked for</strong>
-            <p>{card.askedFor}</p>
+            </div>}
+            {showRequest && <div>
+              <strong>What we asked for</strong>
+              <p>{card.askedFor}</p>
+            </div>}
           </div>
-        </div>
+        )}
         <div className="demo">
           <figure className="jump" id="visual">
             <div className="ehead">
@@ -271,7 +290,8 @@ export function DetailView({
               {card.environment && <span>{card.environment}</span>}
             </div>
             {runLabel(card, refreshing) ? <p className="source-state">{runLabel(card, refreshing)}</p> : null}
-            {card.voiceNotice ? <p className="source-state">{card.voiceNotice}</p> : null}
+            {noClip && <p className="source-state">{noClip}</p>}
+            {card.voiceNotice && card.media.kind === 'video' && mediaSrc && !failed && !noClip ? <p className="source-state">{card.voiceNotice}</p> : null}
             {card.media.kind === 'video' && mediaSrc ? (
               <>
                 {recordings.length > 1 && (
@@ -290,20 +310,12 @@ export function DetailView({
                 )}
                 {originalSrc && clipSrc ? (
                   <div className="choices">
-                    <button
-                      type="button"
-                      className={playback === 'original' ? 'active' : ''}
-                      onClick={() => switchFile('original')}
-                    >
-                      Original recording
-                    </button>
-                    <button
-                      type="button"
-                      className={playback === 'clip' ? 'active' : ''}
-                      onClick={() => switchFile('clip')}
-                    >
-                      Narrated clip
-                    </button>
+                    {(['clip', 'original'] as const).map(file => (
+                      <button key={file} type="button" aria-pressed={playback === file}
+                        className={playback === file ? 'active' : ''} onClick={() => switchFile(file)}>
+                        {file === 'clip' ? clipLabel : 'Original recording'}
+                      </button>
+                    ))}
                   </div>
                 ) : null}
                 {failed ? (
@@ -325,7 +337,7 @@ export function DetailView({
                     controls
                     preload="metadata"
                     src={mediaSrc}
-                    poster={sameOriginMediaUrl(card.media.poster) ?? undefined}
+                    poster={playback === 'clip' ? sameOriginMediaUrl(activeChapter?.poster ?? null) ?? undefined : undefined}
                     aria-label={card.media.label}
                     onTimeUpdate={event => sync(event.currentTarget.currentTime)}
                     onPlay={() => { setPaused(false); setPlayHint(false) }}
@@ -343,7 +355,7 @@ export function DetailView({
                         disabled={!chapter.originalSrc && !chapter.clipSrc}
                         onClick={() => jump(chapterTime(chapter), chapter.id, fileFor(chapter))}
                       >
-                        <b>{stamp(chapterTime(chapter))}</b>
+                        {chapter.originalStartS !== null && <b>{stamp(chapter.originalStartS)}</b>}
                         {chapter.title}
                       </button>
                     ))}
@@ -387,7 +399,7 @@ export function DetailView({
               <p className="source-state">{sourceNotice ?? card.media.sourceNote ?? 'No media is available for this card.'}</p>
             ) : null}
             {subtitle && !failed ? <div className="subtitle">{subtitle}</div> : null}
-            {card.media.sourceNote && !sourceNotice ? <div className="subtitle">{card.media.sourceNote}</div> : null}
+            {card.media.sourceNote && !sourceNotice && !noClip ? <div className="subtitle">{card.media.sourceNote}</div> : null}
             <FormatStage
               blocks={formatBlocks}
               currentTime={localTime}
@@ -523,6 +535,7 @@ export function DetailView({
         <details>
           <summary>Implementation and sources</summary>
           <p>{card.sourceLine}</p>
+          {card.chapterNotes.filter(note => note !== noClip).map(note => <p key={note}>{note}</p>)}
           {card.history.length > 0 && (
             <details className="source-history">
               <summary>Show all <small>Source history</small></summary>

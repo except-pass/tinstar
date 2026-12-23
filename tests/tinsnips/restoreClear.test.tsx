@@ -37,6 +37,6 @@ describe('TinSnips playback restore', () => {
     const second = await screen.findByRole('dialog', { name: 'Hold sample checkout until production verification' }, { timeout: 5000 })
     const secondVideo = second.querySelector('video')
     expect(secondVideo).toBeTruthy()
-    expect(secondVideo!.currentTime).toBe(8)
+    expect(secondVideo!.currentTime).toBe(0)
   })
 })

@@ -86,3 +86,45 @@ it('shows the initial count and preserves full source history without an empty a
   fireEvent.click(screen.getByText('Source history'))
   expect(screen.getByText(description)).toBeVisible()
 })
+
+it('shows only supplied same-origin posters in live rows without fetching detail records', async () => {
+  const client = new SampleTinSnipsClient()
+  const queue = await client.loadQueue()
+  queue.sample = false
+  const first = queue.cards.find(card => card.group === 'needs_input')!
+  first.poster = '/media/preview.png'
+  const second = queue.cards.find(card => card.group === 'recommended')!
+  second.poster = 'data:image/png;base64,AA=='
+  vi.spyOn(client, 'loadQueue').mockResolvedValue(queue)
+  const read = vi.spyOn(client, 'loadCard')
+  const view = render(<TinSnipsApp client={client} />)
+  await screen.findByText(first.title)
+  expect(view.container.querySelectorAll('.thumb')).toHaveLength(1)
+  const image = view.container.querySelector('.thumb img')!
+  expect(image).toHaveAttribute('src', first.poster)
+  expect(view.container.querySelector('.thumb svg')).toBeNull()
+  expect(view.container.querySelector('.card-key')).toHaveTextContent(first.id)
+  fireEvent.error(image)
+  expect(view.container.querySelector('.thumb')).toBeNull()
+  expect(read).not.toHaveBeenCalled()
+})
+
+it('keeps one project label and omits missing context and narration on a picture', async () => {
+  const client = new SampleTinSnipsClient()
+  const answer = await client.loadCard('DEMO-202')
+  Object.assign(answer.card, {
+    area: 'Export preview',
+    workItem: { label: 'Export preview', url: null, unavailableReason: null },
+    problem: 'Not recorded', askedFor: 'Not recorded', chapters: [], recordings: [],
+    pictures: [{ src: '/preview.png', label: 'Preview' }], voiceNotice: 'No narration available.',
+  })
+  Object.assign(answer.card.media, { kind: 'image', src: '/preview.png', originalSrc: '/preview.png', clipSrc: null })
+  vi.spyOn(client, 'loadCard').mockResolvedValue(answer)
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByText('Spot-check'))
+  const dialog = await screen.findByRole('dialog', { name: answer.card.title })
+  expect(dialog.querySelector('.crumb')?.textContent).toBe('Export preview · DEMO-202')
+  expect(dialog.querySelector('.story')).toBeNull()
+  expect(dialog.querySelector('.viewer img')).toBeInTheDocument()
+  expect(dialog).not.toHaveTextContent('No narration available.')
+})

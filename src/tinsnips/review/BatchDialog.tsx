@@ -117,7 +117,7 @@ export function BatchDialog({
             {cards.map((card) => (
               <div className="batch-row" key={card.id}>
                 <span>
-                  <small>{card.id}</small> {card.title}
+                  <small className="card-key">{card.id}</small> {card.title}
                 </span>
                 <button type="button" onClick={() => onRemove(card.id)} disabled={busy}>
                   Remove

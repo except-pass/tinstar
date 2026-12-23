@@ -1,42 +1,16 @@
-import { useEffect, useRef, useState } from 'react'
-import type { TinSnipsClient } from './client'
-import { Icon } from './icons'
+import { useState } from 'react'
 import { sameOriginMediaUrl } from './links'
 import type { QueueCard } from './types'
 
-// Queue summaries describe availability but only the card has authorized file URLs.
-export function CardThumb({ client, card }: { client: TinSnipsClient; card: QueueCard }) {
-  const ref = useRef<HTMLSpanElement>(null)
-  const [preview, setPreview] = useState<{ src: string; video: boolean } | null>(null)
-  const [playable, setPlayable] = useState(false)
-  useEffect(() => {
-    setPreview(null)
-    setPlayable(false)
-    if (!ref.current || !card.hasEvidence || typeof IntersectionObserver === 'undefined') return
-    let closed = false
-    const observer = new IntersectionObserver(entries => {
-      if (!entries.some(entry => entry.isIntersecting)) return
-      observer.disconnect()
-      void client.loadCard(card.id).then(({ card: detail }) => {
-        if (closed || detail.packetVersion !== card.packetVersion || detail.media.sourceState !== 'available') return
-        const image = sameOriginMediaUrl(detail.pictures[0]?.src ?? detail.media.poster)
-        const video = detail.media.kind === 'video' ? sameOriginMediaUrl(detail.media.src) : null
-        if (image) setPreview({ src: image, video: false })
-        else if (video) setPreview({ src: video, video: true })
-      }).catch(() => setPreview(null))
-    })
-    observer.observe(ref.current)
-    return () => { closed = true; observer.disconnect() }
-  }, [client, card.id, card.packetVersion, card.hasEvidence])
-  return (
-    <span className="thumb" ref={ref}>
-      {!preview ? <ThumbArt seed={card.area} label={card.thumbLabel} /> :
-        preview.video ? <video aria-hidden="true" playsInline preload="metadata" src={preview.src + '#t=0.1'}
-          onLoadedData={() => setPlayable(true)} onError={() => setPreview(null)} /> :
-          <img alt="" src={preview.src} onError={() => setPreview(null)} />}
-      {preview?.video && playable && <span className="play"><Icon id="play" size={16} /></span>}
+export function CardThumb({ card, sample }: { card: QueueCard; sample: boolean }) {
+  const [failed, setFailed] = useState<string | null>(null)
+  const poster = sameOriginMediaUrl(card.poster)
+  if (poster && poster !== failed) {
+    return <span className="thumb">
+      <img loading="lazy" alt="" src={poster} onError={() => setFailed(poster)} />
     </span>
-  )
+  }
+  return sample ? <span className="thumb"><ThumbArt seed={card.area} label={card.id} /></span> : null
 }
 
 const fills = ['#58efd0', '#98adff', '#65c6ff', '#c8a1ff', '#86e6ad', '#ffab89']
