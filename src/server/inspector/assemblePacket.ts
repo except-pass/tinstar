@@ -181,6 +181,8 @@ function criterionMatcher(validIds: ReadonlySet<string>) {
   return (text: string) => validIds.size ? [...new Set(text.match(pattern) ?? [])] : []
 }
 
+const NEGATED_PASS = /\b(?:not|never|no|\w+n['’]t|0|zero)\s+(?:(?:a|yet|(?:all\s+)?\d+)\s+)?(?:(?:tests?|checks?)\s+)?(?:pass(?:ed)?|ok|verified correct)\b/gi
+
 function hasFailure(line: string): boolean {
   const results = line.replace(/\b(?:0|zero|no)\s+(?:(?:tests?|checks?)\s+)?fail(?:ed)?\b/gi, '')
   if (/(?:^|[:–—-])\s*not ok\b|\bnot ok\s+\d+\b/i.test(results)) return true
@@ -188,8 +190,9 @@ function hasFailure(line: string): boolean {
     return /\b(?:tests?|checks?|verification|result|status|outcome|\d+)\s*[:=-]?\s+fail(?:ed)?\b|^\s*fail(?:ed)?\b|\bfailed with\b|\bfailed (?:before|after) (?:the )?(?:fix|change|patch)\b/i.test(results)
   }
 
-  const recovery = /\bFAILED(?:\s+(?:\([^()]*\)|`[^`]*`))?\s+(?:before (?:the )?(?:fix|change|patch)|on the original code)\s*[,;]\s*PASSED(?:\s+(?:\([^()]*\)|`[^`]*`))?(?: after (?:it|(?:the )?(?:fix|change|patch)))?[.!]?\s*$/.test(results)
-  return !recovery || results.match(/\b(?:fail(?:ed)?|not ok)\b/gi)?.length !== 1
+  const recovery = /\bFAILED(?:\s+(?:\([^()]*\)|`[^`]*`))?\s+(?:before (?:the )?(?:fix|change|patch)|on the original code)\s*[,;]\s*PASSED(?:\s+(\([^()]*\)|`[^`]*`))?(?: after (?:it|(?:the )?(?:fix|change|patch)))?[.!]?\s*$/.exec(results)
+  return !recovery || (recovery[1] ?? '').match(NEGATED_PASS) !== null
+    || results.match(/\b(?:fail(?:ed)?|not ok)\b/gi)?.length !== 1
     || /\b(?:not|never|\w+n['’]t|after (?:the )?(?:fix|change|patch))\b/i.test(results.slice(0, results.lastIndexOf('PASSED')))
 }
 
@@ -208,7 +211,7 @@ function textVerdict(text: string) {
   if (/^\s*(?:>\s*)?Proof missing:/im.test(text)) return 'missing'
   if (failureLine(text)) return 'fail'
   if (/\b(?:substitute\s+evidence|simulation\s+only)\b/i.test(text)) return 'substitute'
-  const results = text.replace(/\b(?:not|never|no|\w+n['’]t|0|zero)\s+(?:(?:a|yet|(?:all\s+)?\d+)\s+)?(?:(?:tests?|checks?)\s+)?(?:pass(?:ed)?|ok|verified correct)\b/gi, '')
+  const results = text.replace(NEGATED_PASS, '')
   if (/\bPASS(?:ED)?\b|^\s*OK\s*$/m.test(results)
     || /\b(?:verified correct|all [1-9]\d* (?:tests?|checks?) pass(?:ed)?)\b/i.test(results)) return 'pass'
   return 'info'
@@ -229,7 +232,10 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
   const lines = text.split(/\r?\n/)
   for (const line of lines) {
     const heading = /^\s*(#+)\s/.exec(line)?.[1]?.length ?? 0
-    const ids = heading && (!depth || heading <= depth) ? matchIds(line) : []
+    const ids = heading ? matchIds(line) : []
+    if (depth && heading > depth && (ids.length >= active.length || !ids.every(id => active.includes(id)))) {
+      ids.length = 0
+    }
     if (!heading && !depth) {
       const label = (WAIVER_PATTERN.exec(line)?.[1] ?? line)
         .replace(/^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?(?:criterion\s*:?\s+)?[`*\[]*/i, '')
@@ -237,10 +243,13 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
       for (const id of matchIds(label)) {
         if (!rest.startsWith(id)) break
         ids.push(id)
-        const separator = /^[`*\]]*\s*(?:,|&|and\b)\s*[`*\[]*/i.exec(rest.slice(id.length))
+        rest = rest.slice(id.length)
+        const separator = /^[`*\]]*\s*(?:,|&|and\b)\s*[`*\[]*/i.exec(rest)
         if (!separator) break
-        rest = rest.slice(id.length + separator[0].length)
+        rest = rest.slice(separator[0].length)
       }
+      const boundary = /^[`*\]]*(?:\s*$|\s*[:(–—-]|\s+(?:PASS(?:ED)?|FAIL(?:ED)?|OK|not ok|simulation only|substitute evidence)\b)/i.test(rest)
+      if (!boundary && !WAIVER_PATTERN.test(line)) ids.length = 0
     }
     if (ids.length) {
       active = ids
@@ -255,11 +264,17 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
     if (ids.length && !heading && (WAIVER_PATTERN.test(line) || textVerdict(line) !== 'info')) active = []
   }
 
-  if (outside.length === lines.length) return [{ criterionIds, text }]
   const shared = outside.filter(line => !grantedWaiver(line)).join('\n')
   const verdict = textVerdict(shared)
   const common = verdict === 'pass' ? outside.filter(grantedWaiver) : outside
-  const sharedIds = verdict === 'fail' ? matchIds(shared) : []
+  const sharedIds = matchIds(common.filter(line => {
+    if (grantedWaiver(line)) return true
+    const result = textVerdict(line)
+    return result !== 'info' && result !== 'pass'
+  }).join('\n'))
+  if (outside.length === lines.length) {
+    return [{ criterionIds: explicit || !sharedIds.length ? criterionIds : sharedIds, text }]
+  }
   return [...sections]
     .filter(([id, lines]) => explicit || lines.length || sharedIds.includes(id))
     .map(([id, lines]) => ({ criterionIds: [id], text: [...common, ...lines].join('\n') }))

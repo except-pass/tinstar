@@ -648,6 +648,7 @@ describe('Inspector assembler', () => {
     ['After the fix, FAILED before fix, PASSED', 'fail'],
     ['Did not pass after fix, FAILED before fix, PASSED', 'fail'],
     ['FAILED before fix, PASSED (2 tests failed)', 'fail'],
+    ['FAILED before fix, PASSED (did not pass)', 'fail'],
     ['FAILED (after the fix) before fix, PASSED', 'fail'],
     ['FAILED before fix, PASSED but still broken', 'fail'],
     ['FAIL: invalid token passed to handler', 'fail'],
@@ -759,6 +760,8 @@ describe('Inspector assembler', () => {
     ['## AC-01\nOK\n## AC-02\nObserved B (1 failed)', 'pass', 'fail'],
     ['## AC-01\nOK\n## AC-02\nObserved B (not ok 1 - row order)', 'pass', 'fail'],
     ['## AC-01\nOK\n## AC-02\nObserved B ("check failed")', 'pass', 'fail'],
+    ['## Results for AC-01 and AC-02\n### AC-01\nPASS\n### AC-02\nFAIL: wrong order', 'pass', 'fail'],
+    ['AC-01\nAC-02 fixture was loaded first.\nFAIL: wrong order\nAC-02\nPASS', 'fail', 'pass'],
     ['## Check AC-01\nPASS\n## Check AC-02\nFAIL', 'pass', 'fail'],
     ['## AC-01\nObserved A\n## Check AC-02\nPASS', 'unknown', 'pass'],
     ['1. AC-01: PASS\n2. AC-02: FAIL', 'pass', 'fail'],
@@ -768,6 +771,40 @@ describe('Inspector assembler', () => {
     for (const packet of [logPacket(text), commentPacket(text)]) {
       expect(packet.findings.map(f => f.state)).toEqual([first, second])
     }
+  })
+
+  it('narrows a group heading and leaves a named failure outside ordinary prose', () => {
+    const plan = { ...basePlan, criteria: ['load', 'edit', 'sort', 'undo', 'save'].map(criterion_id =>
+      ({ ...basePlan.criteria[0]!, criterion_id })) }
+    const grouped = [
+      '# Verification log (load, edit, sort, undo, save)', '## load', 'Opened dataset.', '## edit', 'Changed label.',
+      '## sort', 'Order check FAILED (`b !== a`) before fix, PASSED (`8ms`) after it.',
+      '## undo', 'Restored label.', '## save', 'Wrote dataset.',
+    ].join('\n')
+    for (const packet of [commentPacket, logPacket]) {
+      expect(packet(grouped, plan).findings.map(f => f.state)).toEqual(['unknown', 'unknown', 'pass', 'unknown', 'unknown'])
+      const prose = packet('load took 12ms and edit worked.\nFAIL: save crashed', plan)
+      expect(prose.findings.map(f => f.state)).toEqual(['missing', 'missing', 'missing', 'missing', 'fail'])
+      expect(prose.evidence[0]?.criterion_ids).toEqual(['save'])
+    }
+  })
+
+  it.each([
+    ['Proof not generated: AC-02 harness skipped', 'not_generated'],
+    ['Proof missing: AC-02 harness skipped', 'missing'],
+    ['Note: AC-02 ran on simulation only', 'substitute'],
+    ['Waiver: skipped AC-02 on Safari', 'waived'],
+  ])('supersedes an earlier pass with shared evidence naming the criterion in %s', (line, state) => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [
+        { id: 'prior', created_at: old, build_revision: 'rev-2', body: 'AC-02: PASS' },
+        { id: 'current', created_at: recent, build_revision: 'rev-2', body: line + '\n## AC-01\nPASS' },
+      ] },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.findings[1]).toMatchObject({ state, evidence_ids: ['comment-current'] })
+    expect(packet.evidence.find(item => item.evidence_id === 'comment-current')?.criterion_ids).toContain('AC-02')
   })
 
   it('reads numbered headings without counting prose as a second pass', () => {
