@@ -1,18 +1,19 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { resetApiBaseFromGlobal } from '../../apiClient'
 import './formats.css'
 import { LiveTinSnipsClient } from './liveClient'
-import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from './TinSnipsApp'
 
-resetApiBaseFromGlobal()
+const params = new URLSearchParams(window.location.search)
+async function mount() {
+  const client = params.get('sample') === '1'
+    ? new (await import('./sampleClient')).SampleTinSnipsClient()
+    : new LiveTinSnipsClient(params.get('scope') === 'isolated' ? 'isolated' : 'live')
 
-const sample = new URLSearchParams(window.location.search).get('sample') === '1'
-const client = sample ? new SampleTinSnipsClient() : new LiveTinSnipsClient()
-
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <TinSnipsApp client={client} />
-  </StrictMode>,
-)
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <TinSnipsApp client={client} />
+    </StrictMode>,
+  )
+}
+void mount()

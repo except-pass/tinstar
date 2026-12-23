@@ -114,7 +114,7 @@ export type SilentStretch = z.infer<typeof silentStretchSchema>
 
 const presentationBlockBaseSchema = z.object({
   block_id: shortLabel,
-  tab_label: nullableText.optional().default(null),
+  tab_label: nullableText.optional(),
   title: nonEmptyText,
   summary: nonEmptyText,
   source_evidence_ids: z.array(shortLabel),
@@ -336,7 +336,7 @@ export type SourceHistoryEntry = z.infer<typeof sourceHistoryEntrySchema>
 
 export const checkDetailOverlaySchema = z
   .object({
-    status_label: nullableText.optional().default(null),
+    status_label: nullableText.optional(),
     worker_observation: nonEmptyText,
     inspector_result: nonEmptyText,
     gap: nullableText,

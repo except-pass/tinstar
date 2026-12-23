@@ -14,7 +14,7 @@ export function sameOriginMediaUrl(url: string | null): string | null {
   if (url.startsWith('data:') || url.startsWith('blob:')) return null
   try {
     const parsed = new URL(url, window.location.origin)
-    if (parsed.origin !== window.location.origin) return null
+    if (parsed.origin !== window.location.origin || parsed.pathname.startsWith('//') || !['http:', 'https:'].includes(parsed.protocol)) return null
     return parsed.pathname + parsed.search
   } catch {
     return null

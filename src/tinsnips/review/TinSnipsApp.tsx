@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BatchDialog } from './BatchDialog'
-import type { ApproveIntent, TinSnipsClient } from './client'
+import { SelectionChanged, type ApproveIntent, type TinSnipsClient } from './client'
 import { DetailView, type PlaybackSnapshot } from './DetailView'
 import { errorMessage, newOperationId } from './operationId'
 import { QueueView } from './QueueView'
@@ -9,6 +9,16 @@ import { clearReturnState, loadReturnState, saveReturnState } from './returnStat
 import { SkipSheet } from './SkipSheet'
 import type { CardDetail, CardReceipt, QueueAnswer, QueueCard, QueueFilter } from './types'
 import './tinsnips.css'
+
+function intentFor<T>(ref: { current: { key: string; value: T } | null }, input: unknown, create: () => T) {
+  const key = JSON.stringify(input)
+  if (ref.current?.key !== key) ref.current = { key, value: create() }
+  return ref.current.value
+}
+
+function approvalIds(): ApproveIntent {
+  return { selectionOperationId: newOperationId(), approveOperationId: newOperationId() }
+}
 
 function versionsDiffer(queueCard: QueueCard | null, detail: CardDetail | null): boolean {
   if (!queueCard?.packetVersion || !detail) return false
@@ -40,22 +50,28 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const liveQueue = useMemo(() => queue, [queue])
   const actionsEnabled = Boolean(liveQueue && (liveQueue.sample || liveQueue.liveActionsEnabled))
   const detailReady = Boolean(detail && current && detail.id === current.id)
-  const approveIntent = useRef<ApproveIntent | null>(null)
-  const skipIntent = useRef<string | null>(null)
-  const refreshIntent = useRef<string | null>(null)
-  const batchIntent = useRef<ApproveIntent | null>(null)
+  const approveIntent = useRef<{ key: string; value: ApproveIntent } | null>(null)
+  const skipIntent = useRef<{ key: string; value: string } | null>(null)
+  const refreshIntent = useRef<{ key: string; value: string } | null>(null)
+  const batchIntent = useRef<{ key: string; value: ApproveIntent } | null>(null)
   const versionReloadFor = useRef<string | null>(null)
   const onRestoreUsed = useCallback(() => setRestore(null), [])
 
   const reloadQueue = async () => {
     const next = await client.loadQueue()
+    setQueueError(null)
     setQueue(next)
     return next
   }
 
+  const refreshQueue = () => reloadQueue().catch((err: unknown) => {
+    setQueueError(errorMessage(err, 'Could not refresh the queue.'))
+    return null
+  })
+
   const reloadCard = async (cardId: string) => {
     const answer = await client.loadCard(cardId)
-    setDetail(answer.card)
+    if (currentRef.current?.id === cardId) setDetail(answer.card)
     return answer.card
   }
 
@@ -85,7 +101,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       : recommended(queue.cards)
     setFlow(items)
     setPos(Math.max(0, items.findIndex((item) => item.id === card.id)))
-    setRestore({ chapterId: saved.chapterId, timeS: saved.timeS, playing: saved.playing })
+    setRestore({ playback: saved.playback, chapterId: saved.chapterId, timeS: saved.timeS, playing: saved.playing })
     if (saved.selectedIds.length) {
       setBatchCards(queue.cards.filter((item) => saved.selectedIds.includes(item.id)))
     }
@@ -101,6 +117,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     const onVisible = () => {
       if (document.visibilityState !== 'visible') return
       void client.loadCard(current.id).then((answer) => {
+        if (currentRef.current?.id !== current.id) return
         setDetail((previous) => {
           if (previous && previous.id === answer.card.id && previous.packetVersion !== answer.card.packetVersion) {
             setChangedMeanwhile(true)
@@ -193,7 +210,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     if (!detailReady || !detail || !current) return false
     if (versionsDiffer(current, detail)) {
       setChangedMeanwhile(true)
-      await reloadBoth(current.id)
+      await reloadBoth(current.id).catch((err: unknown) => setCardError(errorMessage(err, 'Could not refresh this card.')))
       return false
     }
     return true
@@ -201,36 +218,37 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
 
   const runApprove = async () => {
     if (!liveQueue || !detail || !current) return
-    if (!actionsEnabled) return
+    if (busy || !actionsEnabled || detail.hold) return
     if (!detail.destination) {
       setCardError('No destination is recorded.')
       return
     }
     if (!(await guardSend())) return
-    if (!approveIntent.current) {
-      approveIntent.current = {
-        selectionOperationId: newOperationId(),
-        approveOperationId: newOperationId(),
-      }
-    }
+    const items = [{ id: detail.id, packetVersion: detail.packetVersion, destination: detail.destination }]
+    const intent = intentFor(approveIntent, [liveQueue.snapshotId, items], approvalIds)
     setBusy(true)
     setCardError(null)
     try {
       const nextReceipts = await client.approve(
-        [{ id: detail.id, packetVersion: detail.packetVersion }],
+        items,
         liveQueue.snapshotId,
-        approveIntent.current,
+        intent,
         'single',
       )
-      const item = nextReceipts.find((receipt) => receipt.id === detail.id) ?? nextReceipts[0]
+      const item = nextReceipts.find((receipt) => receipt.id === detail.id)
       if (item?.result === 'accepted') {
         approveIntent.current = null
-        await reloadQueue()
         advance()
+        await refreshQueue()
         return
       }
       setCardError(item?.reason ?? `Approval result: ${item?.result ?? 'uncertain'}.`)
     } catch (err: unknown) {
+      if (err instanceof SelectionChanged) {
+        approveIntent.current = null
+        setChangedMeanwhile(true)
+        await reloadBoth(detail.id).catch(() => setQueueError('Could not refresh the queue.'))
+      }
       setCardError(errorMessage(err, 'Approval was refused.'))
     } finally {
       setBusy(false)
@@ -238,9 +256,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }
 
   const runSkip = async (path: 'later' | 'more_evidence' | 'request_changes', note: string | null) => {
-    if (!detail || !current) return
+    if (!actionsEnabled || busy || !detail || !current) return
     if (!(await guardSend())) return
-    if (!skipIntent.current) skipIntent.current = newOperationId()
+    const operationId = intentFor(skipIntent, [detail.id, detail.reviewCycleId, detail.packetVersion, path, note], newOperationId)
     setBusy(true)
     setSkipError(null)
     try {
@@ -250,15 +268,15 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         packetVersion: detail.packetVersion,
         path,
         note,
-        operationId: skipIntent.current,
+        operationId,
       })
       if (receipt.result === 'failed' || receipt.result === 'uncertain') {
         setSkipError(receipt.reason ?? `Skip result: ${receipt.result}.`)
         return
       }
       skipIntent.current = null
-      await reloadQueue()
       advance()
+      await refreshQueue()
     } catch (err: unknown) {
       setSkipError(errorMessage(err, 'Skip was refused.'))
     } finally {
@@ -284,6 +302,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
 
   return (
     <>
+      {queueError && <p role="alert">{queueError} <button onClick={() => void refreshQueue()}>Retry</button></p>}
       <QueueView
         answer={liveQueue}
         filter={filter}
@@ -312,9 +331,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           openFlow(items, Math.max(0, items.findIndex((item) => item.id === card.id)))
         }}
       />
-      {cardError && !detailReady ? (
-        <p className="action-error">{cardError}</p>
-      ) : null}
       {current && !detailReady ? (
         <dialog className="reading" open aria-label="Loading card">
           <nav>
@@ -327,6 +343,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               </span>
             </div>
           </nav>
+          {cardError && <p role="alert">{cardError}</p>}
         </dialog>
       ) : null}
       {detailReady && detail ? (
@@ -351,13 +368,15 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           }}
           onRefreshEvidence={() => {
             if (!detailReady || !detail) return
-            if (!refreshIntent.current) refreshIntent.current = newOperationId()
+            const operationId = intentFor(refreshIntent, [detail.id, detail.packetVersion], newOperationId)
             setBusy(true)
             setCardError(null)
-            void client.refreshEvidence(detail.id, refreshIntent.current).then((answer) => {
+            void client.refreshEvidence(detail.id, operationId).then((answer) => {
+              if (currentRef.current?.id !== detail.id) return
               refreshIntent.current = null
               setDetail(answer.card)
             }).catch((err: unknown) => {
+              if (currentRef.current?.id !== detail.id) return
               setCardError(errorMessage(err, 'Could not refresh evidence.'))
             }).finally(() => {
               setBusy(false)
@@ -366,6 +385,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           onLeaveForEvidence={(snapshot) => {
             saveReturnState({
               cardId: detail.id,
+              playback: snapshot.playback,
               chapterId: snapshot.chapterId,
               timeS: snapshot.timeS,
               playing: snapshot.playing,
@@ -427,23 +447,22 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               setBatchError('A selected card is missing its packet version.')
               return
             }
-            if (!batchIntent.current) {
-              batchIntent.current = {
-                selectionOperationId: newOperationId(),
-                approveOperationId: newOperationId(),
-              }
-            }
+            const items = batchCards.map(({ id, packetVersion, destination }) => ({ id, packetVersion: packetVersion!, destination }))
+            const intent = intentFor(batchIntent, [liveQueue.snapshotId, items], approvalIds)
             setBusy(true)
             setBatchError(null)
             void client.approve(
-              batchCards.map((card) => ({ id: card.id, packetVersion: card.packetVersion! })),
-              liveQueue.snapshotId,
-              batchIntent.current,
-              batchCards.length === 1 ? 'single' : 'batch',
+              items, liveQueue.snapshotId, intent, 'batch',
             ).then(async (nextReceipts) => {
               setReceipts(nextReceipts)
-              await reloadQueue()
-            }).catch((err: unknown) => {
+              closeDetail()
+              await refreshQueue()
+            }).catch(async (err: unknown) => {
+              if (err instanceof SelectionChanged) {
+                batchIntent.current = null
+                const next = await refreshQueue()
+                setBatchCards(next ? recommended(next.cards).filter(card => items.some(item => item.id === card.id)) : [])
+              }
               setBatchError(errorMessage(err, 'Batch approval was refused.'))
             }).finally(() => {
               setBusy(false)

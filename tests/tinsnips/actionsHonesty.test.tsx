@@ -140,6 +140,9 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(approve)
     await waitFor(() => expect(approve).toBeDisabled())
     expect(client.approveCalls).toHaveLength(1)
+    expect(screen.getByRole('button', { name: /Queue/ })).toBeDisabled()
+    fireEvent(screen.getByRole('dialog'), new Event('cancel'))
+    expect(approve).toBeInTheDocument()
     const first = client.approveCalls[0]!
     release?.()
     expect(await screen.findByText('The write answer was lost.')).toBeInTheDocument()
@@ -263,5 +266,43 @@ describe('TinSnips action honesty', () => {
     const dialog = screen.getByRole('dialog', { name: 'Approve 1 card?' })
     expect(within(dialog).getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
     expect(within(dialog).queryByText('Hold sample checkout until production verification')).not.toBeInTheDocument()
+  })
+
+  it('starts a new batch after removal and keeps batch rules for the last card', async () => {
+    const queue = liveQueue()
+    const client = new FakeClient(queue, detailsFromQueue(queue))
+    client.approveImpl = async () => { throw new Error('Lost answer') }
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve 2' }))
+    const dialog = within(screen.getByRole('dialog'))
+    fireEvent.click(dialog.getByRole('button', { name: 'Approve 2' }))
+    await dialog.findByText('Lost answer')
+    fireEvent.click(dialog.getByText(/View selected/))
+    fireEvent.click(dialog.getAllByText('Remove')[0]!)
+    client.approveImpl = async (items, _snapshot, _intent, purpose) => {
+      expect(items.map(item => item.id)).toEqual(['DEMO-203'])
+      expect(purpose).toBe('batch')
+      return [receipt('DEMO-203', 'accepted')]
+    }
+    fireEvent.click(dialog.getByRole('button', { name: 'Approve 1' }))
+    await dialog.findByText(/1 accepted/)
+    expect(client.approveCalls[1]).not.toEqual(client.approveCalls[0])
+  })
+
+  it('changes operation when a lost deferral becomes a request with a reason', async () => {
+    const queue = liveQueue()
+    const client = new FakeClient(queue, detailsFromQueue(queue))
+    client.skipImpl = async () => { throw new Error('Lost answer') }
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Review' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
+    fireEvent.click(screen.getByText('Review later'))
+    await screen.findByText('Lost answer')
+    fireEvent.click(screen.getByText('Request changes'))
+    fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Fix the button' } })
+    fireEvent.click(screen.getByText('Save and continue'))
+    await waitFor(() => expect(client.skipCalls).toHaveLength(2))
+    expect(client.skipCalls[1]?.note).toBe('Fix the button')
+    expect(client.skipCalls[1]?.operationId).not.toBe(client.skipCalls[0]?.operationId)
   })
 })

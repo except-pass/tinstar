@@ -34,7 +34,7 @@ export class SampleTinSnipsClient implements TinSnipsClient {
   async skip(input: SkipInput): Promise<CardReceipt> {
     this.queue.cards = this.queue.cards.map((card) =>
       card.card_key === input.cardId
-        ? { ...card, skip_path: input.path, hold: input.path === 'later' ? 'Review later' : card.hold, bucket: 'needs_input', eligible: false }
+        ? { ...card, skip_path: input.path, bucket: 'needs_input', eligible: false }
         : card,
     )
     this.recount()

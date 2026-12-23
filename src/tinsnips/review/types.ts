@@ -24,6 +24,7 @@ export interface QueueAnswer {
   sample: boolean
   liveActionsEnabled: boolean
   liveActionsNotice: string | null
+  coverageReason?: string | null
   counts: {
     needs: number
     recommended: number
@@ -59,6 +60,10 @@ export interface TimedText {
 }
 
 export interface ChapterView {
+  originalSrc: string | null
+  clipSrc: string | null
+  durationS: number
+  decisiveMoment: string | null
   id: string
   title: string
   startS: number
@@ -106,6 +111,7 @@ export interface CardDetail {
   id: string
   area: string
   title: string
+  hold: string | null
   revision: string
   destination: string | null
   group: QueueGroup

@@ -9,6 +9,11 @@ describe('TinSnips chapter times', () => {
     fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     const dialog = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })
     const video = dialog.querySelector('video')
+    video!.muted = true
+    video!.currentTime = 9
+    fireEvent.timeUpdate(video!)
+    expect(video!.muted).toBe(true)
+    expect(screen.getByText('Watch the requested change on the sample screen.')).toBeInTheDocument()
     expect(video?.getAttribute('src')).toContain('/original')
     expect(screen.getByRole('button', { name: /Original recording/ })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Narrated clip/ })).toBeInTheDocument()
@@ -18,5 +23,8 @@ describe('TinSnips chapter times', () => {
     fireEvent.click(screen.getByRole('button', { name: /Narrated clip/ }))
     expect(dialog.querySelector('video')?.getAttribute('src')).toContain('/clip')
     expect(screen.getByRole('button', { name: /0:00Request, decisive moment/ })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Play at 0:08' }))
+    expect(video!.getAttribute('src')).toContain('/original')
+    expect(video!.currentTime).toBe(8)
   })
 })

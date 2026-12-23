@@ -1,6 +1,7 @@
 export interface PlaybackReturn {
   cardId: string
   chapterId: string | null
+  playback?: 'original' | 'clip'
   timeS: number
   playing: boolean
   selectedIds: string[]

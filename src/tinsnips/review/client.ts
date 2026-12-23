@@ -15,6 +15,7 @@ export interface ApproveIntent {
 }
 
 export interface ApproveItem {
+  destination: string | null
   id: string
   packetVersion: string
 }
@@ -31,4 +32,10 @@ export interface TinSnipsClient {
     intent: ApproveIntent,
     purpose: 'single' | 'batch',
   ): Promise<CardReceipt[]>
+}
+
+export class SelectionChanged extends Error {
+  constructor() {
+    super('The selection changed. Check the cards and destinations again before approving.')
+  }
 }

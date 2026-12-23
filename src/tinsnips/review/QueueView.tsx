@@ -113,6 +113,7 @@ export function QueueView({
           </button>
         ))}
       </div>
+      {answer.coverageReason && <p className="notice">Incomplete queue · {answer.coverageReason}</p>}
       <section aria-label="Review cards">
         {visible.length === 0 ? (
           <p className="empty">{term ? 'No matching cards.' : 'No cards left in this view.'}</p>

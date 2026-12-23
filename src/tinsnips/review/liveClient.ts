@@ -1,4 +1,4 @@
-import { apiFetch } from '../../apiClient'
+import { SelectionChanged } from './client'
 import {
   LIVE_ACTIONS_OFF_MESSAGE,
   TINSNIPS_API_BASE,
@@ -43,7 +43,11 @@ async function readOk<T>(response: Response, parse: (value: unknown) => T): Prom
         : response.statusText
     throw new Error(message || 'TinSnips request failed')
   }
-  return parse(body)
+  try {
+    return parse(body)
+  } catch {
+    throw new LostAnswerError('The server answer could not be read.')
+  }
 }
 
 function asResult(value: string): ActionResult {
@@ -87,22 +91,27 @@ function skipReceiptFrom(operation: TinsnipsOperationAnswer, cardId: string): Ca
 }
 
 export class LiveTinSnipsClient implements TinSnipsClient {
-  readonly sample = false
+  constructor(private scope: 'live' | 'isolated' = 'live') {}
+
+  get sample() {
+    return this.scope === 'isolated'
+  }
 
   async loadQueue(): Promise<QueueAnswer> {
-    const response = await apiFetch(`${TINSNIPS_API_BASE}/queue?scope=live`, { headers: UI_HEADERS })
+    const response = await fetch(`${TINSNIPS_API_BASE}/queue?scope=${this.scope}`, { headers: UI_HEADERS })
     const parsed = await readOk(response, (value) => tinsnipsQueueOkSchema.parse(value))
+    this.scope = parsed.data.scope
     return mapQueueAnswer(parsed.data, false)
   }
 
   async loadCard(cardId: string): Promise<CardAnswer> {
-    const response = await apiFetch(`${TINSNIPS_API_BASE}/card/${encodeURIComponent(cardId)}`, { headers: UI_HEADERS })
+    const response = await fetch(`${TINSNIPS_API_BASE}/card/${encodeURIComponent(cardId)}?scope=${this.scope}`, { headers: UI_HEADERS })
     const parsed = await readOk(response, (value) => tinsnipsCardOkSchema.parse(value))
     return mapCardAnswer(parsed.data, false)
   }
 
   async loadOperation(operationId: string): Promise<TinsnipsOperationAnswer | null> {
-    const response = await apiFetch(`${TINSNIPS_API_BASE}/operation/${encodeURIComponent(operationId)}`, {
+    const response = await fetch(`${TINSNIPS_API_BASE}/operation/${encodeURIComponent(operationId)}?scope=${this.scope}`, {
       headers: UI_HEADERS,
     })
     if (response.status === 404) return null
@@ -122,10 +131,10 @@ export class LiveTinSnipsClient implements TinSnipsClient {
 
   async refreshEvidence(cardId: string, operationId: string): Promise<CardAnswer> {
     const post = async () => {
-      const response = await apiFetch(`${TINSNIPS_API_BASE}/review/${encodeURIComponent(cardId)}`, {
+      const response = await fetch(`${TINSNIPS_API_BASE}/review/${encodeURIComponent(cardId)}`, {
         method: 'POST',
         headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ operation_id: operationId, kind: 'refresh' }),
+        body: JSON.stringify({ scope: this.scope, operation_id: operationId, kind: 'refresh' }),
       })
       const started = await readOk(response, (value) => tinsnipsReviewOkSchema.parse(value))
       let card = await this.loadCard(cardId)
@@ -147,10 +156,11 @@ export class LiveTinSnipsClient implements TinSnipsClient {
 
   async skip(input: SkipInput): Promise<CardReceipt> {
     const post = async () => {
-      const response = await apiFetch(`${TINSNIPS_API_BASE}/skip`, {
+      const response = await fetch(`${TINSNIPS_API_BASE}/skip`, {
         method: 'POST',
         headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          scope: this.scope,
           operation_id: input.operationId,
           card_key: input.cardId,
           review_cycle_id: input.reviewCycleId,
@@ -178,10 +188,11 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     purpose: 'single' | 'batch',
   ): Promise<CardReceipt[]> {
     const select = async () => {
-      const selectionResponse = await apiFetch(`${TINSNIPS_API_BASE}/selection`, {
+      const selectionResponse = await fetch(`${TINSNIPS_API_BASE}/selection`, {
         method: 'POST',
         headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          scope: this.scope,
           operation_id: intent.selectionOperationId,
           snapshot_id: snapshotId,
           purpose,
@@ -197,19 +208,26 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       selection = await select()
     } catch (err) {
       if (!isLostAnswer(err)) throw err
-      const recorded = await this.loadOperation(intent.selectionOperationId)
-      if (recorded?.selection_id) {
-        selection = { data: { selection_id: recorded.selection_id } }
-      } else {
-        selection = await select()
-      }
+      // Operation lookup returns only an id. Replay selection to verify its full contents.
+      await this.loadOperation(intent.selectionOperationId)
+      selection = await select()
+    }
+
+    const frozen = selection.data
+    if (frozen.scope !== this.scope || frozen.snapshot_id !== snapshotId ||
+        frozen.items.length !== items.length || frozen.destinations.length !== items.length ||
+        !items.every(({ id, packetVersion, destination }) =>
+          frozen.items.some(item => item.card_key === id && item.packet_version === packetVersion && item.destination === destination) &&
+          frozen.destinations.some(item => item.card_key === id && item.destination === destination))) {
+      throw new SelectionChanged()
     }
 
     const postApprove = async () => {
-      const approveResponse = await apiFetch(`${TINSNIPS_API_BASE}/approve`, {
+      const approveResponse = await fetch(`${TINSNIPS_API_BASE}/approve`, {
         method: 'POST',
         headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          scope: this.scope,
           operation_id: intent.approveOperationId,
           selection_id: selection.data.selection_id,
           confirmed: true,

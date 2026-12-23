@@ -49,7 +49,7 @@ export function BatchDialog({
     <dialog
       id="modal"
       ref={dialogRef}
-      aria-labelledby="title"
+      aria-labelledby="batch-title"
       onCancel={(event) => {
         event.preventDefault()
         if (busy) return
@@ -65,7 +65,7 @@ export function BatchDialog({
               <Icon id="close" />
             </button>
           </div>
-          <h2 id="title">
+          <h2 id="batch-title">
             {countResult(receipts, 'accepted')} accepted, {countResult(receipts, 'skipped')} skipped,{' '}
             {countResult(receipts, 'failed')} failed, {countResult(receipts, 'uncertain')} uncertain
           </h2>
@@ -95,7 +95,7 @@ export function BatchDialog({
               <Icon id="close" />
             </button>
           </div>
-          <h2 id="title">
+          <h2 id="batch-title">
             Approve {n} {n === 1 ? 'card' : 'cards'}?
           </h2>
           {!actionsEnabled ? (
