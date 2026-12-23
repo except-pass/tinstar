@@ -23,7 +23,7 @@ Predicate filters may address `environment`, `subject.type`, `subject.id`, `sour
 
 Eventer records the first observation for a topic and each change to its state values. A newer observation with unchanged values refreshes the current state and still goes through listener evaluation. It produces no history row or `event_evaluated` change unless it matches a listener. If registration, resume or deferred evaluation later matches an unrecorded observation, Eventer records it then so the delivery’s `match_event_id` points to its history entry.
 
-On `source_removed`, replace local coverage with the supplied `coverage` and discard current state for the removed `source_id`. Keep historical observations. A listener that requires the removed source treats it as unavailable. Removal cannot prove that an expected event failed to occur.
+On `source_removed`, use the supplied source list and discard current state for the removed `source_id`. Clear health gaps for the removed source and recovered sources, then merge the supplied gaps with retained gaps. Keep historical observations and history gaps. Coverage remains `coverage_gap` while any gap remains. A listener that requires the removed source treats it as unavailable. Removal cannot prove that an expected event failed to occur.
 
 ## Board waits
 

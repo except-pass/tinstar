@@ -293,6 +293,26 @@ describe('EventerMonitor pure store', () => {
     expect(advance(stale, [{ kind: 'source_health_changed', source }]).coverage?.status).toBe('complete')
   })
 
+  it('retains a history gap through source removal and applies later changes in the same delta', () => {
+    const publisher = { ...initial.sources[0]!, source_id: 'publish:mate.alpha.sample.v1:fixture:one', health: 'stale' as const, journal_accounting: null }
+    const { gaps, status } = reconcileJournalAccounting([publisher], 0, bundle.snapshot.server_time)
+    const interrupted = applyHistoryResume(initial, bundle.resume_examples[1], T0).state
+    const rebuilt = applySnapshot(interrupted, {
+      ...bundle.snapshot, coverage: { ...bundle.snapshot.coverage, status, gaps, sources: [...initial.sources, publisher] },
+    }, T0).state
+    expect(rebuilt.gaps).toHaveLength(2)
+    const removal = { kind: 'source_removed' as const, source_id: publisher.source_id, coverage: bundle.snapshot.coverage }
+    const removed = advance(rebuilt, [removal])
+    expect(removed.gaps).toEqual(interrupted.gaps)
+    expect(removed.coverage).toMatchObject({ status: 'coverage_gap', gaps: interrupted.gaps, sources: initial.sources })
+    const stale = { ...initial.sources[0]!, health: 'stale' as const }
+    const another = { ...gaps[0]!, gap_id: 'gap:other', source_id: stale.source_id }
+    const mixed = advance(rebuilt, [removal, { kind: 'source_health_changed', source: stale }, { kind: 'coverage_gap_recorded', gap: another }])
+    expect(mixed.sources[0]).toEqual(stale)
+    expect(mixed.gaps).toEqual([...interrupted.gaps, another])
+    expect(mixed.coverage).toMatchObject({ status: 'coverage_gap', gaps: mixed.gaps, sources: mixed.sources })
+  })
+
   it('clears only the recovered source health gap from live and rebuilt coverage', () => {
     const publisher = { ...initial.sources[0]!, source_id: 'publish:mate.alpha.sample.v1:fixture:one', provider: 'publish', family: 'team' as const }
     const other = initial.sources[0]!

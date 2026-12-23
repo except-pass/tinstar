@@ -3311,19 +3311,22 @@ export class EventerStore {
   getCoverageSummary(nowMs = this.now()): EventerCoverageSummary {
     const nowIso = new Date(nowMs).toISOString()
     const sources = [...this.readSourcesMap(nowMs).values()]
-    const gaps = this.readGaps()
+    const allGaps = this.readGaps()
     const meta = this.db.prepare('SELECT expected_journal_total FROM eventer_feed_meta WHERE id = 1').get() as {
       expected_journal_total: number | null
     }
-    let allGaps = [...gaps]
     if (meta.expected_journal_total !== null) {
       // The upstream journal checkpoint excludes the service's own intake.
-      const localTotal = sources.reduce((n, source) =>
-        n + (source.source_id.startsWith('publish:') ? source.journal_accounting?.journal_position ?? 0 : 0), 0)
-      const reconciled = reconcileJournalAccounting(sources, meta.expected_journal_total + localTotal, nowIso)
+      const upstream = sources.filter(source => !source.source_id.startsWith('publish:'))
+      const local = sources.filter(source => source.source_id.startsWith('publish:'))
+      const localTotal = local.reduce((n, source) => n + (source.journal_accounting?.journal_position ?? 0), 0)
+      const journal = reconcileJournalAccounting(upstream, meta.expected_journal_total, nowIso)
+      const published = reconcileJournalAccounting(local, localTotal, nowIso)
       const existingIds = new Set(allGaps.map(g => g.gap_id))
-      for (const g of reconciled.gaps) {
-        if (!existingIds.has(g.gap_id)) allGaps.push(g)
+      for (const g of [...journal.gaps, ...published.gaps]) {
+        if (existingIds.has(g.gap_id)) continue
+        existingIds.add(g.gap_id)
+        allGaps.push(g)
       }
     }
     let status: EventerCoverageSummary['status'] = 'complete'

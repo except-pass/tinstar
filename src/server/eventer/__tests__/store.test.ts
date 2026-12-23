@@ -371,6 +371,26 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     store.close()
   })
 
+  it('keeps upstream mismatch counts independent of local publisher observations', () => {
+    const store = new EventerStore({ dbPath: ':memory:' })
+    const source = {
+      source_id: 'team:upstream', provider: 'team', family: 'team', health: 'ok', reason: null,
+      last_observed_at: iso(T0), last_success_at: iso(T0), fresh_until: null,
+      journal_accounting: { from_position: 0, journal_position: 8, forwarded: 8, not_selected: 0, restricted: 0 },
+    } as const
+    const { gaps } = store.syncJournalAccounting([source], 10, T0)
+    expect(gaps).toMatchObject([{ accounted_count: 8, expected_count: 10, missing_count: 2 }])
+    const local = {
+      ...source, source_id: 'publish:mate.alpha.sample.v1:fixture:one', provider: 'publish',
+      journal_accounting: { ...source.journal_accounting, journal_position: 5, forwarded: 5 },
+    }
+    store.upsertSourceHealth(local, T0)
+    expect(store.getCoverageSummary(T0).gaps).toEqual(gaps)
+    store.upsertSourceHealth({ ...local, health: 'stale' }, T0)
+    expect(store.getCoverageSummary(T0).gaps).toMatchObject([...gaps, { source_id: local.source_id, reason: 'source_stale' }])
+    store.close()
+  })
+
   it('keeps the state deadline when journal accounting repeats the same successful poll', () => {
     const store = new EventerStore({ dbPath: ':memory:' })
     const report = {
