@@ -1,7 +1,7 @@
 import { useEffect, useMemo } from 'react'
 
 /** Only reschedule idle polls. A running read will schedule its own successor. */
-export function usePollTimer(slowMs?: number, normalMs = 20_000) {
+export function usePollTimer(slowMs?: number) {
   const poll = useMemo(() => {
     let delay: number | undefined
     let timer: ReturnType<typeof setTimeout>
@@ -13,7 +13,7 @@ export function usePollTimer(slowMs?: number, normalMs = 20_000) {
     function schedule(read: () => void, refreshing: boolean) {
       cancel()
       next = read
-      timer = setTimeout(() => { next = undefined; read() }, delay ?? (refreshing ? 1000 : normalMs))
+      timer = setTimeout(() => { next = undefined; read() }, delay ?? (refreshing ? 1000 : 20_000))
     }
     function setDelay(ms?: number) {
       delay = ms
@@ -24,7 +24,7 @@ export function usePollTimer(slowMs?: number, normalMs = 20_000) {
       else read()
     }
     return { cancel, schedule, setDelay }
-  }, [normalMs])
+  }, [])
   useEffect(() => { poll.setDelay(slowMs) }, [poll, slowMs])
   return poll
 }

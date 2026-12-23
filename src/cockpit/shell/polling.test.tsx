@@ -1,17 +1,13 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
-import { useAskControls } from '../../ask/Ask'
 import { deskPreferencesKey } from '../../ask/deskPreferences'
 import App from '../../App'
 import { workflowSaved } from '../../reconciliation/workflowSaved'
 
 vi.mock('../../eventer/EventerMonitor', () => ({
-  EventerMonitor: function Monitor({ onOpenCard }: { onOpenCard: (id: string) => void }) {
-    const ask = useAskControls()
-    return <><button onClick={() => ask?.submit({ question: 'Ready?' })}>Send question</button>
-      <button onClick={() => onOpenCard('a'.repeat(32))}>Open card</button></>
-  },
+  EventerMonitor: ({ onOpenCard }: { onOpenCard: (id: string) => void }) =>
+    <button onClick={() => onOpenCard('a'.repeat(32))}>Open card</button>,
 }))
 vi.mock('../../reconciliation/Overview', () => ({ Overview: () => null }))
 
@@ -29,18 +25,7 @@ function mount(refreshing = true, pending?: Promise<void>) {
   window.history.replaceState(null, '', '/?view=eventer')
   const reads: Record<string, number> = {}
   const signals: AbortSignal[] = []
-  const question = {
-    request_id: crypto.randomUUID(), conversation_id: crypto.randomUUID(), question: 'Ready?', input_mode: 'text',
-    context: { anchor: { kind: 'work', page_id: 'sample', label: 'Sample', url: null, observed_at: null }, view: { scene: 'overview' } },
-    created_at: new Date().toISOString(), updated_at: new Date().toISOString(), status: 'sent',
-    reply: null, error: null, read_at: null, dismissed_at: null,
-  }
-  const questions: unknown[] = []
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
-    if (url === '/api/ask/requests' && init?.method === 'POST') {
-      questions.push(question)
-      return Response.json({ ok: true, data: question })
-    }
     reads[url] = (reads[url] ?? 0) + 1
     let data
     if (url.startsWith('/api/reconciliation/queue?view=reviews')) {
@@ -54,9 +39,7 @@ function mount(refreshing = true, pending?: Promise<void>) {
       return Response.json({ checkedAt: null, fetchedAt: null, commandError: null, providers: [] })
     } else if (url === '/api/fleet') {
       data = { ready: true, workers: [], attention: [], errors: [] }
-    } else if (url === '/api/ask/requests') {
-      data = questions
-    } else if (url === '/api/fleet/messages') {
+    } else if (url === '/api/fleet/messages' || url === '/api/ask/requests') {
       data = []
     } else return new Response(null, { status: 404 })
     if (init?.signal) signals.push(init.signal)
@@ -65,25 +48,25 @@ function mount(refreshing = true, pending?: Promise<void>) {
   })
   vi.stubGlobal('fetch', fetch)
   render(<App />)
-  function expectBackground(queue: number, fleet = queue) {
+  function expectBackground(queue: number, fleet = queue, ask = fleet) {
     expect(reads).toMatchObject({
       '/api/reconciliation/queue': queue,
       '/api/reconciliation/queue?view=reviews': queue,
       '/api/releases': queue,
       '/api/quota': fleet,
       '/api/fleet': fleet,
-      '/api/ask/requests': fleet,
+      '/api/ask/requests': ask,
       '/api/fleet/messages': fleet,
     })
   }
-  return { reads, signals, expectBackground, questions, question }
+  return { reads, signals, expectBackground }
 }
 
 async function advance(ms: number) {
   await act(async () => { await vi.advanceTimersByTimeAsync(ms) })
 }
 
-it('reads each background list every five minutes on Eventer even while refreshing', async () => {
+it('reads background lists every five minutes on Eventer with Discuss closed even while refreshing', async () => {
   const { reads, expectBackground } = mount()
   expectBackground(1)
   await advance(30 * 60_000)
@@ -97,7 +80,7 @@ it('reads each background list every five minutes on Eventer even while refreshi
   expectBackground(13, 9)
   fireEvent.click(screen.getByTitle('Eventer'))
   await advance(299_999)
-  expectBackground(13, 9)
+  expectBackground(13, 9, 10)
 })
 
 it('resumes ordinary polling while the review panel is open', async () => {
@@ -125,27 +108,11 @@ it('keeps running reads across navigation and schedules their successors at the 
   let finish!: () => void
   const { expectBackground, signals } = mount(true, new Promise<void>(resolve => { finish = resolve }))
   fireEvent.click(screen.getByTitle('Overview'))
-  expectBackground(1)
+  expectBackground(1, 1, 2)
   expect(signals.map(signal => signal.aborted)).toEqual([false, false, false])
   finish()
   await advance(1000)
-  expectBackground(2, 1)
-})
-
-it('polls a question sent from Eventer every five seconds until answered', async () => {
-  const { reads, questions, question } = mount()
-  await advance(0)
-  fireEvent.click(screen.getByText('Send question'))
-  await advance(0)
-  expect(reads['/api/ask/requests']).toBe(2)
-  await advance(4999)
-  expect(reads['/api/ask/requests']).toBe(2)
-  await advance(1)
-  expect(reads['/api/ask/requests']).toBe(3)
-  questions[0] = { ...question, status: 'answered', reply: { summary: 'Ready', detail: 'Complete', references: [], suggested_actions: [] } }
-  await advance(5000)
-  await advance(299_999)
-  expect(reads['/api/ask/requests']).toBe(4)
+  expectBackground(2, 1, 2)
 })
 
 it('refreshes Discuss immediately when opened and slows again when closed', async () => {
@@ -156,6 +123,9 @@ it('refreshes Discuss immediately when opened and slows again when closed', asyn
   await advance(5000)
   expect(reads['/api/ask/requests']).toBe(3)
   fireEvent.click(screen.getByLabelText('Collapse Discuss'))
+  expect(reads['/api/ask/requests']).toBe(4)
   await advance(299_999)
-  expect(reads['/api/ask/requests']).toBe(3)
+  expect(reads['/api/ask/requests']).toBe(4)
+  await advance(1)
+  expect(reads['/api/ask/requests']).toBe(5)
 })

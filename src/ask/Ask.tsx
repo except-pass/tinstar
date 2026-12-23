@@ -1,6 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useId, type MouseEvent, type KeyboardEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { usePollTimer } from '../hooks/usePollTimer'
 import { apiFetch } from '../apiClient'
 import { askItemSchema, askItemsSchema, askReturn, isArtifactTarget, type AskItem, type AskReturn, type AskSelectionInput } from '../shared/ask'
 import type { FloorScene, PresentationAction, PresentationState } from '../shared/reconciliationPresentation'
@@ -82,18 +81,8 @@ export function AskProvider({ slowMs, decisionItems, decisionUnavailable, scene,
     }
     catch (reason) { if (revision === refreshRevision.current) setError((reason as Error).message) }
   }, [])
-  const sentHere = useRef(new Set<string>())
-  const waiting = items.some(item => sentHere.current.has(item.request_id) && !item.dismissed_at && !item.reply && !deliveryFailed(item))
-  const poll = usePollTimer(deskVisible || waiting ? undefined : slowMs, 5000)
-  useEffect(() => {
-    let stopped = false
-    async function read() {
-      await refresh()
-      if (!stopped) poll.schedule(read, false)
-    }
-    void read()
-    return () => { stopped = true; poll.cancel(); refreshRevision.current++ }
-  }, [poll, refresh])
+  const pollMs = deskVisible ? 5000 : slowMs ?? 5000
+  useEffect(() => { void refresh(); const timer = setInterval(() => { void refresh() }, pollMs); return () => { clearInterval(timer); refreshRevision.current++ } }, [refresh, pollMs])
   const open = (seed: AskSeed = {}, parent?: AskItem) => {
     parent ??= items.find(item => item.request_id === seed.followUpTo)
     if (parent) {
@@ -107,8 +96,7 @@ export function AskProvider({ slowMs, decisionItems, decisionUnavailable, scene,
   }
   const action = (item: AskItem, value: 'retry' | 'dismiss' | 'restore') => {
     localRevision.current++
-    if (value === 'retry') sentHere.current.add(item.request_id)
-    else {
+    if (value !== 'retry') {
       setItems(rows => rows.map(row => row.conversation_id === item.conversation_id ? { ...row, dismissed_at: value === 'dismiss' ? new Date().toISOString() : null } : row))
       setExpanded(null)
     }
@@ -147,10 +135,8 @@ export function AskProvider({ slowMs, decisionItems, decisionUnavailable, scene,
 
   const retain = (item: AskItem) => {
     localRevision.current++
-    sentHere.current.add(item.request_id)
     setItems(previous => previous.some(old => old.request_id === item.request_id) ? previous.map(old => old.request_id === item.request_id ? item : old) : [...previous, item])
     setExpanded(item.conversation_id)
-    if (!slowMs || deskVisible || waiting) void refresh()
   }
   const submit = async (body: unknown) => {
     const item = await request<AskItem>('requests', body)
