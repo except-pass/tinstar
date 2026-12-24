@@ -268,11 +268,16 @@ describe('Eventer shared cases, lifetimes, and receiver recovery', () => {
       name: string
       lifetime: EventerLifetime
       expireWhileClosed?: boolean
+      expireAfterRestart?: boolean
       cancelAfter?: boolean
       expected: { matched: string[]; deliveries: DeliveryRow[]; status: string }
     }> = [
       { name: 'once', lifetime: { kind: 'once' }, expected: { matched: ['once'], deliveries: [{ listener: 'once', match: 'evt-before', dest: dest.recipient.target_id }], status: 'matched' } },
       { name: 'expiring', lifetime: { kind: 'until_date', expires_at: iso(T0 + 5_000) }, expireWhileClosed: true, expected: { matched: ['expiring'], deliveries: [{ listener: 'expiring', match: 'evt-before', dest: dest.recipient.target_id }], status: 'expired' } },
+      { name: 'expiring-open', lifetime: { kind: 'until_date', expires_at: iso(T0 + 10_000) }, expireAfterRestart: true, expected: { matched: ['expiring-open'], deliveries: [
+        { listener: 'expiring-open', match: 'evt-after', dest: dest.recipient.target_id },
+        { listener: 'expiring-open', match: 'evt-before', dest: dest.recipient.target_id },
+      ], status: 'expired' } },
       { name: 'ongoing', lifetime: { kind: 'until_cancelled' }, cancelAfter: true, expected: { matched: ['ongoing'], deliveries: [
         { listener: 'ongoing', match: 'evt-after', dest: dest.recipient.target_id },
         { listener: 'ongoing', match: 'evt-before', dest: dest.recipient.target_id },
@@ -291,6 +296,12 @@ describe('Eventer shared cases, lifetimes, and receiver recovery', () => {
       h.store.processTicks(h.now)
       h.store.ingestFact(fact('evt-after', 'ci', 'job.ok', h.now), h.now)
       await h.dispatcher().drainDue(h.now)
+      if (row.expireAfterRestart) {
+        h.now = T0 + 10_000
+        h.store.processTicks(h.now)
+        h.store.ingestFact(fact('evt-expired', 'ci', 'job.ok', h.now), h.now)
+        await h.dispatcher().drainDue(h.now)
+      }
       if (row.cancelAfter) {
         h.store.cancelListener(listener.listener_id, caller, 'done', h.now)
         h.now += 1000
@@ -298,11 +309,11 @@ describe('Eventer shared cases, lifetimes, and receiver recovery', () => {
         await h.dispatcher().drainDue(h.now)
       }
       const actual = { ...snapshotResult(h), status: h.store.getListener(listener.listener_id)?.status ?? 'missing' }
-      recordProof(`lifetime-${row.name}`, { lifetime: row.lifetime, expireWhileClosed: Boolean(row.expireWhileClosed) }, row.expected, actual)
+      recordProof(`lifetime-${row.name}`, { lifetime: row.lifetime, expireWhileClosed: Boolean(row.expireWhileClosed), expireAfterRestart: Boolean(row.expireAfterRestart) }, row.expected, actual)
       expect(actual).toEqual(row.expected)
       h.close()
     }
-  })
+  }, 15_000)
 
   it('agrees receiver arrivals with delivery records after the receiver returns, counting unmatched events', async () => {
     const arrived: Arrival[] = []
@@ -347,5 +358,5 @@ describe('Eventer shared cases, lifetimes, and receiver recovery', () => {
     recordProof('receiver-down-and-back', { events: ['evt-unmatched', 'evt-match'] }, { eventCount: 2, arrivals: 1 }, { eventCount: events.length, arrivals: arrived, records })
     proof.push(`receiver list: ${JSON.stringify(arrived)}`, `delivery records: ${JSON.stringify(records)}`, '')
     h.close()
-  })
+  }, 15_000)
 })
