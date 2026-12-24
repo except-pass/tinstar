@@ -174,3 +174,14 @@ it('does not substitute another recording for a missing named file', () => {
   expect(times('Video missing.mp4 at 0:12 shows the failure.')).toEqual([])
   expect(times('lamp.mp4 at 0:05. Video missing.mp4 at 0:12.')).toEqual([['lamp.mp4', 5]])
 })
+
+it('prefers full filenames over attachment numbers and leaves ambiguous references unassigned', () => {
+  const files = [demoMedia('12345', 'old.mp4'), demoMedia('67890', 'demo-12345.mp4')]
+  expect(times('demo-12345.mp4 at 0:12', files)).toEqual([['demo-12345.mp4', 12]])
+  expect(times('attachment 12345 at 0:12', files)).toEqual([['old.mp4', 12]])
+  expect(times('12345-old.mp4 at 0:12', files)).toEqual([['old.mp4', 12]])
+  expect(times('build 12345 at 0:12', files)).toEqual([])
+  expect(times('attachment 12345 and attachment 67890 at 0:12', files)).toEqual([])
+  const named = demoMedia('54321', '12345-old.mp4')
+  expect(times('12345-old.mp4 at 0:12', [...files, named])).toEqual([[named.filename, 12]])
+})

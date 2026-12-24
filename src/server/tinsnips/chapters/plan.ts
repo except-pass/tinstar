@@ -49,11 +49,11 @@ export function evidenceFor(packet: ReviewPacket, media: TinsnipsMediaDescriptor
       || media.media_id.replace(/-\d+$/, '') === item.evidence_id)) ?? null
 }
 
-export function sourceBuild(packet: ReviewPacket, media: TinsnipsMediaDescriptor): string | null {
+export function sourceBuild(packet: ReviewPacket, media: TinsnipsMediaDescriptor, files: TinsnipsMediaDescriptor[]): string | null {
   const own = knownBuild(evidenceFor(packet, media)?.build_revision)
   if (own) return own
   const naming = packet.evidence
-    .filter(item => knownBuild(item.build_revision) && item.observation && mentionsMedia(item.observation, media))
+    .filter(item => knownBuild(item.build_revision) && item.observation && mentionsMedia(item.observation, media, files))
     .sort((a, b) => b.captured_at.localeCompare(a.captured_at))
   return naming[0]?.build_revision ?? null
 }
@@ -221,7 +221,7 @@ export function planChapters(
     const { label, say, reported, ...facts } = moment
     const at = moment.cited_times_s.length ? formatTime(moment.cited_times_s[0]!) : null
     const requests = requestTexts(packet, moment.criterion_ids)
-    const build = sourceBuild(packet, media)
+    const build = sourceBuild(packet, media, own)
     const evidence = evidenceFor(packet, media)
     const accessReason = media.access === 'inaccessible' ? media.access_reason ?? 'This recording cannot be opened.'
       : evidence?.access.status === 'inaccessible' ? evidence.access.reason ?? 'This recording cannot be opened.' : null
@@ -315,7 +315,7 @@ export function planChapters(
   }
 
   const missing = [...new Set(allText.match(NAMED_RECORDING) ?? [])]
-    .filter(name => !own.some(item => item.filename.toLowerCase().endsWith(name.toLowerCase())))
+    .filter(name => !own.some(item => mentionsMedia(name, item, own) || item.filename.toLowerCase() === name.toLowerCase()))
   if (recordings.length) {
     for (const name of missing) notes.push(`The card names ${name}, but this recording is not attached.`)
     return { card_key: packet.card_key, chapters, notes: [...new Set(notes)] }
@@ -324,10 +324,10 @@ export function planChapters(
   const important = new Set((verdict?.findings ?? packet.findings).flatMap(item => item.evidence_ids))
   const pictures = own
     .filter(item => PICTURE_TYPE.test(item.mime_type) && item.access === 'available' && item.current
-      && buildRelation(sourceBuild(packet, item), packet.build.revision) !== 'different')
+      && buildRelation(sourceBuild(packet, item, own), packet.build.revision) !== 'different')
     .sort((a, b) => Number(important.has(evidenceFor(packet, b)?.evidence_id ?? '')) - Number(important.has(evidenceFor(packet, a)?.evidence_id ?? '')))
   // A picture may name its build only in its file name. Then the newest build counts, also when the card still names an older one.
-  const builtAs = (item: TinsnipsMediaDescriptor) => buildInName(item.filename) ?? sourceBuild(packet, item)
+  const builtAs = (item: TinsnipsMediaDescriptor) => buildInName(item.filename) ?? sourceBuild(packet, item, own)
   const uploaded = (item: TinsnipsMediaDescriptor) => evidenceFor(packet, item)?.captured_at ?? ''
   const newestNamed = pictures.filter(item => buildInName(item.filename)).sort((a, b) => uploaded(b).localeCompare(uploaded(a)))[0]
   const newest = newestNamed ? builtAs(newestNamed) : null

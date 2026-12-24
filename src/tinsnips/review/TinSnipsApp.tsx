@@ -24,8 +24,9 @@ function approvalIds(): ApproveIntent {
   return { selectionOperationId: newOperationId(), approveOperationId: newOperationId() }
 }
 
-const selectionVersion = (card: QueueCard | CardDetail) => JSON.stringify([card.packetVersion, card.textVersion, card.resultVersion, card.verdictAt, card.ownerQuestion])
+const selectionVersion = (card: QueueCard | CardDetail) => JSON.stringify([card.packetVersion, card.textVersion, card.resultVersion, card.commentMarks ?? [], card.verdictAt, card.ownerQuestion])
 const approvalItem = (card: QueueCard | CardDetail) => ({
+  resultVersion: card.resultVersion, textVersion: card.textVersion, commentMarks: card.commentMarks ?? [],
   id: card.id, packetVersion: card.packetVersion!, destination: card.destination,
   verdictAt: card.verdictAt ?? null, ownerQuestion: card.ownerQuestion ?? null,
 })
@@ -51,7 +52,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const [pos, setPos] = useState(0)
   const [detail, setDetail] = useState<CardDetail | null>(null)
   const [skipOpen, setSkipOpen] = useState(false)
-  const [batchCards, setBatchCards] = useState<QueueCard[] | null>(null)
+  const [batch, setBatch] = useState<{ cards: QueueCard[]; snapshotId: string } | null>(null)
   const [selection, setSelection] = useState<Record<string, string | null> | null>(null)
   const [message, setMessage] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
@@ -73,7 +74,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     const queued = liveQueue.cards.find(item => item.id === card.id)
     return queued?.liveActionAllowed !== false
   }
-  const actionsEnabled = cardActions(current) || Boolean(liveQueue?.sample)
+  const actionsEnabled = current?.group !== 'skipped' && cardActions(current)
   const detailReady = Boolean(detail && current && detail.id === current.id)
   const approveIntent = useRef<{ key: string; value: ApproveIntent } | null>(null)
   const skipIntent = useRef<{ key: string; value: string } | null>(null)
@@ -179,13 +180,13 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     const saved = loadReturnState()
     if (!saved || (saved.sample !== undefined && saved.sample !== queue.sample)) return
     clearReturnState()
-    const card = queue.cards.find(item => item.id === saved.cardId)
+    const card = queue.cards.find(item => item.id === saved.cardId && item.group !== 'skipped')
     if (!card) {
       setQueueError('The card you were reviewing is no longer in the queue.')
       return
     }
     const items = saved.flowIds
-      ? saved.flowIds.flatMap(id => queue.cards.filter(item => item.id === id))
+      ? saved.flowIds.flatMap(id => queue.cards.filter(item => item.id === id && item.group !== 'skipped'))
       : queue.cards.filter(item => item.group === card.group)
     setFlow(items)
     setPos(Math.max(0, items.findIndex(item => item.id === card.id)))
@@ -512,6 +513,16 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     )
   }
 
+  const restoreSkip = (cardId: string, skipId: string) => {
+    void client.restoreSkip(cardId, skipId).then(async () => {
+      setFinished(null)
+      setMessage(null)
+      await refreshQueue()
+    }).catch(async (err: unknown) => {
+      await refreshQueue()
+      setQueueError(errorMessage(err, 'The card could not be shown again.'))
+    })
+  }
   const selected = recommended(liveQueue.cards).filter(card =>
     (!selection || selection[card.id] === selectionVersion(card)) &&
     (detail?.id !== card.id || (detail.batchEligible && !detail.hold && !versionsDiffer(card, detail))))
@@ -524,17 +535,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       {!current && finished && (
         <main>
           <p className="empty" role="status">{finished.text}</p>
-          {finished.later ? (
+          {finished.later && !liveQueue.cards.some(card => card.skipId === finished.later?.skipId) ? (
             <button className="btn" type="button" onClick={() => {
               const { cardId, skipId } = finished.later!
-              void client.restoreSkip(cardId, skipId).then(async () => {
-                setFinished(null)
-                setMessage(null)
-                await refreshQueue()
-              }).catch(async (err: unknown) => {
-                await refreshQueue()
-                setQueueError(errorMessage(err, 'The card could not be shown again.'))
-              })
+              restoreSkip(cardId, skipId)
             }}>Show it again</button>
           ) : null}
           <button className="btn" type="button" onClick={() => { setFinished(null); setMessage(null) }}>Back to queue</button>
@@ -544,6 +548,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       {queueError && <p role="alert">{queueError} <button onClick={() => void refreshQueue()}>Try again</button></p>}
       <QueueView
         answer={liveQueue}
+        onRestore={restoreSkip}
         selectedCount={selected.length}
         onResetSelection={() => setSelection(null)}
         filter={filter}
@@ -563,7 +568,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           setReceipts(null)
           setBatchError(null)
           batchIntent.current = null
-          setBatchCards(selected)
+          setBatch({ cards: selected, snapshotId: liveQueue.snapshotId })
         }}
         onOpenCard={(card) => {
           if (card.group === 'gathering') return openFlow([card])
@@ -666,7 +671,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             setReceipts(null)
             setBatchError(null)
             batchIntent.current = null
-            setBatchCards(remaining)
+            setBatch({ cards: remaining, snapshotId: liveQueue.snapshotId })
           }}
         />
       ) : null}
@@ -687,39 +692,39 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           }}
         />
       ) : null}
-      {batchCards ? (
+      {batch ? (
         <BatchDialog
-          cards={batchCards}
+          cards={batch.cards}
           receipts={receipts}
-          actionsEnabled={Boolean(liveQueue.sample || (liveQueue.liveActionsEnabled && batchCards.every(card => card.liveActionAllowed)))}
+          actionsEnabled={Boolean(liveQueue.sample || (liveQueue.liveActionsEnabled && batch.cards.every(card => card.liveActionAllowed)))}
           liveActionsNotice={liveQueue.liveActionsNotice}
           busy={busy}
           error={batchError}
           onRemove={(id) => {
-            const kept = batchCards.filter(card => card.id !== id)
+            const kept = batch.cards.filter(card => card.id !== id)
             setSelection(versions(kept))
-            setBatchCards(kept)
+            setBatch({ ...batch, cards: kept })
           }}
           onCancel={() => {
             if (busy) return
-            setBatchCards(null)
+            setBatch(null)
             setReceipts(null)
             setBatchError(null)
             batchIntent.current = null
           }}
           onConfirm={() => {
-            if (!batchCards.length) return
-            if (!(liveQueue.sample || (liveQueue.liveActionsEnabled && batchCards.every(card => card.liveActionAllowed !== false)))) return
-            if (batchCards.some((card) => !card.packetVersion)) {
+            if (!batch.cards.length) return
+            if (!(liveQueue.sample || (liveQueue.liveActionsEnabled && batch.cards.every(card => card.liveActionAllowed !== false)))) return
+            if (batch.cards.some((card) => !card.packetVersion)) {
               setBatchError('A selected card is missing its version.')
               return
             }
-            const items = batchCards.map(approvalItem)
-            const intent = intentFor(batchIntent, [liveQueue.snapshotId, items], approvalIds)
+            const items = batch.cards.map(approvalItem)
+            const intent = intentFor(batchIntent, [batch.snapshotId, items], approvalIds)
             setBusy(true)
             setBatchError(null)
             void client.approve(
-              items, liveQueue.snapshotId, intent, 'batch',
+              items, batch.snapshotId, intent, 'batch',
             ).then(async (nextReceipts) => {
               const accepted = nextReceipts.filter(item => item.result === 'accepted').map(item => item.id)
               markHandled(accepted)
@@ -730,7 +735,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             }).catch(async (err: unknown) => {
               if (err instanceof SelectionChanged) {
                 batchIntent.current = null
-                setBatchCards(null)
+                setBatch(null)
                 setMessage('The selection changed. Review the cards again.')
                 if (current) {
                   setChangedMeanwhile(true)
@@ -744,7 +749,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             })
           }}
           onCloseReceipts={() => {
-            setBatchCards(null)
+            setBatch(null)
             setReceipts(null)
             setBatchError(null)
             batchIntent.current = null

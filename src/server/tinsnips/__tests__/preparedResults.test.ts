@@ -214,3 +214,17 @@ it('accepts, sends back and skips isolated cards, keeps the reason, and restores
   const restored = tinsnipsCardOkSchema.parse(await call('card/DEMO-203?scope=isolated')).data
   expect(restored.skip_path).toBeNull()
 })
+
+it('shares a running import and retries the same log after failure', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'review-import-'))
+  roots.push(root)
+  const store = new TinsnipsStore(':memory:')
+  stores.push(store)
+  await writeFile(join(root, 'config.json'), JSON.stringify({ tinsnips: { results: root } }))
+  await writeFile(join(root, 'results.jsonl'), '{')
+  const refresh = () => refreshSavedResults(store, root)
+  const results = await Promise.allSettled([refresh(), refresh()])
+  expect(results.map(item => item.status)).toEqual(['rejected', 'rejected'])
+  if (results[0]?.status === 'rejected' && results[1]?.status === 'rejected') expect(results[0].reason).toBe(results[1].reason)
+  await expect(refresh()).rejects.toThrow(SyntaxError)
+})

@@ -44,6 +44,7 @@ type Item = Operation['items'][number]
 type Selection = TinsnipsSelectionAnswer & { owner: string; purpose: 'single' | 'batch' }
 type RecordEntry = { request: unknown; login: string; answer: Operation; writes: Record<string, JiraTransition> }
 const now = () => new Date().toISOString()
+const sameComments = (current: unknown, displayed: unknown) => isDeepStrictEqual(current ?? [], displayed ?? [])
 const changed = 'The card changed or is no longer eligible. Review it again.'
 const reasonMissing = 'The card was returned, but your reason is not on it yet. Try again to add it.'
 /** These errors are written for the owner. Any other error keeps its text out of the answer. */
@@ -177,6 +178,7 @@ export class Actions {
     const stale = staleReason(raw, verdict)
     if (raw.read_failed || textVersion(raw) !== frozen.text_version) throw new Conflict(changed)
     if (stale && frozen.verdict_currency === 'current') throw new Conflict(stale)
+    if (!Array.isArray(frozen.comment_marks) || !sameComments(raw.comment_marks, frozen.comment_marks)) throw new Conflict(changed)
     const packet = reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id))
     const release = live ? readReleases(this.root).open[target.key] : undefined
     const rank = rankCard({ packet, verdict, readStatus: 'found', hold: hold?.text, release })
@@ -225,9 +227,12 @@ export class Actions {
         if (row?.question_incomplete) throw new Conflict(QUESTION_INCOMPLETE)
         if (scope.source.kind === 'live' && row && row.live_action_allowed === false) throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
         if (row) await this.assertLiveCard(scope, row.card_key)
-        if (!row || row.verdict_at !== ref.verdict_at || (row.owner_question ?? null) !== ref.question || row.packet_version !== ref.packet_version || !destination || row.hold || row.read_status !== 'found'
+        if (!row || !row.comment_marks || (ref.result_version !== undefined && ref.result_version !== row.result_version)
+          || (ref.text_version !== undefined && ref.text_version !== row.text_version)
+          || (ref.comment_marks && !sameComments(row.comment_marks, ref.comment_marks))
+          || row.verdict_at !== ref.verdict_at || (row.owner_question ?? null) !== ref.question || row.packet_version !== ref.packet_version || !destination || row.hold || row.read_status !== 'found'
           || (!row.eligible && (request.purpose === 'batch' || row.bucket !== 'needs_input'))) throw new Conflict(changed)
-        items.push({ text_version: row.text_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at,
+        items.push({ comment_marks: row.comment_marks, text_version: row.text_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at,
           approval_text: row.approval_text, open_text: row.open_text ?? null, question: row.owner_question ?? null, review_cycle_id: row.review_cycle_id, packet_version: row.packet_version, contract_version: row.contract_version,
           build_revision: row.build_revision, verdict_currency: row.verdict_currency, destination, skip_path: row.skip_path,
           verb: destination === 'Done' ? 'Accept Final' : 'Accept Review' })
@@ -308,7 +313,7 @@ export class Actions {
           || clipResult(packet, verdict) === 'stale' || verdict.logged_at !== request.verdict_at
           || resultVersion(verdict, release?.open[target.key]) !== request.result_version
           || request.text_version === undefined
-          || !isDeepStrictEqual(packet.comment_marks ?? [], request.comment_marks ?? [])) throw new Conflict(changed)
+          || !sameComments(packet.comment_marks, request.comment_marks)) throw new Conflict(changed)
       }
       await this.authorize(scope, req, entry.login)
       await this.assertLiveCard(scope, request.card_key)
@@ -378,6 +383,7 @@ export class Actions {
         // The move can succeed while its comment is lost. The worker then has no reason to act on.
         if (write.verb === 'Reject Review' && 'message' in result && result.message) {
           item.reason = reasonMissing
+          if ('code' in result && result.code === 'confirmed') return
           if ((await scope.target.repairTransitionAudit(write, actor, beforeAudit)).outcome !== 'saved') return
         }
         item.result = write.verb === 'Reject Review' ? 'skipped' : 'accepted'

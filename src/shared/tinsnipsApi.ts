@@ -93,7 +93,7 @@ export const tinsnipsQueueCardSchema = z.object({
   review_cycle_id: shortLabel.nullable(),
   packet_version: shortLabel.nullable(),
   build_revision: shortLabel.nullable(),
-  bucket: reviewQueueBucketSchema,
+  bucket: reviewQueueBucketSchema.or(z.literal('skipped')),
   eligible: z.boolean(),
   destination: nullableText,
   remaining_question: nullableText,
@@ -108,6 +108,8 @@ export const tinsnipsQueueCardSchema = z.object({
   open_text: nullableText.optional(),
   hold: tinsnipsHoldSchema.nullable(),
   skip_path: skipPathSchema.nullable(),
+  skip_id: shortLabel.optional(),
+  comment_marks: z.array(commentMarkSchema).optional(),
   media_status: tinsnipsMediaStatusSchema,
   record_kind: reviewRecordKindSchema,
   record_label: nullableText,
@@ -159,8 +161,7 @@ export const tinsnipsQueueAnswerSchema = z.object({
   const needs = queue.cards.filter(card => card.bucket === 'needs_input').length
   const recommended = queue.cards.filter(card => card.bucket === 'recommended').length
   const gathering = queue.cards.filter(card => card.bucket === 'gathering').length
-  const unfiltered = needs + recommended + gathering === queue.cards.length
-    && queue.counts.needs_input + queue.counts.recommended + queue.counts.gathering === queue.cards.length
+  const unfiltered = queue.counts.needs_input + queue.counts.recommended + queue.counts.gathering === needs + recommended + gathering
   if (unfiltered && (queue.counts.needs_input !== needs || queue.counts.recommended !== recommended || queue.counts.gathering !== gathering)) {
     ctx.addIssue({ code: 'custom', path: ['counts'], message: 'Queue counts must match the same card list' })
   }
@@ -328,7 +329,7 @@ export const tinsnipsCardAnswerSchema = z.object({
   verdict: reviewerVerdictRefSchema.nullable(),
   verdict_currency: reviewerVerdictCurrencySchema,
   verdict_stale_reason: nullableText.optional(),
-  bucket: reviewQueueBucketSchema,
+  bucket: reviewQueueBucketSchema.or(z.literal('skipped')),
   eligible: z.boolean(),
   destination: nullableText,
   hold: tinsnipsHoldSchema.nullable(),
@@ -394,6 +395,9 @@ export const tinsnipsSelectionPurposeSchema = z.enum(['single', 'batch'])
 export type TinsnipsSelectionPurpose = z.infer<typeof tinsnipsSelectionPurposeSchema>
 
 export const tinsnipsSelectionItemRefSchema = z.object({
+  result_version: shortLabel.optional(),
+  text_version: nonEmptyText.optional(),
+  comment_marks: z.array(commentMarkSchema).optional(),
   verdict_at: shortLabel,
   question: nullableText,
   card_key: shortLabel,

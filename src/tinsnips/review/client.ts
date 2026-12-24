@@ -19,6 +19,9 @@ export interface ApproveIntent {
 }
 
 export interface ApproveItem {
+  resultVersion?: string
+  textVersion?: string
+  commentMarks?: CardAnswer['card']['commentMarks']
   verdictAt: string | null
   ownerQuestion: string | null
   destination: string | null

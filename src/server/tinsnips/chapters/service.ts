@@ -588,7 +588,7 @@ export class ChapterService {
       moment_id: timeline.play ? `${source.media_id}@${Math.round(timeline.play.start_s)}` : null,
       made_at,
       ...(planned.comparisons?.length ? { blocks: comparisonBlocks(planned.chapter_id, planned.comparisons, planned.criterion_ids,
-        item => sameShape(item.first, item.second), media => buildInName(media.filename) ?? sourceBuild(context.packet, media)) }
+        item => sameShape(item.first, item.second), media => buildInName(media.filename) ?? sourceBuild(context.packet, media, context.media)) }
         : planned.pictures.length > 1 ? { blocks: [{
           block_id: `blk-${planned.chapter_id}-steps`, format: 'sequence' as const, title: 'Pictures in order', summary: planned.decisive_moment,
           source_evidence_ids: planned.pictures.map(item => item.media_id), criterion_ids: planned.criterion_ids, original_time_range: null,

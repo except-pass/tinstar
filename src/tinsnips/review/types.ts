@@ -1,6 +1,6 @@
 import type { PresentationBlock } from '../presentation'
 
-export type QueueGroup = 'needs_input' | 'recommended' | 'gathering'
+export type QueueGroup = 'needs_input' | 'recommended' | 'gathering' | 'skipped'
 export type QueueFilter = 'all' | 'needs' | 'recommended'
 export type SourceState = 'available' | 'missing' | 'stale' | 'closed'
 export type ActionResult = 'accepted' | 'skipped' | 'failed' | 'uncertain'
@@ -13,6 +13,8 @@ export interface QueueCard {
   cardUrl: string | null
   readReason: string | null
   held: boolean
+  skipId?: string
+  commentMarks?: CardDetail['commentMarks']
   evidenceRequested: boolean
   destination: string | null
   batchEligible: boolean

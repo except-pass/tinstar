@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import type { ApproveIntent, ApproveItem, SkipInput, TinSnipsClient } from '../../src/tinsnips/review/client'
+import { SelectionChanged, type ApproveIntent, type ApproveItem, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
 import { SAMPLE_QUEUE } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
@@ -422,4 +422,38 @@ it('retries definite refusals with new ids and uncertain approvals and skips wit
   const ids = client.skipCalls.map(input => input.operationId)
   expect(ids[1]).not.toEqual(ids[0])
   expect(ids[2]).toEqual(ids[1])
+})
+
+it('confirms the displayed batch when a refresh replaces a result with the same timestamp', async () => {
+  const queue = liveQueue({ snapshotId: 'original', refreshing: true })
+  const card = queue.cards.find(item => item.id === 'DEMO-202')!
+  card.resultVersion = 'original-result'
+  const client = new FakeClient(queue, detailsFromQueue(queue))
+  let refresh!: (value: QueueAnswer) => void
+  const pending = new Promise<QueueAnswer>(resolve => { refresh = resolve })
+  vi.spyOn(client, 'loadQueue').mockResolvedValueOnce(queue).mockReturnValue(pending)
+  const approve = vi.spyOn(client, 'approve').mockRejectedValue(new SelectionChanged())
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Approve 2' }))
+  await act(async () => refresh({ ...queue, snapshotId: 'replacement', refreshing: false,
+    cards: queue.cards.map(row => row === card ? { ...row, resultVersion: 'replacement-result' } : row) }))
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Approve 2' }))
+  expect(await screen.findByText('The selection changed. Review the cards again.')).toBeInTheDocument()
+  expect(approve).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({
+    id: card.id, resultVersion: 'original-result',
+  })]), 'original', expect.anything(), 'batch')
+})
+
+it('keeps skipped cards last and restores exactly the displayed skip', async () => {
+  const queue = liveQueue()
+  const card = queue.cards.find(item => item.id === 'DEMO-202')!
+  Object.assign(card, { group: 'skipped', skipId: 'later-202', batchEligible: false })
+  const client = new FakeClient(queue, detailsFromQueue(queue))
+  const restore = vi.spyOn(client, 'restoreSkip')
+  render(<TinSnipsApp client={client} />)
+  expect(await screen.findByText('Skipped for now')).toBeInTheDocument()
+  expect(screen.getAllByRole('heading', { level: 3 }).at(-1)).toHaveTextContent(card.title)
+  expect(screen.getByRole('button', { name: 'Approve 1' })).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Show it again' }))
+  await waitFor(() => expect(restore).toHaveBeenCalledWith(card.id, 'later-202'))
 })

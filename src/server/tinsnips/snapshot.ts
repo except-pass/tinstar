@@ -51,6 +51,7 @@ export class SnapshotKeeper {
     if (this.memory.get(scope) !== snapshot || !snapshot.valid) return false
     const release = scope === 'live' ? readReleases(this.root) : undefined
     return cards.every(row => {
+      if (row.packet_version && !row.comment_marks) return false
       const verdict = this.store.latestVerdict(row.card_key, String(row.target_id), release?.results)
       return row.verdict_at === (verdict?.logged_at ?? null)
         && row.result_version === resultVersion(verdict, release?.open[row.card_key])

@@ -62,9 +62,10 @@ function localMedia(root: string, attachments: TinsnipsMediaDescriptor[]): Fetch
   return async media => {
     const folder = join(root, media.card_key)
     const files = existsSync(folder) ? readdirSync(folder) : []
-    const name = files.find(file => file.startsWith(media.media_id + '.') || file.startsWith(media.media_id + '-'))
-      ?? files.find(file => file === media.filename && !attachments.some(other => other.media_id !== media.media_id
-        && (other.filename === file || file.startsWith(other.media_id + '.') || file.startsWith(other.media_id + '-'))))
+    const byId = files.filter(file => (file.startsWith(media.media_id + '.') || file.startsWith(media.media_id + '-'))
+      && !attachments.some(other => other.media_id !== media.media_id && other.filename === file))
+    const name = byId.length === 1 ? byId[0] : files.find(file => file === media.filename
+      && !attachments.some(other => other.media_id !== media.media_id && other.filename === file))
     return name
       ? { ok: true, path: join(folder, name) }
       : { ok: false, kind: 'missing_media', reason: `${media.filename} was not downloaded for this pilot.` }

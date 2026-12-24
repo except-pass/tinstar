@@ -1729,8 +1729,9 @@ export class JiraWork extends JiraClient {
         if (!replaySaved) throw new JiraWorkInputError('Decision replay is unavailable for this operation')
         return await replaySaved(outcome.card_id, outcome.message)
       }
-      if (outcome) return outcome
       const dispatched = prior?.jiraWork?.dispatched === true
+      if (outcome && !(dispatched && outcome.outcome === 'partially-saved' && verb === 'transition'
+        && 'verb' in input && input.verb === 'Reject Review' && actor.startsWith('tinsnips-') && outcome.card_id === cardId)) return outcome
       let waitChangeReason = prior?.jiraWork?.waitChangeReason
       let destination = prior?.jiraWork?.destination
       let history = prior?.jiraWork?.history
@@ -2744,11 +2745,17 @@ export class JiraWork extends JiraClient {
       })
       const saved = await readDestination(to, history)
       if (!note) return attempt.confirm(saved, unmonitoredWarning)
-      if (!await this.postTransitionAudit(id, note, deferAudit, options.beforeAudit && (async () => {
-        const latest = await this.read(id)
-        await options.beforeAudit!(this.view(latest), latest.decisions)
-      }))) {
-        throw new JiraWorkUnconfirmed('Jira ticket was canceled before the audit comment could be posted')
+      try {
+        if (!await this.postTransitionAudit(id, note, deferAudit, options.beforeAudit && (async () => {
+          const latest = await this.read(id)
+          await options.beforeAudit!(this.view(latest), latest.decisions)
+        }))) {
+          throw new JiraWorkUnconfirmed('Jira ticket was canceled before the audit comment could be posted')
+        }
+      } catch (error) {
+        if (error instanceof JiraAuditRejected && input.verb === 'Reject Review' && options.beforeAudit)
+          return attempt.confirm(saved, error.message)
+        throw error
       }
       const verifiedSaved = await readDestination(to, history)
       return attempt.confirm(verifiedSaved, unmonitoredWarning)

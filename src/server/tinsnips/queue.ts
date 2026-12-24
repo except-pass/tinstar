@@ -264,6 +264,8 @@ export async function buildQueueAnswer(input: {
     return {
       card_key: target.key,
       card_title: packet?.card_title ?? target.title,
+      comment_marks: packet?.comment_marks ?? [],
+      skip_id: skip?.path === 'later' ? skip.operation_id : undefined,
       text_version: packet ? textVersion(packet) : undefined,
       contract_version: packet?.contract_version ?? null,
       target_id: target.id,
@@ -275,9 +277,9 @@ export async function buildQueueAnswer(input: {
       review_cycle_id: packet?.review_cycle_id ?? null,
       packet_version: packet?.packet_version ?? null,
       build_revision: packet?.build.revision ?? null,
-      bucket: hidden ? 'gathering' : skipped ? 'needs_input' : ranked.bucket,
+      bucket: hidden ? 'gathering' : skip?.path === 'later' ? 'skipped' : skipped ? 'needs_input' : ranked.bucket,
       eligible: !hidden && !skipped && ranked.eligible,
-      destination: approvalDestination(ranked.destination),
+      destination: skip?.path === 'later' ? null : approvalDestination(ranked.destination),
       remaining_question: hidden || ranked.openText ? null : ranked.decision?.answerable === false ? QUESTION_INCOMPLETE
         : ranked.decision?.question ?? packet?.recommendation.remaining_question ?? readReason,
       approval_text: ranked.approvalText,
@@ -319,7 +321,7 @@ export async function buildQueueAnswer(input: {
       : input.liveActions && Boolean(input.liveActionCards?.length),
     live_actions_notice: (input.source.kind === 'isolated' ? input.liveActions
       : input.liveActions && Boolean(input.liveActionCards?.length)) ? null : LIVE_ACTIONS_OFF_MESSAGE,
-    cards,
+    cards: cards.sort((a, b) => Number(a.bucket === 'skipped') - Number(b.bucket === 'skipped')),
   }
   return tinsnipsQueueAnswerSchema.parse(answer)
 }
@@ -409,9 +411,9 @@ export async function buildCardAnswer(input: {
     verdict,
     verdict_currency: ranked.verdict_currency,
     verdict_stale_reason: staleReason(packet, verdict),
-    bucket: hidden ? 'gathering' : skipped ? 'needs_input' : ranked.bucket,
+    bucket: hidden ? 'gathering' : skip?.path === 'later' ? 'skipped' : skipped ? 'needs_input' : ranked.bucket,
     eligible: !hidden && !skipped && ranked.eligible,
-    destination: approvalDestination(ranked.destination),
+    destination: skip?.path === 'later' ? null : approvalDestination(ranked.destination),
     hold,
     decision: ranked.decision,
     owner_note: ranked.verdict_currency === 'current' ? note : null,

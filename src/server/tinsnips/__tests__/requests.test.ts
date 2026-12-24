@@ -238,3 +238,43 @@ it('gates standalone inspection and hides the resulting verdict until released',
   expect(await call('review/DEMO-202', review)).toMatchObject({ data: { review_run: { state: 'succeeded' } } })
   expect(await call('card/DEMO-202')).toMatchObject({ data: { verdict: null, bucket: 'gathering' } })
 })
+
+it('refuses single and batch approvals after a displayed comment disappears', async () => {
+  const { start, packets, source, store } = await setup()
+  const call = await start()
+  const packet = packets.find(row => row.card_key === 'DEMO-202')!
+  const marks = [{ id: '9', at: '2025-01-01T00:00:00Z', hash: 'blue' }]
+  store.saveVerdict(packet.card_key, { ...store.latestVerdict(packet.card_key)!, comments_read: marks })
+  for (const purpose of ['single', 'batch']) {
+    packet.comment_marks = marks
+    const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated&wait=1')).data
+    const selection = tinsnipsSelectionOkSchema.parse(await call('selection', { ...fixture.requests.selection,
+      snapshot_id: queue.snapshot_id, purpose, operation_id: 'select-' + purpose, items: [fixture.requests.selection.items[0]] })).data
+    packet.comment_marks = []
+    const answer = tinsnipsOperationOkSchema.parse(await call('approve', { operation_id: 'approve-' + purpose,
+      selection_id: selection.selection_id, confirmed: true })).data
+    expect(answer.items[0]).toMatchObject({ result: 'skipped', reason: expect.stringContaining('changed') })
+  }
+  expect(source.writes).toEqual([])
+})
+
+it('repairs an HTTP 429 rejection of the return reason without repeating the move', async () => {
+  const { start, source } = await setup()
+  const call = await start()
+  const target = source.jiraTarget as unknown as { fetcher: (url: string, init?: RequestInit) => Promise<Response> }
+  const fetcher = target.fetcher
+  let attempts = 0
+  target.fetcher = async (url, init) => {
+    if (init?.method === 'POST' && url.endsWith('/comment') && ++attempts === 1) return Response.json({}, { status: 429 })
+    return fetcher(url, init)
+  }
+  const request = displayed(fixture.requests.skip_request_changes)
+  const send = async () => tinsnipsOperationOkSchema.parse(await call('skip', request)).data
+  expect((await send()).skip).toMatchObject({ result: 'uncertain', reason: expect.stringContaining('your reason is not on it') })
+  expect(source.status(request.card_key)).toBe('Queued')
+  expect(attempts).toBe(1)
+  expect((await send()).skip).toMatchObject({ result: 'skipped', reason: request.reason })
+  expect((await send()).reconciled).toBe(true)
+  expect(attempts).toBe(2)
+  expect(source.writes).toEqual([request.card_key])
+})

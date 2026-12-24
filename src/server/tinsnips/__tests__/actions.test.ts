@@ -242,9 +242,17 @@ it('refuses a blank return reason before changing the card', async () => {
 })
 
 it('refuses a different displayed result for single and batch selections', async () => {
-  const { call, source } = await setup()
+  const { call, source, store } = await setup()
   const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated')).data
+  const item = fixture.requests.selection.items[0]!
+  const row = queue.cards.find(card => card.card_key === item.card_key)!
+  const original = store.latestVerdict(item.card_key)!
   for (const purpose of ['single', 'batch']) {
+    store.saveVerdict(item.card_key, { ...original, short_reason: 'Replaced at the same time' })
+    expect(await call('selection', { ...fixture.requests.selection, snapshot_id: queue.snapshot_id, purpose,
+      operation_id: 'replaced-' + purpose, items: [{ ...item, result_version: row.result_version }] }))
+      .toMatchObject({ error: { code: 'CONFLICT' } })
+    store.saveVerdict(item.card_key, original)
     expect(await call('selection', { ...fixture.requests.selection, snapshot_id: queue.snapshot_id, purpose,
       operation_id: 'changed-' + purpose, items: [{ ...fixture.requests.selection.items[0], verdict_at: '2026-01-01T00:00:00Z' }] }))
       .toMatchObject({ error: { code: 'CONFLICT' } })

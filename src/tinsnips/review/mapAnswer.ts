@@ -47,7 +47,9 @@ function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     title: card.card_title,
     group: card.bucket,
     evidenceRequested: card.skip_path === 'more_evidence',
-    held: Boolean(card.hold) || card.skip_path === 'later',
+    held: Boolean(card.hold),
+    skipId: card.skip_id,
+    commentMarks: card.comment_marks,
     destination: approvalDestination(card.destination),
     batchEligible: card.eligible && !card.hold && Boolean(approvalDestination(card.destination)),
     poster: card.poster_url ?? null,
@@ -114,6 +116,7 @@ function sourceStateFor(packet: ReviewPacket, finding: ReviewFinding | undefined
 }
 
 function recommendationLabel(answer: TinsnipsCardAnswer): { text: string; tone: 'mint' | 'gold' } {
+  if (answer.bucket === 'skipped') return { text: 'Skipped for now', tone: 'gold' }
   if (answer.bucket === 'recommended' && !answer.hold) {
     return { text: 'Recommend approval', tone: 'mint' }
   }
