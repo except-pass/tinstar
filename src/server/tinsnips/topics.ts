@@ -30,9 +30,8 @@ export function readTopics(root = getConfigRoot()): Record<string, TopicEntry> {
 }
 
 export function topicsForScope(kind: 'live' | 'isolated', root: string, sample?: Record<string, TopicEntry>) {
-  const file = readTopics(root)
-  if (kind === 'isolated' && !Object.keys(file).length && sample) return sample
-  return file
+  // The isolated page has its own samples. It never reads the file of the live page.
+  return kind === 'isolated' ? sample ?? {} : readTopics(root)
 }
 
 export function belongsToTopic(input: {

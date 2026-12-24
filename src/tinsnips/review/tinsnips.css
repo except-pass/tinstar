@@ -242,6 +242,8 @@ body,button,dialog{overflow-wrap:anywhere}
 .prepared{width:100%;min-height:48px;text-align:left;color:var(--text,inherit);background:none;border:0}.prepared strong{margin-left:auto;color:var(--mint,inherit)}
 .topic-list{margin:18px 0 8px}
 .topic-list .line{padding:14px 0}
+.taken-out{margin:18px 0 8px}
+.taken-out h2{font-size:1.05rem;margin:0 0 8px}
 dialog.topic{width:min(560px,95%);padding:0;display:flex;flex-direction:column;max-height:94dvh}
 dialog.topic .topic-body{padding:22px;overflow:auto;flex:1}
 dialog.topic .topic-foot{position:sticky;bottom:0;padding:14px 22px calc(14px + env(safe-area-inset-bottom));border-top:1px solid var(--line);background:#191d24;display:grid;gap:10px}
