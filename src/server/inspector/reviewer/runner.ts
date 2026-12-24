@@ -23,7 +23,7 @@ import {
   omittedSourceSchema,
   planDraftSchema,
   verifiedCardSentence,
-  withoutReviewerCommands,
+  cleanCardCriterion,
   wrapUntrustedCardData,
   type PlanDraft,
 } from './criteria'
@@ -789,15 +789,6 @@ function commentsHistoryIncomplete(context: ReviewerPacketContext): boolean {
     && packet.recommendation.blockers.includes('Comment history was truncated; full comment pagination required')
 }
 
-function withoutPlaceholderQuestion(draft: ModelVerdictDraftInput): ModelVerdictDraftInput {
-  if (!draft.open_question && !draft.key_question) return draft
-  return {
-    ...draft, open_question: null, key_question: null, question_for: null, question_kind: null,
-    proposed_action: draft.proposed_action === 'needs_owner' ? 'gathering' : draft.proposed_action,
-    proposed_next_action: null,
-  }
-}
-
 function appendNoteDetail(
   findings: InspectorFinding[],
   preferredIds: readonly string[],
@@ -844,12 +835,7 @@ export async function reviewSinglePacket(
 
   const runTempDir = mkdtempSync(join(tmpdir(), 'tinstar-inspector-run-'))
   try {
-    const requirements = context.packet.plan.flatMap(c => {
-      if (c.source_kind !== 'listed' && c.source_kind !== 'free_text' && c.source_kind !== 'title') return [c]
-      const expect = withoutReviewerCommands(c.outcome.expect).trim()
-      return expect ? [{ ...c, outcome: { ...c.outcome, expect } }] : []
-    })
-    let packet = { ...context.packet, plan: requirements }
+    let packet = { ...context.packet, plan: context.packet.plan.flatMap(cleanCardCriterion) }
     const request = { model, env, timeoutMs: options.timeoutMs ?? DEFAULT_REVIEWER_TIMEOUT_MS }
     const recordedOwnerDecisions = extractRecordedOwnerDecisions(context.recentComments ?? [], context.cardUrl)
     const sources = { description: context.cardDescription ?? '', decisions: recordedOwnerDecisions }
@@ -1032,9 +1018,7 @@ export async function reviewSinglePacket(
       const judgment = await invoker({ ...request, prompt, schema, images: attachedImages })
       const result = filterReviewerOmissions(judgment, sources, packet.plan)
       promptInjectionDetected ||= result.prompt_injection_detected
-      return placeholder && !recordedHold && packet.plan[0]?.criterion_id !== NO_CRITERIA_ID
-        ? withoutPlaceholderQuestion(result)
-        : result
+      return result
     }
     let raw = await judge()
     let firstOwnerHold = false
@@ -1062,7 +1046,7 @@ export async function reviewSinglePacket(
         }
         // Recheck every requirement from scratch. Untraceable omissions
         // must still block even if the second judgment forgets them.
-        firstOwnerHold = (!stillPlaceholder || recordedHold) && (raw.proposed_action === 'needs_owner' || raw.question_for === 'owner'
+        firstOwnerHold = !stillPlaceholder && (raw.proposed_action === 'needs_owner' || raw.question_for === 'owner'
           || !!raw.question_kind || (raw.question_for !== 'worker' && !!(raw.open_question || raw.key_question)))
         firstExcess = raw.findings.flatMap(f => {
           const action = f.action_beyond_owner_words?.trim()
