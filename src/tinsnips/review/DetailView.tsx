@@ -324,7 +324,7 @@ export function DetailView({
         ) : null}
         {actionError ? <p className="action-error">{actionError}</p> : null}
         <div className="card-layout">
-          <figure className="jump" id="visual">
+          {fromTopic && (!hasVisual || sourceNotice) ? null : <figure className="jump" id="visual">
             {mediaMessage ? (
               <p className="subtitle" role={failed ? 'alert' : undefined}>
                 {mediaMessage}
@@ -456,7 +456,7 @@ export function DetailView({
             {formats}
             {chapterNotes.map(note => <p className="subtitle" key={note}>{prose(note)}</p>)}
             </>}
-          </figure>
+          </figure>}
           <div className="card-copy">
         <h2 id="title">{card.title}</h2>
         {card.ownerNote ? (

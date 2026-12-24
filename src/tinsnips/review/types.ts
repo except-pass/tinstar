@@ -26,8 +26,6 @@ export interface QueueCard {
   packetVersion: string | null
   liveActionAllowed: boolean
   topic?: string | null
-  /** The approved line of a card that was taken out of a topic. */
-  line?: string
 }
 
 export interface TopicCard {
