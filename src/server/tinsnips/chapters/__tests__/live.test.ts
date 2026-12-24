@@ -91,7 +91,7 @@ it('serves the clips through the card answer and the media route', async () => {
   const get = (path: string, headers = {}) => fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}${path}`,
     { headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1', ...headers } })
   try {
-    const card = tinsnipsCardOkSchema.parse(await (await get('/api/tinsnips/card/DEMO-1?wait=1')).json()).data
+    const card = tinsnipsCardOkSchema.parse(await (await get('/api/tinsnips/card/DEMO-1')).json()).data
     expect(card.chapters.map(item => item.title)).toEqual(['Menu', 'Lamp'])
     expect(card.chapters[0]).toMatchObject({ current: true, original_start_s: 40, original_end_s: 60, voice_available: true })
     expect(card.chapters[0]!.original_offset_s).toBeGreaterThan(0)
@@ -118,9 +118,9 @@ it('asks for new clips only when a verdict was saved', async () => {
   const verdictSaved = vi.fn()
   const scope = { source: source(), store, refuseWrite: async () => null, invalidate: () => {}, verdictSaved }
   const answer = () => ({ review_run: { card_key: 'DEMO-1', state: 'running', kind: 'review', message: null, started_at: null, finished_at: null, packet_version: 'pkt-1' } }) as unknown as TinsnipsReviewAnswer
-  await new Reviews(async () => { throw new Error('unavailable') }, root).run(scope, target, packet, answer(), null, () => {})
+  await new Reviews(async () => { throw new Error('unavailable') }, root).run(scope, target, packet, answer(), null, () => {}, async () => {})
   expect(verdictSaved).not.toHaveBeenCalled()
-  await new Reviews(async () => verdict(null), root).run(scope, target, packet, answer(), null, () => {})
+  await new Reviews(async () => verdict(null), root).run(scope, target, packet, answer(), null, () => {}, async () => {})
   expect(verdictSaved).toHaveBeenCalledWith('DEMO-1')
 })
 

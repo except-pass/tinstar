@@ -1729,8 +1729,9 @@ export class JiraWork extends JiraClient {
         if (!replaySaved) throw new JiraWorkInputError('Decision replay is unavailable for this operation')
         return await replaySaved(outcome.card_id, outcome.message)
       }
-      if (outcome) return outcome
       const dispatched = prior?.jiraWork?.dispatched === true
+      if (outcome && !(dispatched && outcome.outcome === 'partially-saved' && verb === 'transition'
+        && 'verb' in input && input.verb === 'Reject Review' && actor.startsWith('tinsnips-') && outcome.card_id === cardId)) return outcome
       let waitChangeReason = prior?.jiraWork?.waitChangeReason
       let destination = prior?.jiraWork?.destination
       let history = prior?.jiraWork?.history
@@ -2567,7 +2568,8 @@ export class JiraWork extends JiraClient {
     return true
   }
 
-  async repairTransitionAudit(input: JiraTransition, actor: string) {
+  async repairTransitionAudit(input: JiraTransition, actor: string, beforeAudit?: BeforeWrite) {
+    if (actor.startsWith('tinsnips-') && !beforeAudit) throw new JiraWorkInputError('Review authorization required.')
     let dispatched = false
     const result = await this.mutate('transition', input, actor, async attempt => {
       const note = this.transitionAudit(input, actor)
@@ -2577,7 +2579,13 @@ export class JiraWork extends JiraClient {
         await this.checkComment(id, note)
       } catch (error) {
         if (!(error instanceof JiraWorkUnconfirmed)) throw error
-        if (!await this.postTransitionAudit(id, note, true, () => { dispatched = true })) return { outcome: 'card-canceled' }
+        if (!await this.postTransitionAudit(id, note, true, async () => {
+          if (beforeAudit) {
+            const current = await this.read(id)
+            await beforeAudit(this.view(current), current.decisions)
+          }
+          dispatched = true
+        })) return { outcome: 'card-canceled' }
       }
       return attempt.confirm(await this.read(id), false)
     })
@@ -2597,7 +2605,7 @@ export class JiraWork extends JiraClient {
     return move.entryId
   }
 
-  transition(input: JiraTransition, actor: string, beforeWrite?: BeforeWrite, deferAudit = false, handoffPreflight?: () => Promise<unknown>, preferredTransition?: { id?: string; name?: string }, options: { suppressWaitChangeHook?: boolean; blockSource?: string; ownerGrant?: typeof tinsnipsOwnerGrant; testGrant?: { grant: typeof tinsnipsTestGrant; cards: readonly string[] } } = {}) {
+  transition(input: JiraTransition, actor: string, beforeWrite?: BeforeWrite, deferAudit = false, handoffPreflight?: () => Promise<unknown>, preferredTransition?: { id?: string; name?: string }, options: { suppressWaitChangeHook?: boolean; blockSource?: string; beforeAudit?: BeforeWrite; ownerGrant?: typeof tinsnipsOwnerGrant; testGrant?: { grant: typeof tinsnipsTestGrant; cards: readonly string[] } } = {}) {
     const testCards = options.testGrant?.grant === tinsnipsTestGrant ? options.testGrant.cards : undefined
     if (Boolean(testCards) !== actor.startsWith('tinsnips-test:')) {
       return Promise.resolve({ outcome: 'not-saved' as const, code: 'invalid-work' as const, operation_id: input.operation_id,
@@ -2737,8 +2745,17 @@ export class JiraWork extends JiraClient {
       })
       const saved = await readDestination(to, history)
       if (!note) return attempt.confirm(saved, unmonitoredWarning)
-      if (!await this.postTransitionAudit(id, note, deferAudit)) {
-        throw new JiraWorkUnconfirmed('Jira ticket was canceled before the audit comment could be posted')
+      try {
+        if (!await this.postTransitionAudit(id, note, deferAudit, options.beforeAudit && (async () => {
+          const latest = await this.read(id)
+          await options.beforeAudit!(this.view(latest), latest.decisions)
+        }))) {
+          throw new JiraWorkUnconfirmed('Jira ticket was canceled before the audit comment could be posted')
+        }
+      } catch (error) {
+        if (error instanceof JiraAuditRejected && input.verb === 'Reject Review' && options.beforeAudit)
+          return attempt.confirm(saved, error.message)
+        throw error
       }
       const verifiedSaved = await readDestination(to, history)
       return attempt.confirm(verifiedSaved, unmonitoredWarning)

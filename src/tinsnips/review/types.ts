@@ -1,6 +1,6 @@
 import type { PresentationBlock } from '../presentation'
 
-export type QueueGroup = 'needs_input' | 'recommended' | 'gathering'
+export type QueueGroup = 'needs_input' | 'recommended' | 'gathering' | 'skipped'
 export type QueueFilter = 'all' | 'needs' | 'recommended'
 export type SourceState = 'available' | 'missing' | 'stale' | 'closed'
 export type ActionResult = 'accepted' | 'skipped' | 'failed' | 'uncertain'
@@ -14,12 +14,14 @@ export interface QueueCard {
   cardUrl: string | null
   readReason: string | null
   held: boolean
+  skipId?: string
+  commentMarks?: CardDetail['commentMarks']
   evidenceRequested: boolean
   destination: string | null
   batchEligible: boolean
   poster: string | null
-  clipUrl: string | null
-  ownerNote: { askedFor: string; got: string; notPerfect: string | null; question: string; more: string } | null
+  textVersion?: string
+  resultVersion?: string
   verdictAt?: string | null
   ownerQuestion?: string | null
   packetVersion: string | null
@@ -159,12 +161,16 @@ export interface CardDetail {
   history: Array<{ id: string; title: string; description: string; links: ContextLink[] }>
   sources: ContextLink[]
   sourceLine: string
+  textVersion?: string
+  resultVersion?: string
   verdictAt?: string | null
   ownerQuestion?: string | null
   packetVersion: string
   revision?: string
   approvalText?: string | null
   approvalBlocker?: string | null
+  stale?: boolean
+  commentMarks?: import('../../shared/reviewPacket').CommentMark[]
   reviewCycleId: string
 }
 

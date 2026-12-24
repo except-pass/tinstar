@@ -7,7 +7,7 @@ import { tinsnipsQueueAnswerSchema, type TinsnipsCardAnswer, type TinsnipsQueueA
 import type { ChapterService } from './chapters/service'
 import type { CardSource } from './source'
 import type { TinsnipsStore } from './store'
-import { buildCardAnswer, buildQueueAnswer, type QueueCopy } from './queue'
+import { buildCardAnswer, buildQueueAnswer, resultVersion, type QueueCopy } from './queue'
 import { loadTinsnipsConfig, loadTinsnipsConfigSync } from './config'
 import { getConfigRoot } from '../configRoot'
 
@@ -39,7 +39,7 @@ export function cardFilesStamp(root = getConfigRoot()): string {
 }
 
 interface CachedSnapshot {
-  expiresAt: number
+  valid: boolean
   answer: TinsnipsQueueAnswer
   packets: Map<string, ReviewPacket>
   copies: Map<string, QueueCopy>
@@ -59,43 +59,41 @@ export class SnapshotKeeper {
 
   async queue(source: CardSource, options: { fresh?: boolean; wait?: boolean; onListed?: (count: number) => void } = {}): Promise<CachedSnapshot> {
     const scope = source.kind
-    const released = scope === 'live' ? releasedResults(this.root) : undefined
-    const current = (snapshot: CachedSnapshot) => snapshot.answer.cards.every(row =>
-      row.verdict_at === (this.store.latestVerdict(row.card_key, String(row.target_id), released)?.logged_at ?? null))
-    if (!options.fresh) {
-      const last = this.restore(scope)
-      if (last) {
-        options.onListed?.(last.answer.cards.length)
-        const running = this.inflight.get(scope)
-        if (options.wait && running) {
-          const snapshot = await running
-          if (current(snapshot)) return snapshot
-        } else {
-          if (!running) void this.start(source).catch(() => {})
-          if (options.wait && this.inflight.get(scope)) {
-            const snapshot = await this.inflight.get(scope)!
-            if (current(snapshot)) return snapshot
-          } else {
-            return this.withAge(last, Boolean(this.inflight.get(scope)))
-          }
-        }
-      }
-      const running = this.inflight.get(scope)
-      if (running) {
-        if (options.onListed) void this.counts.get(scope)?.then(options.onListed)
-        const snapshot = await running
-        if (current(snapshot)) return snapshot
-      }
+    const last = this.restore(scope)
+    if (!options.fresh && !options.wait && last && this.current(last)) {
+      options.onListed?.(last.answer.cards.length)
+      void this.start(source).catch(() => {})
+      return this.withAge(last)
     }
-    return this.start(source, options.onListed)
+    const running = this.inflight.get(scope)
+    if (running) {
+      const snapshot = await this.start(source, options.onListed)
+      if (this.current(snapshot)) return snapshot
+    }
+    const snapshot = await this.start(source, options.onListed)
+    if (!this.current(snapshot)) throw new Error('The review queue changed during the read.')
+    return snapshot
+  }
+
+  private current(snapshot: CachedSnapshot) {
+    const { scope, cards } = snapshot.answer
+    if (this.memory.get(scope) !== snapshot || !snapshot.valid) return false
+    const release = scope === 'live' ? readReleases(this.root) : undefined
+    return cards.every(row => {
+      if (row.packet_version && !row.comment_marks) return false
+      const verdict = this.store.latestVerdict(row.card_key, String(row.target_id), release?.results)
+      return row.verdict_at === (verdict?.logged_at ?? null)
+        && row.result_version === resultVersion(verdict, release?.open[row.card_key])
+    })
   }
 
   invalidate(scope: TinsnipsScope, keys: string[] = []) {
     const snapshot = this.memory.get(scope)
     if (snapshot) {
-      snapshot.expiresAt = 0
+      snapshot.valid = false
       for (const [id, copy] of snapshot.copies) if (keys.includes(copy.packet.card_key)) snapshot.copies.delete(id)
     }
+    this.store.invalidateSnapshots(scope)
     this.inflight.delete(scope)
   }
 
@@ -110,14 +108,14 @@ export class SnapshotKeeper {
     if (!saved) return null
     const parsed = tinsnipsQueueAnswerSchema.safeParse(saved.payload)
     if (!parsed.success) return null
-    const restored = { expiresAt: 0, answer: parsed.data, packets: new Map<string, ReviewPacket>(), copies: new Map<string, QueueCopy>() }
+    const restored = { valid: true, answer: parsed.data, packets: new Map<string, ReviewPacket>(), copies: new Map<string, QueueCopy>() }
     this.memory.set(scope, restored)
     return restored
   }
 
-  private withAge(snapshot: CachedSnapshot, refreshing: boolean): CachedSnapshot {
+  private withAge(snapshot: CachedSnapshot): CachedSnapshot {
     const age = Math.max(0, Date.now() - Date.parse(snapshot.answer.taken_at))
-    return { ...snapshot, answer: { ...snapshot.answer, age_ms: age, refreshing } }
+    return { ...snapshot, answer: { ...snapshot.answer, age_ms: age, refreshing: true } }
   }
 
   private start(source: CardSource, onListed?: (count: number) => void): Promise<CachedSnapshot> {
@@ -134,7 +132,10 @@ export class SnapshotKeeper {
       listed(count)
       onListed?.(count)
     }).then(snapshot => {
-      if (this.inflight.get(scope) === pending) this.memory.set(scope, snapshot)
+      if (this.inflight.get(scope) === pending) {
+        this.memory.set(scope, snapshot)
+        this.store.saveSnapshot(snapshot.answer.snapshot_id, scope, snapshot.answer)
+      }
       return snapshot
     }).finally(() => {
       if (this.inflight.get(scope) === pending) {
@@ -161,8 +162,7 @@ export class SnapshotKeeper {
       root: this.root ?? getConfigRoot(),
       liveActionCards: source.kind === 'isolated' ? null : config.liveActionCards,
     })
-    this.store.saveSnapshot(answer.snapshot_id, source.kind, answer)
-    return { expiresAt: Date.now(), answer, packets, copies }
+    return { valid: true, answer, packets, copies }
   }
 }
 

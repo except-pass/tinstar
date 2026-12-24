@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
@@ -64,14 +64,11 @@ it('finds a gathering card by exact key or number under every filter, with read-
     expect(screen.getByRole('button', { name: /Approve 2/ })).toBeEnabled()
   }
   fireEvent.click(screen.getByRole('button', { name: /Collect missing sample reconnect proof/ }))
-  await screen.findByRole('dialog', { name: 'Collect missing sample reconnect proof' })
-  await waitFor(() => {
-    const dialog = within(screen.getByRole('dialog', { name: 'Collect missing sample reconnect proof' }))
-    expect(dialog.getByText('This card is still being prepared.')).toBeVisible()
-    expect(dialog.queryByRole('button', { name: 'Skip' })).toBeNull()
-    expect(dialog.queryByRole('button', { name: 'Approve' })).toBeNull()
-    expect(dialog.queryByText('Refresh evidence')).toBeNull()
-  })
+  const dialog = within(await screen.findByRole('dialog', { name: 'Collect missing sample reconnect proof' }))
+  expect(dialog.getByText('This card is still being prepared.')).toBeVisible()
+  expect(dialog.queryByRole('button', { name: 'Skip' })).toBeNull()
+  expect(dialog.queryByRole('button', { name: 'Approve' })).toBeNull()
+  expect(dialog.queryByText('Refresh evidence')).toBeNull()
 })
 
 it('hides empty-row buttons, shows one live-off notice, and says when nothing is ready', async () => {

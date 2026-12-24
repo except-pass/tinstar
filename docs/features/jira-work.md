@@ -117,8 +117,9 @@ In the standard MCP catalog, only a [verified `owner-chatgpt` caller](reconcilia
 can use `transition_work` with `Accept Review` or `Accept Final`, or `update_work`
 with `kind: "accept_review"`. All other callers, including unlabelled requests,
 receive `not-saved` with `code: "owner-only"` before any write or receipt.
-Agents can still submit for review and reject a review. The browser review
+Agents can still submit for review and reject a review. The cockpit review
 button saves through the separate `/api/reconciliation/workflow` route.
+For the private review page, see [TinSnips access and write controls](review-packet.md#private-tinsnips-review).
 
 ### Attach a file to Jira
 

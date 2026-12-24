@@ -48,16 +48,15 @@ function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     preparedTitle: card.prepared_title ?? null,
     group: card.bucket,
     evidenceRequested: card.skip_path === 'more_evidence',
-    held: Boolean(card.hold) || card.skip_path === 'later',
+    held: Boolean(card.hold),
+    skipId: card.skip_id,
+    commentMarks: card.comment_marks,
     destination: approvalDestination(card.destination),
     batchEligible: card.eligible && !card.hold && Boolean(approvalDestination(card.destination)),
     poster: card.poster_url ?? null,
-    clipUrl: card.clip_url ?? null,
-    ownerNote: (() => {
-      const note = readOwnerNote(card.owner_note)
-      return note ? { askedFor: note.asked_for, got: note.got, notPerfect: note.not_perfect ?? null, question: note.question, more: note.more } : null
-    })(),
     packetVersion: card.packet_version,
+    textVersion: card.text_version,
+    resultVersion: card.result_version,
     verdictAt: card.verdict_at ?? null,
     ownerQuestion: card.owner_question ?? null,
     liveActionAllowed: card.live_action_allowed !== false,
@@ -118,6 +117,7 @@ function sourceStateFor(packet: ReviewPacket, finding: ReviewFinding | undefined
 }
 
 function recommendationLabel(answer: TinsnipsCardAnswer): { text: string; tone: 'mint' | 'gold' } {
+  if (answer.bucket === 'skipped') return { text: 'Skipped for now', tone: 'gold' }
   if (answer.bucket === 'recommended' && !answer.hold) {
     return { text: 'Recommend approval', tone: 'mint' }
   }
@@ -281,7 +281,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     problem: context?.problem === question || context?.problem === packet.recommendation.remaining_question ? 'Not recorded' : recorded(context?.problem, 'Not recorded'),
     askedFor: recorded(context?.original_design_intent, 'Not recorded'),
     ownerNote: (() => {
-      const note = readOwnerNote(answer.owner_note ?? answer.verdict)
+      const note = answer.verdict_currency === 'current' ? readOwnerNote(answer.owner_note ?? verdict) : null
       return note ? { askedFor: note.asked_for, got: note.got, notPerfect: note.not_perfect ?? null, question: note.question, more: note.more } : null
     })(),
     environment: context?.site_or_env?.trim().toLowerCase() === 'unspecified' ? null : supplied(context?.site_or_env),
@@ -379,7 +379,11 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     })),
     sourceLine: [context?.site_or_env, context?.date_label, packet.build.revision, answer.record_label].map(supplied).filter(Boolean).join(' · '),
     packetVersion: packet.packet_version,
-    revision: JSON.stringify([packet.packet_version, answer.verdict?.logged_at, answer.verdict_currency, answer.verdict_stale_reason]),
+    stale: answer.verdict_currency === 'stale',
+    textVersion: answer.text_version,
+    resultVersion: answer.result_version,
+    commentMarks: packet.comment_marks,
+    revision: JSON.stringify([packet.packet_version, answer.text_version, answer.result_version, answer.verdict?.logged_at, answer.verdict_currency, answer.verdict_stale_reason]),
     verdictAt: answer.verdict?.logged_at ?? null,
     ownerQuestion: answer.decision?.question ?? null,
     approvalText: answer.approval_text,

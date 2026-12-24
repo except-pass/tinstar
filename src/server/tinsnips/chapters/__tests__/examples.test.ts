@@ -49,18 +49,20 @@ const finding = (note: string, extra: Partial<ReviewFinding> = {}): ReviewFindin
 })
 
 it('compares a reference with its counterpart and keeps the untouched originals', async () => {
-  const media = [demoMedia('1', 'legacy-lamp-level-0105.png'), demoMedia('2', 'new-lamp-level-0104.png'), demoMedia('3', 'legacy-lamp-power-0105.png')]
+  const media = [demoMedia('1', 'reference-lamp-level-0105.png'), demoMedia('2', 'actual-lamp-level-0104.png'), demoMedia('3', 'reference-lamp-power-0105.png')]
   const [chapter] = (await service().make({ packet: demoPacket({ recommendation: quiet }), media }, fetchMedia)).chapters
   expect(chapter).toMatchObject({ current: true, title: 'Reference', source_media_ids: ['1', '2'] })
   expect(presentationBlockSchema.parse(chapter!.blocks![0])).toMatchObject({
-    format: 'reference_actual', reference: { label: 'Reference: legacy', media_url: media[0]!.media_url }, actual: { label: 'Actual: new', media_url: media[1]!.media_url },
+    format: 'reference_actual', reference: { label: 'Reference', media_url: media[0]!.media_url }, actual: { label: 'Actual', media_url: media[1]!.media_url },
   })
   expect(chapter!.blocks).toHaveLength(1)
 })
 
-it('takes the newest copy when a picture was attached twice', () => {
-  const [pair] = findComparisons([demoMedia('9', 'lamp-before.png'), demoMedia('10', 'lamp-before.png'), demoMedia('3', 'lamp-after.png')], null)
-  expect(pair!.first.media_id).toBe('10')
+it('keeps ambiguous pictures neutral and does not substitute duplicate names', () => {
+  const media = [demoMedia('1', 'reference-home.png'), demoMedia('2', 'mockup-home.png')]
+  const [chapter] = planChapters({ packet: demoPacket({ recommendation: quiet }), media }).chapters
+  expect(chapter).toMatchObject({ pictures: media, picture_labels: ['Picture 1 of 2', 'Picture 2 of 2'], comparisons: [] })
+  expect(findComparisons([demoMedia('9', 'lamp-before.png'), demoMedia('10', 'lamp-before.png'), demoMedia('3', 'lamp-after.png')], null)).toEqual([])
 })
 
 it('does not show pictures of an older build as the current result', () => {

@@ -92,7 +92,7 @@ describe('TinSnips queue and card source', () => {
 
   it('returns a card packet with the stored verdict', async () => {
     const { base } = await startApi()
-    const response = await fetch(`${base}/api/tinsnips/card/DEMO-202?scope=isolated&wait=1`, { headers: ownerHeaders })
+    const response = await fetch(`${base}/api/tinsnips/card/DEMO-202?scope=isolated`, { headers: ownerHeaders })
     expect(response.status).toBe(200)
     const body = tinsnipsCardOkSchema.parse(await response.json())
     expect(body.data.packet.card_key).toBe('DEMO-202')
@@ -141,7 +141,9 @@ describe('TinSnips queue and card source', () => {
       packet_version: 'pkt-demo-202-1', review_cycle_id: 'rc-demo-202', reason: null, request_text: null })
     const body = tinsnipsQueueOkSchema.parse(await (await fetch(`${base}/api/tinsnips/queue?scope=isolated`, { headers: ownerHeaders })).json())
     const card = body.data.cards.find(item => item.card_key === 'DEMO-202')
-    expect(card).toMatchObject({ bucket: 'needs_input', eligible: false, skip_path: 'later', hold: null })
+    expect(card).toMatchObject({ bucket: 'skipped', eligible: false, skip_path: 'later', skip_id: 'later', hold: null })
+    expect(body.data.cards.at(-1)).toEqual(card)
+    expect(body.data.counts.needs_input + body.data.counts.recommended + body.data.counts.gathering).toBe(body.data.cards.length - 1)
     expect(body.data.counts.recommended).toBe(body.data.cards.filter(item => item.bucket === 'recommended').length)
     expect(body.data.counts.needs_input).toBe(body.data.cards.filter(item => item.bucket === 'needs_input').length)
   })
@@ -150,7 +152,7 @@ describe('TinSnips queue and card source', () => {
     const { base, store } = await startApi()
     const body = tinsnipsQueueOkSchema.parse(await (await fetch(`${base}/api/tinsnips/queue?scope=isolated`, { headers: ownerHeaders })).json())
     expect(store.snapshot(body.data.snapshot_id)).toBeTruthy()
-    const card = tinsnipsCardOkSchema.parse(await (await fetch(`${base}/api/tinsnips/card/DEMO-202?scope=isolated&wait=1`, { headers: ownerHeaders })).json())
+    const card = tinsnipsCardOkSchema.parse(await (await fetch(`${base}/api/tinsnips/card/DEMO-202?scope=isolated`, { headers: ownerHeaders })).json())
     expect(card.data.snapshot_id).toBe(body.data.snapshot_id)
   })
 
@@ -205,7 +207,7 @@ it('preserves a long description and linked comment through the card handler', a
     }
     return packet
   }
-  const response = await fetch(base + '/api/tinsnips/card/DEMO-202?wait=1', { headers: ownerHeaders })
+  const response = await fetch(base + '/api/tinsnips/card/DEMO-202', { headers: ownerHeaders })
   expect(response.status).toBe(200)
   const { data } = tinsnipsCardOkSchema.parse(await response.json())
   const context = data.presentation!.context
@@ -222,7 +224,7 @@ it('reports a malformed server answer with only the key and field path', async (
   try {
     const media = source.listMedia.bind(source)
     source.listMedia = async (target, packet) => (await media(target, packet)).map(item => ({ ...item, card_key: '' }))
-    const response = await fetch(base + '/api/tinsnips/card/DEMO-202?wait=1', { headers: ownerHeaders })
+    const response = await fetch(base + '/api/tinsnips/card/DEMO-202', { headers: ownerHeaders })
     expect(response.status).toBe(500)
     expect((await response.json()).error.code).toBe('INTERNAL')
     expect(log).toHaveBeenCalledWith('DEMO-202', 'media.0.card_key')
@@ -335,7 +337,7 @@ it('uses only labelled context or the saved review for the two story headings', 
     description: 'These rows overlap. The timer is unrelated.', area: null, card_url: null, parent: null,
   })
   const context = async () => tinsnipsCardOkSchema.parse(await (await fetch(
-    base + '/api/tinsnips/card/DEMO-202?wait=1', { headers: ownerHeaders },
+    base + '/api/tinsnips/card/DEMO-202', { headers: ownerHeaders },
   )).json()).data.presentation!.context
   expect(await context()).toMatchObject({ from_card: 'These rows overlap. The timer is unrelated.', problem: 'Not recorded' })
   liveStore.saveVerdict(card.packet.card_key, { ...card.verdict!, problem: 'Rows overlap.', asked_for: 'Increase row spacing.' })
@@ -360,7 +362,7 @@ it('shows only the released live result even across cached queue reads', async (
   vi.spyOn(source, 'readHold').mockResolvedValue({ kind: 'decision', text: 'Which lamp?' })
   const stale = tinsnipsQueueOkSchema.parse(await (await fetch(base + '/api/tinsnips/queue?wait=1', { headers: ownerHeaders })).json()).data.cards[0]
   expect(stale).toMatchObject(hidden)
-  const card = await (await fetch(base + '/api/tinsnips/card/' + packet.card_key + '?wait=1', { headers: ownerHeaders })).json()
+  const card = await (await fetch(base + '/api/tinsnips/card/' + packet.card_key, { headers: ownerHeaders })).json()
   expect(card.data).toMatchObject({ bucket: 'gathering', verdict: null, decision: null, hold: null, chapters: [] })
 })
 

@@ -78,15 +78,12 @@ function normalizeIsoTimestamp(value: string | null | undefined): string {
   return new Date().toISOString()
 }
 
-function extractChangedFilesFromDiff(diffText: string): string[] {
-  const files: string[] = []
-  for (const line of diffText.split('\n')) {
-    const match = line.match(/^diff --git a\/(.+?) b\/(.+)$/)
-    if (match?.[2] && !files.includes(match[2])) {
-      files.push(match[2])
-    }
-  }
-  return files
+function gitPath(value: string): string {
+  if (!value.startsWith('"')) return value
+  const escapes: Record<string, string> = { a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r' }
+  return value.slice(1, -1).replace(/(?:\\[0-7]{3})+|\\(.)/g, (token, escaped) =>
+    escaped ? escapes[escaped] ?? escaped
+      : Buffer.from(token.split('\\').slice(1).map(byte => parseInt(byte, 8))).toString())
 }
 
 function chunkCaptionMedia(kind: string, url: string | null, text: string): EvidenceItem['media'] {
@@ -109,22 +106,20 @@ interface DiffFileSection {
 
 function splitDiffByFile(diffText: string): DiffFileSection[] {
   const sections: DiffFileSection[] = []
-  let currentPath: string | null = null
-  let lines: string[] = []
-  for (const line of diffText.split('\n')) {
-    const match = line.match(/^diff --git a\/(.+?) b\/(.+)$/)
-    if (match?.[2]) {
-      if (currentPath !== null) {
-        sections.push({ path: currentPath, text: lines.join('\n') })
-      }
-      currentPath = match[2]
-      lines = [line]
-    } else {
-      lines.push(line)
+  for (const text of diffText.split(/\n(?=diff --git )/)) {
+    if (!text.startsWith('diff --git ')) continue
+    const [header, ...metadata] = text.split(/^@@/m, 1)[0]!.split('\n')
+    const rename = metadata.find(line => line.startsWith('rename to '))
+    const destination = metadata.find(line => line.startsWith('+++ b/') || line.startsWith('+++ "b/'))
+    let path: string | undefined
+    if (rename) path = gitPath(rename.slice('rename to '.length))
+    else if (destination) path = gitPath(destination.slice(4).replace(/\t$/, '')).slice(2)
+    else {
+      const same = /^diff --git a\/(.+) b\/\1$/.exec(header!)
+      const match = /^diff --git (?:"a\/(?:[^"\\]|\\.)+"|a\/.+?) ("b\/(?:[^"\\]|\\.)+"|b\/.+)$/.exec(header!)
+      path = same?.[1] ?? (match ? gitPath(match[1]!).slice(2) : undefined)
     }
-  }
-  if (currentPath !== null) {
-    sections.push({ path: currentPath, text: lines.join('\n') })
+    if (path) sections.push({ path, text })
   }
   return sections
 }
@@ -238,6 +233,9 @@ export interface PullReadbackResult {
   mergedAt?: string | null
   lastCommit?: string | null
   mergedBy?: string | null
+  diffUnreadReason?: string | null
+  changedFilesPartial?: boolean
+  changedFileCount?: number | null
 }
 
 export interface RunJobInfo {
@@ -373,8 +371,8 @@ export const defaultPullReader: PullReader = async (repo, prNumber) => {
   const [viewRes, checksRes, diffRes, metaRes] = await Promise.allSettled([
     execFileAsync('gh-axi', ['pr', 'view', prNumber, '--repo', repo, '--full'], { timeout: GITHUB_READ_TIMEOUT_MS }),
     execFileAsync('gh-axi', ['pr', 'checks', prNumber, '--repo', repo], { timeout: GITHUB_READ_TIMEOUT_MS }),
-    execFileAsync('gh-axi', ['pr', 'diff', prNumber, '--repo', repo], { timeout: GITHUB_READ_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024 }),
-    execFileAsync('gh', ['pr', 'view', prNumber, '--repo', repo, '--json', 'mergeCommit,mergedAt,headRefOid,mergedBy'], { timeout: GITHUB_READ_TIMEOUT_MS }),
+    execFileAsync('gh', ['pr', 'diff', prNumber, '--repo', repo, '--color', 'never'], { timeout: GITHUB_READ_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024 }),
+    execFileAsync('gh', ['pr', 'view', prNumber, '--repo', repo, '--json', 'mergeCommit,mergedAt,headRefOid,mergedBy,files,changedFiles'], { timeout: GITHUB_READ_TIMEOUT_MS }),
   ])
 
   if (viewRes.status !== 'fulfilled') {
@@ -385,6 +383,8 @@ export const defaultPullReader: PullReader = async (repo, prNumber) => {
   let mergedAt: string | null = null
   let lastCommit: string | null = null
   let mergedBy: string | null = null
+  let listedFiles: string[] = []
+  let listedFileCount: number | null = null
   if (metaRes.status === 'fulfilled') {
     try {
       const meta = JSON.parse(metaRes.value.stdout) as {
@@ -392,18 +392,48 @@ export const defaultPullReader: PullReader = async (repo, prNumber) => {
         mergedAt?: string | null
         headRefOid?: string | null
         mergedBy?: { login?: string | null } | null
+        files?: Array<{ path?: string | null }> | null
+        changedFiles?: number | null
       }
       mergeCommit = meta.mergeCommit?.oid ?? null
       mergedAt = meta.mergedAt ?? null
       lastCommit = meta.headRefOid ?? null
       mergedBy = meta.mergedBy?.login ?? null
+      listedFiles = (meta.files ?? []).map(file => file.path ?? '').filter(Boolean)
+      listedFileCount = typeof meta.changedFiles === 'number' ? meta.changedFiles : null
     } catch {
       // Optional merge metadata fallback stays null if unparseable
     }
   }
 
-  const diffText = diffRes.status === 'fulfilled' ? diffRes.value.stdout : null
-  const changedFiles = diffRes.status === 'fulfilled' ? extractChangedFilesFromDiff(diffRes.value.stdout) : []
+  const raw = diffRes.status === 'fulfilled' ? diffRes.value.stdout : ''
+  const paths = new Set(splitDiffByFile(raw).map(section => section.path))
+  const diffText = paths.size ? raw : null
+  const files = new Set(listedFiles)
+  let paginationFailed = false
+  if (listedFileCount === null || files.size < listedFileCount) {
+    try {
+      const { stdout } = await execFileAsync('gh', [
+        'api', '--paginate', `repos/${repo}/pulls/${prNumber}/files?per_page=100`, '--jq', '.[] | .filename | @json',
+      ], { timeout: GITHUB_READ_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024 })
+      for (const line of stdout.split('\n')) {
+        if (!line) continue
+        const path = JSON.parse(line)
+        if (typeof path === 'string' && path) files.add(path)
+      }
+    } catch {
+      paginationFailed = true
+    }
+  }
+  if (paginationFailed || (listedFileCount !== null && files.size < listedFileCount) || !files.size) {
+    for (const path of paths) files.add(path)
+  }
+  const changedFiles = [...files]
+  const changedFilesPartial = listedFileCount === null ? paginationFailed : listedFileCount > files.size
+  const diffUnreadReason = !raw.trim() ? 'The pull request change could not be read'
+    : !diffText ? 'The pull request change could not be split by file'
+    : changedFilesPartial || changedFiles.some(path => !paths.has(path)) ? 'Part of the pull request change could not be read'
+    : null
   const checksText = checksRes.status === 'fulfilled' ? clip(checksRes.value.stdout, MAX_CHECKS_CHARS) : null
 
   return {
@@ -415,6 +445,9 @@ export const defaultPullReader: PullReader = async (repo, prNumber) => {
     mergedAt,
     lastCommit,
     mergedBy,
+    diffUnreadReason,
+    changedFilesPartial,
+    changedFileCount: listedFileCount,
   }
 }
 
@@ -1480,7 +1513,11 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           remainingTotalDiffBudget = Math.max(0, remainingTotalDiffBudget - diffSelection.diff.length)
         }
 
-        const hasDiffAndChecks = Boolean(readback.diffText && readback.checksText)
+        if (readback.diffText && readback.diffUnreadReason) {
+          const covered = new Set([...diffSelection.includedWholeFiles, ...diffSelection.cutFiles, ...diffSelection.omittedFiles])
+          diffSelection.omittedFiles.push(...readback.changedFiles.filter(path => !covered.has(path)))
+        }
+        const hasDiffAndChecks = Boolean(readback.diffText && !readback.diffUnreadReason && readback.checksText)
         const openedScope = hasDiffAndChecks ? 'pr_full_readback' : 'pr_metadata_only'
         const boundedViewText = clip(readback.viewText, MAX_PR_VIEW_CHARS)
         const media: EvidenceItem['media'] = [
@@ -1502,11 +1539,26 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         if (readback.checksText) {
           media.push(...chunkCaptionMedia('pr_checks', pr.url, clip(readback.checksText, MAX_CHECKS_CHARS)))
         }
+        if (readback.diffUnreadReason) {
+          const unreadParts = [
+            readback.diffUnreadReason,
+            readback.changedFilesPartial && readback.changedFileCount
+              ? `The changed-file list is partial: GitHub returned ${readback.changedFiles.length} of ${readback.changedFileCount} files`
+              : readback.changedFilesPartial ? 'The changed-file list may be partial' : null,
+          ].filter(Boolean)
+          media.push(...chunkCaptionMedia('pr_diff_unread', pr.url, unreadParts.join('. ')))
+        }
         if (readback.changedFiles.length > 0) {
           media.push(...chunkCaptionMedia(
             'changed_files',
             pr.url,
-            `Changed files (${readback.changedFiles.length}): ${readback.changedFiles.join(', ')}`,
+            `Changed files (${readback.changedFiles.length}${readback.changedFilesPartial && readback.changedFileCount ? ` of ${readback.changedFileCount}` : ''}): ${readback.changedFiles.join(', ')}`,
+          ))
+        } else if (readback.diffUnreadReason) {
+          media.push(...chunkCaptionMedia(
+            'changed_files',
+            pr.url,
+            'Changed-file list is unavailable because the pull request change could not be read',
           ))
         }
         if (diffSelection.cutFiles.length > 0 || diffSelection.omittedFiles.length > 0) {
@@ -1549,7 +1601,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           ...(lastCommit ? { last_commit: lastCommit } : {}),
           ...(mergedBy ? { merged_by: mergedBy } : {}),
           cut_diff_files: diffSelection.cutFiles,
-          omitted_diff_files: diffSelection.omittedFiles,
+          omitted_diff_files: readback.diffText ? diffSelection.omittedFiles : readback.changedFiles,
         }))
       } catch (error) {
         unavailableSources.push({

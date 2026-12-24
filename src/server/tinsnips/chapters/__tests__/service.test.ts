@@ -204,7 +204,7 @@ describe('chapter service', () => {
     expect(none.chapters[0]).toMatchObject({ current: false, fallback_reason: 'missing_media', fallback_text: 'The file is gone.' })
   })
 
-  it('builds a private reel from the same clips, side by side for a shared moment, with every gap named', async () => {
+  it('builds a private reel from the same clips, keeping separate attachment ids, with every gap named', async () => {
     const service = make()
     const shared = { size_bytes: 77 }
     await service.make(demoContext({ media: [demoMedia('5001', 'lamp.mp4', shared)] }), fetchMedia)
@@ -217,7 +217,7 @@ describe('chapter service', () => {
     const made = renders.length
     const reel = service.buildReel(['DEMO-1', 'DEMO-2', 'DEMO-3', 'DEMO-4', 'DEMO-5'].map(card_key => ({ card_key, packet_version: 'pkt-1' })))
     expect(reel).toMatchObject({ private_only: true, outbound_notifications_enabled: false, mutates_cards: false })
-    expect(reel.chapters.map(item => item.card_key)).toEqual(['DEMO-1', 'DEMO-3', 'DEMO-2'])
+    expect(reel.chapters.map(item => item.card_key)).toEqual(['DEMO-1', 'DEMO-2', 'DEMO-3'])
     expect(reel.chapters[0]!.open_question).not.toBe(reel.chapters[1]!.open_question)
     expect(reel.gaps.map(item => [item.card_key, item.kind])).toEqual([['DEMO-4', 'missing_media'], ['DEMO-5', 'not_made']])
     expect(renders).toHaveLength(made)
@@ -239,19 +239,26 @@ describe('chapter service', () => {
   it('runs the pilot from folders and reports what could not be made', async () => {
     const folder = (name: string) => { const path = join(dir, name); mkdirSync(path, { recursive: true }); return path }
     const evidence = [
-      demoComment('1', 'lamp.mp4 opens at 0:12'),
-      demoComment('x', '', { evidence_id: 'att-5001', source: { kind: 'jira_attachment', id: '5001', url: null }, observation: undefined, media: [{ kind: 'video', url: null, caption: 'lamp.mp4 (1000 bytes)' }] }),
+      demoComment('1', '000-lamp.mp4 opens at 0:12'),
+      demoComment('x', '', { evidence_id: 'att-5001', source: { kind: 'jira_attachment', id: '5001', url: null }, observation: undefined, media: [{ kind: 'video', url: null, caption: '000-lamp.mp4 (1000 bytes)' }] }),
     ]
     writeFileSync(join(folder('packets'), 'DEMO-1.json'), JSON.stringify(demoPacket({ evidence })))
     writeFileSync(join(dir, 'packets', 'DEMO-2.json'), JSON.stringify(demoPacket({ card_key: 'DEMO-2', evidence })))
     writeFileSync(join(dir, 'packets', 'DEMO-3.json'), '{}')
     writeFileSync(join(folder('cards'), 'DEMO-4.json'), '{}')
-    writeFileSync(join(folder('media/DEMO-1'), '5001-lamp.mp4'), 'film')
+    writeFileSync(join(folder('media/DEMO-1'), '5001-000-lamp.mp4'), 'film')
+    writeFileSync(join(dir, 'media/DEMO-1', '000-lamp.mp4'), 'wrong')
+    const inputs: string[] = []
+    const probe: FfmpegExecutor = async args => {
+      if (args.at(-2) === '-i') inputs.push(args.at(-1)!)
+      return ffmpegExec(args)
+    }
     writeFileSync(join(dir, 'verdicts.jsonl'), `${JSON.stringify({ card_key: 'DEMO-1', ...demoVerdict({ logged_at: '2026-01-05T13:00:00Z' }) })}\n`)
     const { results, problems } = await runPilot({
       command: 'make', packets: join(dir, 'packets'), cards: join(dir, 'cards'), media: join(dir, 'media'), out: join(dir, 'pilot'),
-      verdicts: [join(dir, 'verdicts.jsonl')], service: { speak, clipJobs: { ffmpegExec } },
+      verdicts: [join(dir, 'verdicts.jsonl')], service: { speak, clipJobs: { ffmpegExec: probe } },
     })
+    expect(inputs).toContain(join(dir, 'media/DEMO-1', '5001-000-lamp.mp4'))
     expect(results[0]).toMatchObject({ card_key: 'DEMO-1', files: [{ bytes: 10 }], chapters: [{ open_question: 'Does the lamp dim too long?' }] })
     expect(results[1]!.chapters[0]).toMatchObject({ fallback_reason: 'missing_media', fallback_text: expect.stringContaining('not downloaded') })
     expect(problems.map(item => item.card_key)).toEqual(['DEMO-3', 'DEMO-4'])

@@ -11,6 +11,7 @@ const preparedClipSchema = z.object({
   result_at: z.string().trim().min(1),
   video: z.string().trim().min(1),
   captions: z.string().trim().min(1),
+  voice_available: z.boolean().optional(),
   poster: z.string().trim().min(1).optional(),
   title: z.string().optional(),
 }).passthrough()
@@ -19,6 +20,7 @@ export interface PreparedClip {
   result_at: string
   video: string
   captions: string
+  voice_available?: boolean
   poster?: string
   title?: string
   videoPath: string
@@ -89,7 +91,7 @@ export function captionsFromVtt(text: string): TinsnipsChapter['captions'] {
     const [from, to] = timing.split('-->').map(part => part.trim().split(' ')[0] ?? '')
     const start = stampSeconds(from ?? '')
     const end = stampSeconds(to ?? '')
-    const body = lines.filter(line => line !== timing && !/^\d+$/.test(line) && line !== 'WEBVTT').join(' ')
+    const body = lines.slice(lines.indexOf(timing) + 1).join(' ')
     if (start == null || end == null || end < start || !body) continue
     captions.push({ start_s: start, end_s: end, text: body })
   }
@@ -98,7 +100,7 @@ export function captionsFromVtt(text: string): TinsnipsChapter['captions'] {
 
 export function preparedChapter(cardKey: string, clip: PreparedClip): TinsnipsChapter {
   const captions = captionsFromVtt(readFileSync(clip.captionsPath, 'utf8'))
-  const duration = Math.min(30, Math.max(0, ...captions.map(item => item.end_s), 1))
+  const duration = captions.reduce((end, item) => Math.max(end, item.end_s), 1)
   return {
     chapter_id: 'prepared',
     card_key: cardKey,
@@ -119,7 +121,7 @@ export function preparedChapter(cardKey: string, clip: PreparedClip): TinsnipsCh
     captions,
     narration_cues: [],
     silent_stretches: [],
-    voice_available: true,
+    voice_available: clip.voice_available === true,
     current: true,
     fallback_reason: null,
   }

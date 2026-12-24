@@ -3,6 +3,10 @@ import type { CardAnswer, CardReceipt, QueueAnswer } from './types'
 export interface SkipInput {
   cardId: string
   reviewCycleId: string
+  textVersion?: string
+  resultVersion?: string
+  verdictAt?: string | null
+  commentMarks?: CardAnswer['card']['commentMarks']
   packetVersion: string
   path: 'later' | 'more_evidence' | 'request_changes'
   note: string | null
@@ -15,6 +19,9 @@ export interface ApproveIntent {
 }
 
 export interface ApproveItem {
+  resultVersion?: string
+  textVersion?: string
+  commentMarks?: CardAnswer['card']['commentMarks']
   verdictAt: string | null
   ownerQuestion: string | null
   destination: string | null
@@ -28,7 +35,7 @@ export interface TinSnipsClient {
   loadCard(cardId: string): Promise<CardAnswer>
   refreshEvidence(cardId: string, operationId: string): Promise<CardAnswer>
   skip(input: SkipInput): Promise<CardReceipt>
-  restoreSkip(cardId: string): Promise<void>
+  restoreSkip(cardId: string, skipId: string): Promise<void>
   approve(
     items: ApproveItem[],
     snapshotId: string,

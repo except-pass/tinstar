@@ -179,6 +179,10 @@ export class LiveTinSnipsClient implements TinSnipsClient {
           review_cycle_id: input.reviewCycleId,
           packet_version: input.packetVersion,
           path: input.path,
+          text_version: input.textVersion,
+          ...(input.path === 'later' ? {} : {
+            result_version: input.resultVersion, verdict_at: input.verdictAt, comment_marks: input.commentMarks,
+          }),
           reason: input.path === 'request_changes' ? input.note : null,
           request_text: input.path === 'more_evidence' ? input.note : null,
         }),
@@ -196,11 +200,11 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     }
   }
 
-  async restoreSkip(cardId: string): Promise<void> {
+  async restoreSkip(cardId: string, skipId: string): Promise<void> {
     const response = await apiFetch(`${TINSNIPS_API_BASE}/restore-skip`, {
       method: 'POST',
       headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ scope: this.scope, card_key: cardId }),
+      body: JSON.stringify({ scope: this.scope, card_key: cardId, skip_id: skipId }),
     })
     await readOk(response, (value) => value)
   }
@@ -220,7 +224,9 @@ export class LiveTinSnipsClient implements TinSnipsClient {
           operation_id: intent.selectionOperationId,
           snapshot_id: snapshotId,
           purpose,
-          items: items.map((item) => ({ card_key: item.id, packet_version: item.packetVersion, verdict_at: item.verdictAt, question: item.ownerQuestion })),
+          items: items.map((item) => ({ card_key: item.id, packet_version: item.packetVersion,
+            result_version: item.resultVersion, text_version: item.textVersion, comment_marks: item.commentMarks,
+            verdict_at: item.verdictAt, question: item.ownerQuestion })),
           filter: purpose === 'batch' ? { filter: 'recommended' } : null,
         }),
       })
@@ -239,8 +245,10 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     const frozen = selection.data
     if (frozen.scope !== this.scope || frozen.snapshot_id !== snapshotId ||
         frozen.items.length !== items.length || frozen.destinations.length !== items.length ||
-        !items.every(({ id, packetVersion, destination, verdictAt, ownerQuestion }) =>
+        !items.every(({ id, packetVersion, destination, verdictAt, ownerQuestion, resultVersion, textVersion }) =>
           frozen.items.some(item => item.card_key === id && item.packet_version === packetVersion &&
+            (resultVersion === undefined || item.result_version === resultVersion) &&
+            (textVersion === undefined || item.text_version === textVersion) &&
             item.verdict_at === verdictAt && (item.question ?? null) === ownerQuestion && item.destination === destination) &&
           frozen.destinations.some(item => item.card_key === id && item.destination === destination))) {
       throw new SelectionChanged()

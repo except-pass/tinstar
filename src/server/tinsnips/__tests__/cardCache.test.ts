@@ -99,7 +99,7 @@ it('gives a built card within 200 ms even when the source is slow', async () => 
 })
 
 it('drops the kept card after an accept', async () => {
-  const { source, call } = await startLive({ whois })
+  const { call } = await startLive({ whois })
   await call('card/DEMO-202?scope=live', undefined, phone)
   const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=live', undefined, phone)).data
   const row = queue.cards.find(card => card.card_key === 'DEMO-202')!

@@ -10,6 +10,7 @@ import { assembleReviewPacket } from '../../inspector/assemblePacket'
 import type { Reviewer } from '../review'
 import { QuotaRefusalError } from '../../inspector/reviewer/runner'
 import { rankCard } from '../queue'
+import { displayed } from './liveApi'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
 import { TinsnipsStore } from '../store'
@@ -75,7 +76,7 @@ it('refuses to approve a card whose question names nothing, also when the questi
   expect(queue.cards.find(item => item.card_key === 'DEMO-202')).toMatchObject({ destination: null, question_incomplete: true, remaining_question: QUESTION_INCOMPLETE })
   expect(await call('selection', { ...fixture.requests.selection, operation_id: 'op-incomplete', snapshot_id: queue.snapshot_id }))
     .toMatchObject({ error: { message: QUESTION_INCOMPLETE } })
-  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=isolated&wait=1')).data
+  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=isolated')).data
   expect(card).toMatchObject({ destination: null, decision: { answerable: false } })
 })
 
@@ -102,7 +103,7 @@ it('keeps skip scope and reason exact and refuses a forged owner actor', async (
   const id = (await source.resolveCard(skip.card_key))!.id
   expect(await source.jiraTarget.transition({ card_id: id, operation_id: 'forged', verb: 'Accept Final', evidence: 'Sample' },
     'tinsnips-owner:demo')).toMatchObject({ code: 'owner-only' })
-  const response = tinsnipsOperationOkSchema.parse(await call('skip', fixture.requests.skip_request_changes))
+  const response = tinsnipsOperationOkSchema.parse(await call('skip', displayed(fixture.requests.skip_request_changes)))
   expect(response.data.skip?.result).toBe('skipped')
   expect(source.status(skip.card_key)).toBe('Queued')
 })
@@ -141,7 +142,7 @@ it('persists the requested revision with no automatic reviews or duplicate taps'
   expect(result.review_run.state).toBe('succeeded')
   expect(result.review_run.revision_id).toBeTruthy()
   await call(route, fixture.requests.review)
-  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=isolated&wait=1')).data
+  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=isolated')).data
   expect(card.review_run).toEqual(result.review_run)
   expect(card.presentation?.context.takeaway_observed).toBe('Fresh review')
   expect(checks).toBe(1)
@@ -149,10 +150,11 @@ it('persists the requested revision with no automatic reviews or duplicate taps'
 
 it('records an evidence blocker, leaves review open and keeps the card out of a batch', async () => {
   const { call, source } = await setup()
-  const request = fixture.requests.skip_more_evidence
+  const request = displayed(fixture.requests.skip_more_evidence)
   const result = tinsnipsOperationOkSchema.parse(await call('skip', request)).data
   expect(result.skip?.evidence_request?.state).toBe('blocked')
-  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-204?scope=isolated&wait=1')).data
+  expect(result.skip?.receipt).toBe('Evidence check blocked. ' + result.skip?.evidence_request?.result?.blocker)
+  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-204?scope=isolated')).data
   expect(card.evidence_requests.at(-1)).toEqual(result.skip?.evidence_request)
   expect(card.bucket).toBe('needs_input')
   expect(source.writes).toEqual([])
@@ -176,10 +178,10 @@ it('shows a pending evidence request and permits only one review at a time', asy
     return { packet_version: packet.packet_version, review_cycle_id: packet.review_cycle_id,
       logged_at: new Date().toISOString(), recommendation: packet.recommendation }
   })
-  const first = call('skip', fixture.requests.skip_more_evidence)
+  const first = call('skip', displayed(fixture.requests.skip_more_evidence))
   await reviewing
   try {
-    const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-204?scope=isolated&wait=1')).data
+    const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-204?scope=isolated')).data
     expect(card.review_run.state).toBe('running')
     expect(card.evidence_requests.at(-1)?.state).toBe('open')
     const second = tinsnipsReviewOkSchema.parse(await call('review/DEMO-202', fixture.requests.review))
@@ -212,58 +214,45 @@ it('uses the last worker result within the submission, excluding plans and later
     .toBe('comment-7')
 })
 
-it('answers the current owner question once and records it in a single approval', async () => {
+it('keeps an owner question readable without granting approval', async () => {
   const { call, source } = await setup()
   const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated')).data
   const row = queue.cards.find(item => item.card_key === 'DEMO-201')!
-  expect(row).toMatchObject({ destination: 'Done', eligible: false })
-  const selection = tinsnipsSelectionOkSchema.parse(await call('selection', {
+  expect(row).toMatchObject({ destination: null, eligible: false, owner_question: 'Does the sample spacing feel balanced?' })
+  expect(await call('selection', {
     scope: 'isolated', purpose: 'single', operation_id: 'select-owner', snapshot_id: queue.snapshot_id,
     items: [{ card_key: row.card_key, packet_version: row.packet_version, verdict_at: row.verdict_at, question: row.owner_question }],
-  })).data
-  const receipt = tinsnipsOperationOkSchema.parse(await call('approve', {
-    selection_id: selection.selection_id, operation_id: 'approve-owner', confirmed: true,
-  })).data
-  expect(row.approval_text).toContain(row.remaining_question!)
-  expect(receipt.items[0]).toMatchObject({ result: 'accepted', question: row.remaining_question, reason: row.approval_text })
-  expect(source.writes).toEqual(['DEMO-201'])
+  })).toMatchObject({ error: { code: 'CONFLICT' } })
+  expect(source.writes).toEqual([])
 })
 
-it('requires a safe yes and a known destination for owner approval', () => {
-  const { packet, verdict } = fixture.cards[0]!
-  const rank = (open_question: string, extra = {}) => rankCard({ packet, readStatus: 'found',
-    verdict: { ...verdict!, recommendation: { ...verdict!.recommendation, destination: null },
-      model_draft: { needs_release: true }, open_question, ...extra } })
-  const question = 'Is the blue lamp acceptable?'
-  expect(rank(question)).toMatchObject({ destination: 'Waiting for Prod Release', eligible: false })
-  for (const result of [rank(question, { model_draft: {} }), rank(question, { findings: [{ criterion_id: 'extra', state: 'fail' }] }),
-    rank('Which lamp applies, red or blue?'), rank('Should the lamp be finished first, or may it stay open?'),
-    rank('Do you authorize replacing the lamp?')]) {
-    expect(result.destination).toBeNull()
-    expect(result.blocker).toBeTruthy()
-  }
-})
-
-it('accepts only the existing result or the recorded completed action', () => {
-  const { packet, verdict } = fixture.cards[0]!
-  const rank = (open_question: string, what_was_done: string | null = null) => rankCard({
-    packet, readStatus: 'found', verdict: { ...verdict!, open_question, exception_record: { comparison: { what_was_done } } },
+it.each(['Is the blue lamp acceptable?', 'Do you approve replacing the lamp?', 'Should the result be accepted?'])(
+  'does not infer approval from %s', open_question => {
+    const { packet, verdict } = fixture.cards[0]!
+    expect(rankCard({ packet, readStatus: 'found', verdict: { ...verdict!, open_question,
+      model_draft: { needs_release: true }, exception_record: { comparison: { what_was_done: 'The lamp was replaced.' } } },
+    })).toMatchObject({ destination: null, eligible: false, approvalText: null })
   })
-  expect(rank('May we deploy the lamp change?').destination).toBeNull()
-  expect(rank('Do you approve replacing the lamp?', 'The switch was repaired.').destination).toBeNull()
-  expect(rank('Do you approve this action?', 'Replace the lamp.').destination).toBeNull()
-  expect(rank('Should the result be accepted?').destination).toBe('Done')
-  expect(rank('Which answer applies, A or B?').blocker).toContain('choice')
-  for (const question of ['Do you approve this action?', 'Do you approve the action shown below?', 'Do you approve replacing the lamp?']) {
-    expect(rank(question, 'The lamp was replaced.')).toMatchObject({ destination: 'Done',
-      approvalText: 'Approve accepts “The lamp was replaced.” and moves this card to Done.' })
-  }
+
+it('refuses a blank return reason before changing the card', async () => {
+  const { call, source } = await setup()
+  expect(await call('skip', { ...displayed(fixture.requests.skip_request_changes), reason: '   \n\t' }))
+    .toMatchObject({ error: { code: 'BAD_REQUEST' } })
+  expect(source.writes).toEqual([])
 })
 
 it('refuses a different displayed result for single and batch selections', async () => {
-  const { call, source } = await setup()
+  const { call, source, store } = await setup()
   const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated')).data
+  const item = fixture.requests.selection.items[0]!
+  const row = queue.cards.find(card => card.card_key === item.card_key)!
+  const original = store.latestVerdict(item.card_key)!
   for (const purpose of ['single', 'batch']) {
+    store.saveVerdict(item.card_key, { ...original, short_reason: 'Replaced at the same time' })
+    expect(await call('selection', { ...fixture.requests.selection, snapshot_id: queue.snapshot_id, purpose,
+      operation_id: 'replaced-' + purpose, items: [{ ...item, result_version: row.result_version }] }))
+      .toMatchObject({ error: { code: 'CONFLICT' } })
+    store.saveVerdict(item.card_key, original)
     expect(await call('selection', { ...fixture.requests.selection, snapshot_id: queue.snapshot_id, purpose,
       operation_id: 'changed-' + purpose, items: [{ ...fixture.requests.selection.items[0], verdict_at: '2026-01-01T00:00:00Z' }] }))
       .toMatchObject({ error: { code: 'CONFLICT' } })

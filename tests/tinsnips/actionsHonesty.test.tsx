@@ -204,8 +204,8 @@ describe('TinSnips action honesty', () => {
     expect(client.approveCalls).toHaveLength(1)
     await waitFor(() => expect(releaseSecond).toBeDefined())
     releaseSecond?.()
-    expect(await screen.findByRole('button', { name: 'Approve' })).toBeEnabled()
-    expect(screen.getByRole('dialog', { name: 'Hold sample checkout until production verification' })).toBeInTheDocument()
+    expect(await screen.findByRole('dialog', { name: 'Hold sample checkout until production verification' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled()
   })
 
   it('refuses to send when the card version differs from the queue snapshot', async () => {
@@ -349,6 +349,19 @@ describe('TinSnips action honesty', () => {
     expect(client.skipCalls[1]?.operationId).not.toBe(client.skipCalls[0]?.operationId)
   })
 
+  it('waits for the new queue after acceptance', async () => {
+    const queue = liveQueue()
+    const client = new FakeClient(queue, detailsFromQueue(queue))
+    const reads = vi.spyOn(client, 'loadQueue')
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByText('Hold sample checkout until production verification'))
+    await screen.findByRole('button', { name: 'Approve' })
+    client.queue = { ...queue, cards: queue.cards.filter(card => card.id !== 'DEMO-203') }
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    await waitFor(() => expect(reads).toHaveBeenLastCalledWith(undefined, true))
+    expect(screen.queryByText('Hold sample checkout until production verification')).toBeNull()
+  })
+
   it('leaves the accepted card and shows the receipt even if queue refresh fails', async () => {
     const queue = liveQueue()
     const client = new FakeClient(queue, detailsFromQueue(queue))
@@ -438,4 +451,38 @@ it('retries definite refusals with new ids and uncertain approvals and skips wit
   const ids = client.skipCalls.map(input => input.operationId)
   expect(ids[1]).not.toEqual(ids[0])
   expect(ids[2]).toEqual(ids[1])
+})
+
+it('confirms the displayed batch when a refresh replaces a result with the same timestamp', async () => {
+  const queue = liveQueue({ snapshotId: 'original', refreshing: true })
+  const card = queue.cards.find(item => item.id === 'DEMO-202')!
+  card.resultVersion = 'original-result'
+  const client = new FakeClient(queue, detailsFromQueue(queue))
+  let refresh!: (value: QueueAnswer) => void
+  const pending = new Promise<QueueAnswer>(resolve => { refresh = resolve })
+  vi.spyOn(client, 'loadQueue').mockResolvedValueOnce(queue).mockReturnValue(pending)
+  const approve = vi.spyOn(client, 'approve').mockRejectedValue(new SelectionChanged())
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Approve 2' }))
+  await act(async () => refresh({ ...queue, snapshotId: 'replacement', refreshing: false,
+    cards: queue.cards.map(row => row === card ? { ...row, resultVersion: 'replacement-result' } : row) }))
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Approve 2' }))
+  expect(await screen.findByText('The selection changed. Review the cards again.')).toBeInTheDocument()
+  expect(approve).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({
+    id: card.id, resultVersion: 'original-result',
+  })]), 'original', expect.anything(), 'batch')
+})
+
+it('keeps skipped cards last and restores exactly the displayed skip', async () => {
+  const queue = liveQueue()
+  const card = queue.cards.find(item => item.id === 'DEMO-202')!
+  Object.assign(card, { group: 'skipped', skipId: 'later-202', batchEligible: false })
+  const client = new FakeClient(queue, detailsFromQueue(queue))
+  const restore = vi.spyOn(client, 'restoreSkip')
+  render(<TinSnipsApp client={client} />)
+  expect(await screen.findByText('Skipped for now')).toBeInTheDocument()
+  expect(screen.getAllByRole('heading', { level: 3 }).at(-1)).toHaveTextContent(card.title)
+  expect(screen.getByRole('button', { name: 'Approve 1' })).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Show it again' }))
+  await waitFor(() => expect(restore).toHaveBeenCalledWith(card.id, 'later-202'))
 })

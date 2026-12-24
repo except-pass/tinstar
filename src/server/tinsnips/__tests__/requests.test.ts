@@ -6,6 +6,7 @@ import { expect, it, onTestFinished } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
 import { COMMENT_ADDED_MESSAGE, type ReviewPacket } from '../../../shared/reviewPacket'
 import { tinsnipsCardOkSchema, tinsnipsOperationAnswerSchema, tinsnipsOperationOkSchema, tinsnipsQueueOkSchema, tinsnipsReviewOkSchema, tinsnipsSelectionOkSchema, type TinsnipsScope } from '../../../shared/tinsnipsApi'
+import { displayed } from './liveApi'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
 import type { Reviewer } from '../review'
@@ -53,14 +54,14 @@ async function setup(liveActions = false) {
   return { start, switchLive, source, other, store, packets }
 }
 type Call = Awaited<ReturnType<Awaited<ReturnType<typeof setup>>['start']>>
-const cardOf = async (call: Call, key: string) => tinsnipsCardOkSchema.parse(await call('card/' + key + '?scope=isolated&wait=1')).data
+const cardOf = async (call: Call, key: string) => tinsnipsCardOkSchema.parse(await call('card/' + key + '?scope=isolated')).data
 async function select(call: Call, scope: TinsnipsScope, key: string) {
   const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=' + scope)).data
   return tinsnipsSelectionOkSchema.parse(await call('selection', { operation_id: 'select', scope, snapshot_id: queue.snapshot_id, purpose: 'batch',
     items: [{ card_key: key, packet_version: queue.cards.find(row => row.card_key === key)!.packet_version,
       verdict_at: queue.cards.find(row => row.card_key === key)!.verdict_at, question: null }] })).data
 }
-const evidenceFor = (packet: ReviewPacket) => ({ operation_id: 'request', scope: 'isolated', card_key: packet.card_key,
+const evidenceFor = (packet: ReviewPacket) => displayed({ operation_id: 'request', scope: 'isolated', card_key: packet.card_key,
   review_cycle_id: packet.review_cycle_id, packet_version: packet.packet_version, path: 'more_evidence', request_text: 'Show the receipt after a retry' })
 
 it('does not approve when a comment arrives after the owner chose the card', async () => {
@@ -98,7 +99,7 @@ it('reports a returned card as done only when the reason is on it', async () => 
   const { start, source } = await setup()
   const call = await start()
   const notes = (source as unknown as { notes: Map<string, Array<{ body: unknown }>> }).notes
-  const request = fixture.requests.skip_request_changes
+  const request = displayed(fixture.requests.skip_request_changes)
   const send = async () => tinsnipsOperationOkSchema.parse(await call('skip', request)).data
   const save = notes.set.bind(notes)
   notes.set = () => { throw new Error('Connection lost') }
@@ -114,7 +115,7 @@ it('reports a returned card as done only when the reason is on it', async () => 
 
 it('reports a refused return as failed when the card changes during the request', async () => {
   const { start, source, store } = await setup()
-  const request = fixture.requests.skip_request_changes
+  const request = displayed(fixture.requests.skip_request_changes)
   const read = source.readPacket.bind(source)
   let reads = 0
   source.readPacket = async target => {
@@ -133,20 +134,20 @@ it('ends a check that was running when the server stopped', async () => {
   let started!: () => void
   const running = new Promise<void>(resolve => { started = resolve })
   const call = await start(() => { started(); return new Promise(() => {}) })
-  void call('skip', fixture.requests.skip_more_evidence).catch(() => {})
+  void call('skip', displayed(fixture.requests.skip_more_evidence)).catch(() => {})
   await running
   const again = await start()
   const card = await cardOf(again, 'DEMO-204')
   expect(card.review_run).toMatchObject({ state: 'failed', message: expect.stringContaining('interrupted') })
   expect(card.evidence_requests.at(-1)).toMatchObject({ state: 'blocked', result: { blocker: expect.stringContaining('interrupted') } })
-  const replay = tinsnipsOperationOkSchema.parse(await again('skip', fixture.requests.skip_more_evidence)).data
+  const replay = tinsnipsOperationOkSchema.parse(await again('skip', displayed(fixture.requests.skip_more_evidence))).data
   expect(replay.review?.review_run.state).toBe('failed')
   expect(replay).toMatchObject({ reconciled: true, skip: { result: 'skipped', reason: expect.stringContaining('interrupted') },
     items: [{ result: 'skipped', reason: expect.stringContaining('interrupted') }] })
 })
 
-it('runs an evidence request after the check that is already running', async () => {
-  const { start } = await setup()
+it.each([false, true])('rechecks a queued evidence request before starting, changed %s', async changed => {
+  const { start, packets } = await setup()
   let started!: () => void
   let release!: () => void
   const running = new Promise<void>(resolve => { started = resolve })
@@ -160,13 +161,16 @@ it('runs an evidence request after the check that is already running', async () 
   })
   const first = call('review/DEMO-202', { operation_id: 'first', scope: 'isolated', kind: 'refresh' })
   await running
-  const second = call('skip', fixture.requests.skip_more_evidence)
+  const second = call('skip', displayed(fixture.requests.skip_more_evidence))
   await expect.poll(async () => (await cardOf(call, 'DEMO-204')).review_run.message, { timeout: 4000 }).toBe('Waiting for another check to finish.')
   expect(checked).toEqual(['DEMO-202'])
+  if (changed) packets.find(item => item.card_key === 'DEMO-204')!.packet_version += '-changed'
   release()
   await first
-  expect(tinsnipsOperationOkSchema.parse(await second).data.review?.review_run.state).toBe('succeeded')
-  expect(checked).toEqual(['DEMO-202', 'DEMO-204'])
+  const answer = tinsnipsOperationOkSchema.parse(await second).data
+  expect(answer.review?.review_run.state).toBe(changed ? 'failed' : 'succeeded')
+  expect(checked).toEqual(changed ? ['DEMO-202'] : ['DEMO-202', 'DEMO-204'])
+  if (changed) expect(answer.skip?.receipt).toContain('changed while waiting')
 })
 
 it('confirms an unclear approval after live actions were switched off, without another write', async () => {
@@ -191,6 +195,7 @@ it('closes an answered request with its finding and clears the requested label',
   }))
   const answer = tinsnipsOperationOkSchema.parse(await call('skip', evidenceFor(packet))).data
   expect(answer.skip?.reason).toBe('The lamp is blue.')
+  expect(answer.skip?.receipt).toBe('Evidence check finished. The lamp is blue.')
   expect(await cardOf(call, packet.card_key)).toMatchObject({ skip_path: null, evidence_requests: [{ state: 'answered' }] })
 })
 
@@ -207,4 +212,69 @@ it('finalizes only unsent batch items on restart', async () => {
   expect(saved.answer.reconciled).toBe(false)
   expect(saved.answer.items.map(item => item.result)).toEqual(['uncertain', 'skipped'])
   expect(saved.answer.approval?.items[1]?.reason).toContain('never sent')
+})
+
+it.each(['request_changes', 'more_evidence'])('refuses %s after a comment or replacement result', async path => {
+  const { start, source, packets, store } = await setup()
+  const call = await start()
+  const request = displayed(path === 'request_changes' ? fixture.requests.skip_request_changes : fixture.requests.skip_more_evidence)
+  const packet = packets.find(item => item.card_key === request.card_key)!
+  packet.comment_marks = [{ id: 'new', hash: 'changed', at: '2026-12-23T00:00:00Z' }]
+  expect(await call('skip', request)).toMatchObject({ error: { code: 'CONFLICT' } })
+  packet.comment_marks = []
+  store.saveVerdict(packet.card_key, { ...store.latestVerdict(packet.card_key)!, short_reason: 'Replacement' })
+  expect(await call('skip', request)).toMatchObject({ error: { code: 'CONFLICT' } })
+  expect(source.writes).toEqual([])
+  expect(store.requests(packet.card_key, packet.review_cycle_id)).toEqual([])
+})
+
+it('gates standalone inspection and hides the resulting verdict until released', async () => {
+  const { start, switchLive } = await setup()
+  const call = await start()
+  const review = { ...fixture.requests.review, scope: 'live' }
+  expect(await call('review/DEMO-202', review)).toMatchObject({ error: { code: 'FORBIDDEN' } })
+  await switchLive(true)
+  expect(await call('review/DEMO-201', review)).toMatchObject({ error: { code: 'FORBIDDEN' } })
+  expect(await call('review/DEMO-202', review)).toMatchObject({ data: { review_run: { state: 'succeeded' } } })
+  expect(await call('card/DEMO-202')).toMatchObject({ data: { verdict: null, bucket: 'gathering' } })
+})
+
+it('refuses single and batch approvals after a displayed comment disappears', async () => {
+  const { start, packets, source, store } = await setup()
+  const call = await start()
+  const packet = packets.find(row => row.card_key === 'DEMO-202')!
+  const marks = [{ id: '9', at: '2025-01-01T00:00:00Z', hash: 'blue' }]
+  store.saveVerdict(packet.card_key, { ...store.latestVerdict(packet.card_key)!, comments_read: marks })
+  for (const purpose of ['single', 'batch']) {
+    packet.comment_marks = marks
+    const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated&wait=1')).data
+    const selection = tinsnipsSelectionOkSchema.parse(await call('selection', { ...fixture.requests.selection,
+      snapshot_id: queue.snapshot_id, purpose, operation_id: 'select-' + purpose, items: [fixture.requests.selection.items[0]] })).data
+    packet.comment_marks = []
+    const answer = tinsnipsOperationOkSchema.parse(await call('approve', { operation_id: 'approve-' + purpose,
+      selection_id: selection.selection_id, confirmed: true })).data
+    expect(answer.items[0]).toMatchObject({ result: 'skipped', reason: expect.stringContaining('changed') })
+  }
+  expect(source.writes).toEqual([])
+})
+
+it('repairs an HTTP 429 rejection of the return reason without repeating the move', async () => {
+  const { start, source } = await setup()
+  const call = await start()
+  const target = source.jiraTarget as unknown as { fetcher: (url: string, init?: RequestInit) => Promise<Response> }
+  const fetcher = target.fetcher
+  let attempts = 0
+  target.fetcher = async (url, init) => {
+    if (init?.method === 'POST' && url.endsWith('/comment') && ++attempts === 1) return Response.json({}, { status: 429 })
+    return fetcher(url, init)
+  }
+  const request = displayed(fixture.requests.skip_request_changes)
+  const send = async () => tinsnipsOperationOkSchema.parse(await call('skip', request)).data
+  expect((await send()).skip).toMatchObject({ result: 'uncertain', reason: expect.stringContaining('your reason is not on it') })
+  expect(source.status(request.card_key)).toBe('Queued')
+  expect(attempts).toBe(1)
+  expect((await send()).skip).toMatchObject({ result: 'skipped', reason: request.reason })
+  expect((await send()).reconciled).toBe(true)
+  expect(attempts).toBe(2)
+  expect(source.writes).toEqual([request.card_key])
 })

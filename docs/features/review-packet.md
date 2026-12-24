@@ -107,6 +107,46 @@ the card description. Each design revision records its own `inferred` flag.
 Cards sharing a GitHub pull request link to one another and retain separate
 findings.
 
+## Private TinSnips review
+
+Use the main server with [Jira work configured](jira-work.md#private-server-configuration)
+and Tailscale Serve forwarding to loopback. Set `ask.ownerLogins` in `config.json`
+to the owner's Tailscale login in a one-element array. The API checks the
+`Tailscale-User-Login` header from the local proxy. Allow the page's exact HTTPS
+origin in `TINSTAR_CORS_ORIGINS` if Reach hasn't registered it. The development
+proxy strips Tailscale identity headers.
+
+Keep settings, results, clips and pictures under the [private configuration
+root](../../README.md#access-and-configuration), outside the checkout.
+Set `tinsnips.results` to the absolute path of the folder containing
+`results.jsonl` and the corresponding `cards/<card-key>.json` exports.
+TinSnips treats a comment labelled `[independent check]` as reported evidence
+when assembling a card. The label alone cannot establish independent proof.
+
+After checking the [owner note](../../src/shared/ownerNote.ts), map the card
+key in `released.json` at the configuration root to the verdict's exact
+`logged_at` string. Without a valid note and matching release, the live result
+stays under **Being prepared**. A refreshed result needs its own release.
+For an individual decision with a known gap, use the [open-point release
+format](../../src/server/tinsnips/openPoints.ts) instead of the timestamp alone.
+Name every unproven criterion and check the gap text that approval will record.
+
+For prepared media, put the [clip metadata](../../src/server/tinsnips/prepared.ts)
+in `prepared-clips/<card-key>.json` alongside the video, captions and optional
+JPEG poster. Its result timestamp must match the release.
+
+Live actions default to off. To enable owner decisions, set `tinsnips.liveActions`
+to `true`, list permitted Jira keys in `tinsnips.live_action_cards` and list
+devices that may only read in `tinsnips.no_write_hosts`. An empty host list
+or a failed `tailscale whois` lookup blocks owner writes.
+
+For a separate test copy, run `npm run tinsnips` with a built client and a
+separate `TINSTAR_CONFIG_HOME`. The pilot listens on loopback port 8454 by
+default. Only the pilot uses [`tinsnips.test_identity`](../../src/server/tinsnips/config.ts).
+It makes real Jira transitions under the test name without the owner device
+check. Restrict both card lists to test keys and start each title with
+`TEST CARD`.
+
 ## Inspector reviewer CLI
 
 Set `REVIEW_DIR` to a private directory outside the checkout. Run the examples
@@ -116,6 +156,11 @@ before running a review. Coverage reflects the supplied records, and `--only`
 limits it to the selected keys. The CLI writes local reports without changing
 cards or reviews, sending messages or releasing work.
 
+Incomplete comment history blocks acceptance for both supplied and rebuilt
+packets. If the export sets `more_comments` to true or the packet sets
+`coverage_notes.comments_complete` to false, fetch all comment pages and
+refresh the affected inputs.
+
 ```sh
 npx tsx src/server/inspector/reviewer/cli.ts --mode queue --cards "$REVIEW_DIR/queue" \
   --packets "$REVIEW_DIR/packets" --out "$REVIEW_DIR/review.md" --log "$REVIEW_DIR/queue.jsonl"
@@ -124,10 +169,16 @@ npx tsx src/server/inspector/reviewer/cli.ts --mode queue --cards "$REVIEW_DIR/q
 Each model call uses a separate read-only `codex exec` session. The CLI uses
 a matching packet from `--packets` when available and otherwise infers one from
 card history. For missing proof or the first open evidence request, it makes one
-bounded check. It uses `gh-axi` for up to 3 PRs sharing an 80,000-character
-diff budget. Check `pr_diff_coverage` for omitted files. It uses `gh` to find
-runs for cited commits and PR merge commits, with up to 4 workflow discovery
-reads and 8 selected runs. It records the result, commit, branch, trigger and
+bounded check. It uses `gh-axi` for pull request details and checks and
+`gh pr diff` for the raw change. Up to 3 PRs share an 80,000-character diff
+budget. Inspector splits the diff by file and keeps the `changed_files` list
+separate from this budget. Check `pr_diff_coverage` for cut or omitted files
+and `pr_diff_unread` for read failures or incomplete file lists. An unavailable
+list does not mean the PR changed no files.
+
+Inspector uses `gh` to find runs for cited commits and PR merge commits,
+with up to 4 workflow discovery reads and 8 selected runs. It records the
+result, commit, branch, trigger and
 jobs, compares reruns with the first attempt when available, and reads up to
 4 job log excerpts. A green run supports only what it checked on that commit.
 
@@ -171,10 +222,17 @@ When a supplied inferred packet contains only the `no-criteria` placeholder,
 Inspector looks for testable requirements before opening evidence. Each
 `FOUND-*` criterion cites exact words from the description or a recorded
 owner decision. The owner's words take precedence. The placeholder itself
-can never pass.
+can never pass. When a new plan replaces it, Inspector drops the placeholder
+question. Recorded owner holds still apply, and the new judgment can ask
+about the replacement requirements.
 
-For a reconstructed free-text plan, the reviewer checks the title and up to 40
-sentences. Overflow blocks acceptance. The report explains which sentences
+Inspector excludes recognized commands addressed to the reviewer from card
+requirements and owner summaries. Ordinary approval and payment requirements
+remain. Quoted passages on either side of a removed command stay separate.
+
+For a reconstructed free-text plan, the reviewer checks the title if it
+survives filtering and up to 40 description sentences. Overflow blocks
+acceptance. The report explains which sentences
 count as background and distinguishes cautions from gaps in required proof.
 
 Missing evidence or attribution calls for proof from the worker. A fix
@@ -244,6 +302,9 @@ reviewer notes the record and never asks the owner to repeat an earlier
 answer. Only when a needed choice is still unknown does the reviewer ask
 for that choice in plain words. Questions show dates as a plain day
 (`YYYY-MM-DD`), never a full timestamp.
+
+The owner's next step follows the final recommendation. When Inspector
+overrides the proposed action, it discards the draft next step.
 
 Each proposal includes at most one question in a single plain sentence of
 at most 25 words. Questions normally omit criterion IDs and comment numbers.

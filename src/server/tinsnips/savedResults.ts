@@ -5,10 +5,13 @@ import { importVerdicts } from './import'
 import type { TinsnipsStore } from './store'
 import { getConfigRoot } from '../configRoot'
 
-const seen = new Map<string, string>()
+const seen = new WeakMap<TinsnipsStore, string>()
+const pending = new WeakMap<TinsnipsStore, Promise<boolean>>()
 
 /** Import saved Inspector results when the folder is configured and the log changed. */
 export async function refreshSavedResults(store: TinsnipsStore, root = getConfigRoot()): Promise<boolean> {
+  const running = pending.get(store)
+  if (running) return running
   const folder = loadTinsnipsConfigSync(root).results
   if (!folder || !existsSync(folder)) return false
   const log = join(folder, 'results.jsonl')
@@ -18,10 +21,13 @@ export async function refreshSavedResults(store: TinsnipsStore, root = getConfig
   } catch {
     stamp = 'missing'
   }
-  const key = `${root}\0${folder}`
-  if (seen.get(key) === stamp) return false
-  seen.set(key, stamp)
   if (stamp === 'missing') return false
-  const counts = await importVerdicts(folder, store)
-  return counts.imported + counts.refreshed > 0
+  const key = JSON.stringify([folder, stamp])
+  if (seen.get(store) === key) return false
+  const task = importVerdicts(folder, store).then(counts => {
+    if (!counts.unreadable) seen.set(store, key)
+    return counts.imported + counts.refreshed > 0
+  }).finally(() => pending.delete(store))
+  pending.set(store, task)
+  return task
 }

@@ -234,21 +234,19 @@ it('shows no artificial decision or internal criterion id for an unchecked card'
   fireEvent.click(await screen.findByText('Review'))
   const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
   fireEvent.click(within(dialog).getByText('more'))
+  fireEvent.click(within(dialog).getByText(/Checks and evidence/))
   expect(within(dialog).getByText('Not checked yet.')).toBeVisible()
   expect(dialog).not.toHaveTextContent(/no-criteria|Your decision|What the tester saw/)
 })
 
-it('shows the queue title, clip and owner text before the detail response arrives', async () => {
+it('shows the queue title and loading line before the detail response arrives', async () => {
   const client = new SampleTinSnipsClient()
   vi.spyOn(client, 'loadCard').mockReturnValue(new Promise(() => {}))
   render(<TinSnipsApp client={client} />)
   fireEvent.click(await screen.findByText('Spot-check'))
-  const pending = within(screen.getByRole('dialog', { name: 'Keep sample export jobs idempotent' }))
+  const pending = within(screen.getByRole('dialog'))
   expect(pending.getByRole('heading')).toHaveTextContent('Keep sample export jobs idempotent')
-  expect(pending.getByText('You asked for')).toBeVisible()
-  expect(pending.getByText('You got')).toBeVisible()
-  expect(pending.queryByText('Loading the card')).toBeNull()
-  expect(pending.getByRole('button', { name: /Queue/ }).querySelector('svg')).toBeTruthy()
+  expect(pending.getByRole('status')).toHaveTextContent('Loading the card')
   expect(pending.queryByText('Approve')).toBeNull()
 })
 

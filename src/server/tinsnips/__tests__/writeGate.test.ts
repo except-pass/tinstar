@@ -1,3 +1,5 @@
+import { writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import type { IncomingMessage } from 'node:http'
 import { afterEach, expect, it, vi } from 'vitest'
 import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsCardOkSchema, tinsnipsOperationOkSchema } from '../../../shared/tinsnipsApi'
@@ -108,4 +110,20 @@ it('keeps live actions off without a list', async () => {
     expect(await skip(phone, 'DEMO-201')).toMatchObject(refused(LIVE_ACTIONS_OFF_MESSAGE))
     expect(cards.writes).toEqual([])
   }
+})
+
+it('does not repair a missing Jira reason after removing just that card', async () => {
+  const { root, skip, cards, call, notes } = await liveApi({ whois, tinsnips: listed })
+  const saved = (cards as unknown as { notes: Map<string, unknown[]> }).notes
+  const set = saved.set.bind(saved)
+  saved.set = () => { throw new Error('Comment unavailable') }
+  await skip(phone, 'DEMO-201')
+  expect(cards.status('DEMO-201')).toBe('Queued')
+  saved.set = set
+  await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'] },
+    tinsnips: { ...listed, liveActions: true, live_action_cards: ['DEMO-202'] } }))
+  await call(phone, 'operation/skip-request_changes-DEMO-201')
+  await skip(phone, 'DEMO-201')
+  expect(notes('DEMO-201')).toBe('[]')
+  expect(cards.writes).toEqual(['DEMO-201'])
 })

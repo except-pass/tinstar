@@ -45,6 +45,7 @@ export function SkipSheet({ cardId, busy, error, onCancel, onLater, onNote }: Sk
           <Icon id="close" />
         </button>
       </div>
+      {busy && mode === 'more_evidence' && <p role="status">Checking the requested evidence.</p>}
       {error ? <p className="action-error">{error}</p> : null}
       {mode === 'menu' ? (
         <>

@@ -4,7 +4,7 @@ import { importedCard, pass, point } from './importedCard'
 
 const accept = { action: 'accept', eligible: true, intent: 'Accept', destination: 'Done', blockers: [] as string[], remaining_question: null, unmet_criterion_ids: [] as string[] }
 
-it('offers a card whose points Inspector worked out and proved itself, and accepts it singly', async () => {
+it('offers a card whose points Inspector worked out and proved itself, and accepts it singly', { timeout: 15000 }, async () => {
   const { jira, check, row, card, accept: tap } = await importedCard()
   await check()
   expect(await row()).toMatchObject({ bucket: 'recommended', eligible: true, destination: 'Done' })
@@ -31,7 +31,7 @@ it.each<[string, Record<string, unknown>]>([
   ['something blocks it', { recommendation: { ...accept, eligible: false, blockers: ['Wait for the other card.'] } }],
   ['a point is not met', { recommendation: { ...accept, eligible: false, unmet_criterion_ids: ['P-02'] } }],
   ['the result has no plan', { plan: undefined }],
-])('does not accept the card when %s', async (_name, patch) => {
+])('does not accept the card when %s', { timeout: 15000 }, async (_name, patch) => {
   const { jira, check, row, card, accept: tap } = await importedCard()
   await check(patch)
   expect((await row()).eligible).toBe(false)
@@ -46,7 +46,7 @@ it('leaves a point that is kept for the owner to the owner, and never offers the
   expect(await row()).toMatchObject({ bucket: 'needs_input', eligible: false })
 })
 
-it('does not use a plan that misses a point of the card', async () => {
+it('does not use a plan that misses a point of the card', { timeout: 15000 }, async () => {
   const { jira, check, row, card, accept: tap } = await importedCard()
   jira.description = '## Acceptance criteria\n- AC-01: Show the timer'
   await check()

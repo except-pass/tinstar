@@ -130,8 +130,9 @@ export class TinsnipsStore {
     `).run(cardKey, JSON.stringify(payload))
   }
 
-  clearSkip(cardKey: string) {
-    this.db.prepare('DELETE FROM skips WHERE card_key = ?').run(cardKey)
+  clearSkip(cardKey: string, operationId: string) {
+    return this.db.prepare("DELETE FROM skips WHERE card_key = ? AND json_extract(payload, '$.operation_id') = ? AND json_extract(payload, '$.path') = 'later'")
+      .run(cardKey, operationId).changes === 1
   }
 
   skip(cardKey: string, cycle: string, version: string): TinsnipsSkipRequest | null {
@@ -172,6 +173,7 @@ export class TinsnipsStore {
       for (const item of answer.items) {
         if (item.result !== 'uncertain' || entry.writes[item.card_key]) continue
         item.result = 'skipped'
+        if (request) item.receipt = message
         item.reason = request?.result?.blocker ?? (request?.state === 'answered' ? 'Evidence received.' : 'The change was never sent.')
       }
       this.saveOperation(answer.operation_id, entry)
@@ -245,6 +247,10 @@ export class TinsnipsStore {
   snapshot(snapshotId: string): unknown | null {
     const row = this.db.prepare('SELECT payload FROM snapshots WHERE snapshot_id = ?').get(snapshotId) as { payload: string } | undefined
     return row ? JSON.parse(row.payload) : null
+  }
+
+  invalidateSnapshots(scope: string) {
+    this.db.prepare("UPDATE snapshots SET scope = 'expired' WHERE scope = ?").run(scope)
   }
 
   latestSnapshot(scope: string): { snapshot_id: string; payload: unknown } | null {

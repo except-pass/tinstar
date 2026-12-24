@@ -94,14 +94,14 @@ describe('chapter plan', () => {
     expect(plan.notes.join(' ')).toContain('Late at 6:40 is after the end')
   })
 
-  it('names recordings that got no clip and uses one copy of a duplicate', () => {
-    const plan = planChapters(demoContext({ media: [
-      lamp, demoMedia('5002', 'lamp.mp4', { size_bytes: lamp.size_bytes }), demoMedia('5003', 'other.mp4'),
-    ] }))
-    expect(plan.chapters).toHaveLength(1)
-    expect(plan.notes).toEqual(expect.arrayContaining([
-      expect.stringContaining('attached more than once'), expect.stringContaining('No time is cited for other.mp4'),
-    ]))
+  it('keeps distinct recordings with matching names and sizes and follows exact ids', () => {
+    const media = [lamp, demoMedia('5002', 'lamp.mp4', { size_bytes: lamp.size_bytes }), demoMedia('5003', 'other.mp4')]
+    const moments = { 5002: [{ at_s: 25, label: 'Second upload', source: 'contract' }] }
+    const plan = planChapters(demoContext({ media, moments }))
+    expect(plan.chapters.map(item => item.recording?.media_id)).toEqual(['5002'])
+    expect(plan.notes.join(' ')).toContain('No time is cited for other.mp4')
+    expect(scanCitations('Attachment 5002 lamp.mp4 at 0:12', media).citations[0]?.media.media_id).toBe('5002')
+    expect(scanCitations('lamp.mp4 at 0:12', media).citations).toEqual([])
   })
 
   it('does not narrate an incomplete question as a cited observation', () => {
@@ -173,4 +173,15 @@ describe('chapter plan', () => {
 it('does not substitute another recording for a missing named file', () => {
   expect(times('Video missing.mp4 at 0:12 shows the failure.')).toEqual([])
   expect(times('lamp.mp4 at 0:05. Video missing.mp4 at 0:12.')).toEqual([['lamp.mp4', 5]])
+})
+
+it('prefers full filenames over attachment numbers and leaves ambiguous references unassigned', () => {
+  const files = [demoMedia('12345', 'old.mp4'), demoMedia('67890', 'demo-12345.mp4')]
+  expect(times('demo-12345.mp4 at 0:12', files)).toEqual([['demo-12345.mp4', 12]])
+  expect(times('attachment 12345 at 0:12', files)).toEqual([['old.mp4', 12]])
+  expect(times('12345-old.mp4 at 0:12', files)).toEqual([['old.mp4', 12]])
+  expect(times('build 12345 at 0:12', files)).toEqual([])
+  expect(times('attachment 12345 and attachment 67890 at 0:12', files)).toEqual([])
+  const named = demoMedia('54321', '12345-old.mp4')
+  expect(times('12345-old.mp4 at 0:12', [...files, named])).toEqual([[named.filename, 12]])
 })

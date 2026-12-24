@@ -36,23 +36,20 @@ describe('TinSnips playback restore', () => {
       timeS: 12,
       playing: false,
       selectedIds: ['DEMO-202'],
-      selectedVersions: { 'DEMO-202': JSON.stringify([card.packetVersion, card.verdictAt, card.ownerQuestion]) },
+      selectedVersions: { 'DEMO-202': JSON.stringify([card.packetVersion, card.textVersion, card.resultVersion, card.commentMarks ?? [], card.verdictAt, card.ownerQuestion]) },
       revision: card.revision!,
     })
     render(<TinSnipsApp client={client} />)
-    await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' }, { timeout: 5000 })
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeInTheDocument(), { timeout: 5000 })
-    const first = screen.getByRole('dialog', { name: 'Keep sample export jobs idempotent' })
+    const first = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' }, { timeout: 5000 })
     const firstVideo = first.querySelector('video')
     expect(firstVideo).toBeTruthy()
-    await waitFor(() => expect(firstVideo!.currentTime).toBe(12))
+    expect(firstVideo!.currentTime).toBe(12)
     expect(firstVideo!.getAttribute('src')).toContain('/clip')
     expect(screen.getByRole('button', { name: 'Approve 1' })).toBeInTheDocument()
     expect(loadReturnState()).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeInTheDocument(), { timeout: 5000 })
-    const second = screen.getByRole('dialog', { name: 'Hold sample checkout until production verification' })
+    const second = await screen.findByRole('dialog', { name: 'Hold sample checkout until production verification' }, { timeout: 5000 })
     const secondVideo = second.querySelector('video')
     expect(secondVideo).toBeTruthy()
     expect(secondVideo!.currentTime).toBe(0)

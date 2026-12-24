@@ -7,6 +7,7 @@ import type { QueueAnswer, QueueCard, QueueFilter } from './types'
 interface QueueViewProps {
   selectedCount: number
   onResetSelection: () => void
+  onRestore?: (cardId: string, skipId: string) => void
   answer: QueueAnswer
   filter: QueueFilter
   searchOpen: boolean
@@ -32,6 +33,7 @@ export function QueueView({
   answer,
   selectedCount,
   onResetSelection,
+  onRestore,
   filter,
   searchOpen,
   search,
@@ -51,6 +53,8 @@ export function QueueView({
   const ready = visibleCards(answer, filter, search)
   const prepared = answer.cards.filter((card) => card.group === 'gathering' && !ready.includes(card)
     && [card.id, card.area, card.title, card.preparedTitle].join(' ').toLowerCase().includes(term.toLowerCase()))
+  const skipped = filter === 'all' ? answer.cards.filter(card => card.group === 'skipped'
+    && [card.id, card.area, card.title].join(' ').toLowerCase().includes(term.toLowerCase())) : []
   const visible = filter === 'all' && preparedOpen ? [...ready, ...prepared] : ready
   const showGathering = filter === 'all' && prepared.length > 0
   const readyCount = needs.length + rec.length
@@ -151,7 +155,7 @@ export function QueueView({
           </button>
         )}
         {visible.length === 0 ? (
-          showGathering ? null : <p className="empty">{term ? 'No matching cards.' : 'No cards left in this view.'}</p>
+          showGathering || skipped.length ? null : <p className="empty">{term ? 'No matching cards.' : 'No cards left in this view.'}</p>
         ) : (
           visible.map((card) => {
             const ask = needs.includes(card)
@@ -176,6 +180,15 @@ export function QueueView({
             )
           })
         )}
+        {skipped.map(card => (
+          <div key={card.id} className="row">
+            <span className="card-key dim">{card.id}</span>
+            <span><span className="meta">Skipped for now</span><h3>{card.title}</h3></span>
+            <button className="btn" type="button" disabled={!card.skipId || !onRestore ||
+              (!answer.sample && (!answer.liveActionsEnabled || !card.liveActionAllowed))}
+              onClick={() => onRestore?.(card.id, card.skipId!)}>Show it again</button>
+          </div>
+        ))}
       </section>
     </main>
   )

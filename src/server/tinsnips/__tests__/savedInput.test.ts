@@ -44,6 +44,8 @@ it.each<[string, (jira: Awaited<ReturnType<typeof importedCard>>['jira']) => voi
 
 it.each<[string, (jira: Awaited<ReturnType<typeof importedCard>>['jira']) => void]>([
   ['a comment', jira => { jira.comments.push({ ...jira.comments[0], id: '2', body: 'It froze.', created: later }) }],
+  ['a title-only edit', jira => { jira.title = 'A different timer' }],
+  ['a description edit', jira => { jira.description = 'Show a different timer.' }],
   ['a file', jira => { jira.files.push({ ...jira.files[0]!, id: '72', filename: 'new.txt' }) }],
 ])('treats a result that was current as outdated after %s', async (_name, change) => {
   const { jira, check, row, accept } = await importedCard()

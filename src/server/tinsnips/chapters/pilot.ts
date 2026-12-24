@@ -58,12 +58,14 @@ export function mediaFromPacket(packet: ReviewPacket, card?: { comments?: Array<
   })
 }
 
-function localMedia(root: string): FetchMedia {
+function localMedia(root: string, attachments: TinsnipsMediaDescriptor[]): FetchMedia {
   return async media => {
     const folder = join(root, media.card_key)
-    const name = existsSync(folder)
-      ? readdirSync(folder).find(file => file === media.filename || file.startsWith(`${media.media_id}.`) || file.startsWith(`${media.media_id}-`))
-      : undefined
+    const files = existsSync(folder) ? readdirSync(folder) : []
+    const byId = files.filter(file => (file.startsWith(media.media_id + '.') || file.startsWith(media.media_id + '-'))
+      && !attachments.some(other => other.media_id !== media.media_id && other.filename === file))
+    const name = byId.length === 1 ? byId[0] : files.find(file => file === media.filename
+      && !attachments.some(other => other.media_id !== media.media_id && other.filename === file))
     return name
       ? { ok: true, path: join(folder, name) }
       : { ok: false, kind: 'missing_media', reason: `${media.filename} was not downloaded for this pilot.` }
@@ -127,10 +129,9 @@ export async function runPilot(input: PilotInput, log: (line: string) => void = 
     return { results, problems, reel }
   }
   if (!input.media) throw new Error('Making clips requires a media folder.')
-  const fetchMedia = localMedia(input.media)
   for (const { packet, media } of cards) {
     const verdict = verdicts.get(packet.card_key) ?? null
-    const made = await service.make({ packet, verdict, media, moments: moments[packet.card_key] }, fetchMedia)
+    const made = await service.make({ packet, verdict, media, moments: moments[packet.card_key] }, localMedia(input.media, media))
     const files = made.chapters.flatMap(chapter => {
       const file = chapter.current && chapter.media_url && chapter.media_id ? service.clipPath(packet.card_key, chapter.media_id) : null
       return file ? [{ chapter_id: chapter.chapter_id, file, bytes: statSync(file).size }] : []

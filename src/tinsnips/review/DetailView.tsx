@@ -81,7 +81,7 @@ export function DetailView({
   remainingApprovals,
   onApproveRest,
 }: DetailViewProps) {
-  const actionsEnabled = enabled && !gathering
+  const actionsEnabled = enabled && !gathering && !card.stale
   const showArea = card.area && card.area !== 'Not recorded' &&
     card.area.trim().toLowerCase() !== card.workItem?.label.trim().toLowerCase()
   const showProblem = card.problem && card.problem !== 'Not recorded'
@@ -552,7 +552,7 @@ export function DetailView({
             Checks and evidence <small>{card.criteria.length} {card.criteria.length === 1 ? 'check' : 'checks'}</small>
           </summary>
           {checksOpen ? <>
-          {!gathering && <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={busy || refreshing || card.reviewRun.state === 'running'}>
+          {!gathering && <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={!enabled || busy || refreshing || card.reviewRun.state === 'running'}>
             Refresh evidence
           </button>}
           {!hasVisual && !sourceNotice && formats}
