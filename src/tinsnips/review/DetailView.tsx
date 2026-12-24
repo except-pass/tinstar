@@ -480,7 +480,7 @@ export function DetailView({
             {card.ownerNote.question ? <p className="owner-question">{card.ownerNote.question}</p> : null}
           </div>
         ) : gathering && !fromTopic ? <p className="notice">This card is still being prepared.</p> : null}
-        <details open={moreOpen} onToggle={event => setMoreOpen((event.target as HTMLDetailsElement).open)}>
+        <details open={moreOpen} onToggle={event => setMoreOpen(event.currentTarget.open)}>
           <summary>more</summary>
         <div className="crumb">
           {showArea && <span className="area">{card.area}</span>}

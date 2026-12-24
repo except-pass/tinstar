@@ -204,3 +204,27 @@ it('opens a thrown-away page again at the reading place, with the same parts ope
   fireEvent.load(picture)
   expect(body.scrollTop).toBe(120)
 })
+
+it('keeps "more" closed after loading again when only a part inside it was open', async () => {
+  const title = 'Confirm sample cart footer spacing'
+  const parts = () => {
+    const more = screen.getByText('more', { selector: 'summary' }).closest('details')!
+    return { more, nested: more.querySelector('details')! }
+  }
+  const first = render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
+  fireEvent.click(await screen.findByRole('heading', { level: 3, name: title }))
+  const dialog = await screen.findByRole('dialog', { name: title })
+  parts().nested.open = true
+  fireEvent(parts().nested, new Event('toggle'))
+  expect(parts().more.open).toBe(false)
+  fireEvent.click(dialog.querySelector('a[target="_blank"]')!)
+  window.dispatchEvent(new Event('pagehide'))
+  first.unmount()
+
+  render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
+  await screen.findByRole('dialog', { name: title })
+  await waitFor(() => expect(parts().nested.open).toBe(true))
+  fireEvent(parts().nested, new Event('toggle'))
+  expect(parts().more.open).toBe(false)
+  expect(parts().nested.open).toBe(true)
+})
