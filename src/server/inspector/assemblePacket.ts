@@ -220,7 +220,22 @@ function grantedWaiver(line: string) {
   return scope && !/\b(?:denied|rejected|revoked|not granted|not approved)\b/i.test(scope) ? scope.trim() : undefined
 }
 
-function criterionParts(text: string, criterionIds: string[], matchIds: ReturnType<typeof criterionMatcher>, explicit: boolean) {
+/** "3 failed" or "Failed: 3", but not "1 of 3 failed", "test 3 failed" or the number in an id. */
+function countsSeveralFailures(line: string) {
+  const counts = [
+    ...line.matchAll(/(?<![\w.#-]|\b(?:test|check|step|case|run|attempt)\s+)(\d+)(?:\s*(?:\/|(?:out )?of)\s*\d+)?\s+(?:(?:[a-z]+\s+)?(?:tests?|checks?|cases?|scenarios?)\s+)?fail(?:ed)?\b/gi),
+    ...line.matchAll(/\bfailed\s*[:=]\s*(\d+)(?=\s*(?:$|[,;(|]|including\b))/gi),
+  ]
+  return counts.some(match => Number(match[1]) > 1)
+}
+
+interface CriterionPart {
+  criterionIds: string[]
+  text: string
+  unclearPass?: boolean
+}
+
+function criterionParts(text: string, criterionIds: string[], matchIds: ReturnType<typeof criterionMatcher>, explicit: boolean): CriterionPart[] {
   if (criterionIds.length < 2) return [{ criterionIds, text }]
 
   const sections = new Map(criterionIds.map(id => [id, [] as string[]]))
@@ -228,6 +243,14 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
   let active: string[] = []
   let depth = 0
   let inSummary = false
+  // unclearPass marks exactly three layouts: a bare label in another requirement's section, a general
+  // pass for a group, and a summary total naming one failure. Every other layout keeps its reading.
+  const unclear = new Set<string>()
+  const ownPass = new Set<string>()
+  const otherFailed = new Set<string>()
+  let sectionIds: string[] = []
+  let sectionDepth = 0
+  let foreignLabel = false
   const lines = text.split(/\r?\n/)
   for (const line of lines) {
     const heading = /^\s*(#+)\s/.exec(line)?.[1]?.length ?? 0
@@ -238,6 +261,11 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
       if (inSummary || ids.length || !depth || heading <= depth) {
         active = ids
         depth = ids.length ? heading : 0
+        foreignLabel = false
+      }
+      if (inSummary || ids.length || heading <= sectionDepth) {
+        sectionIds = ids
+        sectionDepth = heading
       }
     } else {
       let rest = line.replace(/^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?(?:criterion\s*:?\s+)?/i, '')
@@ -255,6 +283,8 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
         active = ids
         inSummary = false
         depth = 0
+        foreignLabel = ids.length === 1 && sectionIds.length > 0 && !sectionIds.includes(ids[0]!)
+          && !rest.trim() && !/^\W*criterion\b/i.test(line)
       } else if (ids.length && (/^\s*(?:[:–—(\[-]|(?:PASS(?:ED)?|OK)\b)/.test(rest) || /^\s*(?:fail(?:ed)?|not ok)\b/i.test(rest))) {
         inline = ids
         if (!depth || active.length > 1) {
@@ -263,15 +293,27 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
         }
       } else if (inSummary && mentioned.length === 1 && hasFailure(line)) {
         inline = mentioned
+        const start = line.replace(/^(?:[\s|*_+-]|\d+[.)]\s|\[[ xX]\])*(?:criterion\s*:?\s*)?/i, '')
+        if (!start.startsWith(mentioned[0]!) && countsSeveralFailures(line)) {
+          for (const id of criterionIds) if (id !== mentioned[0]) otherFailed.add(id)
+        }
       } else if (ids.length) {
         // Prose can describe a failure in this section, but a quoted PASS isn't proof.
         // Without a heading, don't extend a bare label across an ambiguous reference.
         inline = active
         if (!depth) active = []
-        if (textVerdict(line) === 'pass') continue
+        if (textVerdict(line) === 'pass') {
+          for (const id of mentioned) ownPass.add(id)
+          continue
+        }
       }
     }
     const targets = inline ?? active
+    if (textVerdict(line) === 'pass') {
+      const named = matchIds(line)
+      const general = !named.length && (targets.length > 1 || foreignLabel)
+      for (const id of named.length ? named : targets) (general ? unclear : ownPass).add(id)
+    }
     if (!targets.length) outside.push(line)
     for (const id of targets) sections.get(id)?.push(line)
   }
@@ -282,7 +324,11 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
   const sharedFailure = textVerdict(shared) === 'fail'
   return [...sections]
     .filter(([, lines]) => explicit || lines.length || sharedFailure)
-    .map(([id, lines]) => ({ criterionIds: [id], text: [...common, ...lines].join('\n') }))
+    .map(([id, lines]) => ({
+      criterionIds: [id],
+      text: [...common, ...lines].join('\n'),
+      unclearPass: otherFailed.has(id) || (unclear.has(id) && !ownPass.has(id)),
+    }))
 }
 
 function inferEnvironment(text: string): string {
@@ -522,6 +568,8 @@ interface ParsedSignal {
   note: string
   waiver?: FindingWaiver
   accessReason: string | null
+  /** The pass was read from a layout that does not say which requirement passed. */
+  unclearPass?: boolean
 }
 
 function isGap(signal: ParsedSignal): signal is ParsedSignal & { outcome: 'missing' | 'inaccessible' | 'not_generated' } {
@@ -722,6 +770,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
         note: outcome === 'fail' ? failureNote(outsideWaiverBody, note) : note,
         waiver,
         accessReason,
+        unclearPass: !comment.outcome && part.unclearPass,
       })
     }
   }
@@ -789,6 +838,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
           buildRevision: attBuild,
           note: outcome === 'fail' ? failureNote(part.text, note) : note,
           accessReason: isAvailable ? null : (att.access_reason ?? 'Attachment inaccessible'),
+          unclearPass: !att.outcome && part.unclearPass,
         })
       }
     }
@@ -920,8 +970,23 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
       }
     }
 
-    if (latestCheck?.outcome === 'pass') {
+    // An unclear pass proves nothing. An earlier clear one still counts unless a failure followed it.
+    const decidedPass = (finding: ReviewFinding, deciding: ParsedSignal, allowed: ParsedSignal[], seen: ParsedSignal[], prefix = ''): ReviewFinding => {
+      if (!deciding.unclearPass) return finding
+      const clear = [...allowed].reverse().find(signal => !signal.unclearPass
+        && !seen.slice(seen.indexOf(signal) + 1).some(later => later.outcome === 'fail'))
+      if (!clear) return { ...finding, state: 'unknown', note: 'The text does not say clearly which requirement passed.' }
       return {
+        ...finding,
+        verifier: clear.verifier,
+        checked_at: clear.capturedAt,
+        evidence_ids: [clear.evidenceId],
+        note: prefix + clear.note,
+      }
+    }
+
+    if (latestCheck?.outcome === 'pass') {
+      return decidedPass({
         criterion_id: cid,
         state: 'pass',
         basis: 'independent',
@@ -929,20 +994,21 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
         checked_at: latestCheck.capturedAt,
         evidence_ids: [latestCheck.evidenceId],
         note: latestCheck.note,
-      }
+      }, latestCheck, available.filter(s => s.basis === 'independent' && s.outcome === 'pass' && s.buildRevision !== 'unreported'), available)
     }
 
     const reportedPass = [...currentAvailable].reverse().find(s => s.basis === 'reported' && s.outcome === 'pass' && s.buildRevision !== 'unreported')
     if (reportedPass) {
-      return {
+      const prefix = 'Worker reported pass (not yet independently verified): '
+      return decidedPass({
         criterion_id: cid,
         state: 'pass',
         basis: 'reported',
         verifier: reportedPass.verifier,
         checked_at: reportedPass.capturedAt,
         evidence_ids: [reportedPass.evidenceId],
-        note: `Worker reported pass (not yet independently verified): ${reportedPass.note}`,
-      }
+        note: prefix + reportedPass.note,
+      }, reportedPass, currentAvailable.filter(s => s.basis === 'reported' && s.outcome === 'pass' && s.buildRevision !== 'unreported'), currentAvailable, prefix)
     }
 
     if (currentAvailable.length > 0) {
