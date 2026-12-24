@@ -26,7 +26,7 @@ const readyForReviewStatusId = '10078'
 const logicalStatus = (name: string, id?: unknown) => name === 'To Do' ? 'Todo' : name === 'In Review' ? 'In review' : name === 'Review' && String(id) === readyForReviewStatusId ? 'Ready for Review' : name
 const nativeStatus = (name: string) => name === 'Todo' ? 'To Do' : name === 'In review' ? 'In Review' : name === 'Ready for Review' ? 'Review' : name
 export class JiraWriteError extends Error {
-  constructor(readonly status: number, readonly method: string, public partial = false) { super(`Jira HTTP ${status}`) }
+  constructor(readonly status: number, readonly method: string, public partial = false, readonly retryAfterMs?: number) { super(`Jira HTTP ${status}`) }
 }
 export class JiraAttachmentPreflightError extends Error {}
 export class JiraMappingError extends Error {}
@@ -146,7 +146,12 @@ export class JiraClient {
         'X-Force-Accept-Language': 'true',
         Authorization: this.authorization,
         ...(init.body && !(init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}), ...init.headers } })
-    if (!response.ok) { await response.body?.cancel(); throw new JiraWriteError(response.status, init.method ?? 'GET') }
+    if (!response.ok) {
+      await response.body?.cancel()
+      const retry = response.headers.get('Retry-After')
+      const seconds = retry && /^\d+(\.\d+)?$/.test(retry) ? Number(retry) : NaN
+      throw new JiraWriteError(response.status, init.method ?? 'GET', false, Number.isFinite(seconds) ? Math.max(0, seconds * 1000) : undefined)
+    }
     return response
   }
   protected async request(path: string, method = 'GET', body?: unknown, signal?: AbortSignal, fetcher = this.fetcher): Promise<Record<string, any>> {

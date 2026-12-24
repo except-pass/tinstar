@@ -38,7 +38,7 @@ export async function importedCard() {
   }, root, (async (raw: string, init?: RequestInit) => {
     const url = new URL(raw)
     const path = url.pathname.split('/rest/api/3/')[1]!
-    if (jira.fails && path.includes(jira.fails)) return Response.json({}, { status: 503 })
+    if (jira.fails && path.includes(jira.fails)) return Response.json({}, { status: 503, headers: { 'Retry-After': '0' } })
     if (path === 'myself') return Response.json({ accountId: 'demo-service' })
     if (path === 'serverInfo') return Response.json({ serverTime: new Date().toISOString() })
     if (path.startsWith('attachment/content/')) return new Response('All fine.')
@@ -120,7 +120,7 @@ export async function importedCard() {
     return tinsnipsQueueOkSchema.parse(await call('queue?scope=live&wait=1')).data
   }
   const row = async () => (await queue()).cards[0]!
-  const card = async () => tinsnipsCardOkSchema.parse(await call('card/DEMO-51?scope=live')).data
+  const card = async () => tinsnipsCardOkSchema.parse(await call('card/DEMO-51?scope=live&wait=1')).data
   let operation = 0
   /** The owner taps Approve on the open card. Returns the result, or the refusal. */
   const accept = async (purpose = 'single', beforeConfirm?: () => unknown): Promise<string> => {

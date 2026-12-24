@@ -54,7 +54,7 @@ export function QueueView({
   const term = search.trim()
   const ready = visibleCards(answer, filter, search)
   const prepared = answer.cards.filter((card) => card.group === 'gathering' && !card.topic && !ready.includes(card)
-    && [card.id, card.area, card.title].join(' ').toLowerCase().includes(term.toLowerCase()))
+    && [card.id, card.area, card.title, card.preparedTitle].join(' ').toLowerCase().includes(term.toLowerCase()))
   const skipped = filter === 'all' ? answer.cards.filter(card => card.group === 'skipped'
     && [card.id, card.area, card.title].join(' ').toLowerCase().includes(term.toLowerCase())) : []
   const visible = filter === 'all' && preparedOpen ? [...ready, ...prepared] : ready
@@ -185,7 +185,7 @@ export function QueueView({
                     {!gathering && card.area && card.area !== 'Not recorded' && <span className="area">· {card.area}</span>}
                     {!gathering && (card.evidenceRequested ? ' · Evidence requested' : card.held ? ' · Held' : '')}
                   </span>
-                  <h3>{card.title}</h3>
+                  <h3>{card.preparedTitle ?? card.title}</h3>
                 </span>
                 <span className={`status ${tone}`}>
                   <Icon id={gathering ? 'clock' : ask ? 'ask' : 'yes'} size={16} />

@@ -41,7 +41,7 @@ import { getConfigRoot } from '../configRoot'
 import { cardReady, releasedNote } from './ready'
 import { loadTinsnipsConfigSync, liveActionAllowed } from './config'
 import { preparedChapter, preparedClip } from './prepared'
-import { belongsToTopic, groupTopics, topicsForScope, type TopicEntry } from './topics'
+import { belongsToTopic, groupTopics, sameComments, topicsForScope, type TopicEntry } from './topics'
 import { IsolatedSource } from './isolated'
 
 /** Clips help to read a card. Without them the card stays open. */
@@ -182,6 +182,8 @@ export async function buildQueueAnswer(input: {
   /** Live topic cards without a kept copy are left unread so the list is not delayed. */
   deferTopicReads?: boolean
   pendingTopics?: CardListResult['targets']
+  /** A kept card answer whose text and comments still match topics.json. */
+  keptTopic?: (cardKey: string) => { packet: ReviewPacket; hold: TinsnipsHold | null } | undefined
 }): Promise<TinsnipsQueueAnswer> {
   const root = input.root ?? getConfigRoot()
   const released = input.source.kind === 'live' ? input.released ?? releasedResults(root) : undefined
@@ -203,11 +205,15 @@ export async function buildQueueAnswer(input: {
     const releasedResult = Boolean(live && released?.[target.key])
     const topicOnly = live && Boolean(topicEntry) && !releasedResult && !ready
     const previousCopy = input.previous?.get(target.id)
-    const keptCopy = Boolean(listed.complete && previousCopy?.packet.card_key === target.key && (
+    const copyMatchesTopic = !topicEntry || Boolean(previousCopy
+      && textVersion(previousCopy.packet) === topicEntry.text_version
+      && sameComments(previousCopy.packet.comment_marks, topicEntry.comment_marks))
+    const keptCopy = Boolean(listed.complete && previousCopy?.packet.card_key === target.key && copyMatchesTopic && (
       (target.lastEdited && previousCopy.lastEdited === target.lastEdited) || (topicOnly && !target.lastEdited)
     ))
-    if (!ready && (!topicOnly || (input.deferTopicReads && !keptCopy))) {
-      if (topicOnly && input.deferTopicReads && !keptCopy) input.pendingTopics?.push(target)
+    const keptFromCard = topicOnly && !keptCopy ? input.keptTopic?.(target.key) : undefined
+    if (!ready && (!topicOnly || (input.deferTopicReads && !keptCopy && !keptFromCard))) {
+      if (topicOnly && input.deferTopicReads && !keptCopy && !keptFromCard) input.pendingTopics?.push(target)
       return {
         card_key: target.key,
         card_title: target.title,
@@ -245,10 +251,15 @@ export async function buildQueueAnswer(input: {
     let facts: CardFacts | null = null
     const previous = input.previous?.get(target.id)
     try {
-      if (listed.complete && target.lastEdited && previous?.lastEdited === target.lastEdited && previous.packet.card_key === target.key) {
+      if (listed.complete && previous?.packet.card_key === target.key && (
+        (target.lastEdited && previous.lastEdited === target.lastEdited) || (topicOnly && keptCopy)
+      )) {
         packet = previous.packet
         facts = previous.facts
         hold = previous.hold
+      } else if (keptFromCard) {
+        packet = keptFromCard.packet
+        hold = keptFromCard.hold
       } else {
         packet = await input.source.readPacket(target)
         hold = cardHold(packet, await input.source.readHold?.(target))
@@ -268,7 +279,8 @@ export async function buildQueueAnswer(input: {
     const picture = packet?.evidence.find(item => item.source.kind === 'jira_attachment'
       && item.access.status === 'available' && item.media.some(media => media.kind === 'image')
       && (item.build_revision === 'unreported' || revision === 'unreported' || item.build_revision === revision))
-    const clipMedia = !picture && packet && verdict && input.clips && input.source.listMedia
+    const prepared = live ? preparedClip(target.key, verdict?.logged_at, root) : null
+    const clipMedia = !picture && !prepared && packet && verdict && input.clips && input.source.listMedia
       ? await input.source.listMedia(target, packet).catch(() => []) : []
     const poster = picture
       ? `/api/tinsnips/media/${encodeURIComponent(target.key)}/${encodeURIComponent(picture.source.id)}?poster=1`
@@ -296,6 +308,7 @@ export async function buildQueueAnswer(input: {
       result_version: resultVersion(verdict, input.open?.[target.key]),
       area: facts?.area ? cardArea(facts.area) : '',
       poster_url: input.source.kind === 'live' ? poster ?? null : null,
+      prepared_title: prepared?.title ?? null,
       card_url: facts?.card_url ?? null,
       review_cycle_id: packet?.review_cycle_id ?? null,
       packet_version: packet?.packet_version ?? null,
@@ -434,6 +447,7 @@ export async function buildCardAnswer(input: {
   }) ?? { chapters: [], notes: [], unavailable_reason: 'The saved clip could not be read.' }
   const storedChapters: TinsnipsChapter[] = clips.chapters
   const voice = cardVoiceState(storedChapters)
+  const prepared = live && !raw.read_failed ? preparedClip(target.key, verdict?.logged_at, input.root ?? getConfigRoot()) : null
   return tinsnipsCardAnswerSchema.parse({
     schema: TINSNIPS_API_SCHEMA,
     snapshot_id: input.snapshotId,
@@ -490,6 +504,8 @@ export async function buildCardAnswer(input: {
       || liveActionAllowed(loadTinsnipsConfigSync(input.root ?? getConfigRoot()), target.key)),
     voice_available: voice.voice_available,
     voice_notice: voice.voice_notice,
+    prepared_title: prepared?.title ?? null,
+    read_at: new Date().toISOString(),
   })
 }
 

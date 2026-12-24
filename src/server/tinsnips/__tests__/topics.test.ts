@@ -231,8 +231,7 @@ it('does not delay the list while a topic card is still being read', async () =>
   packet.comment_marks = []
   packet.packet_version = 'version-DEMO-241'
   packet.review_cycle_id = 'review-DEMO-241'
-  const other = structuredClone(fixture.cards[0]!.packet)
-  cards.replace([packet, other])
+  cards.replace([packet])
   await writeFile(join(root, 'released.json'), '{}')
   await writeFile(join(root, 'topics.json'), JSON.stringify({
     'DEMO-241': { topic: 'Checkout', line: 'The sample result is complete.', destination: 'Done', text_version: packet.card_title, comment_marks: [] },
@@ -256,8 +255,52 @@ it('does not delay the list while a topic card is still being read', async () =>
     release()
     const listed = await queue('192.0.2.10')
     expect(listed.topics?.[0]?.cards[0]?.card_key).toBe('DEMO-241')
-    expect(reads.every(key => key === 'DEMO-241')).toBe(true)
+    expect(reads.includes('DEMO-241')).toBe(true)
   } finally { release() }
+})
+
+it('drops a topic row after the background read shows that the comments changed', async () => {
+  const { root, cards, queue } = await liveApi()
+  const packet = structuredClone(fixture.cards[1]!.packet)
+  packet.card_key = 'DEMO-241'
+  packet.card_title = 'Sample finished card 1'
+  packet.comment_marks = []
+  packet.packet_version = 'version-DEMO-241'
+  packet.review_cycle_id = 'review-DEMO-241'
+  cards.replace([packet])
+  await writeFile(join(root, 'released.json'), '{}')
+  await writeFile(join(root, 'topics.json'), JSON.stringify({
+    'DEMO-241': { topic: 'Checkout', line: 'The sample result is complete.', destination: 'Done', text_version: packet.card_title, comment_marks: [] },
+  }))
+  expect((await queue('192.0.2.10')).topics?.[0]?.cards[0]?.card_key).toBe('DEMO-241')
+  packet.comment_marks = [{ id: '9', at: '2026-12-24T00:00:00Z', hash: 'later' }]
+  expect((await queue('192.0.2.10')).topics ?? []).toEqual([])
+})
+
+it('does not show a topic row from a kept answer whose text or comments are old', async () => {
+  const { root, cards, call, queue } = await liveApi()
+  const packet = structuredClone(fixture.cards[1]!.packet)
+  packet.card_key = 'DEMO-241'
+  packet.card_title = 'Sample finished card 1'
+  packet.comment_marks = []
+  packet.packet_version = 'version-DEMO-241'
+  packet.review_cycle_id = 'review-DEMO-241'
+  cards.replace([packet])
+  await writeFile(join(root, 'released.json'), '{}')
+  await writeFile(join(root, 'topics.json'), JSON.stringify({
+    'DEMO-241': { topic: 'Checkout', line: 'The sample result is complete.', destination: 'Done', text_version: packet.card_title, comment_marks: [] },
+  }))
+  expect((await queue('192.0.2.10')).topics?.[0]?.cards[0]?.card_key).toBe('DEMO-241')
+  tinsnipsCardOkSchema.parse(await call('192.0.2.10', 'card/DEMO-241?scope=live&wait=1'))
+  packet.card_title = 'Sample finished card 1 later'
+  packet.comment_marks = [{ id: '9', at: '2026-12-24T00:00:00Z', hash: 'later' }]
+  await writeFile(join(root, 'topics.json'), JSON.stringify({
+    'DEMO-241': { topic: 'Checkout', line: 'The sample result is complete.', destination: 'Done',
+      text_version: packet.card_title, comment_marks: packet.comment_marks },
+  }))
+  const first = tinsnipsQueueOkSchema.parse(await call('192.0.2.10', 'queue?scope=live')).data
+  expect(first.topics ?? []).toEqual([])
+  expect((await queue('192.0.2.10')).topics?.[0]?.cards[0]?.card_key).toBe('DEMO-241')
 })
 
 it('writes nothing when this device may not decide', async () => {

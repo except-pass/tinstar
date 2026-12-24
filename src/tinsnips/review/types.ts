@@ -9,6 +9,7 @@ export interface QueueCard {
   id: string
   area: string
   title: string
+  preparedTitle: string | null
   group: QueueGroup
   cardUrl: string | null
   readReason: string | null
@@ -155,6 +156,8 @@ export interface CardDetail {
   id: string
   area: string
   title: string
+  preparedTitle: string | null
+  readAt: string | null
   hold: string | null
   destination: string | null
   batchEligible: boolean

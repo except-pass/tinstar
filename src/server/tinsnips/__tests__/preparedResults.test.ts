@@ -104,7 +104,7 @@ it('serves a matching prepared clip with ranges and skips clip generation', asyn
   await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': verdict.logged_at }))
   await mkdir(join(root, 'prepared-clips'))
   await writeFile(join(root, 'prepared-clips', 'DEMO-202.json'), JSON.stringify({
-    result_at: verdict.logged_at, video: 'clip.mp4', captions: 'clip.vtt', poster: 'clip.jpg',
+    result_at: verdict.logged_at, video: 'clip.mp4', captions: 'clip.vtt', poster: 'clip.jpg', title: 'Sample clip title',
   }))
   await writeFile(join(root, 'prepared-clips', 'clip.mp4'), '0123456789')
   await writeFile(join(root, 'prepared-clips', 'clip.vtt'), 'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nSample clip.\n\n2\n00:00:35.000 --> 00:00:40.250\n123\n')
@@ -120,6 +120,9 @@ it('serves a matching prepared clip with ranges and skips clip generation', asyn
     poster_url: '/api/tinsnips/media/DEMO-202/prepared-poster',
   })
   expect(card.chapters[0]!.captions[0]?.text).toBe('Sample clip.')
+  expect(card.prepared_title).toBe('Sample clip title')
+  const queue = tinsnipsQueueOkSchema.parse(await (await call('queue?wait=1')).json()).data
+  expect(queue.cards.find(row => row.card_key === 'DEMO-202')?.prepared_title).toBe('Sample clip title')
   expect(card.chapters[0]).toMatchObject({ duration_s: 40.25, end_s: 40.25, voice_available: false })
   expect(card.chapters[0]!.captions[1]).toEqual({ start_s: 35, end_s: 40.25, text: '123' })
   const part = await call('media/DEMO-202/prepared', undefined, { ...ownerHeaders, Range: 'bytes=2-4' })
@@ -127,7 +130,13 @@ it('serves a matching prepared clip with ranges and skips clip generation', asyn
   expect(await part.text()).toBe('234')
   const captions = await call('media/DEMO-202/prepared-captions')
   expect(await captions.text()).toContain('Sample clip.')
+  const reads = { packet: 0, list: 0 }
+  const readPacket = source.readPacket.bind(source)
+  const listReviewCards = source.listReviewCards.bind(source)
+  source.readPacket = async target => { reads.packet++; return readPacket(target) }
+  source.listReviewCards = async () => { reads.list++; return listReviewCards() }
   const poster = await call('media/DEMO-202/prepared-poster', undefined, { ...ownerHeaders, Range: 'bytes=0-3' })
+  expect(reads).toEqual({ packet: 0, list: 0 })
   expect(poster.status).toBe(206)
   expect(poster.headers.get('content-type')).toMatch(/image\/jpeg/)
   expect(await poster.text()).toBe('jpeg')
@@ -140,10 +149,11 @@ it('serves a matching prepared clip with ranges and skips clip generation', asyn
   await api.clips.request('DEMO-202', packet)
   expect(opened).toBe(0)
   source.replace([{ ...packet, packet_version: 'changed' }])
-  const stale = tinsnipsCardOkSchema.parse(await (await call('card/DEMO-202')).json()).data
+  const stale = tinsnipsCardOkSchema.parse(await (await call('card/DEMO-202?wait=1')).json()).data
   expect(stale).toMatchObject({ verdict_currency: 'stale', destination: null, eligible: false, owner_note: null,
     chapters: [{ chapter_id: 'prepared' }] })
   source.replace([])
+  await call('queue?wait=1')
   for (const file of ['prepared', 'prepared-poster', 'prepared-captions'])
     expect((await call('media/DEMO-202/' + file)).status).toBe(404)
   source.replace([packet])

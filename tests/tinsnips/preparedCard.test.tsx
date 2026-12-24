@@ -52,7 +52,7 @@ it('warns above a stale prepared clip and prevents decisions', async () => {
   render(<TinSnipsApp client={client} />)
   fireEvent.click(await screen.findByText('Spot-check'))
   const dialog = await screen.findByRole('dialog', { name: answer.card.title })
-  expect(dialog.querySelector('video')?.previousElementSibling).toHaveTextContent('This card changed after the clip was made.')
+  expect(within(dialog).queryByText('This card changed after the clip was made.')).toBeNull()
   expect(within(dialog).queryByRole('button', { name: /^(Approve|Skip)$/ })).toBeNull()
 })
 

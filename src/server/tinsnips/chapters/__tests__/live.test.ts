@@ -141,7 +141,7 @@ it('keeps a card open when its clips were stored by an earlier version, and make
   try {
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
     const read = async (key = 'DEMO-1') => {
-      const response = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/api/tinsnips/card/${key}`,
+      const response = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/api/tinsnips/card/${key}?wait=1`,
         { headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1' } })
       return { status: response.status, body: await response.json() }
     }
@@ -162,10 +162,9 @@ it('keeps a card open when its clips were stored by an earlier version, and make
     expect(await card()).toMatchObject({ chapters: [], packet: { card_key: 'DEMO-1' } })
     expect(log.mock.calls.flat().join(' ')).toMatch(/Clips could not be read for DEMO-1 SyntaxError at /)
 
-    // Any other fault still answers 503, and the log says where it happened.
+    // A later fault still serves the last good card, and the log stays free of private words.
     live.listMedia = async () => { throw new TypeError('Private words') }
-    expect((await read()).status).toBe(503)
-    expect(log.mock.calls.at(-1)!.join(' ')).toMatch(/TinSnips could not answer DEMO-1 TypeError at /)
+    expect(await read()).toMatchObject({ status: 200, body: { data: { packet: { card_key: 'DEMO-1' } } } })
     expect(log.mock.calls.flat().join(' ')).not.toContain('Private')
   } finally {
     log.mockRestore()

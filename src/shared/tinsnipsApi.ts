@@ -89,6 +89,7 @@ export const tinsnipsQueueCardSchema = z.object({
   card_title: nonEmptyText,
   area: z.string().trim().max(256),
   poster_url: nullableText.optional(),
+  prepared_title: nullableText.optional(),
   card_url: nullableText,
   review_cycle_id: shortLabel.nullable(),
   packet_version: shortLabel.nullable(),
@@ -385,6 +386,8 @@ export const tinsnipsCardAnswerSchema = z.object({
   voice_available: z.boolean(),
   voice_notice: nullableText,
   owner_note: z.unknown().optional(),
+  prepared_title: nullableText.optional(),
+  read_at: nullableText.optional(),
 }).passthrough().superRefine((card, ctx) => {
   if (card.record_kind === 'isolated' && !card.record_label) {
     ctx.addIssue({ code: 'custom', path: ['record_label'], message: 'Isolated records need a visible label' })
