@@ -78,14 +78,10 @@ function normalizeIsoTimestamp(value: string | null | undefined): string {
   return new Date().toISOString()
 }
 
-function diffHeaderPath(line: string): string | null {
-  const same = /^diff --git a\/(.+) b\/\1$/.exec(line)
-  if (same) return same[1]!
-  const match = /^diff --git (?:"a\/(?:[^"\\]|\\.)+"|a\/.+?) (?:"b\/((?:[^"\\]|\\.)+)"|b\/(.+))$/.exec(line)
-  if (!match) return null
-  if (match[2]) return match[2]
+function gitPath(value: string): string {
+  if (!value.startsWith('"')) return value
   const escapes: Record<string, string> = { a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r' }
-  return match[1]!.replace(/(?:\\[0-7]{3})+|\\(.)/g, (token, escaped) =>
+  return value.slice(1, -1).replace(/(?:\\[0-7]{3})+|\\(.)/g, (token, escaped) =>
     escaped ? escapes[escaped] ?? escaped
       : Buffer.from(token.split('\\').slice(1).map(byte => parseInt(byte, 8))).toString())
 }
@@ -110,22 +106,20 @@ interface DiffFileSection {
 
 function splitDiffByFile(diffText: string): DiffFileSection[] {
   const sections: DiffFileSection[] = []
-  let currentPath: string | null = null
-  let lines: string[] = []
-  for (const line of diffText.split('\n')) {
-    const path = diffHeaderPath(line)
-    if (path) {
-      if (currentPath !== null) {
-        sections.push({ path: currentPath, text: lines.join('\n') })
-      }
-      currentPath = path
-      lines = [line]
-    } else {
-      lines.push(line)
+  for (const text of diffText.split(/\n(?=diff --git )/)) {
+    if (!text.startsWith('diff --git ')) continue
+    const [header, ...metadata] = text.split(/^@@/m, 1)[0]!.split('\n')
+    const rename = metadata.find(line => line.startsWith('rename to '))
+    const destination = metadata.find(line => line.startsWith('+++ b/') || line.startsWith('+++ "b/'))
+    let path: string | undefined
+    if (rename) path = gitPath(rename.slice('rename to '.length))
+    else if (destination) path = gitPath(destination.slice(4).replace(/\t$/, '')).slice(2)
+    else {
+      const same = /^diff --git a\/(.+) b\/\1$/.exec(header!)
+      const match = /^diff --git (?:"a\/(?:[^"\\]|\\.)+"|a\/.+?) ("b\/(?:[^"\\]|\\.)+"|b\/.+)$/.exec(header!)
+      path = same?.[1] ?? (match ? gitPath(match[1]!).slice(2) : undefined)
     }
-  }
-  if (currentPath !== null) {
-    sections.push({ path: currentPath, text: lines.join('\n') })
+    if (path) sections.push({ path, text })
   }
   return sections
 }
@@ -415,7 +409,7 @@ export const defaultPullReader: PullReader = async (repo, prNumber) => {
   const raw = diffRes.status === 'fulfilled' ? diffRes.value.stdout : ''
   const paths = new Set(splitDiffByFile(raw).map(section => section.path))
   const diffText = paths.size ? raw : null
-  const files = new Set([...paths, ...listedFiles])
+  const files = new Set(listedFiles)
   let paginationFailed = false
   if (listedFileCount === null || files.size < listedFileCount) {
     try {
@@ -431,11 +425,14 @@ export const defaultPullReader: PullReader = async (repo, prNumber) => {
       paginationFailed = true
     }
   }
+  if (paginationFailed || (listedFileCount !== null && files.size < listedFileCount) || !files.size) {
+    for (const path of paths) files.add(path)
+  }
   const changedFiles = [...files]
-  const changedFilesPartial = paginationFailed || (listedFileCount !== null && listedFileCount > files.size)
+  const changedFilesPartial = listedFileCount === null ? paginationFailed : listedFileCount > files.size
   const diffUnreadReason = !raw.trim() ? 'The pull request change could not be read'
     : !diffText ? 'The pull request change could not be split by file'
-    : changedFilesPartial || files.size > paths.size ? 'Part of the pull request change could not be read'
+    : changedFilesPartial || changedFiles.some(path => !paths.has(path)) ? 'Part of the pull request change could not be read'
     : null
   const checksText = checksRes.status === 'fulfilled' ? clip(checksRes.value.stdout, MAX_CHECKS_CHARS) : null
 

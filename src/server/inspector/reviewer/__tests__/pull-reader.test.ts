@@ -252,6 +252,24 @@ describe('Inspector pull request reader', () => {
     expect(evidence?.opened_scope).toBe('pr_metadata_only')
   })
 
+  it('uses rename and destination metadata when a path contains a header separator', async () => {
+    const rawDiff = [
+      'diff --git a/old b/name.ts b/new.ts', 'similarity index 100%', 'rename from old b/name.ts', 'rename to new.ts',
+      'diff --git a/old b/name2.ts b/other.ts', '--- a/old b/name2.ts', '+++ b/other.ts', '@@ -1 +1 @@', '-a', '+b',
+    ].join('\n')
+    const paths = ['new.ts', 'other.ts']
+    restores.push(installFakeGithub({ rawDiff, files: paths.map(path => ({ path })) }).restore)
+    const opened = await createReadOnlyEvidenceOpener({ pullReader: defaultPullReader })({
+      packet: makePacket(), missingCriterionIds: ['AC-01'], openEvidenceRequest: null,
+      sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+      cardDescription: 'https://github.com/demo/app/pull/42',
+    })
+    const evidence = opened?.newEvidence[0]
+    expect(evidence?.changed_files).toEqual(paths)
+    expect(evidence?.opened_scope).toBe('pr_full_readback')
+    expect(evidence?.omitted_diff_files).toEqual([])
+  })
+
   it('retrieves all filename pages when the diff fails', async () => {
     const paths = Array.from({ length: 137 }, (_, i) => `src/file-${i}.ts`)
     restores.push(installFakeGithub({

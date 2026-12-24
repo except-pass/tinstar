@@ -484,7 +484,7 @@ export async function runInspectorCli(
         submittedAt,
         flagged: record.card.flagged,
         recentComments: priorComments,
-        commentsComplete: record.more_comments !== true
+        commentsComplete: openEp.asOfInput.commentsComplete
           && (packet as ReviewPacket & { coverage_notes?: { comments_complete?: boolean } }).coverage_notes?.comments_complete !== false,
         playbookLessons: lessons,
         sourceAvailability: {

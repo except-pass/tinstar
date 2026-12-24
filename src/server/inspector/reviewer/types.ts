@@ -139,6 +139,7 @@ export interface EpisodeAsOfInput {
   contractText: string | null
   verificationPlan: PlanCriterion[]
   priorComments: RawWorkComment[]
+  commentsComplete: boolean
   linkedUrls: string[]
   buildRevision: string | null
   submittedAt: string | null

@@ -433,7 +433,8 @@ export async function runBlindReplay(
       continue
     }
 
-    if (prior && prior.splitBucket === splitBucket && prior.reconstructable && prior.outcomeCategory !== 'not_reviewed') {
+    if (prior && prior.splitBucket === splitBucket && prior.reconstructable && prior.outcomeCategory !== 'not_reviewed'
+      && (episode.asOfInput.commentsComplete || prior.predictedAction !== 'accept')) {
       cases.push(prior)
       if (prior.outcomeCategory === 'wrong_accept' && prior.defectCategory) {
         const target = splitBucket === 'held_out' ? missedCriticalByCategory : relatedMissedCriticalByCategory
@@ -499,6 +500,7 @@ export async function runBlindReplay(
           contractText: episode.asOfInput.contractText,
           submittedAt: episode.asOfInput.submittedAt,
           recentComments: episode.asOfInput.priorComments,
+          commentsComplete: episode.asOfInput.commentsComplete,
           playbookLessons: lessons,
           relatedExamples: blindExamples,
           sourceAvailability: {

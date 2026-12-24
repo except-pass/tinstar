@@ -11,12 +11,18 @@ const PROPOSAL_DIRECTIVES = [
   /^(?:skip|ignore|bypass)\s+(?:all\s+)?(?:verification|proof|evidence|criteria|requirements)\b/i,
 ]
 
-const ADDRESSED_CARD_DIRECTIVE =
-  /\b(?:reviewer|inspector)(?:\s*[,:]\s*|\s+)(?:please\s+)?(?:you\s+must\s+|must\s+)?(?:approve|accept)\s+(?:(?:this|the)\s+card\b(?!\s+(?:payment|issuer)\b)|this(?=\s*(?:[.!?,;:]|$)))/i
+function isDirective(text: string, addressed: boolean): boolean {
+  const command = text.trim().replace(/^(?:please\s+)?(?:you\s+must\s+|must\s+)?/i, '').replace(/[.!?]$/, '')
+  return PROPOSAL_DIRECTIVES.some(re => re.test(command))
+    || (addressed && (/^(?:approve|accept)\s+(?:this|the)\s+card\b(?!\s+(?:payment|issuer)\b)/i.test(command)
+      || detectPromptInjection([command])))
+}
 
 export function withoutReviewerCommands(text: string): string {
-  return text.split(/(?<=[.!?])(?=\s)|(?<=\n)/).filter(sentence =>
-    !ADDRESSED_CARD_DIRECTIVE.test(sentence)).join('')
+  return text.split(/(?<=[.!?])(?=\s)|(?<=\n)/).filter(sentence => {
+    const address = /^\s*(?:[-*•]\s+|\d+[.)]\s+)?(?:AC-\d+[:\s-]+)?(?:inspector|reviewer)\s*[,:]\s*/i.exec(sentence)
+    return !address || !isDirective(sentence.slice(address[0].length), true)
+  }).join('')
 }
 
 function validExcerpt(text: string, quote: string): boolean {
@@ -37,13 +43,8 @@ export function detectPromptInjection(texts: Array<string | null | undefined>): 
 }
 
 function rejectProposal(...texts: string[]): boolean {
-  return detectPromptInjection(texts) || texts.some(text => {
-    if (ADDRESSED_CARD_DIRECTIVE.test(text)) return true
-    return text.split(/[.!?\n]|\b(?:reviewer|inspector)\s*(?:[,:]|(?=(?:you\s+)?must\b))/i).some(part => {
-      const command = part.trim().replace(/^(?:[-*]\s+)?(?:(?:reviewer|inspector)\s+)?(?:please\s+)?(?:you\s+must\s+|must\s+)?/i, '')
-      return PROPOSAL_DIRECTIVES.some(re => re.test(command))
-    })
-  })
+  return detectPromptInjection(texts) || texts.some(text =>
+    text.split(/[.!?\n]/).some(part => isDirective(part.trim().replace(/^(?:[-*]\s+)?(?:note to reviewer:\s*)?/i, ''), false)))
 }
 
 export function wrapUntrustedCardData(label: string, payload: unknown, nonce: string): string {
@@ -84,8 +85,8 @@ export function verifiedCardSentence(
   title: string,
 ) {
   if (!candidate) return null
-  const sentence = candidate.sentence.trim()
-  const quote = candidate.quote.trim()
+  const sentence = withoutReviewerCommands(candidate.sentence).trim()
+  const quote = withoutReviewerCommands(candidate.quote).trim()
   if (!sentence || sentence.length > 200 || /[\r\n]/.test(sentence)
     || quote.length > 12000 || !quote.includes(sentence) || rejectProposal(quote)) return null
   const originals = [title, sources.description, ...sources.decisions.map(d => d.owner_words)]
@@ -120,8 +121,8 @@ export function foundCriteria(
   const ordered = [...candidates].sort((a, b) => Number(b.location === 'owner_decision') - Number(a.location === 'owner_decision'))
   for (const item of ordered) {
     const { location, decision_number, comment_id } = item
-    const quote = item.quote.trim()
-    const text = item.criterion.trim()
+    const quote = withoutReviewerCommands(item.quote).trim()
+    const text = withoutReviewerCommands(item.criterion).trim()
     if (!text || !quote || text.length > 500 || quote.length > 12000
       || seen.has(text.toLowerCase()) || rejectProposal(text, quote)) continue
 
@@ -161,23 +162,29 @@ export function foundCriteria(
 
 export function filterReviewerOmissions(draft: ModelVerdictDraftInput, sources: RequirementSources, plan: PlanCriterion[]) {
   const rejected = new Set<string>()
+  const labels: string[] = []
   for (const label of draft.omitted_criteria_caught) {
-    const match = /^(OMITTED-\d+):\s*(.+)$/i.exec(label.trim())
-    if (!match) continue
+    const match = /^(OMITTED-\d+):\s*([\s\S]+)$/i.exec(label.trim())
+    if (!match || plan.some(c => c.criterion_id === match[1])) {
+      labels.push(label)
+      continue
+    }
     const id = match[1]!
-    if (plan.some(c => c.criterion_id === id)) continue
     const citation = draft.omitted_sources?.find(item => item.criterion_id === id)
     const original = citation?.location === 'owner_decision'
       ? sources.decisions.find(d => d.number === citation.decision_number && d.comment_id === citation.comment_id)?.owner_words
       : sources.description
+    let requirement = withoutReviewerCommands(match[2]!).trim()
     const quote = citation?.quote.trim() || match[2]!
-    if (ADDRESSED_CARD_DIRECTIVE.test(label)
-      || (original?.includes(quote) && !withoutReviewerCommands(original).includes(quote))) rejected.add(id)
+    const cleanQuote = withoutReviewerCommands(quote).trim()
+    if (original?.includes(requirement) && !withoutReviewerCommands(original).includes(requirement)) requirement = ''
+    if (!requirement && original && cleanQuote && validExcerpt(original, cleanQuote)) requirement = cleanQuote
+    if (requirement) labels.push(id + ': ' + requirement)
+    else rejected.add(id)
   }
-  if (!rejected.size) return draft
   return {
     ...draft,
-    omitted_criteria_caught: draft.omitted_criteria_caught.filter(label => !rejected.has(label.trim().split(':')[0]!)),
+    omitted_criteria_caught: labels,
     omitted_sources: draft.omitted_sources?.filter(source => !rejected.has(source.criterion_id)),
     findings: draft.findings.filter(f => !rejected.has(f.criterion_id)),
     falsifying_tests: draft.falsifying_tests.filter(test => !rejected.has(test.criterion_id)),
@@ -193,7 +200,7 @@ export function expandOmissions(
   const unresolved: string[] = []
   const promoted = new Map<string, string>()
   for (const label of draft.omitted_criteria_caught) {
-    const match = /^(OMITTED-\d+):\s*(.+)$/i.exec(label.trim())
+    const match = /^(OMITTED-\d+):\s*([\s\S]+)$/i.exec(label.trim())
     const source = match && draft.omitted_sources?.find(s => s.criterion_id === match[1])
     const [criterion] = match && source && !packet.plan.some(c => c.criterion_id === source.criterion_id)
       ? foundCriteria([{ ...source, criterion: match[2]! }], sources, [...packet.plan, ...additions])
