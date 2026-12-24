@@ -32,12 +32,12 @@ const proven = (item: ReviewFinding | null | undefined) =>
   item?.state === 'pass' && item.basis === 'independent' && Array.isArray(item.evidence_ids) && item.evidence_ids.length > 0
 
 /**
- * What the owner decides on when Inspector still gathers evidence, but the release names every open point.
+ * What the owner decides on when Inspector does not recommend the card, but the release names every open point.
  * Null when the named points are not exactly the unproven ones, or anything else stands in the way.
  */
 export function openDecision(packet: ReviewPacket, verdict: ReviewerVerdictRef | null, release: OpenRelease | undefined, hold?: string | null) {
   if (!release || !verdict || release.result !== verdict.logged_at || hold?.trim()) return null
-  if (reviewerVerdictCurrency(packet, verdict) !== 'current' || verdict.recommendation.action !== 'gathering') return null
+  if (reviewerVerdictCurrency(packet, verdict) !== 'current' || !['gathering', 'return'].includes(verdict.recommendation.action)) return null
   const text = readOwnerNote(verdict)?.not_perfect?.replace(/\s+/g, ' ').trim()
   const judged = inspectorPlan(packet, verdict)
   if (!text || !judged || judged.plan.length !== packet.plan.length || judged.plan.some(item => item.owner_reserved !== null)) return null

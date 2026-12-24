@@ -331,6 +331,7 @@ export const tinsnipsCardAnswerSchema = z.object({
   decision: ownerDecisionSchema.nullable(),
   approval_blocker: nullableText.optional(),
   approval_text: nullableText.optional(),
+  open_text: nullableText.optional(),
   worker_findings: z.array(reviewFindingSchema).optional(),
   /** The findings of the current result. */
   checks: z.array(tinsnipsCheckSchema).optional(),

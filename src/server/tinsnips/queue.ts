@@ -438,6 +438,7 @@ export async function buildCardAnswer(input: {
     decision: ranked.decision,
     owner_note: note,
     approval_text: ranked.approvalText,
+    open_text: ranked.openText,
     approval_blocker: hidden ? null : ranked.blocker,
     worker_findings: raw.findings.filter(item => item.basis === 'reported'),
     checks: verdict && ranked.verdict_currency === 'current' ? inspectorChecks({ ...packet, plan: raw.plan }, verdict, media) : [],

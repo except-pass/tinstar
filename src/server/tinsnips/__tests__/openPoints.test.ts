@@ -22,14 +22,22 @@ async function gapCard(patch: Record<string, unknown> = {}, entry: unknown = rel
   return made
 }
 
-it('lets the owner accept a card with its named gap, and writes the gap into the note', async () => {
-  const { jira, row, card, accept } = await gapCard()
+const nextStep = 'Return the card for correction.'
+const returned = { recommendation: { ...recommendation, action: 'return' }, proposed_verb: 'Reject Review', proposed_next_status: 'Queued',
+  exception_record: { needed: true, key_question: asksWorker, proposed_next_action: nextStep } }
+
+it.each<[string, Record<string, unknown>]>([
+  ['still gathers evidence', {}], ['would send it back', returned],
+])('lets the owner accept a card with its named gap when Inspector %s, and writes the gap into the note', async (_name, patch) => {
+  const { jira, row, card, accept } = await gapCard(patch)
   expect(await row()).toMatchObject({ bucket: 'needs_input', eligible: false, destination: 'Done', open_text: gap, remaining_question: null, owner_question: null })
   const answer = await card()
   expect(answer).toMatchObject({ bucket: 'needs_input', eligible: false, destination: 'Done', decision: null, approval_blocker: null })
   const shown = mapCardAnswer(answer).card
   expect(shown).toMatchObject({ gathering: false, destination: 'Done', finding: { remainingQuestion: null } })
   expect(shown.approvalText).toContain(gap)
+  expect(JSON.stringify(shown.finding)).not.toContain(asksWorker)
+  expect(JSON.stringify(shown.finding)).not.toContain(nextStep)
   expect(await accept()).toBe('accepted')
   expect(jira.moved).toEqual(['Done'])
   expect(JSON.stringify(jira.comments.at(-1))).toContain(`Accepted with this open: ${gap}`)
@@ -48,8 +56,9 @@ it.each<[string, Record<string, unknown>, unknown]>([
   ['no sentence says what is open', { owner_note: { ...note, not_perfect: null } }, release],
   ['the destination is unknown', {}, { ...release, destination: 'In Progress' }],
   ['another result is released', {}, { ...release, result: '2026-01-03T00:00:00.000Z' }],
+  ['Inspector would send it back and the release names no open point', returned, checkedAt],
   ['Inspector asks the owner', { model_draft: { question_for: 'owner' } }, release],
-  ['Inspector sends the card back', { recommendation: { ...recommendation, action: 'return' } }, release],
+  ['Inspector would send it back and asks the owner', { ...returned, model_draft: { question_for: 'owner' } }, release],
   ['a point is kept for the owner', { plan: [point('P-01'), { ...point('P-02'), owner_reserved: 'Look at it yourself.' }] }, release],
 ])('does not accept the card when %s', async (_name, patch, entry) => {
   const { jira, row, card, accept } = await gapCard(patch, entry)

@@ -198,7 +198,8 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   const reason = supplied(typeof verdict?.short_reason === 'string' ? verdict.short_reason : null)
     ?? supplied(verdict?.recommendation.intent)
   const next = (verdict?.exception_record as { proposed_next_action?: unknown } | undefined)?.proposed_next_action
-  const nextStep = typeof next === 'string' ? supplied(next) : null
+  // The step is for the worker. It does not apply when the owner decides on a card with a named gap.
+  const nextStep = typeof next === 'string' && !answer.open_text ? supplied(next) : null
   const nonBlockingGap = Array.isArray(verdict?.limits_named_by_reviewer)
     ? verdict.limits_named_by_reviewer.flatMap(item => Array.isArray(item?.sentences) ? item.sentences : []).join(' ') : null
   const originalMedia = answer.media.find(item => item.media_url === chapter?.original_url) ?? media
