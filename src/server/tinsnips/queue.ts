@@ -228,6 +228,8 @@ async function listedCard(source: CardSource, cardKey: string) {
   const target = await resolveCardTarget(source, cardKey)
   if (target) return target
   const listed = await source.listReviewCards()
+  const found = listed.targets.find(item => item.key === cardKey)
+  if (found) return found
   if (!listed.complete) throw new TinsnipsReadError()
   throw new TinsnipsNotFoundError(`Card ${cardKey} is not in the current queue`)
 }

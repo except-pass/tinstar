@@ -234,6 +234,30 @@ describe('TinSnips action honesty', () => {
     expect(screen.queryByText('This card changed. Take a fresh look before you decide.')).toBeNull()
   })
 
+  it.each(['opening', 'return to the tab'])('says that a shown card changed and drops its staged approval after %s', async (moment) => {
+    const queue = liveQueue({ refreshing: true })
+    const client = new FakeClient(queue, detailsFromQueue(queue))
+    const later = { ...queue, refreshing: false, cards: queue.cards.map(card => card.id === 'DEMO-202' ? { ...card, packetVersion: 'pkt-later' } : card) }
+    let list = (_next: QueueAnswer) => {}
+    client.loadQueue = (async (_count?: unknown, fresh?: boolean) => fresh ? new Promise<QueueAnswer>(resolve => { list = resolve }) : queue) as typeof client.loadQueue
+    render(<TinSnipsApp client={client} />)
+    const row = await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' })
+    await act(async () => { fireEvent.click(row) })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Queue' })) })
+    let read = () => {}
+    if (moment === 'opening') client.loadCardImpl = async id => { await new Promise<void>(resolve => { read = resolve }); return client.cardAnswer(id) }
+    await act(async () => { fireEvent.click(row) })
+    fireEvent.pointerDown(screen.getByRole('dialog'), { pointerType: 'touch', clientX: 40, clientY: 200 })
+    fireEvent.pointerUp(screen.getByRole('dialog'), { pointerType: 'touch', clientX: 200, clientY: 198 })
+    expect(screen.getByText(/Approval staged/)).toBeInTheDocument()
+    await act(async () => list(later))
+    expect(screen.queryByText(/This card changed/)).toBeNull()
+    client.details['DEMO-202'] = detailFor('DEMO-202', { packetVersion: 'pkt-later', revision: 'later' })
+    await act(async () => { read(); document.dispatchEvent(new Event('visibilitychange')) })
+    expect(await screen.findByText(/This card changed/)).toBeInTheDocument()
+    expect(screen.queryByText(/Approval staged/)).toBeNull()
+  })
+
   it('drops a saved card and shows the error when the card is no longer in review', async () => {
     const queue = liveQueue()
     const details = detailsFromQueue(queue)

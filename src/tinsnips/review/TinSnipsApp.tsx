@@ -63,7 +63,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const [search, setSearch] = useState('')
   const [flow, setFlow] = useState<QueueCard[]>([])
   const [pos, setPos] = useState(0)
-  const [loaded, setDetail] = useState<CardDetail | null>(null)
+  const [loaded, setLoaded] = useState<CardDetail | null>(null)
   const [skipOpen, setSkipOpen] = useState(false)
   const [batch, setBatch] = useState<{ cards: QueueCard[]; snapshotId: string } | null>(null)
   /** The open topic list, with the lines and the snapshot that it was opened with. */
@@ -77,6 +77,16 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const [stagedApproval, setStagedApproval] = useState(false)
   const [restore, setRestore] = useState<PlaybackSnapshot | null>(null)
   const [changedMeanwhile, setChangedMeanwhile] = useState(false)
+  const shownDetail = useRef<CardDetail | null>(null)
+  /** Says whether another revision of the same card was on the page until now. */
+  const setDetail = (card: CardDetail | null) => {
+    const shown = shownDetail.current
+    shownDetail.current = card
+    setLoaded(card)
+    const replaced = Boolean(card && shown?.id === card.id && revision(shown) !== revision(card))
+    if (replaced) setStagedApproval(false)
+    return replaced
+  }
   const [busy, setBusy] = useState(false)
   const [finished, setFinished] = useState<{ text: string; later?: { cardId: string; skipId: string } } | null>(null)
   const [restoring, setRestoring] = useState<string[]>([])
@@ -266,15 +276,15 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     const answer = await fetchCard(cardId, true)
     const card = answer.card
     rememberCard(card)
-    if (currentRef.current?.id === cardId) setDetail(card)
-    return card
+    const replaced = currentRef.current?.id === cardId && setDetail(card)
+    return { card, replaced }
   }
 
   const reloadBoth = async (cardId: string) => {
     const next = await reloadQueue()
-    const card = await reloadCard(cardId)
+    const { card, replaced } = await reloadCard(cardId)
     const fresh = next.cards.find((item) => item.id === cardId) ?? null
-    const differ = versionsDiffer(fresh, card)
+    const differ = replaced || versionsDiffer(fresh, card)
     if (differ) setChangedMeanwhile(true)
     return { card, differ }
   }
@@ -545,8 +555,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         if (cancelled) return
         const card = answer.card
         rememberCard(card)
-        if (detail.packetVersion !== card.packetVersion) setChangedMeanwhile(true)
-        setDetail(card)
+        if (setDetail(card)) setChangedMeanwhile(true)
         if (card.reviewRun.state !== 'running') {
           await refreshQueue()
           return
@@ -576,18 +585,12 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         if (saved?.cardId === current.id) {
           clearReturnState()
           if (saved.revision === revision(card)) setRestore(saved)
-          else setChangedMeanwhile(true)
         }
         rememberCard(card)
-        setDetail((previous) => {
-          if (previous && previous.id === card.id && revision(previous) !== revision(card)) {
-            setChangedMeanwhile(true)
-          }
-          return card
-        })
+        const replaced = setDetail(card)
         const queued = queue?.cards.find((item) => item.id === current.id) ?? current
-        if (versionsDiffer(queued, card)) setChangedMeanwhile(true)
-        else if (!(saved?.cardId === current.id && saved.revision !== revision(card))) setChangedMeanwhile(false)
+        const savedDiffers = saved?.cardId === current.id && saved.revision !== revision(card)
+        if (replaced || savedDiffers || versionsDiffer(queued, card)) setChangedMeanwhile(true)
       }).catch((err: unknown) => {
         if (currentRef.current?.id !== current.id) return
         if (cardMissing(err)) {
@@ -634,7 +637,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       rememberCard(card)
       const saved = returning.current
       returning.current = null
-      let changed = false
+      let changed = Boolean(cached && revision(cached) !== revision(card))
       if (saved?.cardId === cardId) {
         if (saved.revision === revision(card)) setRestore(saved)
         else changed = true
@@ -647,13 +650,13 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           const again = await reloadBoth(cardId)
           if (cancelled) return
           const restoreChanged = Boolean(saved?.cardId === cardId && saved.revision !== revision(again.card))
-          setChangedMeanwhile(restoreChanged || again.differ)
-          setDetail(again.card)
+          const cachedChanged = Boolean(cached && revision(cached) !== revision(again.card))
+          setChangedMeanwhile(restoreChanged || cachedChanged || again.differ)
           return
         }
       }
-      setChangedMeanwhile(changed || versionsDiffer(queued, card))
-      setDetail(card)
+      const replaced = setDetail(card)
+      setChangedMeanwhile(changed || replaced || versionsDiffer(queued, card))
     }).catch((err: unknown) => {
       if (cancelled) return
       if (cardMissing(err)) {
@@ -663,8 +666,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         return
       }
       const kept = detailCache.current.get(cardId)
-      if (kept) setDetail(kept)
-      else setCardError(errorMessage(err, 'Could not load this card.'))
+      if (kept && setDetail(kept)) setChangedMeanwhile(true)
+      if (!kept) setCardError(errorMessage(err, 'Could not load this card.'))
     })
     return () => {
       cancelled = true
@@ -1045,8 +1048,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               if (currentRef.current?.id !== detail.id) return
               refreshIntent.current = null
               const card = answer.card
-              if (card.packetVersion !== detail.packetVersion) setChangedMeanwhile(true)
-              setDetail(card)
+              if (setDetail(card)) setChangedMeanwhile(true)
               if (card.reviewRun.state !== 'running') void refreshQueue()
             }).catch((err: unknown) => {
               if (currentRef.current?.id !== detail.id) return

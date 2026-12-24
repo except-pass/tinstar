@@ -226,6 +226,12 @@ it('keeps the card and the queue when the list fails, and drops the card when a 
   expect(gone.status).toBe(404)
 })
 
+it('answers a card that only the second, complete list contains', async () => {
+  const { source, raw } = await startLive()
+  source.resolveCard = async () => null
+  expect((await raw('card/DEMO-202?scope=live&wait=1')).status).toBe(200)
+})
+
 it('keeps the previous queue row when a card read is refused', async () => {
   const { source, cards, call } = await startLive()
   const first = tinsnipsQueueOkSchema.parse(await call('queue?scope=live&wait=1')).data
