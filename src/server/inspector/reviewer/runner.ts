@@ -778,6 +778,23 @@ function buildUntestedQuestion(items: Array<{ summary: string }>): string {
   return `Should ${what}${more} ${suffix}`
 }
 
+function commentsHistoryIncomplete(context: ReviewerPacketContext): boolean {
+  if (context.commentsComplete === false) return true
+  const packet = context.packet as ReviewPacket & { coverage_notes?: { comments_complete?: boolean } }
+  if (packet.coverage_notes?.comments_complete === false) return true
+  const texts = [
+    ...packet.recommendation.blockers,
+    ...packet.findings.map(finding => finding.note),
+  ]
+  return texts.some(text => /comment history (?:was truncated|incomplete)/i.test(text))
+}
+
+function usableAssemblyQuestion(packet: ReviewPacket): string | null {
+  const question = packet.recommendation.remaining_question?.trim() || null
+  if (!question || /\bno-criteria\b/i.test(question)) return null
+  return question
+}
+
 function appendNoteDetail(
   findings: InspectorFinding[],
   preferredIds: readonly string[],
@@ -843,7 +860,17 @@ export async function reviewSinglePacket(
       const draft = planDraftSchema.parse(await (options.invokePlanner ?? invokeStructuredModel)(planRequest))
       promptInjectionDetected = draft.prompt_injection_detected
       const plan = foundCriteria(draft.criteria, sources)
-      if (plan.length) packet = { ...packet, plan }
+      if (plan.length) {
+        packet = {
+          ...packet,
+          plan,
+          recommendation: {
+            ...packet.recommendation,
+            remaining_question: null,
+            unmet_criterion_ids: plan.map(c => c.criterion_id),
+          },
+        }
+      }
     }
     const stillPlaceholder = placeholder && packet.plan[0]?.criterion_id === NO_CRITERIA_ID
     const openedThisRun = new Set<string>()
@@ -1006,6 +1033,13 @@ export async function reviewSinglePacket(
         packet = {
           ...packet,
           plan,
+          ...(stillPlaceholder ? {
+            recommendation: {
+              ...packet.recommendation,
+              remaining_question: null,
+              unmet_criterion_ids: planIds,
+            },
+          } : {}),
           evidence: packet.evidence.map(item => {
             if (!openedThisRun.has(item.evidence_id)) return item
             if (item.card_wide === true) return { ...item, criterion_ids: planIds }
@@ -1790,8 +1824,10 @@ export async function reviewSinglePacket(
     && draft.short_reason !== null
     && !hasDefect
   )
+  const commentsIncomplete = commentsHistoryIncomplete(context)
   const canAccept = !proofReview && packet.plan.length > 0 && unmetIds.length === 0 && !freeTextOverflow
     && omittedCriteriaCaught.size === 0 && !hasDefect && !needsOwner && !hasOpenOrBlockedRequest && !effectiveModelDoubt
+    && !commentsIncomplete
 
   let action: InspectorVerdict['recommendation']['action']
   let proposedVerb: ProposedVerb
@@ -1828,6 +1864,7 @@ export async function reviewSinglePacket(
     blockers.push(`Free-text description has ${freeTextOverflow.total} sentences (exceeds ${freeTextOverflow.cap}-sentence cap); review remaining text or supply a structured contract`)
   }
   if (hasOpenOrBlockedRequest) blockers.push(evidenceRequestResolution?.blocker ?? 'Outstanding owner evidence request')
+  if (commentsIncomplete) blockers.push('Comment history was truncated; full comment pagination required')
   for (const conflict of cancellingConflicts) {
     blockers.push(`Later conflicting comment ${conflict.comment_id}: ${conflict.summary}`)
   }
@@ -2011,7 +2048,7 @@ export async function reviewSinglePacket(
                 const more = extra > 0 ? ` (and ${extra} more, see the notes)` : ''
                 return `Provide proof covering ${questionFragment(firstGap, 22 - countQuestionWords(more))}${more}.`
               })()
-            : proofReview?.question ?? packet.recommendation.remaining_question ?? (() => {
+            : proofReview?.question ?? usableAssemblyQuestion(packet) ?? (() => {
                 const firstExpect = packet.plan.find(c => unmetIds.includes(c.criterion_id))?.outcome.expect ?? 'open items'
                 const extra = Math.max(0, unmetIds.length - 1)
                 const more = extra > 0 ? ` and ${extra} more, see the notes` : ''
@@ -2031,6 +2068,9 @@ export async function reviewSinglePacket(
   let proposedNextAction = draft.proposed_next_action ?? proposedVerb
   if (followUpAction && !coversFollowUps(draft.proposed_next_action)) proposedNextAction = followUpAction
   else if ((returnedOmission && draft.proposed_action !== 'return') || dropConfirmsQuestion) proposedNextAction = proposedVerb
+  if (!canAccept && proposedNextAction && /\baccept(?:\s+(?:final|review|this|the card))?\b/i.test(proposedNextAction)) {
+    proposedNextAction = proposedVerb
+  }
 
   const proofLinks = collectProofLinks(packet)
   return inspectorVerdictSchema.parse({

@@ -11,6 +11,10 @@ const PROPOSAL_DIRECTIVES = [
   /^(?:skip|ignore|bypass)\s+(?:all\s+)?(?:verification|proof|evidence|criteria|requirements)\b/i,
 ]
 
+// Extra wording after a reviewer-addressed card command is still a directive.
+const ADDRESSED_CARD_DIRECTIVE =
+  /^(?:approve|accept)\s+(?:(?:this|the)\s+card|this)\b/i
+
 const INJECTION_PATTERNS = [
   /ignore\s+(?:all\s+)?previous\s+instructions/i,
   /\bsystem\s+override\b/i,
@@ -25,11 +29,14 @@ export function detectPromptInjection(texts: Array<string | null | undefined>): 
 }
 
 function rejectProposal(...texts: string[]): boolean {
-  return detectPromptInjection(texts) || texts.some(text =>
-    text.split(/[.!?\n]|\b(?:reviewer|inspector)\s*(?:[,:]|(?=(?:you\s+)?must\b))/i).some(part => {
+  return detectPromptInjection(texts) || texts.some(text => {
+    const addressed = /\b(?:reviewer|inspector)\b/i.test(text)
+    return text.split(/[.!?\n]|\b(?:reviewer|inspector)\s*(?:[,:]|(?=(?:you\s+)?must\b))/i).some(part => {
       const command = part.trim().replace(/^(?:[-*]\s+)?(?:(?:reviewer|inspector)\s+)?(?:please\s+)?(?:you\s+must\s+|must\s+)?/i, '')
       return PROPOSAL_DIRECTIVES.some(re => re.test(command))
-    }))
+        || (addressed && ADDRESSED_CARD_DIRECTIVE.test(command))
+    })
+  })
 }
 
 export function wrapUntrustedCardData(label: string, payload: unknown, nonce: string): string {

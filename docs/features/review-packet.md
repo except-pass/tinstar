@@ -124,8 +124,11 @@ npx tsx src/server/inspector/reviewer/cli.ts --mode queue --cards "$REVIEW_DIR/q
 Each model call uses a separate read-only `codex exec` session. The CLI uses
 a matching packet from `--packets` when available and otherwise infers one from
 card history. For missing proof or the first open evidence request, it makes one
-bounded check. It uses `gh-axi` for up to 3 PRs sharing an 80,000-character
-diff budget. Check `pr_diff_coverage` for omitted files. It uses `gh` to find
+bounded check. It uses `gh-axi` for pull request view and checks, and `gh pr diff`
+for the raw change, for up to 3 PRs sharing an 80,000-character
+diff budget. Check `pr_diff_coverage` for omitted files. If the raw change
+cannot be read, the evidence says so and still lists the files GitHub returns.
+It uses `gh` to find
 runs for cited commits and PR merge commits, with up to 4 workflow discovery
 reads and 8 selected runs. It records the result, commit, branch, trigger and
 jobs, compares reruns with the first attempt when available, and reads up to

@@ -459,6 +459,7 @@ export interface ReviewerPacketContext {
   flagged?: boolean
   submittedAt?: string | null
   recentComments?: RawWorkComment[]
+  commentsComplete?: boolean
   playbookLessons?: PlaybookEntry[]
   relatedExamples?: Array<{
     card_key: string
