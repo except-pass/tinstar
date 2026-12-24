@@ -235,7 +235,7 @@ describe('Eventer listener type warning and comment notices', () => {
     const topic = 'tinstar.state.resource.bench'
     const warn = 'No event of this type has reached the Eventer yet, so this wake-up may never fire: '
     const state = (event_id: string, at: number, topicName = topic, family: 'resource' | 'team' = 'resource') => ({
-      kind: 'state' as const, event_id, source_id: 'resource:bench', environment: 'lab', family,
+      kind: 'state' as const, event_id, source_id: 'resource:bench', environment: 'lab' as const, family,
       topic: topicName, subject: { type: 'resource', id: topicName }, observed_at: iso(at),
       fresh_until: iso(at + 60_000), revision: null, freshness: 'fresh' as const,
       state: { clean: true }, summary: 'bench clean', evidence_pointer: null,
