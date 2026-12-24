@@ -26,6 +26,11 @@ describe('TinSnips skip and batch', () => {
     expect(screen.getByRole('button', { name: 'Save and continue' })).toBeDisabled()
     fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Need a receipt picture.' } })
     expect(screen.getByRole('button', { name: 'Save and continue' })).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
+    fireEvent.click(screen.getByRole('button', { name: /Send back/ }))
+    expect(screen.getByRole('button', { name: 'Send back' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'Save and continue' })).toBeNull()
   })
 
   it('opens batch confirmation from Approve N without approving yet', async () => {
@@ -70,7 +75,7 @@ describe('TinSnips skip and batch', () => {
     fireEvent.click(dialog.getByText(/View selected/))
     fireEvent.click(dialog.getAllByText('Remove')[0]!)
     fireEvent.click(dialog.getByText('Cancel'))
-    fireEvent.click(screen.getByText('Spot-check'))
+    fireEvent.click(screen.getByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     const detail = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })
     fireEvent.click(within(detail).getByRole('button', { name: 'Queue' }))
     expect(screen.queryByRole('dialog')).toBeNull()

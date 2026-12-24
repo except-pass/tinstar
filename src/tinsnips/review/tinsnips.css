@@ -123,6 +123,7 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 .reading .chapters button.active,.reading .choices button.active{background:#233830;color:var(--mint)}
 .reading .chapters b{font-size:.78rem;letter-spacing:.01em;font-variant-numeric:tabular-nums}
 .reading .subtitle{font-size:.87rem;line-height:1.35;color:#b9c4d1;margin-top:7px}
+.reading .caption-room{min-height:calc(2 * 1.35em)}
 .reading .review-note{margin:17px 0;padding-top:17px;border-top:1px solid var(--line)}
 .reading .question{padding:16px 17px;background:#2a241a;border:1px solid #57472e;border-radius:13px}
 .reading .question p{font-weight:550;color:#fff5df;line-height:1.38}

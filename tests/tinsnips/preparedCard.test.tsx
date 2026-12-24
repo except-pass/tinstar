@@ -41,6 +41,9 @@ it('shows a prepared clip without empty labels, with its poster and no chapter b
   expect(dialog.querySelector('.card-layout figure')).toBeTruthy()
   expect(dialog.querySelector('.card-copy')).toHaveTextContent('You asked for')
   expect(within(dialog).queryByText('1 of 1')).toBeNull()
+  expect(dialog.querySelector('.caption-room')).toBeTruthy()
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Captions on' }))
+  expect(dialog.querySelector('.caption-room')).toBeNull()
 })
 
 it('warns above a stale prepared clip and prevents decisions', async () => {
@@ -50,7 +53,7 @@ it('warns above a stale prepared clip and prevents decisions', async () => {
   answer.card.chapters[0]!.id = 'prepared'
   vi.spyOn(client, 'loadCard').mockResolvedValue(answer)
   render(<TinSnipsApp client={client} />)
-  fireEvent.click(await screen.findByText('Spot-check'))
+  fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
   const dialog = await screen.findByRole('dialog', { name: answer.card.title })
   expect(dialog.querySelector('video')?.previousElementSibling).toHaveTextContent('This card changed after the clip was made.')
   expect(within(dialog).queryByRole('button', { name: /^(Approve|Skip)$/ })).toBeNull()
@@ -65,7 +68,7 @@ it('shows chapter buttons only when there are two or more chapters', async () =>
   ]
   vi.spyOn(client, 'loadCard').mockResolvedValue(answer)
   render(<TinSnipsApp client={client} />)
-  fireEvent.click(await screen.findByText('Spot-check'))
+  fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
   const dialog = await screen.findByRole('dialog', { name: answer.card.title })
   expect(within(dialog).getByRole('button', { name: /Second chapter/ })).toBeInTheDocument()
 })
