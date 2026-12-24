@@ -1443,6 +1443,10 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       }
     }
 
+    if (!missingCriterionIds.length && !openEvidenceRequest) {
+      return newEvidence.length || unavailableSources.length ? { newEvidence, unavailableSources, openedTextFiles } : null
+    }
+
     const linkSearchComments: LinkOrigin[] = comments.map(c => {
       const item = packet.evidence.find(e => e.source.kind === 'jira_comment' && e.source.id === c.id)
       const body = c.body ?? ''

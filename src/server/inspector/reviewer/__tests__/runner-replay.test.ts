@@ -2185,7 +2185,25 @@ describe('review boundaries', () => {
     expect(verdict.recommendation.eligible).toBe(false)
   })
 
-  it.each(['supplied', 'rebuilt'] as const)('does not accept a %s queue card whose comment window is incomplete', async kind => {
+  it('opens only text attachments when every criterion already has independent proof', async () => {
+    const download = vi.fn(async () => Buffer.from('https://github.com/demo/sample/pull/12'))
+    const pullReader = vi.fn(async () => { throw new Error('Unexpected pull request') })
+    await reviewSinglePacket({ packet: makeBasePacket(), cardId: 'sample' }, {
+      invokeModel: passModel,
+      independentCheck: createReadOnlyEvidenceOpener({
+        pullReader,
+        attachmentReader: {
+          list: async () => [{ id: '1', filename: 'proof.log' }, { id: '2', filename: 'image.png' }],
+          download,
+        },
+      }),
+    })
+    expect(download).toHaveBeenCalledTimes(1)
+    expect(download).toHaveBeenCalledWith('sample', '1', 200 * 1024)
+    expect(pullReader).not.toHaveBeenCalled()
+  })
+
+  it.each(['supplied', 'rebuilt', 'warning'] as const)('does not accept a %s queue card whose comment window is incomplete', async kind => {
     const dir = mkdtempSync(join(tmpdir(), 'sample-truncated-'))
     const original = runner.reviewQueueSequentially
     const queue = vi.spyOn(runner, 'reviewQueueSequentially').mockImplementation((contexts, options) =>
@@ -2199,7 +2217,7 @@ describe('review boundaries', () => {
           description: 'Export once.', status: 'Ready for Review', last_edited_time: packet.assembled_at,
         },
         comments: [{ id: '1', created_at: packet.assembled_at, body: 'Submit for Review via Tin Star (worker)' }],
-        more_comments: true,
+        ...(kind === 'warning' ? { warnings: ['Jira comments could not be read'] } : { more_comments: true }),
       }))
       const log = join(dir, 'log.jsonl')
       const args = kind === 'supplied'
@@ -2218,6 +2236,7 @@ describe('review boundaries', () => {
 
   it.each([
     ['complete', true], ['incomplete', false], ['unavailable', false],
+    ['warning recovered', true], ['warning persists', false],
   ] as const)('reads the full comment history from the server when it is %s', async (answer, complete) => {
     const dir = mkdtempSync(join(tmpdir(), 'sample-comments-'))
     const packet = makeBasePacket()
@@ -2238,12 +2257,13 @@ describe('review boundaries', () => {
       writeFileSync(join(dir, 'packet.json'), JSON.stringify(packet))
       writeFileSync(join(dir, 'card.json'), JSON.stringify({
         card: { id: 'sample', key: packet.card_key, name: packet.card_title, description: 'Export once.', status: 'Ready for Review', last_edited_time: packet.assembled_at },
-        comments: comments.slice(0, 50), more_comments: true,
+        ...(answer.startsWith('warning') ? { warnings: ['Jira comments could not be read'] }
+          : { comments: comments.slice(0, 50), more_comments: true }),
       }))
       const { port } = server.address() as { port: number }
       await runInspectorCli(['--cards', dir, '--packets', dir, '--server', `http://127.0.0.1:${port}`], () => {})
       const context = queue.mock.calls[0]![0][0]!
-      expect(context.recentComments).toHaveLength(complete ? 60 : 50)
+      expect(context.recentComments).toHaveLength(complete ? 60 : answer.startsWith('warning') ? 0 : 50)
       expect(context.commentsComplete).toBe(complete)
     } finally {
       stderr.mockRestore()

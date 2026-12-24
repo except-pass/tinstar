@@ -616,6 +616,7 @@ describe('Inspector assembler', () => {
   })
 
   it.each([
+    ['build | FAILED before fix, PASSED after fix', 'pass'],
     ['FAILED on the original, PASSED after the fix', 'fail'],
     ['FAILED on the original code, PASSED after the fix', 'pass'],
     ['FAILED `unexpected order` before the change, PASSED', 'pass'],
@@ -894,6 +895,8 @@ describe('Inspector assembler', () => {
     const table = [
       '| Point | File | Version |', '| --- | --- | --- |',
       '| AC-05: failed restore, reserved, repaired | failed-restore.png | v2.4.1 |',
+      '| AC-05: failed restore | `failed-restore.png` | v2 |',
+      '| AC-06 | retries after a failed login |',
     ]
     // The table stands outside every section, so one failure in it counts for all requirements.
     const proof = (rows: string[]) => [...rows, '## AC-01', 'PASS', '## AC-02', 'PASS'].join('\n')
