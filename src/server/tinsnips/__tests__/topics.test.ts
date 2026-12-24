@@ -1,0 +1,256 @@
+import { createServer } from 'node:http'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { expect, it, onTestFinished } from 'vitest'
+import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
+import { tinsnipsCardOkSchema, tinsnipsOperationOkSchema, tinsnipsQueueOkSchema, tinsnipsSelectionOkSchema } from '../../../shared/tinsnipsApi'
+import { TinsnipsApi } from '../api'
+import { IsolatedSource } from '../isolated'
+import { TinsnipsStore } from '../store'
+import { readTopics } from '../topics'
+import { liveApi } from './liveApi'
+
+const keys = ['DEMO-241', 'DEMO-242', 'DEMO-243'] as const
+
+function topicPackets() {
+  return keys.map((key, index) => {
+    const packet = structuredClone(fixture.cards[1]!.packet)
+    packet.card_key = key
+    packet.card_title = `Sample finished card ${index + 1}`
+    packet.review_cycle_id = 'review-' + key
+    packet.packet_version = 'version-' + key
+    packet.comment_marks = []
+    packet.recommendation.remaining_question = null
+    return packet
+  })
+}
+
+function topicFile(packets: ReturnType<typeof topicPackets>, line = 'The sample result is complete.') {
+  return Object.fromEntries(packets.map((packet, index) => [packet.card_key, {
+    topic: index < 2 ? 'Checkout' : 'Export',
+    line,
+    destination: index < 2 ? 'Done' : 'Waiting for Prod Release',
+    text_version: packet.card_title,
+    comment_marks: [],
+  }]))
+}
+
+async function isolatedTopics() {
+  const root = await mkdtemp(join(tmpdir(), 'review-topics-'))
+  await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) } }))
+  const live = new TinsnipsStore(join(root, 'live.sqlite'))
+  const store = new TinsnipsStore(join(root, 'isolated.sqlite'))
+  const packets = topicPackets()
+  await writeFile(join(root, 'topics.json'), JSON.stringify(topicFile(packets)))
+  const source = new IsolatedSource(root, store, packets)
+  const other = new IsolatedSource(join(root, 'control'), live, packets)
+  const api = new TinsnipsApi({ kind: 'live', label: null, jiraTarget: other.jiraTarget,
+    listReviewCards: () => other.listReviewCards(), readPacket: target => other.readPacket(target) }, source, live, root, store)
+  const server = createServer((req, res) => void api.handle(req, res))
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(async () => {
+    expect(other.writes).toEqual([])
+    server.closeAllConnections()
+    server.close()
+    store.close()
+    live.close()
+    await rm(root, { recursive: true, force: true })
+  })
+  const base = 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/api/tinsnips/'
+  const call = async (route: string, body?: unknown) => {
+    const response = await fetch(base + route, { method: body ? 'POST' : 'GET', body: body ? JSON.stringify(body) : undefined,
+      headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1', 'Content-Type': 'application/json' } })
+    return response.json()
+  }
+  const queue = async () => tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated&wait=1')).data
+  return { root, call, source, packets, queue, store }
+}
+
+function selectionBody(queue: Awaited<ReturnType<typeof tinsnipsQueueOkSchema.parse>>['data'], cardKeys: string[], operation_id: string) {
+  const cards = queue.topics!.flatMap(group => group.cards).filter(card => cardKeys.includes(card.card_key))
+  return {
+    operation_id, scope: 'isolated', snapshot_id: queue.snapshot_id, purpose: 'topic',
+    items: cards.map(card => ({ card_key: card.card_key, packet_version: card.packet_version, text_version: card.text_version,
+      comment_marks: card.comment_marks, result_version: card.result_version, verdict_at: card.verdict_at ?? null, question: card.owner_question ?? null })),
+    filter: { purpose: 'topic' },
+  }
+}
+
+it('lists matching cards by topic and leaves ordinary cards as they are', async () => {
+  const { queue, call } = await isolatedTopics()
+  const answer = await queue()
+  expect(answer.topics?.map(group => [group.name, group.cards.map(card => card.card_key)])).toEqual([
+    ['Checkout', ['DEMO-241', 'DEMO-242']],
+    ['Export', ['DEMO-243']],
+  ])
+  expect(answer.counts.gathering).toBe(0)
+  expect(answer.cards.filter(card => card.topic).map(card => card.card_key)).toEqual([...keys])
+  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-241?scope=isolated')).data
+  expect(card.text_version).toBe('Sample finished card 1')
+  expect(card.comment_marks).toEqual([])
+})
+
+it('accepts every ticked card from the list', async () => {
+  const { call, queue, source } = await isolatedTopics()
+  const answer = await queue()
+  const selection = tinsnipsSelectionOkSchema.parse(await call('selection', selectionBody(answer, [...keys], 'sel-all'))).data
+  const approved = tinsnipsOperationOkSchema.parse(await call('approve', { operation_id: 'apr-all', selection_id: selection.selection_id, confirmed: true })).data
+  expect(approved.items.map(item => item.result)).toEqual(['accepted', 'accepted', 'accepted'])
+  expect(approved.recommended_by).toBeNull()
+  expect(source.writes).toEqual([...keys])
+  expect((await queue()).topics ?? []).toEqual([])
+})
+
+it('leaves an unticked card on the list', async () => {
+  const { call, queue, source } = await isolatedTopics()
+  const answer = await queue()
+  const selection = tinsnipsSelectionOkSchema.parse(await call('selection', selectionBody(answer, ['DEMO-241', 'DEMO-243'], 'sel-some'))).data
+  tinsnipsOperationOkSchema.parse(await call('approve', { operation_id: 'apr-some', selection_id: selection.selection_id, confirmed: true }))
+  expect(source.writes).toEqual(['DEMO-241', 'DEMO-243'])
+  expect((await queue()).topics?.flatMap(group => group.cards.map(card => card.card_key))).toEqual(['DEMO-242'])
+})
+
+it('leaves a card whose comment arrived after the list was shown', async () => {
+  const { call, queue, source, packets } = await isolatedTopics()
+  const answer = await queue()
+  const selection = tinsnipsSelectionOkSchema.parse(await call('selection', selectionBody(answer, [...keys], 'sel-comment'))).data
+  packets[1]!.comment_marks = [{ id: '9', at: '2026-12-24T00:00:00Z', hash: 'later' }]
+  const approved = tinsnipsOperationOkSchema.parse(await call('approve', { operation_id: 'apr-comment', selection_id: selection.selection_id, confirmed: true })).data
+  expect(approved.items.map(item => item.result)).toEqual(['accepted', 'skipped', 'accepted'])
+  expect(approved.items[1]?.reason).toMatch(/changed|list/)
+  expect(source.writes).toEqual(['DEMO-241', 'DEMO-243'])
+})
+
+it('leaves a card whose line changed in the file after the list was shown', async () => {
+  const { call, queue, source, packets, root } = await isolatedTopics()
+  const answer = await queue()
+  const selection = tinsnipsSelectionOkSchema.parse(await call('selection', selectionBody(answer, [...keys], 'sel-line'))).data
+  await writeFile(join(root, 'topics.json'), JSON.stringify(topicFile(packets, 'A later sample line.')))
+  const approved = tinsnipsOperationOkSchema.parse(await call('approve', { operation_id: 'apr-line', selection_id: selection.selection_id, confirmed: true })).data
+  expect(approved.items.every(item => item.result === 'skipped')).toBe(true)
+  expect(source.writes).toEqual([])
+})
+
+it('refuses a card that is not in the file', async () => {
+  const { call, queue, source } = await isolatedTopics()
+  const answer = await queue()
+  const body = selectionBody(answer, ['DEMO-241'], 'sel-out')
+  body.items[0]!.card_key = 'DEMO-999'
+  expect(await call('selection', body)).toMatchObject({ error: { message: 'This card is not on the list.' } })
+  expect(source.writes).toEqual([])
+})
+
+it('writes once when the same tap is sent twice', async () => {
+  const { call, queue, source } = await isolatedTopics()
+  const answer = await queue()
+  const selection = tinsnipsSelectionOkSchema.parse(await call('selection', selectionBody(answer, ['DEMO-241'], 'sel-twice'))).data
+  const request = { operation_id: 'apr-twice', selection_id: selection.selection_id, confirmed: true }
+  const [first, second] = await Promise.all([call('approve', request), call('approve', request)])
+  expect(first).toEqual(second)
+  expect(source.writes).toEqual(['DEMO-241'])
+})
+
+it('reads the result back after the connection is cut', async () => {
+  const { call, queue, source } = await isolatedTopics()
+  source.loseReadback.add('DEMO-241')
+  const answer = await queue()
+  const selection = tinsnipsSelectionOkSchema.parse(await call('selection', selectionBody(answer, ['DEMO-241'], 'sel-cut'))).data
+  const approved = tinsnipsOperationOkSchema.parse(await call('approve', { operation_id: 'apr-cut', selection_id: selection.selection_id, confirmed: true })).data
+  expect(approved.items[0]?.result).toBe('uncertain')
+  const read = tinsnipsOperationOkSchema.parse(await call('operation/apr-cut')).data
+  expect(read.items[0]?.result).toBe('accepted')
+  expect(source.writes).toEqual(['DEMO-241'])
+})
+
+it('keeps going after a failed write and never shows that card as accepted', async () => {
+  const { call, queue, source } = await isolatedTopics()
+  source.failures.add('DEMO-242')
+  const answer = await queue()
+  const selection = tinsnipsSelectionOkSchema.parse(await call('selection', selectionBody(answer, [...keys], 'sel-fail'))).data
+  const approved = tinsnipsOperationOkSchema.parse(await call('approve', { operation_id: 'apr-fail', selection_id: selection.selection_id, confirmed: true })).data
+  expect(approved.items.map(item => item.result)).toEqual(['accepted', 'failed', 'accepted'])
+  expect(source.writes).toEqual(['DEMO-241', 'DEMO-243'])
+})
+
+it('leaves the page as today when topics.json is missing', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'review-no-topics-'))
+  await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) } }))
+  const live = new TinsnipsStore(join(root, 'live.sqlite'))
+  const store = new TinsnipsStore(join(root, 'isolated.sqlite'))
+  const packets = structuredClone(fixture.cards.map(row => row.packet))
+  const source = new IsolatedSource(root, store, packets)
+  for (const row of fixture.cards) if (row.verdict) store.saveVerdict(row.packet.card_key, row.verdict)
+  const other = new IsolatedSource(join(root, 'control'), live, packets)
+  const api = new TinsnipsApi({ kind: 'live', label: null, jiraTarget: other.jiraTarget,
+    listReviewCards: () => other.listReviewCards(), readPacket: target => other.readPacket(target) }, source, live, root, store)
+  const server = createServer((req, res) => void api.handle(req, res))
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(async () => {
+    server.closeAllConnections(); server.close(); store.close(); live.close()
+    await rm(root, { recursive: true, force: true })
+  })
+  const queue = tinsnipsQueueOkSchema.parse(await (await fetch(
+    'http://127.0.0.1:' + (server.address() as { port: number }).port + '/api/tinsnips/queue?scope=isolated&wait=1',
+    { headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1' } },
+  )).json()).data
+  expect(queue.topics ?? []).toEqual([])
+  expect(queue.cards.find(card => card.card_key === 'DEMO-202')?.bucket).toBe('recommended')
+})
+
+it('leaves out only the broken entry of topics.json', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'review-topics-file-'))
+  onTestFinished(() => rm(root, { recursive: true, force: true }))
+  await writeFile(join(root, 'topics.json'), JSON.stringify({
+    'DEMO-1': { topic: 'Checkout', line: 'Ready.', destination: 'Done', text_version: 'A', comment_marks: [] },
+    'DEMO-2': { topic: 'Checkout' },
+  }))
+  expect(Object.keys(readTopics(root))).toEqual(['DEMO-1'])
+})
+
+it('keeps a live card with a released result out of the topic and still names both versions on an unprepared card', async () => {
+  const { root, queue, cards, call } = await liveApi()
+  const packet = (await cards.readPacket({ id: 'DEMO-202', key: 'DEMO-202', title: 'x' }))
+  await writeFile(join(root, 'topics.json'), JSON.stringify({
+    'DEMO-202': { topic: 'Checkout', line: 'Ready.', destination: 'Done', text_version: packet.card_title, comment_marks: packet.comment_marks ?? [] },
+  }))
+  const listed = await queue('192.0.2.10')
+  expect(listed.topics ?? []).toEqual([])
+  expect(listed.cards.find(card => card.card_key === 'DEMO-202')?.topic ?? null).toBeNull()
+  await writeFile(join(root, 'released.json'), '{}')
+  const hidden = tinsnipsCardOkSchema.parse(await call('192.0.2.10', 'card/DEMO-204?scope=live')).data
+  expect(hidden.text_version).toBeTruthy()
+  expect(hidden.comment_marks).toEqual(hidden.packet.comment_marks ?? [])
+})
+
+it('writes nothing when this device may not decide', async () => {
+  const phone = '192.0.2.10'
+  const computer = '192.0.2.20'
+  const { root, cards, call, queue } = await liveApi({
+    whois: async address => ({ Node: { ComputedName: address === computer ? 'demo-computer' : 'demo-phone', Name: 'sample.example.' } }),
+    tinsnips: { liveActions: true, live_action_cards: ['DEMO-241'], no_write_hosts: ['demo-computer'] },
+  })
+  const packet = structuredClone(fixture.cards[1]!.packet)
+  packet.card_key = 'DEMO-241'
+  packet.card_title = 'Sample finished card 1'
+  packet.comment_marks = []
+  packet.packet_version = 'version-DEMO-241'
+  packet.review_cycle_id = 'review-DEMO-241'
+  cards.replace([packet])
+  await writeFile(join(root, 'released.json'), '{}')
+  await writeFile(join(root, 'topics.json'), JSON.stringify({
+    'DEMO-241': { topic: 'Checkout', line: 'The sample result is complete.', destination: 'Done', text_version: packet.card_title, comment_marks: [] },
+  }))
+  const listed = await queue(phone)
+  expect(listed.topics?.[0]?.cards[0]?.card_key).toBe('DEMO-241')
+  const refused = await queue(computer)
+  expect(refused.live_actions_enabled).toBe(false)
+  const body = {
+    operation_id: 'sel-device', scope: 'live', snapshot_id: listed.snapshot_id, purpose: 'topic',
+    items: [{ card_key: 'DEMO-241', packet_version: listed.topics![0]!.cards[0]!.packet_version, verdict_at: null, question: null,
+      text_version: listed.topics![0]!.cards[0]!.text_version, comment_marks: listed.topics![0]!.cards[0]!.comment_marks }],
+    filter: null,
+  }
+  expect(await call(computer, 'selection', body)).toMatchObject({ error: { code: 'FORBIDDEN' } })
+  expect(cards.writes).toEqual([])
+})

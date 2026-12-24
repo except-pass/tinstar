@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { LIVE_ACTIONS_OFF_MESSAGE } from '../../shared/tinsnipsApi'
 import { BatchDialog } from './BatchDialog'
+import { TopicDialog } from './TopicDialog'
 import { SelectionChanged, type ApproveIntent, type TinSnipsClient } from './client'
 import { DetailView, type PlaybackSnapshot } from './DetailView'
 import { errorMessage, newOperationId } from './operationId'
@@ -11,7 +12,9 @@ import { needsInput, recommended } from './queue'
 import { clearReturnState, loadReturnState, saveReturnState } from './returnState'
 import { TestRecordsBand } from './TestRecordsBand'
 import { SkipSheet } from './SkipSheet'
-import type { CardDetail, CardReceipt, QueueAnswer, QueueCard, QueueFilter } from './types'
+import type { CardDetail, CardReceipt, QueueAnswer, QueueCard, QueueFilter, TopicGroup } from './types'
+
+const TOPIC_OP = 'tinsnips.topicOperation'
 import './tinsnips.css'
 
 function intentFor<T>(ref: { current: { key: string; value: T } | null }, input: unknown, create: () => T) {
@@ -53,6 +56,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const [detail, setDetail] = useState<CardDetail | null>(null)
   const [skipOpen, setSkipOpen] = useState(false)
   const [batch, setBatch] = useState<{ cards: QueueCard[]; snapshotId: string } | null>(null)
+  const [topic, setTopic] = useState<TopicGroup | null>(null)
+  const [topicTicks, setTopicTicks] = useState<Record<string, Record<string, boolean>>>({})
+  const [topicReceipts, setTopicReceipts] = useState<CardReceipt[] | null>(null)
+  const [topicProgress, setTopicProgress] = useState<string | null>(null)
+  const [topicError, setTopicError] = useState<string | null>(null)
   const [selection, setSelection] = useState<Record<string, string | null> | null>(null)
   const [message, setMessage] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
@@ -80,6 +88,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const skipIntent = useRef<{ key: string; value: string } | null>(null)
   const refreshIntent = useRef<{ key: string; value: string } | null>(null)
   const batchIntent = useRef<{ key: string; value: ApproveIntent } | null>(null)
+  const topicIntent = useRef<{ key: string; value: ApproveIntent } | null>(null)
   const versionReloadFor = useRef<string | null>(null)
   const restored = useRef(false)
   const returning = useRef<ReturnType<typeof loadReturnState>>(null)
@@ -145,6 +154,20 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       if (read !== queueRead.current) return
       setQueue(next)
       setQueueError(null)
+      const savedOp = sessionStorage.getItem(TOPIC_OP)
+      if (savedOp && client.readOperation) {
+        void client.readOperation(savedOp).then(async receipts => {
+          if (!receipts) return
+          const done = receipts.every(item => item.result !== 'uncertain')
+          if (!done) {
+            setTopicProgress(`${receipts.filter(item => item.result !== 'uncertain').length} of ${receipts.length} done`)
+            return
+          }
+          sessionStorage.removeItem(TOPIC_OP)
+          setTopicReceipts(receipts)
+          await refreshQueue()
+        }).catch(() => {})
+      }
       if (next.refreshing || (next.ageMs ?? 0) > 0) {
         void client.loadQueue(undefined, true).then(fresh => {
           if (read === queueRead.current) applyQueue(fresh)
@@ -570,6 +593,16 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           batchIntent.current = null
           setBatch({ cards: selected, snapshotId: liveQueue.snapshotId })
         }}
+        onLookTopic={(group) => {
+          setTopic(group)
+          setTopicReceipts(null)
+          setTopicError(null)
+          setTopicProgress(null)
+          topicIntent.current = null
+          setTopicTicks(previous => previous[group.name] ? previous : {
+            ...previous, [group.name]: Object.fromEntries(group.cards.map(card => [card.id, true])),
+          })
+        }}
         onOpenCard={(card) => {
           if (card.group === 'gathering') return openFlow([card])
           const items = card.group === 'needs_input'
@@ -753,6 +786,82 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             setReceipts(null)
             setBatchError(null)
             batchIntent.current = null
+          }}
+        />
+      ) : null}
+      {topic ? (
+        <TopicDialog
+          topic={topic}
+          ticked={topicTicks[topic.name] ?? Object.fromEntries(topic.cards.map(card => [card.id, true]))}
+          receipts={topicReceipts}
+          progress={topicProgress}
+          actionsEnabled={Boolean(liveQueue.sample || (liveQueue.liveActionsEnabled && topic.cards.every(card => card.liveActionAllowed)))}
+          liveActionsNotice={liveQueue.liveActionsNotice}
+          busy={busy}
+          error={topicError}
+          onToggle={(id) => {
+            setTopicTicks(previous => ({
+              ...previous,
+              [topic.name]: { ...(previous[topic.name] ?? Object.fromEntries(topic.cards.map(card => [card.id, true]))),
+                [id]: previous[topic.name]?.[id] === false },
+            }))
+          }}
+          onCancel={() => {
+            if (busy) return
+            setTopic(null)
+            setTopicError(null)
+            topicIntent.current = null
+          }}
+          onConfirm={() => {
+            const chosen = topic.cards.filter(card => topicTicks[topic.name]?.[card.id] !== false)
+            if (!chosen.length) return
+            if (!(liveQueue.sample || (liveQueue.liveActionsEnabled && chosen.every(card => card.liveActionAllowed !== false)))) return
+            const items = chosen.map(card => ({
+              resultVersion: card.resultVersion, textVersion: card.textVersion, commentMarks: card.commentMarks ?? [],
+              id: card.id, packetVersion: card.packetVersion!, destination: card.destination,
+              verdictAt: card.verdictAt ?? null, ownerQuestion: card.ownerQuestion ?? null,
+            }))
+            const intent = intentFor(topicIntent, [liveQueue.snapshotId, items], approvalIds)
+            setBusy(true)
+            setTopicError(null)
+            sessionStorage.setItem(TOPIC_OP, intent.approveOperationId)
+            const poll = window.setInterval(() => {
+              void client.readOperation?.(intent.approveOperationId).then(receipts => {
+                if (!receipts) return
+                const done = receipts.filter(item => item.result !== 'uncertain').length
+                setTopicProgress(`${done} of ${receipts.length} done`)
+              }).catch(() => {})
+            }, 400)
+            void client.approve(items, liveQueue.snapshotId, intent, 'topic').then(async (nextReceipts) => {
+              window.clearInterval(poll)
+              sessionStorage.removeItem(TOPIC_OP)
+              setTopicProgress(null)
+              setTopicReceipts(nextReceipts)
+              topicIntent.current = null
+              const next = await refreshQueue()
+              const left = next?.topics.find(group => group.name === topic.name)
+              if (left) setTopic(left)
+            }).catch(async (err: unknown) => {
+              window.clearInterval(poll)
+              const receipts = await client.readOperation?.(intent.approveOperationId).catch(() => null)
+              if (receipts?.every(item => item.result !== 'uncertain')) {
+                sessionStorage.removeItem(TOPIC_OP)
+                setTopicProgress(null)
+                setTopicReceipts(receipts)
+                await refreshQueue()
+                return
+              }
+              setTopicError(errorMessage(err, 'The cards could not be accepted.'))
+            }).finally(() => {
+              setBusy(false)
+            })
+          }}
+          onCloseReceipts={() => {
+            setTopic(null)
+            setTopicReceipts(null)
+            setTopicError(null)
+            setTopicProgress(null)
+            topicIntent.current = null
           }}
         />
       ) : null}

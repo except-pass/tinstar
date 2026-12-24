@@ -20,10 +20,12 @@ import { textVersion } from './savedInput'
 import { cardReady } from './ready'
 import { Reviews, type Reviewer } from './review'
 import { readReleases } from './openPoints'
+import { belongsToTopic, sameComments, sameTopicEntry, topicsForScope } from './topics'
 import { IsolatedSource } from './isolated'
 import type { CardSource } from './source'
 import type { TinsnipsStore } from './store'
 import { TinsnipsNotFoundError } from './errors'
+import { getConfigRoot } from '../configRoot'
 
 export class Conflict extends Error {}
 export class Refused extends Error {}
@@ -41,11 +43,13 @@ export interface Scope {
 }
 type Operation = TinsnipsOperationAnswer
 type Item = Operation['items'][number]
-type Selection = TinsnipsSelectionAnswer & { owner: string; purpose: 'single' | 'batch' }
+type Selection = TinsnipsSelectionAnswer & { owner: string; purpose: 'single' | 'batch' | 'topic' }
 type RecordEntry = { request: unknown; login: string; answer: Operation; writes: Record<string, JiraTransition> }
 const now = () => new Date().toISOString()
-const sameComments = (current: unknown, displayed: unknown) => isDeepStrictEqual(current ?? [], displayed ?? [])
 const changed = 'The card changed or is no longer eligible. Review it again.'
+const topicChanged = 'The card changed. It stays on the list.'
+const topicLineChanged = 'The line changed. It stays on the list.'
+const topicMissing = 'This card is not on the list.'
 const reasonMissing = 'The card was returned, but your reason is not on it yet. Try again to add it.'
 /** These errors are written for the owner. Any other error keeps its text out of the answer. */
 const refusal = (error: unknown) => error instanceof Conflict || error instanceof Refused ? error.message : changed
@@ -109,7 +113,12 @@ export class Actions {
 
   async read(id: string, login: string, req: IncomingMessage) {
     const pending = this.running.get(id)
-    if (pending) await pending.catch(() => {})
+    if (pending) {
+      const current = this.lookup(id)
+      if (current && current.entry.login === login && current.entry.answer.items.length)
+        return tinsnipsOperationAnswerSchema.parse(current.entry.answer)
+      await pending.catch(() => {})
+    }
     const found = this.lookup(id)
     if (!found || found.entry.login !== login) throw new TinsnipsNotFoundError('Operation not found')
     const { scope, entry } = found
@@ -165,7 +174,35 @@ export class Actions {
     if (answer.kind !== 'selection') scope.invalidate(answer.review ? [answer.review.review_run.card_key] : answer.items.map(item => item.card_key))
   }
 
+  private topicFile(scope: Scope) {
+    return topicsForScope(scope.source.kind, this.root ?? getConfigRoot(),
+      scope.source instanceof IsolatedSource ? scope.source.sampleTopics : undefined)
+  }
+
+  private async checkTopicApproval(scope: Scope, frozen: Selection['items'][number]) {
+    const file = this.topicFile(scope)
+    const entry = file[frozen.card_key]
+    if (!entry) throw new Conflict(topicMissing)
+    if (!sameTopicEntry(entry, frozen as { topic?: string; line?: string; destination?: string; text_version?: string; comment_marks?: typeof entry.comment_marks }))
+      throw new Conflict(topicLineChanged)
+    const target = await resolveCardTarget(scope.source, frozen.card_key)
+    if (!target || target.id !== frozen.target_id) throw new Conflict(topicChanged)
+    const raw = await scope.source.readPacket(target)
+    const hold = cardHold(raw, await scope.source.readHold?.(target))
+    const live = scope.source.kind === 'live'
+    const released = live ? releasedResults(this.root) : undefined
+    const skip = scope.store.skip(target.key, raw.review_cycle_id, raw.packet_version)
+    const verdict = scope.store.latestVerdict(target.key, target.id, released)
+    const rank = rankCard({ packet: raw, verdict, readStatus: 'found', hold: hold?.text, release: live ? readReleases(this.root).open[target.key] : undefined })
+    if (raw.read_failed || textVersion(raw) !== frozen.text_version || !sameComments(raw.comment_marks, frozen.comment_marks)
+      || raw.packet_version !== frozen.packet_version || !belongsToTopic({
+        packet: raw, readStatus: 'found', hold, skipped: Boolean(skip), ownerQuestion: rank.decision?.question ?? null,
+        released: Boolean(live && released?.[target.key]), entry,
+      })) throw new Conflict(topicChanged)
+  }
+
   private async checkApproval(scope: Scope, frozen: Selection['items'][number], purpose: Selection['purpose']) {
+    if (purpose === 'topic') return this.checkTopicApproval(scope, frozen)
     const target = await resolveCardTarget(scope.source, frozen.card_key)
     if (!target || target.id !== frozen.target_id) throw new Conflict(changed)
     const raw = await scope.source.readPacket(target)
@@ -221,7 +258,30 @@ export class Actions {
       const snapshot = tinsnipsQueueAnswerSchema.safeParse(scope.store.snapshot(request.snapshot_id))
       if (!snapshot.success || snapshot.data.scope !== request.scope) throw new Conflict('Reload the queue before selecting cards.')
       const items = []
-      for (const ref of request.items) {
+      if (request.purpose === 'topic') {
+        const file = this.topicFile(scope)
+        let topicName: string | null = null
+        for (const ref of request.items) {
+          const entry = file[ref.card_key]
+          const listed = snapshot.data.topics?.flatMap(group => group.cards).find(card => card.card_key === ref.card_key)
+          const row = snapshot.data.cards.find(card => card.card_key === ref.card_key)
+          if (!entry) throw new Conflict(topicMissing)
+          if (scope.source.kind === 'live' && (listed ?? row) && (listed ?? row)!.live_action_allowed === false) throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
+          if (listed ?? row) await this.assertLiveCard(scope, ref.card_key)
+          if (!listed || !row || !row.topic || row.topic !== entry.topic
+            || (ref.result_version !== undefined && ref.result_version !== row.result_version)
+            || (ref.text_version !== undefined && ref.text_version !== row.text_version)
+            || (ref.comment_marks && !sameComments(row.comment_marks, ref.comment_marks))
+            || row.packet_version !== ref.packet_version || row.hold || row.read_status !== 'found') throw new Conflict(topicChanged)
+          if (topicName && topicName !== entry.topic) throw new Conflict(topicChanged)
+          topicName = entry.topic
+          const destination = entry.destination
+          items.push({ comment_marks: entry.comment_marks, text_version: entry.text_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at ?? null,
+            approval_text: null, open_text: null, question: row.owner_question ?? null, review_cycle_id: row.review_cycle_id, packet_version: row.packet_version, contract_version: row.contract_version,
+            build_revision: row.build_revision, verdict_currency: row.verdict_currency, destination, skip_path: row.skip_path,
+            verb: destination === 'Done' ? 'Accept Final' : 'Accept Review', topic: entry.topic, line: entry.line })
+        }
+      } else for (const ref of request.items) {
         const row = snapshot.data.cards.find(row => row.card_key === ref.card_key)
         const destination = approvalDestination(row?.destination)
         if (row?.question_incomplete) throw new Conflict(QUESTION_INCOMPLETE)
@@ -265,8 +325,10 @@ export class Actions {
     answer.selection_id = selection.selection_id
     answer.items = selection.items.map(item => ({ card_key: item.card_key, card_title: String(item.card_title), question: item.question, approval_text: item.approval_text,
       result: 'uncertain', reason: 'Submission has not finished.', receipt: null, destination: item.destination, read_back_at: null }))
+    const fromTopic = selection.purpose === 'topic'
+    if (fromTopic) answer.recommended_by = null
     answer.approval = { operation_id: request.operation_id, selection_id: selection.selection_id, approved_by: answer.approved_by!,
-      recommended_by: 'Inspector', approved_at: now(), items: selection.items.map((item, index) => ({ ...answer.items[index]!, ...item })) }
+      recommended_by: fromTopic ? null : 'Inspector', approved_at: now(), items: selection.items.map((item, index) => ({ ...answer.items[index]!, ...item })) }
     this.save(scope, entry)
     for (const [index, frozen] of selection.items.entries()) {
       const item = answer.items[index]!
@@ -277,8 +339,13 @@ export class Actions {
       }
       try {
         await check()
+        const topic = (frozen as { topic?: string }).topic
+        const line = (frozen as { line?: string }).line
         await this.move(scope, entry, item, { card_id: String(frozen.target_id), operation_id: randomUUID(),
-          verb: frozen.verb, evidence: reviewPageNote(writeAs(scope.test, login).actor, frozen.packet_version, frozen.verb, [
+          verb: frozen.verb, evidence: reviewPageNote(writeAs(scope.test, login).actor, frozen.packet_version, frozen.verb, fromTopic ? [
+            `Accepted on the review page from the list '${topic}'.`,
+            `“${line}”`,
+          ] : [
             'Accepted on the review page.',
             ...(frozen.open_text ? [`Still open, and accepted with it: ${frozen.open_text}`] : []),
           ]) }, check, req)

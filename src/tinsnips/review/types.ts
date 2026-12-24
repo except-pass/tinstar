@@ -25,6 +25,27 @@ export interface QueueCard {
   ownerQuestion?: string | null
   packetVersion: string | null
   liveActionAllowed: boolean
+  topic?: string | null
+}
+
+export interface TopicCard {
+  id: string
+  title: string
+  line: string
+  destination: 'Done' | 'Waiting for Prod Release'
+  cardUrl: string | null
+  liveActionAllowed: boolean
+  packetVersion: string | null
+  textVersion?: string
+  resultVersion?: string
+  commentMarks?: CardDetail['commentMarks']
+  verdictAt?: string | null
+  ownerQuestion?: string | null
+}
+
+export interface TopicGroup {
+  name: string
+  cards: TopicCard[]
 }
 
 export interface QueueAnswer {
@@ -41,6 +62,7 @@ export interface QueueAnswer {
     gathering: number
   }
   cards: QueueCard[]
+  topics: TopicGroup[]
 }
 
 export interface ContextLink {

@@ -17,6 +17,8 @@ import {
   type TinsnipsQueueAnswer,
   type TinsnipsQueueCard,
   type TinsnipsReviewRun,
+  type TinsnipsTopic,
+  type TinsnipsTopicCard,
 } from '../../shared/tinsnipsApi'
 import { ownerDecision, QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { runWithConcurrency } from '../inspector/reader'
@@ -39,6 +41,8 @@ import { getConfigRoot } from '../configRoot'
 import { cardReady, releasedNote } from './ready'
 import { loadTinsnipsConfigSync, liveActionAllowed } from './config'
 import { preparedChapter, preparedClip } from './prepared'
+import { belongsToTopic, groupTopics, topicsForScope, type TopicEntry } from './topics'
+import { IsolatedSource } from './isolated'
 
 /** Clips help to read a card. Without them the card stays open. */
 function readClips<T>(cardKey: string, read: () => T): T | undefined {
@@ -174,9 +178,12 @@ export async function buildQueueAnswer(input: {
   packets?: Map<string, ReviewPacket>
   root?: string
   liveActionCards?: string[] | null
+  topics?: Record<string, TopicEntry>
 }): Promise<TinsnipsQueueAnswer> {
   const root = input.root ?? getConfigRoot()
   const released = input.source.kind === 'live' ? input.released ?? releasedResults(root) : undefined
+  const topicFile = input.topics ?? topicsForScope(input.source.kind, root,
+    input.source instanceof IsolatedSource ? input.source.sampleTopics : undefined)
   const now = input.now ?? (() => new Date().toISOString())
   const listed = await input.source.listReviewCards().catch(() => ({
     targets: [], complete: false, expected: null, reason: 'Queue search failed',
@@ -189,7 +196,9 @@ export async function buildQueueAnswer(input: {
     const allowed = input.source.kind === 'isolated' || (input.liveActionCards == null
       ? input.liveActions
       : input.liveActions && input.liveActionCards.includes(target.key))
-    if (!ready) {
+    const topicEntry = topicFile[target.key]
+    const releasedResult = Boolean(live && released?.[target.key])
+    if (!ready && !(topicEntry && !releasedResult)) {
       return {
         card_key: target.key,
         card_title: target.title,
@@ -261,12 +270,17 @@ export async function buildQueueAnswer(input: {
     const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null, release: input.open?.[target.key] })
     const skip = packet && input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
     const skipped = Boolean(skip)
+    const inTopic = belongsToTopic({
+      packet, readStatus, hold, skipped, ownerQuestion: ranked.decision?.question ?? null,
+      released: releasedResult, entry: topicEntry,
+    })
     return {
       card_key: target.key,
       card_title: packet?.card_title ?? target.title,
       comment_marks: packet?.comment_marks ?? [],
       skip_id: skip?.path === 'later' ? skip.operation_id : undefined,
       text_version: packet ? textVersion(packet) : undefined,
+      topic: inTopic ? topicEntry!.topic : null,
       contract_version: packet?.contract_version ?? null,
       target_id: target.id,
       verdict_at: verdict?.logged_at ?? null,
@@ -313,10 +327,11 @@ export async function buildQueueAnswer(input: {
       reason: complete ? null : (listed.reason ?? 'Queue coverage is incomplete'),
     },
     counts: {
-      needs_input: cards.filter(card => card.bucket === 'needs_input').length,
-      recommended: cards.filter(card => card.bucket === 'recommended').length,
-      gathering: cards.filter(card => card.bucket === 'gathering').length,
+      needs_input: cards.filter(card => !card.topic && card.bucket === 'needs_input').length,
+      recommended: cards.filter(card => !card.topic && card.bucket === 'recommended').length,
+      gathering: cards.filter(card => !card.topic && card.bucket === 'gathering').length,
     },
+    topics: topicAnswer(topicFile, cards),
     live_actions_enabled: input.source.kind === 'isolated' ? input.liveActions
       : input.liveActions && Boolean(input.liveActionCards?.length),
     live_actions_notice: (input.source.kind === 'isolated' ? input.liveActions
@@ -324,6 +339,21 @@ export async function buildQueueAnswer(input: {
     cards: cards.sort((a, b) => Number(a.bucket === 'skipped') - Number(b.bucket === 'skipped')),
   }
   return tinsnipsQueueAnswerSchema.parse(answer)
+}
+
+function topicAnswer(file: Record<string, TopicEntry>, cards: TinsnipsQueueCard[]): TinsnipsTopic[] {
+  const found = new Map(cards.filter(card => card.topic).map(card => {
+    const entry = file[card.card_key]!
+    const row: TinsnipsTopicCard = {
+      card_key: card.card_key, title: card.card_title, line: entry.line, destination: entry.destination,
+      live_action_allowed: card.live_action_allowed, card_url: card.card_url, packet_version: card.packet_version,
+      text_version: card.text_version, result_version: card.result_version, comment_marks: card.comment_marks,
+      verdict_at: card.verdict_at ?? null, owner_question: card.owner_question ?? null, review_cycle_id: card.review_cycle_id,
+      contract_version: card.contract_version, build_revision: card.build_revision, target_id: String(card.target_id ?? ''),
+    }
+    return [card.card_key, row]
+  }))
+  return groupTopics(file, found)
 }
 
 export async function buildCardAnswer(input: {
@@ -418,6 +448,7 @@ export async function buildCardAnswer(input: {
     decision: ranked.decision,
     owner_note: ranked.verdict_currency === 'current' ? note : null,
     text_version: textVersion(packet),
+    comment_marks: packet.comment_marks ?? [],
     result_version: resultVersion(verdict, input.open?.[target.key]),
     approval_text: ranked.approvalText,
     open_text: ranked.openText,

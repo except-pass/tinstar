@@ -194,7 +194,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return await post()
     } catch (err) {
       if (!isLostAnswer(err)) throw err
-      const found = await this.readOperation(input.operationId)
+      const found = await this.readOperationAnswer(input.operationId)
       if (found) return skipReceiptFrom(found, input.cardId)
       return post()
     }
@@ -213,7 +213,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     items: ApproveItem[],
     snapshotId: string,
     intent: ApproveIntent,
-    purpose: 'single' | 'batch',
+    purpose: 'single' | 'batch' | 'topic',
   ): Promise<CardReceipt[]> {
     const select = async () => {
       const selectionResponse = await apiFetch(`${TINSNIPS_API_BASE}/selection`, {
@@ -227,7 +227,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
           items: items.map((item) => ({ card_key: item.id, packet_version: item.packetVersion,
             result_version: item.resultVersion, text_version: item.textVersion, comment_marks: item.commentMarks,
             verdict_at: item.verdictAt, question: item.ownerQuestion })),
-          filter: purpose === 'batch' ? { filter: 'recommended' } : null,
+          filter: purpose === 'batch' ? { filter: 'recommended' } : purpose === 'topic' ? { purpose: 'topic' } : null,
         }),
       })
       if (selectionResponse.status === 409) throw new SelectionChanged()
@@ -273,13 +273,18 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return await postApprove()
     } catch (err) {
       if (!isLostAnswer(err)) throw err
-      const found = await this.readOperation(intent.approveOperationId)
+      const found = await this.readOperationAnswer(intent.approveOperationId)
       if (found) return receiptsFrom(found)
       return postApprove()
     }
   }
 
-  private async readOperation(id: string): Promise<TinsnipsOperationAnswer | null> {
+  async readOperation(id: string): Promise<CardReceipt[] | null> {
+    const found = await this.readOperationAnswer(id)
+    return found ? receiptsFrom(found) : null
+  }
+
+  private async readOperationAnswer(id: string): Promise<TinsnipsOperationAnswer | null> {
     try {
       const response = await apiFetch(`${TINSNIPS_API_BASE}/operation/${encodeURIComponent(id)}`, { headers: UI_HEADERS })
       if (response.status === 404) return null

@@ -8,12 +8,15 @@ import type { TinsnipsStore } from './store'
 import { buildQueueAnswer, resultVersion, type QueueCopy } from './queue'
 import { loadTinsnipsConfig } from './config'
 import { getConfigRoot } from '../configRoot'
+import { IsolatedSource } from './isolated'
+import { topicsForScope } from './topics'
 
 interface CachedSnapshot {
   valid: boolean
   answer: TinsnipsQueueAnswer
   packets: Map<string, ReviewPacket>
   copies: Map<string, QueueCopy>
+  topicsFile: string
 }
 
 export class SnapshotKeeper {
@@ -31,7 +34,7 @@ export class SnapshotKeeper {
   async queue(source: CardSource, options: { fresh?: boolean; wait?: boolean; onListed?: (count: number) => void } = {}): Promise<CachedSnapshot> {
     const scope = source.kind
     const last = this.restore(scope)
-    if (!options.fresh && !options.wait && last && this.current(last)) {
+    if (!options.fresh && !options.wait && last && this.current(last, source)) {
       options.onListed?.(last.answer.cards.length)
       void this.start(source).catch(() => {})
       return this.withAge(last)
@@ -39,17 +42,20 @@ export class SnapshotKeeper {
     const running = this.inflight.get(scope)
     if (running) {
       const snapshot = await this.start(source, options.onListed)
-      if (this.current(snapshot)) return snapshot
+      if (this.current(snapshot, source)) return snapshot
     }
     const snapshot = await this.start(source, options.onListed)
-    if (!this.current(snapshot)) throw new Error('The review queue changed during the read.')
+    if (!this.current(snapshot, source)) throw new Error('The review queue changed during the read.')
     return snapshot
   }
 
-  private current(snapshot: CachedSnapshot) {
+  private current(snapshot: CachedSnapshot, source: CardSource) {
     const { scope, cards } = snapshot.answer
     if (this.memory.get(scope) !== snapshot || !snapshot.valid) return false
     const release = scope === 'live' ? readReleases(this.root) : undefined
+    const topicsFile = JSON.stringify(topicsForScope(scope, this.root ?? getConfigRoot(),
+      source instanceof IsolatedSource ? source.sampleTopics : undefined))
+    if (snapshot.topicsFile !== topicsFile) return false
     return cards.every(row => {
       if (row.packet_version && !row.comment_marks) return false
       const verdict = this.store.latestVerdict(row.card_key, String(row.target_id), release?.results)
@@ -79,7 +85,8 @@ export class SnapshotKeeper {
     if (!saved) return null
     const parsed = tinsnipsQueueAnswerSchema.safeParse(saved.payload)
     if (!parsed.success) return null
-    const restored = { valid: true, answer: parsed.data, packets: new Map<string, ReviewPacket>(), copies: new Map<string, QueueCopy>() }
+    const restored = { valid: true, answer: parsed.data, packets: new Map<string, ReviewPacket>(), copies: new Map<string, QueueCopy>(),
+      topicsFile: JSON.stringify(topicsForScope(scope, this.root ?? getConfigRoot())) }
     this.memory.set(scope, restored)
     return restored
   }
@@ -132,7 +139,11 @@ export class SnapshotKeeper {
       packets,
       root: this.root ?? getConfigRoot(),
       liveActionCards: source.kind === 'isolated' ? null : config.liveActionCards,
+      topics: topicsForScope(source.kind, this.root ?? getConfigRoot(),
+        source instanceof IsolatedSource ? source.sampleTopics : undefined),
     })
-    return { valid: true, answer, packets, copies }
+    return { valid: true, answer, packets, copies,
+      topicsFile: JSON.stringify(topicsForScope(source.kind, this.root ?? getConfigRoot(),
+        source instanceof IsolatedSource ? source.sampleTopics : undefined)) }
   }
 }
