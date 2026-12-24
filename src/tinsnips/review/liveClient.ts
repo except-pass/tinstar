@@ -11,6 +11,7 @@ import {
 } from '../../shared/tinsnipsApi'
 import { mapCardAnswer, mapQueueAnswer } from './mapAnswer'
 import type { ApproveIntent, ApproveItem, SkipInput, TinSnipsClient } from './client'
+import { MAY_HAVE_ARRIVED, NEVER_ARRIVED, neverArrived } from './operationId'
 import type { ActionResult, CardAnswer, CardReceipt, QueueAnswer } from './types'
 
 const UI_HEADERS = { 'X-Tinstar-UI': '1' }
@@ -49,7 +50,31 @@ async function readWithRetry<T>(read: () => Promise<T>): Promise<T> {
       if (pause) await new Promise(resolve => setTimeout(resolve, pause))
     }
   }
+  if (neverArrived(last)) throw new Error(NEVER_ARRIVED)
   throw readFailure(last)
+}
+
+function offlineNow(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false
+}
+
+async function writeWithReadBack<T>(post: () => Promise<T>, read: () => Promise<T | null>): Promise<T> {
+  if (offlineNow()) throw new Error(NEVER_ARRIVED)
+  try {
+    return await post()
+  } catch (err) {
+    if (!isLostAnswer(err)) throw err
+    const found = await read()
+    if (found) return found
+    try {
+      return await post()
+    } catch (again) {
+      if (!isLostAnswer(again)) throw again
+      const againFound = await read()
+      if (againFound) return againFound
+      throw new Error(offlineNow() ? NEVER_ARRIVED : MAY_HAVE_ARRIVED)
+    }
+  }
 }
 
 async function readJson(response: Response): Promise<unknown> {
@@ -159,12 +184,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       await readOk(response, (value) => tinsnipsReviewOkSchema.parse(value))
       return this.loadCard(cardId)
     }
-    try {
-      return await post()
-    } catch (err) {
-      if (!isLostAnswer(err)) throw err
-      return post()
-    }
+    return writeWithReadBack(post, async () => null)
   }
 
   async skip(input: SkipInput): Promise<CardReceipt> {
@@ -190,23 +210,21 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       const operation = await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))
       return skipReceiptFrom(operation.data, input.cardId)
     }
-    try {
-      return await post()
-    } catch (err) {
-      if (!isLostAnswer(err)) throw err
-      const found = await this.readOperationAnswer(input.operationId)
-      if (found) return skipReceiptFrom(found, input.cardId)
-      return post()
-    }
+    return writeWithReadBack(post, async () => {
+      const found = await this.readOperation(input.operationId)
+      return found ? skipReceiptFrom(found, input.cardId) : null
+    })
   }
 
   async restoreSkip(cardId: string, skipId: string): Promise<void> {
-    const response = await apiFetch(`${TINSNIPS_API_BASE}/restore-skip`, {
-      method: 'POST',
-      headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ scope: this.scope, card_key: cardId, skip_id: skipId }),
-    })
-    await readOk(response, (value) => value)
+    await writeWithReadBack(async () => {
+      const response = await apiFetch(`${TINSNIPS_API_BASE}/restore-skip`, {
+        method: 'POST',
+        headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: this.scope, card_key: cardId, skip_id: skipId }),
+      })
+      await readOk(response, (value) => value)
+    }, async () => null)
   }
 
   async approve(
@@ -234,13 +252,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return readOk(selectionResponse, (value) => tinsnipsSelectionOkSchema.parse(value))
     }
 
-    let selection
-    try {
-      selection = await select()
-    } catch (err) {
-      if (!isLostAnswer(err)) throw err
-      selection = await select()
-    }
+    const selection = await writeWithReadBack(select, async () => null)
 
     const frozen = selection.data
     if (frozen.scope !== this.scope || frozen.snapshot_id !== snapshotId ||
@@ -269,14 +281,10 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return receiptsFrom(operation.data)
     }
 
-    try {
-      return await postApprove()
-    } catch (err) {
-      if (!isLostAnswer(err)) throw err
-      const found = await this.readOperationAnswer(intent.approveOperationId)
-      if (found) return receiptsFrom(found)
-      return postApprove()
-    }
+    return writeWithReadBack(postApprove, async () => {
+      const found = await this.readOperation(intent.approveOperationId)
+      return found ? receiptsFrom(found) : null
+    })
   }
 
   async readOperation(id: string): Promise<CardReceipt[] | null> {
