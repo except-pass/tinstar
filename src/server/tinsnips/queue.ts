@@ -278,8 +278,6 @@ export async function buildQueueAnswer(input: {
   listed?: CardListResult
   /** Cards that an incomplete listing did not return. They stay on the page. */
   carried?: CardListResult['targets']
-  /** Cards with a decision since then. A carried one stays only when its read shows it is still in review. */
-  decided?: Set<string>
   /** Rows of an earlier answer for the same listing. Only cards in topics are built again. */
   keptRows?: Map<string, TinsnipsQueueCard>
   rows?: Map<string, TinsnipsQueueCard>
@@ -291,8 +289,7 @@ export async function buildQueueAnswer(input: {
   const now = input.now ?? (() => new Date().toISOString())
   const listed = input.listed ?? await listCards(input.source)
   input.onListed?.(listed.targets.length)
-  const carried = new Set(input.carried?.map(target => target.key))
-  const cards = (await runWithConcurrency([...listed.targets, ...input.carried ?? []], 6, async (target): Promise<TinsnipsQueueCard | null> => {
+  const cards = await runWithConcurrency([...listed.targets, ...input.carried ?? []], 6, async (target): Promise<TinsnipsQueueCard> => {
     const topicOnly = onlyInTopic(input.source, target.key, topicFile, released)
     const kept = topicOnly ? undefined : input.keptRows?.get(target.key)
     if (kept) return kept
@@ -363,7 +360,6 @@ export async function buildQueueAnswer(input: {
       failed = !topicCopy && !readComplete(packet, hold, facts, input.source)
       if (!topicCopy && !failed && target.lastEdited && reusable(packet, hold, facts, Boolean(input.source.readFacts)))
         input.copies?.set(target.id, { lastEdited: target.lastEdited, packet, facts, hold })
-      input.packets?.set(target.key, packet)
     } catch {
       failed = true
       readStatus = 'failed'
@@ -374,7 +370,7 @@ export async function buildQueueAnswer(input: {
     if (!topicCopy && (!failed || previousRow)) input.inputs?.set(target.key, inputs)
     // Opening the card may have renamed its result since.
     if (previousRow) return { ...previousRow, result_version: resultVersion(saved, input.open?.[target.key]) }
-    if (carried.has(target.key) && input.decided?.has(target.key) && (failed || hold?.text === 'Card left review')) return null
+    if (packet) input.packets?.set(target.key, packet)
     const latest = input.store.latestVerdict(target.key, target.id, released)
     const match = () => matchSavedInput(input.source, input.store, target, packet!, latest)
     // Only a result with another version can need the source here.
@@ -439,7 +435,7 @@ export async function buildQueueAnswer(input: {
       read_status: readStatus,
       live_action_allowed: allowed,
     }
-  })).filter(card => card !== null)
+  })
 
   for (const card of cards) input.rows?.set(card.card_key, card)
 
@@ -448,7 +444,10 @@ export async function buildQueueAnswer(input: {
     : cards
   const dropped = cards.length - visible.length
   const expected = listed.expected === null ? null : Math.max(0, listed.expected - dropped)
-  const read = visible.filter(card => card.read_status === 'found' && !carried.has(card.card_key)).length
+  const carried = new Set(input.carried?.map(target => target.key))
+  // A row kept after a failed read has no packet of this read.
+  const read = visible.filter(card => card.read_status === 'found' && !carried.has(card.card_key)
+    && (!card.packet_version || !input.packets || input.packets.has(card.card_key))).length
   const complete = listed.complete && read === visible.length && (expected === null || read === expected)
   const takenAt = now()
   const answer: TinsnipsQueueAnswer = {

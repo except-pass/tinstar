@@ -73,7 +73,7 @@ export class TinsnipsApi {
     this.cards[scope].drop(keys)
   }
 
-  /** Builds the cards after each refresh of the live list, first those with live actions. One run at a time, which goes on with a newer list. */
+  /** Builds the cards after each refresh of the live list, first those with live actions. One run at a time. */
   private async warmCards(answer: TinsnipsQueueAnswer) {
     if (this.warmed >= answer.taken_at) return
     this.warmed = answer.taken_at

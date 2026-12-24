@@ -649,7 +649,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           return
         }
       }
-      setChangedMeanwhile(changed)
+      setChangedMeanwhile(changed || versionsDiffer(queued, card))
       setDetail(card)
     }).catch((err: unknown) => {
       if (cancelled) return

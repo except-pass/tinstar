@@ -250,13 +250,19 @@ it('reads a card without an edit time again after five minutes, but not during a
 })
 
 it('keeps the topics when the board could not be listed completely', async () => {
-  const { keys, listing, reads, shown, finished } = await board(3, { hold: false })
+  const { keys, listing, reads, source, keeper, shown, finished } = await board(3, { hold: false })
   await shown()
   await finished()
   await tick()
   listing.answer = () => { throw new Error('Sample fault') }
   expect(await shown(true)).toMatchObject({ cards: keys, reading: undefined, answer: { coverage: { complete: false, reason: 'Queue search failed' } } })
   expect(reads).toEqual(keys)
+  source.readHold = async () => ({ kind: 'other', text: 'Card left review' })
+  keeper.invalidate('live', [keys[0]!])
+  await shown(true)
+  const { cards, answer } = await finished()
+  expect(cards).toEqual(keys.slice(1))
+  expect(answer.cards.find(card => card.card_key === keys[0])).toMatchObject({ eligible: false, destination: null, topic: null })
 })
 
 it('leaves out a test card that is not allowed without naming it', async () => {

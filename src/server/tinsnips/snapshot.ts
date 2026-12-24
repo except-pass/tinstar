@@ -31,7 +31,6 @@ interface CachedSnapshot {
   copies: Map<string, QueueCopy>
   /** The local inputs that each row was built from. */
   inputs: Map<string, string>
-  decided?: Set<string>
   topicsFile: string
   /** What the answer was built from. A list restored after a restart has none. */
   built?: ListInput
@@ -100,7 +99,6 @@ export class SnapshotKeeper {
     const snapshot = this.memory.get(scope)
     if (snapshot) {
       snapshot.valid = false
-      snapshot.decided = new Set([...snapshot.decided ?? [], ...keys])
       for (const key of keys) snapshot.inputs.delete(key)
       for (const [id, copy] of snapshot.copies) if (keys.includes(copy.packet.card_key)) snapshot.copies.delete(id)
     }
@@ -183,16 +181,13 @@ export class SnapshotKeeper {
     onListed(listed.targets.length)
     const wanted = (target: CardListResult['targets'][number]) => onlyInTopic(source, target.key, topics, released)
       && !hiddenTestCard(target.title, target.key, liveActionCards)
-    // Without a release no read of the row can show that a decided card is still in review.
-    const shown = (previous?.answer.cards ?? []).filter(row =>
-      !previous?.decided?.has(row.card_key) || source.kind !== 'live' || released?.[row.card_key])
+    const carried = listed.complete ? [] : (previous?.answer.cards ?? [])
+      .filter(row => !listed.targets.some(item => item.key === row.card_key))
       .map(row => ({ id: String(row.target_id), key: row.card_key, title: row.card_title }))
-    const carried = listed.complete ? [] : [...new Map([...shown, ...this.topicReader.targets().filter(wanted)]
-      .map(target => [target.key, target])).values()].filter(target => !listed.targets.some(item => item.key === target.key))
     // A read that a decision has overtaken must not bring back an older choice of cards.
     if (latest()) this.topicReader.ensure(source, [...listed.targets, ...carried].filter(wanted), topics)
-    // A failed or incomplete list says nothing about the cards. The list that is shown stays, unless something changed since.
-    if (!listed.complete && previous && previous.built?.listed.complete !== false && this.current(previous, source))
+    // A list without any card says nothing about the cards. The list that is shown stays, unless something changed since.
+    if (!listed.complete && !listed.targets.length && previous && this.current(previous, source))
       return { ...previous, answer: { ...previous.answer,
         coverage: { ...previous.answer.coverage, complete: false, reason: listed.reason ?? 'Queue coverage is incomplete' } } }
     return this.build(source, { listed, carried, rows: new Map(), liveActions, liveActionCards, released, topics }, { previous })
@@ -207,7 +202,7 @@ export class SnapshotKeeper {
     const rows = new Map<string, TinsnipsQueueCard>()
     const answer = await buildQueueAnswer({
       ...input, source, store: this.store, clips: this.clips, packets, copies, inputs,
-      previous: previous?.copies, previousAnswer: previous?.answer, previousInputs: previous?.inputs, decided: previous?.decided,
+      previous: previous?.copies, previousAnswer: previous?.answer, previousInputs: previous?.inputs,
       open: source.kind === 'live' ? readReleases(this.root).open : undefined,
       root: this.root ?? getConfigRoot(),
       topicCopy: target => this.topicReader.copy(target),
@@ -216,7 +211,7 @@ export class SnapshotKeeper {
       now: held && (() => held.answer.taken_at),
     })
     answer.topics = this.readingTopics(answer.topics, topicVersion)
-    return { valid: true, answer, packets, copies, inputs, topicsFile: JSON.stringify(input.topics), built: { ...input, carried: input.carried.filter(target => rows.has(target.key)), rows }, topicVersion }
+    return { valid: true, answer, packets, copies, inputs, topicsFile: JSON.stringify(input.topics), built: { ...input, rows }, topicVersion }
   }
 
   /** The same list with the finished cards that were read since it was built. Nothing is read for it. */
