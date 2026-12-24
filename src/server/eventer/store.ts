@@ -691,6 +691,27 @@ export class EventerStore {
       .map(row => JSON.parse(String(row.definition)) as PublisherType)
   }
 
+  seenFactType(eventType: string): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM eventer_history
+      WHERE json_extract(entry_json, '$.event.kind') = 'fact'
+        AND json_extract(entry_json, '$.event.event_type') = ?
+      LIMIT 1
+    `).get(eventType))
+  }
+
+  seenStateTopic(topic: string): boolean {
+    return Boolean(
+      this.db.prepare('SELECT 1 FROM eventer_states WHERE topic = ? LIMIT 1').get(topic) ||
+      this.db.prepare(`
+        SELECT 1 FROM eventer_history
+        WHERE json_extract(entry_json, '$.event.kind') = 'state'
+          AND json_extract(entry_json, '$.event.topic') = ?
+        LIMIT 1
+      `).get(topic),
+    )
+  }
+
   registerPublisher(type: PublisherType): void {
     this.db.prepare('INSERT INTO eventer_publish_types VALUES (?, ?)').run(type.event_type, JSON.stringify(type))
   }

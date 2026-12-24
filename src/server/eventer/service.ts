@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import {
   EVENTER_CONTRACT_SCHEMA,
   eventerFamilies,
+  type EventerCondition,
   type EventerListenerAction,
   type EventerSourceHealth,
 } from '../../shared/eventer'
@@ -63,7 +64,7 @@ export interface EventerServiceOptions {
 const builtinFamilyCatalog = [
   {
     family: 'jira',
-    event_types: ['ticket.created', 'ticket.status.changed', 'ticket.owner.changed', 'ticket.blockerCondition.changed', 'ticket.dependency.changed', 'ticket.actor.waiting', 'ticket.tend.wake'],
+    event_types: ['ticket.created', 'ticket.status.changed', 'ticket.owner.changed', 'ticket.blockerCondition.changed', 'ticket.comment.created', 'ticket.dependency.changed', 'ticket.actor.waiting', 'ticket.tend.wake'],
     fields: ['issue_id', 'issue_key', 'status', 'owner', 'field', 'environment', 'subject.type', 'subject.id', 'source_id'],
   },
   {
@@ -112,6 +113,19 @@ const builtinFamilyCatalog = [
     fields: ['environment', 'subject.type', 'subject.id', 'source_id'],
   },
 ] as const
+
+const catalogEventTypes = new Set<string>(builtinFamilyCatalog.flatMap(family => [...family.event_types]))
+
+function namedWakeTypes(condition: EventerCondition): string[] {
+  if (condition.type === 'next_occurrence' || condition.type === 'missing_expected_event' || condition.type === 'count') {
+    return condition.event_type ? [condition.event_type] : []
+  }
+  if (condition.type === 'current_state') return [condition.topic]
+  if (condition.type === 'all_of' || condition.type === 'any_of') {
+    return condition.parts.flatMap(part => part.kind === 'event_in_window' && part.event_type ? [part.event_type] : [])
+  }
+  return []
+}
 
 function grantTargetId(mate: string, home: string): string {
   return 'target:grant:' + createHash('sha256').update(JSON.stringify([mate, home])).digest('hex')
@@ -1340,6 +1354,7 @@ export class EventerService {
           delivery = this.store.getDelivery(delivery.delivery_id)?.delivery ?? delivery
         }
 
+        const warning = this.unseenWakeWarning(input.condition)
         return {
           ok: true as const,
           outcome: reg.duplicate ? 'duplicate_operation' as const : reg.listener.status,
@@ -1354,6 +1369,7 @@ export class EventerService {
           deadline_at: deadlineForLifetime(reg.listener.lifetime),
           listener: reg.listener,
           delivery,
+          ...(warning ? { warning } : {}),
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Subscription could not be armed'
@@ -1415,6 +1431,17 @@ export class EventerService {
     } catch (error) {
       return this.mapMutationError(error)
     }
+  }
+
+  private unseenWakeWarning(condition: EventerCondition): string | undefined {
+    const published = this.store.publisherTypes()
+    for (const name of namedWakeTypes(condition)) {
+      if (catalogEventTypes.has(name)) continue
+      if (published.some(type => type.event_type === name || name.startsWith(`${type.event_type}:`))) continue
+      if (condition.type === 'current_state' ? this.store.seenStateTopic(name) : this.store.seenFactType(name)) continue
+      return `No event of this type has reached the Eventer yet, so this wake-up may never fire: ${name}`
+    }
+    return undefined
   }
 
   private mapMutationError(error: unknown) {
