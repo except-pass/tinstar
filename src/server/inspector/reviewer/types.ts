@@ -353,10 +353,11 @@ export const ownerDecisionSchema = z.object({
 export type OwnerDecision = z.infer<typeof ownerDecisionSchema>
 
 export const ownerNoteSchema = z.object({
-  what_this_is: z.string().trim().min(1).max(1000),
-  works: z.string().trim().min(1).max(1000),
-  missing: z.string().trim().min(1).max(1000),
+  asked_for: z.string().trim().min(1).max(500),
+  got: z.string().trim().min(1).max(500),
+  not_perfect: z.string().trim().min(1).max(500).nullable().default(null),
   question: z.string().trim().min(1).max(500).nullable(),
+  more: z.string().trim().min(1).max(2000).nullable().default(null),
   blocker: z.string().trim().min(1).max(600).nullable().default(null),
   owner_decision: ownerDecisionSchema.nullable().default(null),
   agent_notes: z.string().max(4000).default(''),

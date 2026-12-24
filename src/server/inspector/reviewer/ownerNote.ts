@@ -33,11 +33,11 @@ import {
   type RawWorkComment,
 } from './types'
 
-export const MAX_OWNER_NOTE_WORDS = 95
-export const MAX_BLOCKER_WORDS = 45
-export const MAX_DECISION_FIELD_WORDS = 20
+export const MAX_OWNER_NOTE_WORDS = 40
+export const MAX_MORE_WORDS = 120
 export const MAX_COMMENT_CHARS = 1800
 export const OWNER_NOTE_EFFORT = 'low'
+export const ACCEPT_THIS_QUESTION = 'Accept this?'
 const ORDER_START_RE = /^(?:Open|Verify|Get|Check|Collect|Provide)\b/
 
 const FORBIDDEN_WORD_RE =
@@ -49,10 +49,11 @@ const COMMENT_NUMBER_RE = /\bcomments?\s*(?:id\s*)?#?\d+\b/i
 const NUMBER_RE = /\d+(?:\.\d+)?/g
 
 export const ownerNoteDraftSchema = z.object({
-  what_this_is: z.string(),
-  works: z.string(),
-  missing: z.string(),
+  asked_for: z.string(),
+  got: z.string(),
+  not_perfect: z.string().nullable(),
   question: z.string().nullable(),
+  more: z.string().nullable(),
   blocker: z.string().nullable(),
   owner_decision: z.object({
     question: z.string(),
@@ -76,7 +77,7 @@ export const ownerNoteDraftSchema = z.object({
 export type OwnerNoteDraft = z.infer<typeof ownerNoteDraftSchema>
 
 export const ownerNoteReaderSchema = z.object({
-  what_this_is: z.string(),
+  asked_for: z.string(),
   asked_of_owner: z.string(),
   on_yes: z.string(),
 }).strict()
@@ -145,25 +146,19 @@ export interface WriteOwnerNoteResult {
 }
 
 export function ownerFacingNoteText(note: OwnerNote): string {
-  const decision = note.owner_decision
   return [
-    note.what_this_is,
-    note.works,
-    note.missing,
+    note.asked_for ? `You asked for: ${note.asked_for}` : '',
+    note.got ? `You got: ${note.got}` : '',
+    note.not_perfect ? `Not perfect: ${note.not_perfect}` : '',
     note.question,
-    note.blocker,
-    decision?.question,
-    decision?.on_yes,
-    decision?.on_no,
-    decision?.recommendation,
   ]
     .map(part => (part ?? '').replace(/\s+/g, ' ').trim())
     .filter(Boolean)
     .join(' ')
 }
 
-export function ownerMainText(note: Pick<OwnerNote, 'what_this_is' | 'works' | 'missing' | 'question'>): string {
-  return [note.what_this_is, note.works, note.missing, note.question]
+export function ownerMainText(note: Pick<OwnerNote, 'asked_for' | 'got' | 'not_perfect' | 'question'>): string {
+  return [note.asked_for, note.got, note.not_perfect, note.question]
     .map(part => (part ?? '').replace(/\s+/g, ' ').trim())
     .filter(Boolean)
     .join(' ')
@@ -295,32 +290,30 @@ function cardNamesBlocker(card: OwnerNoteCardInput, judgment: OwnerNoteJudgmentI
 }
 
 export function ownerNoteCheckErrors(
-  note: Pick<OwnerNote, 'what_this_is' | 'works' | 'missing' | 'question' | 'blocker' | 'owner_decision' | 'unanswered_owner_question' | 'odd_numbers' | 'team_question'>,
+  note: Pick<OwnerNote, 'asked_for' | 'got' | 'not_perfect' | 'question' | 'more' | 'blocker' | 'owner_decision' | 'unanswered_owner_question' | 'odd_numbers' | 'team_question'>,
   card: OwnerNoteCardInput,
   judgment: OwnerNoteJudgmentInput,
 ): string[] {
   const errors: string[] = []
-  const facing = ownerFacingNoteText({
-    ...note,
-    blocker: note.blocker ?? null,
-    owner_decision: note.owner_decision ?? null,
-    agent_notes: '',
-    team_question: note.team_question ?? null,
-    ask_in_one_sentence: 'x',
-    reader_failed: false,
-    comments_cut: 0,
-  })
+  const facing = [
+    ownerFacingNoteText({
+      ...note,
+      not_perfect: note.not_perfect ?? null,
+      more: note.more ?? null,
+      blocker: note.blocker ?? null,
+      owner_decision: note.owner_decision ?? null,
+      agent_notes: '',
+      team_question: note.team_question ?? null,
+      ask_in_one_sentence: 'x',
+      reader_failed: false,
+      comments_cut: 0,
+    }),
+    note.more ?? '',
+  ].join(' ')
   const mainWords = countWords(ownerMainText(note))
   if (mainWords > MAX_OWNER_NOTE_WORDS) errors.push(`owner note has ${mainWords} words; at most ${MAX_OWNER_NOTE_WORDS}`)
-  if (note.blocker && countWords(note.blocker) > MAX_BLOCKER_WORDS) {
-    errors.push(`blocker has more than ${MAX_BLOCKER_WORDS} words`)
-  }
-  if (note.owner_decision) {
-    for (const field of ['on_yes', 'on_no', 'recommendation'] as const) {
-      if (countWords(note.owner_decision[field]) > MAX_DECISION_FIELD_WORDS) {
-        errors.push(`${field} has more than ${MAX_DECISION_FIELD_WORDS} words`)
-      }
-    }
+  if (note.more && countWords(note.more) > MAX_MORE_WORDS) {
+    errors.push(`more has more than ${MAX_MORE_WORDS} words`)
   }
   const marks = ownerMainText(note).match(/\?/g)?.length ?? 0
   if (marks > 1) errors.push('owner note has more than one question mark')
@@ -342,11 +335,19 @@ export function ownerNoteCheckErrors(
       }
     }
   }
-  if (cardNamesBlocker(card, judgment) && !note.blocker?.trim()) {
-    errors.push('the card or judgment names a blocker, so the note must say what it is')
+  if (cardNamesBlocker(card, judgment) && !/\bblocker\b/i.test(`${note.more ?? ''} ${note.blocker ?? ''}`)) {
+    errors.push('the card or judgment names a blocker, so more must say what it is')
   }
-  if (!validOwnerDecision(note.owner_decision) && note.question) {
+  const sendBack = Boolean(note.unanswered_owner_question || note.odd_numbers || note.team_question)
+  if (sendBack && note.question) {
     errors.push('a card sent back to the team must not put a question in the owner text')
+  }
+  if (!sendBack && judgment.action === 'accept' && !validOwnerDecision(note.owner_decision)
+    && note.question !== ACCEPT_THIS_QUESTION) {
+    errors.push('a finished proven card asks exactly Accept this?')
+  }
+  if (validOwnerDecision(note.owner_decision) && note.question !== note.owner_decision!.question) {
+    errors.push('a real owner choice uses the decision question')
   }
   return errors
 }
@@ -364,7 +365,7 @@ function dropUnverifiedOwnerQuestion(draft: OwnerNoteDraft, card: OwnerNoteCardI
   }
 }
 
-function shapeSendBack(draft: OwnerNoteDraft): OwnerNoteDraft {
+function shapeSendBack(draft: OwnerNoteDraft, judgment: OwnerNoteJudgmentInput): OwnerNoteDraft {
   const decision = draft.owner_decision && validOwnerDecision({
     question: draft.owner_decision.question.trim(),
     on_yes: draft.owner_decision.on_yes.trim(),
@@ -376,12 +377,26 @@ function shapeSendBack(draft: OwnerNoteDraft): OwnerNoteDraft {
     on_no: draft.owner_decision.on_no.trim(),
     recommendation: draft.owner_decision.recommendation.trim(),
   } : null
-  if (decision && !draft.unanswered_owner_question && !draft.odd_numbers) {
+  const unfinished = Boolean(draft.unanswered_owner_question || draft.odd_numbers || draft.team_question?.trim())
+  if (decision && !unfinished) {
     return {
       ...draft,
       owner_decision: decision,
-      question: null,
-      team_question: draft.team_question?.trim() || null,
+      question: decision.question,
+      team_question: null,
+      not_perfect: draft.not_perfect?.trim() || null,
+      more: draft.more?.trim() || null,
+      blocker: draft.blocker?.trim() || null,
+    }
+  }
+  if (!unfinished && judgment.action === 'accept') {
+    return {
+      ...draft,
+      owner_decision: null,
+      question: ACCEPT_THIS_QUESTION,
+      team_question: null,
+      not_perfect: draft.not_perfect?.trim() || null,
+      more: draft.more?.trim() || null,
       blocker: draft.blocker?.trim() || null,
     }
   }
@@ -389,16 +404,13 @@ function shapeSendBack(draft: OwnerNoteDraft): OwnerNoteDraft {
     || draft.unanswered_owner_question?.exact_words
     || draft.odd_numbers?.question_to_the_team
     || 'Please finish the missing work and say what changed.'
-  let missing = draft.missing.trim()
-  if (!/\bnothing to decide\b/i.test(missing)) {
-    missing = `${missing.replace(/[.]+$/, '')}. Nothing to decide. The team has the card.`
-  }
   return {
     ...draft,
     owner_decision: null,
     question: null,
-    missing,
     team_question: teamQuestion,
+    not_perfect: draft.not_perfect?.trim() || null,
+    more: draft.more?.trim() || null,
     blocker: draft.blocker?.trim() || null,
   }
 }
@@ -411,7 +423,8 @@ export function applyOwnerNoteAction(
     return { ...verdict, owner_note_reader_failed: true }
   }
   const withNote = { ...verdict, owner_note: note, owner_note_reader_failed: false }
-  if (validOwnerDecision(note.owner_decision) && !note.unanswered_owner_question && !note.odd_numbers) {
+  const unfinished = Boolean(note.unanswered_owner_question || note.odd_numbers || note.team_question)
+  if (!unfinished && validOwnerDecision(note.owner_decision)) {
     if (verdict.recommendation.action === 'accept' || verdict.recommendation.action === 'needs_owner') {
       return {
         ...withNote,
@@ -423,6 +436,16 @@ export function applyOwnerNoteAction(
       }
     }
     return withNote
+  }
+  if (!unfinished && verdict.recommendation.action === 'accept' && note.question === ACCEPT_THIS_QUESTION) {
+    return {
+      ...withNote,
+      recommendation: {
+        ...verdict.recommendation,
+        remaining_question: ACCEPT_THIS_QUESTION,
+      },
+      open_question: ACCEPT_THIS_QUESTION,
+    }
   }
   if (verdict.recommendation.action === 'return') return withNote
   const teamQuestion = note.team_question
@@ -457,14 +480,18 @@ export function buildOwnerNotePrompt(
   feedback?: string,
 ): string {
   return [
-    'Write a short note for a busy reader who has not seen the card.',
-    'what_this_is is the first sentence: what the thing is for, in everyday words, not the card title.',
-    'Then say what works now, then what does not.',
-    'At most about 90 words together. Short sentences. Everyday words. Numbers with their meaning.',
-    'Wanted tone, invented example: "What this is: picking a battery size should stay quick. Works: one run finishes in 70 seconds. Does not work yet: 24 sizes still take 3 hours. Nothing to decide. The team has the card."',
-    'owner_decision is set only for a real decision that only the owner can make: accept a finished proven result, or choose between options with a consequence for the product, money, or risk. Fill question, on_yes, on_no, and recommendation. The question is one sentence with one question mark and must not start with Open, Verify, Get, Check, Collect, or Provide.',
-    'Missing proof, missing tests, follow-up cards, blockers, and checks to open are never a decision. Then owner_decision is null, the card returns to the team with team_question, and the text ends with "Nothing to decide." plus who has the card.',
-    'If the card or the judgment names an open blocker, fill blocker in one or two sentences: what it is, whether anybody is hit, and whether approving this card changes it.',
+    'Write a short note a busy reader can hear after a clip. Use this fixed shape.',
+    'asked_for: one spoken sentence of what was asked, in everyday words, not the card title.',
+    'got: one or two spoken sentences of what one now sees or can do.',
+    'not_perfect: one sentence only if a remaining gap matters for a yes; otherwise null.',
+    'question: for a finished proven card, exactly "Accept this?". For a real choice about options, money, or risk, the owner_decision question. For a card that goes back to the team, null.',
+    'more: only for after a tap. What was tested with the numbers, what was not tested, on_yes and on_no, and a blocker. At most 120 words.',
+    'All shown fields except more together: at most 40 words. Labels are not counted. Write so asked_for, got, and the question sound natural when spoken.',
+    'Wanted tone, invented example: "You asked for: The export should keep the order of the rows. You got: It does, also after you sort the table by hand. Not perfect: Files over 50 MB still take a minute. Accept this?"',
+    'owner_decision is set only for a real choice that only the owner can make: options, money, or risk. Fill question, on_yes, on_no, and recommendation. The question is one sentence with one question mark and must not start with Open, Verify, Get, Check, Collect, or Provide.',
+    'A finished and proven card needs no special decision. Do not send it back only because there is no choice to make.',
+    'A gap that makes the card unfinished sends it back to the team with team_question and no owner question. Missing proof, missing tests, follow-up cards, and checks to open are unfinished work, not a decision.',
+    'If the card or the judgment names an open blocker, put it in more: what it is, whether anybody is hit, and whether approving this card changes it.',
     'Do not use packet, criterion, revision, scope, disposition, verdict, tool names, file paths, commit hashes, or comment numbers.',
     'Put advice to agents in agent_notes. The owner never sees that field.',
     'Look first for questions the owner asked. A quote of the owner inside a worker comment counts. A question a worker prepared for the owner is not a question by the owner. You alone decide whether that owner question is still unanswered. A promise is not an answer.',
@@ -489,30 +516,29 @@ export function buildOwnerNotePrompt(
 
 export function ownerShownFields(note: OwnerNote): Record<string, unknown> {
   return {
-    what_this_is: note.what_this_is,
-    works: note.works,
-    missing: note.missing,
+    asked_for: note.asked_for,
+    got: note.got,
+    not_perfect: note.not_perfect,
     question: note.question,
-    blocker: note.blocker,
-    owner_decision: note.owner_decision,
+    more: note.more,
   }
 }
 
 export function buildOwnerNoteReaderPrompt(note: OwnerNote | string): string {
   return [
     'You are a fresh reader. You see only the note below, not the card.',
-    'Answer three things: what this is, what is asked of the owner or "nothing", and what happens on yes or "nothing".',
+    'Answer three things: what was asked for, what is asked of the owner or "nothing", and what happens on yes or "nothing".',
     'Output valid JSON matching the schema only.',
     wrapUntrustedCardData('note', typeof note === 'string' ? note : ownerShownFields(note), 'owner-note-reader'),
   ].join('\n')
 }
 
 function readerAgrees(note: OwnerNote, reader: OwnerNoteReaderDraft): boolean {
-  const what = reader.what_this_is.trim()
+  const what = reader.asked_for.trim()
   const asked = reader.asked_of_owner.trim()
   const onYes = reader.on_yes.trim()
   if (!what || !asked || !onYes) return false
-  if (!validOwnerDecision(note.owner_decision)) {
+  if (!note.question) {
     return asked.toLowerCase() === 'nothing' && onYes.toLowerCase() === 'nothing'
   }
   return asked.toLowerCase() !== 'nothing' && onYes.toLowerCase() !== 'nothing'
@@ -613,10 +639,11 @@ function usageTokens(usage?: OwnerNoteUsage): number {
 
 function draftToNote(draft: OwnerNoteDraft, commentsCut: number, readerFailed: boolean): OwnerNote {
   return ownerNoteSchema.parse({
-    what_this_is: draft.what_this_is.trim(),
-    works: draft.works.trim(),
-    missing: draft.missing.trim(),
+    asked_for: draft.asked_for.trim(),
+    got: draft.got.trim(),
+    not_perfect: draft.not_perfect?.trim() || null,
     question: draft.question?.trim() || null,
+    more: draft.more?.trim() || null,
     blocker: draft.blocker?.trim() || null,
     owner_decision: draft.owner_decision
       ? {
@@ -668,7 +695,7 @@ export async function writeOwnerNote(
     tokens += usageTokens(result.usage)
     const parsed = ownerNoteDraftSchema.parse(result.draft)
     const verified = dropUnverifiedOwnerQuestion(parsed, card)
-    return { draft: shapeSendBack(verified.draft), dropped: verified.dropped }
+    return { draft: shapeSendBack(verified.draft, judgment), dropped: verified.dropped }
   }
 
   const runReader = async (note: OwnerNote) => {
@@ -688,7 +715,7 @@ export async function writeOwnerNote(
     let current = note
     let reader = await runReader(current)
     if (readerAgrees(current, reader)) return current
-    current = await rewrite([reader.what_this_is, reader.asked_of_owner, reader.on_yes].filter(Boolean).join(' '))
+    current = await rewrite([reader.asked_for, reader.asked_of_owner, reader.on_yes].filter(Boolean).join(' '))
     reader = await runReader(current)
     if (!readerAgrees(current, reader)) return { ...current, reader_failed: true }
     return current

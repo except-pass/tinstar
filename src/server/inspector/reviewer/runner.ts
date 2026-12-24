@@ -1826,9 +1826,10 @@ export async function reviewSinglePacket(
     && !hasDefect
   )
   const commentsIncomplete = commentsHistoryIncomplete(context)
+  const hasNonContextCriterion = packet.plan.some(c => !contextCriterionIds.has(c.criterion_id))
   const canAccept = !proofReview && packet.plan.length > 0 && unmetIds.length === 0 && !freeTextOverflow
     && omittedCriteriaCaught.size === 0 && !hasDefect && !needsOwner && !hasOpenOrBlockedRequest && !effectiveModelDoubt
-    && !commentsIncomplete
+    && !commentsIncomplete && hasNonContextCriterion
 
   let action: InspectorVerdict['recommendation']['action']
   let proposedVerb: ProposedVerb

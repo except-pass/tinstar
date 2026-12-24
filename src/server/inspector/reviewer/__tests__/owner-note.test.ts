@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { runInspectorCli } from '../cli'
 import {
+  ACCEPT_THIS_QUESTION,
   applyOwnerNoteAction,
   buildOwnerNoteCardInput,
   buildOwnerNoteReaderPrompt,
@@ -135,10 +136,11 @@ const blockerCard: RawWorkCardRecord = {
 
 function sendBackDraft(overrides: Partial<OwnerNoteDraft> = {}): OwnerNoteDraft {
   return {
-    what_this_is: 'Picking a battery size should stay quick.',
-    works: 'One run finishes in 70 seconds.',
-    missing: 'Finding the best of 24 sizes still takes 3 hours. The team has not explained why.',
+    asked_for: 'Picking a battery size should stay quick.',
+    got: 'One run finishes in 70 seconds.',
+    not_perfect: 'Finding the best of 24 sizes still takes 3 hours.',
     question: null,
+    more: '24 times 70 seconds is about half an hour, not 3 hours.',
     blocker: null,
     owner_decision: null,
     agent_notes: 'Ask the team for the timing gap before any accept.',
@@ -156,10 +158,11 @@ function sendBackDraft(overrides: Partial<OwnerNoteDraft> = {}): OwnerNoteDraft 
 
 function unansweredDraft(): OwnerNoteDraft {
   return {
-    what_this_is: 'The nightly export should finish quickly.',
-    works: 'The nightly export still runs.',
-    missing: 'The owner asked why it is still slow. Nobody answered.',
+    asked_for: 'The nightly export should finish quickly.',
+    got: 'The nightly export still runs.',
+    not_perfect: 'Nobody answered why it is still slow.',
     question: null,
+    more: null,
     blocker: null,
     owner_decision: null,
     agent_notes: 'Return to the team with the owner question first.',
@@ -175,31 +178,28 @@ function unansweredDraft(): OwnerNoteDraft {
 
 function finishedDraft(): OwnerNoteDraft {
   return {
-    what_this_is: 'The nightly export should finish in a few minutes.',
-    works: 'The proof run finished in 4 minutes.',
-    missing: 'Nothing is missing.',
-    question: null,
+    asked_for: 'The nightly export should finish in a few minutes.',
+    got: 'The proof run finished in 4 minutes.',
+    not_perfect: null,
+    question: ACCEPT_THIS_QUESTION,
+    more: 'The proof run finished in 4 minutes. On yes the card is done. On no it stays open.',
     blocker: null,
-    owner_decision: {
-      question: 'Should we accept the finished night export?',
-      on_yes: 'The card moves to done.',
-      on_no: 'The card stays open.',
-      recommendation: 'Accept it. The proof run finished in 4 minutes.',
-    },
+    owner_decision: null,
     agent_notes: '',
     unanswered_owner_question: null,
     odd_numbers: null,
     team_question: null,
-    ask_in_one_sentence: 'The owner is asked to accept the finished export.',
+    ask_in_one_sentence: 'The owner is asked to accept this.',
   }
 }
 
 function blockerDraft(): OwnerNoteDraft {
   return {
-    what_this_is: 'The night backup should finish without filling the spare disk.',
-    works: 'The night backup finished.',
-    missing: 'The spare-disk check is still missing.',
+    asked_for: 'The night backup should finish without filling the spare disk.',
+    got: 'The night backup finished.',
+    not_perfect: 'The spare-disk check is still missing.',
     question: null,
+    more: 'The spare disk is full. Nobody uses that spare disk yet, so nobody was hit. Approving this card would not empty the disk. The blocker stays open.',
     blocker: 'The spare disk is full. Nobody uses that spare disk yet, so nobody was hit. Approving this card would not empty the disk.',
     owner_decision: null,
     agent_notes: '',
@@ -212,10 +212,11 @@ function blockerDraft(): OwnerNoteDraft {
 
 function sampleNote(overrides: Partial<OwnerNote> = {}): OwnerNote {
   return {
-    what_this_is: 'Picking a battery size should stay quick.',
-    works: 'One run finishes in 70 seconds.',
-    missing: 'Finding the best of 24 sizes still takes 3 hours. The team has not explained why. Nothing to decide. The team has the card.',
+    asked_for: 'Picking a battery size should stay quick.',
+    got: 'One run finishes in 70 seconds.',
+    not_perfect: 'Finding the best of 24 sizes still takes 3 hours.',
     question: null,
+    more: '24 times 70 seconds is about half an hour, not 3 hours.',
     blocker: null,
     owner_decision: null,
     agent_notes: '',
@@ -230,15 +231,15 @@ function sampleNote(overrides: Partial<OwnerNote> = {}): OwnerNote {
 }
 
 const matchingReader: OwnerNoteReaderInvoker = async ({ prompt }) => {
-  const hasDecision = /"owner_decision":\s*\{/.test(prompt)
+  const asked = /"question":\s*"[^"]+\?"/.test(prompt)
   return {
-    draft: hasDecision
+    draft: asked
       ? {
-          what_this_is: 'The nightly export.',
-          asked_of_owner: 'Should we accept the finished night export?',
-          on_yes: 'The card moves to done.',
+          asked_for: 'The nightly export should finish in a few minutes.',
+          asked_of_owner: ACCEPT_THIS_QUESTION,
+          on_yes: 'The card is done.',
         }
-      : { what_this_is: 'The work on the card.', asked_of_owner: 'nothing', on_yes: 'nothing' },
+      : { asked_for: 'The work on the card.', asked_of_owner: 'nothing', on_yes: 'nothing' },
     usage: { input_tokens: 4, output_tokens: 6 },
   }
 }
@@ -257,7 +258,8 @@ describe('owner note', () => {
     expect(result.note?.owner_decision).toBeNull()
     expect(result.note?.team_question).toMatch(/3 hours/)
     expect(result.verdict.recommendation.remaining_question).toBe(result.note?.team_question)
-    expect(ownerFacingNoteText(result.note!)).toMatch(/nothing to decide/i)
+    expect(ownerFacingNoteText(result.note!)).toMatch(/You asked for:/)
+    expect(ownerFacingNoteText(result.note!)).toMatch(/You got:/)
     expect(ownerFacingNoteText(result.note!)).not.toMatch(/\?/)
     expect(ownerFacingNoteText(result.note!)).not.toMatch(/packet|criterion|revision|scope|disposition|verdict/i)
     expect(result.calls).toBe(2)
@@ -286,7 +288,6 @@ describe('owner note', () => {
     expect(result.note?.team_question).toBe('Why is the nightly export still slow?')
     expect(result.verdict.recommendation.action).toBe('return')
     expect(ownerFacingNoteText(result.note!)).not.toContain('Why is the nightly export still slow?')
-    expect(ownerFacingNoteText(result.note!)).toMatch(/nothing to decide/i)
   })
 
   it('drops an unanswered owner question whose exact words are not in the card, then asks for a rewrite', async () => {
@@ -328,10 +329,11 @@ describe('owner note', () => {
     }
     const invokeNote: OwnerNoteInvoker = async () => ({
       draft: {
-        what_this_is: 'The night run should stay short.',
-        works: 'The small fix is in.',
-        missing: 'The night-run time is still unproven.',
+        asked_for: 'The night run should stay short.',
+        got: 'The small fix is in.',
+        not_perfect: 'The night-run time is still unproven.',
         question: null,
+        more: null,
         blocker: null,
         owner_decision: null,
         agent_notes: '',
@@ -357,10 +359,10 @@ describe('owner note', () => {
     }), noisy, { invokeNote, invokeReader: matchingReader })
     expect(result.note?.unanswered_owner_question).toBeNull()
     expect(result.verdict.recommendation.action).toBe('return')
-    expect(ownerFacingNoteText(result.note!)).toMatch(/nothing to decide/i)
+    expect(result.note?.question).toBeNull()
   })
 
-  it('keeps accept only when a real owner decision is filled', async () => {
+  it('keeps accept on a finished proven card with Accept this?', async () => {
     const invokeNote: OwnerNoteInvoker = async () => ({ draft: finishedDraft() })
     const result = await writeOwnerNote(makeVerdict({
       card_key: 'DEMO-75',
@@ -376,15 +378,17 @@ describe('owner note', () => {
       }],
     }), finishedCard, { invokeNote, invokeReader: matchingReader })
     expect(result.verdict.recommendation.action).toBe('accept')
-    expect(result.note?.owner_decision?.question).toBe('Should we accept the finished night export?')
-    expect(ownerFacingNoteText(result.note!)).toMatch(/Should we accept the finished night export\?/)
-    expect(ownerFacingNoteText(result.note!)).toMatch(/The card moves to done/)
+    expect(result.note?.question).toBe(ACCEPT_THIS_QUESTION)
+    expect(result.note?.owner_decision).toBeNull()
+    expect(ownerFacingNoteText(result.note!)).toMatch(/You asked for:/)
+    expect(ownerFacingNoteText(result.note!)).toMatch(/Accept this\?/)
   })
 
-  it('turns an accept into a return when the shown question is a work order', async () => {
+  it('asks Accept this? on a proven card even when the model wrote a work-order question', async () => {
     const invokeNote: OwnerNoteInvoker = async () => ({
       draft: {
         ...finishedDraft(),
+        question: 'Open the follow-up card and verify the proof?',
         owner_decision: {
           question: 'Open the follow-up card and verify the proof?',
           on_yes: 'The team opens the card.',
@@ -393,16 +397,28 @@ describe('owner note', () => {
         },
       },
     })
-    const result = await writeOwnerNote(makeVerdict({ card_key: 'DEMO-75' }), finishedCard, {
+    const result = await writeOwnerNote(makeVerdict({
+      card_key: 'DEMO-75',
+      short_reason: 'The proof run finished in 4 minutes.',
+      findings: [{
+        criterion_id: 'check-1',
+        state: 'pass',
+        basis: 'reported',
+        verifier: null,
+        checked_at: null,
+        evidence_ids: [],
+        note: 'The proof run finished in 4 minutes.',
+      }],
+    }), finishedCard, {
       invokeNote,
       invokeReader: matchingReader,
     })
-    expect(result.verdict.recommendation.action).toBe('return')
+    expect(result.verdict.recommendation.action).toBe('accept')
     expect(result.note?.owner_decision).toBeNull()
-    expect(ownerFacingNoteText(result.note!)).toMatch(/nothing to decide/i)
+    expect(result.note?.question).toBe(ACCEPT_THIS_QUESTION)
   })
 
-  it('requires a blocker sentence when the card names an open blocker', async () => {
+  it('requires a blocker sentence in more when the card names an open blocker', async () => {
     const invokeNote: OwnerNoteInvoker = async () => ({ draft: blockerDraft() })
     const result = await writeOwnerNote(makeVerdict({
       card_key: 'DEMO-76',
@@ -416,10 +432,21 @@ describe('owner note', () => {
         evidence_ids: [],
         note: 'An open blocker is still named.',
       }],
+      recommendation: {
+        action: 'return',
+        destination: 'Queued',
+        eligible: false,
+        blockers: ['Open blocker'],
+        remaining_question: null,
+        intent: 'Return the card.',
+        unmet_criterion_ids: [],
+      },
+      proposed_verb: 'Reject Review',
+      proposed_next_status: 'Queued',
     }), blockerCard, { invokeNote, invokeReader: matchingReader })
-    expect(result.note?.blocker).toMatch(/nobody was hit/i)
+    expect(result.note?.more).toMatch(/blocker/i)
     expect(result.verdict.recommendation.action).toBe('return')
-    expect(ownerFacingNoteText(result.note!)).toMatch(/Approving this card would not empty the disk/)
+    expect(result.note?.question).toBeNull()
   })
 
   it('cuts long comments, keeps every comment, and reports how many were cut', () => {
@@ -442,47 +469,39 @@ describe('owner note', () => {
   it('rejects forbidden words, invented numbers, missing quotes, extra questions, and long notes', () => {
     const card = buildOwnerNoteCardInput(oddCard)
     const judgment = {
-      action: 'accept' as const,
+      action: 'return' as const,
       findings: makeVerdict().findings,
-      next_step: 'Accept Final',
+      next_step: 'Reject Review',
       short_reason: 'The 24 size search finished.',
       open_question: null,
     }
     const base = {
-      what_this_is: 'Picking a battery size should stay quick.',
-      works: 'One run finishes in 70 seconds.',
-      missing: 'The 24 sizes took 3 hours. Nothing to decide. The team has the card.',
+      asked_for: 'Picking a battery size should stay quick.',
+      got: 'One run finishes in 70 seconds.',
+      not_perfect: 'The 24 sizes took 3 hours.',
       question: null,
+      more: null,
       blocker: null,
       owner_decision: null,
       unanswered_owner_question: null,
       odd_numbers: null,
-      team_question: null,
+      team_question: 'Why did this take 3 hours?',
     }
-    expect(ownerNoteCheckErrors({ ...base, missing: 'The packet is ready.' }, card, judgment).length).toBeGreaterThan(0)
-    expect(ownerNoteCheckErrors({ ...base, works: 'One run finishes in 12 seconds.' }, card, judgment).some(e => e.includes('12'))).toBe(true)
+    expect(ownerNoteCheckErrors({ ...base, got: 'The packet is ready.' }, card, judgment).length).toBeGreaterThan(0)
+    expect(ownerNoteCheckErrors({ ...base, got: 'One run finishes in 12 seconds.' }, card, judgment).some(e => e.includes('12'))).toBe(true)
     expect(ownerNoteCheckErrors({
       ...base,
       unanswered_owner_question: { exact_words: 'Why is the sky green?', stands_in: 'description' },
     }, card, judgment).some(e => e.includes('exact words'))).toBe(true)
-    expect(ownerNoteCheckErrors({ ...base, missing: 'Why this? Why that?' }, card, judgment).some(e => e.includes('question mark'))).toBe(true)
+    expect(ownerNoteCheckErrors({ ...base, not_perfect: 'Why this? Why that?' }, card, judgment).some(e => e.includes('question mark'))).toBe(true)
     expect(ownerNoteCheckErrors({
       ...base,
-      what_this_is: Array.from({ length: 100 }, () => 'word').join(' '),
+      asked_for: Array.from({ length: 41 }, () => 'word').join(' '),
     }, card, judgment).some(e => e.includes('words'))).toBe(true)
     expect(ownerNoteCheckErrors({
       ...base,
-      blocker: Array.from({ length: 50 }, () => 'word').join(' '),
-    }, card, judgment).some(e => e.includes('blocker'))).toBe(true)
-    expect(ownerNoteCheckErrors({
-      ...base,
-      owner_decision: {
-        question: 'Should we accept this?',
-        on_yes: Array.from({ length: 21 }, () => 'word').join(' '),
-        on_no: 'The card stays open.',
-        recommendation: 'Accept it.',
-      },
-    }, card, judgment).some(e => e.includes('on_yes'))).toBe(true)
+      more: Array.from({ length: 121 }, () => 'word').join(' '),
+    }, card, judgment).some(e => e.includes('more'))).toBe(true)
     const blockerCardInput = buildOwnerNoteCardInput(blockerCard)
     expect(ownerNoteCheckErrors(base, blockerCardInput, judgment).some(e => e.includes('blocker'))).toBe(true)
   })
@@ -496,14 +515,14 @@ describe('owner note', () => {
     const prompts: string[] = []
     const invokeReader: OwnerNoteReaderInvoker = async ({ prompt }) => {
       prompts.push(prompt)
-      return { draft: { what_this_is: '', asked_of_owner: 'The owner should accept the card.', on_yes: 'Done.' } }
+      return { draft: { asked_for: '', asked_of_owner: 'The owner should accept the card.', on_yes: 'Done.' } }
     }
     const verdict = makeVerdict()
     const result = await writeOwnerNote(verdict, oddCard, { invokeNote, invokeReader })
     expect(writes).toBe(2)
     expect(prompts).toHaveLength(2)
     expect(prompts[0]).toBe(buildOwnerNoteReaderPrompt(sampleNote({ reader_failed: true })))
-    expect(prompts[0]).toMatch(/what_this_is/)
+    expect(prompts[0]).toMatch(/asked_for/)
     expect(prompts[0]).not.toMatch(/ask_in_one_sentence/)
     expect(result.note).toBeNull()
     expect(result.verdict.owner_note).toBeUndefined()
@@ -519,7 +538,7 @@ describe('owner note', () => {
     const invokeNote: OwnerNoteInvoker = async () => {
       writes++
       if (writes === 1) {
-        return { draft: { ...sendBackDraft(), missing: 'The packet is ready.' } }
+        return { draft: { ...sendBackDraft(), got: 'The packet is ready.' } }
       }
       return { draft: sendBackDraft() }
     }
@@ -530,11 +549,11 @@ describe('owner note', () => {
     const result = await writeOwnerNote(makeVerdict(), oddCard, { invokeNote, invokeReader })
     expect(writes).toBe(2)
     expect(reads).toBe(2)
-    expect(result.note?.missing).toMatch(/nothing to decide/i)
+    expect(result.note?.got).toMatch(/70 seconds/)
   })
 
   it('never turns a return or gathering result into accept', () => {
-    const note = sampleNote({ odd_numbers: null, team_question: null })
+    const note = sampleNote({ odd_numbers: null, team_question: null, question: ACCEPT_THIS_QUESTION })
     const returned = applyOwnerNoteAction(makeVerdict({
       recommendation: {
         action: 'return',
@@ -563,6 +582,7 @@ describe('owner note', () => {
       proposed_next_status: 'Ready for Review (Open)',
     }), {
       ...note,
+      question: null,
       odd_numbers: {
         numbers_quoted: '70 24 3',
         why_they_do_not_fit: 'They do not fit.',
@@ -570,8 +590,12 @@ describe('owner note', () => {
       },
     })
     expect(gathering.recommendation.action).toBe('return')
-    const acceptWithoutDecision = applyOwnerNoteAction(makeVerdict(), note)
-    expect(acceptWithoutDecision.recommendation.action).toBe('return')
+    const acceptWithoutQuestion = applyOwnerNoteAction(makeVerdict(), sampleNote({
+      odd_numbers: null,
+      team_question: 'Please finish the missing work.',
+      question: null,
+    }))
+    expect(acceptWithoutQuestion.recommendation.action).toBe('return')
   })
 
   it('adds notes to saved results one card at a time, continues after a failure, and writes each result at once', async () => {
