@@ -1,7 +1,7 @@
 import { readOwnerNote, type OwnerNote } from '../../shared/ownerNote'
 import type { ReviewerVerdictRef } from '../../shared/reviewPacket'
 
-/** Live cards need owner text and a matching release time. Isolated records only need a saved result. */
+/** Release timestamps apply only to live cards. Isolated samples can be ready without an owner note. */
 export function releasedNote(
   cardKey: string,
   verdict: ReviewerVerdictRef | null,

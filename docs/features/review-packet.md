@@ -107,6 +107,46 @@ the card description. Each design revision records its own `inferred` flag.
 Cards sharing a GitHub pull request link to one another and retain separate
 findings.
 
+## Private TinSnips review
+
+Use the main server with [Jira work configured](jira-work.md#private-server-configuration)
+and Tailscale Serve forwarding to loopback. Set `ask.ownerLogins` in `config.json`
+to the owner's Tailscale login in a one-element array. The API checks the
+`Tailscale-User-Login` header from the local proxy. Allow the page's exact HTTPS
+origin in `TINSTAR_CORS_ORIGINS` if Reach hasn't registered it. The development
+proxy strips Tailscale identity headers.
+
+Keep settings, results, clips and pictures under the [private configuration
+root](../../README.md#access-and-configuration), outside the checkout.
+Set `tinsnips.results` to the absolute path of the folder containing
+`results.jsonl` and the corresponding `cards/<card-key>.json` exports.
+TinSnips treats a comment labelled `[independent check]` as reported evidence
+when assembling a card. The label alone cannot establish independent proof.
+
+After checking the [owner note](../../src/shared/ownerNote.ts), map the card
+key in `released.json` at the configuration root to the verdict's exact
+`logged_at` string. Without a valid note and matching release, the live result
+stays under **Being prepared**. A refreshed result needs its own release.
+For an individual decision with a known gap, use the [open-point release
+format](../../src/server/tinsnips/openPoints.ts) instead of the timestamp alone.
+Name every unproven criterion and check the gap text that approval will record.
+
+For prepared media, put the [clip metadata](../../src/server/tinsnips/prepared.ts)
+in `prepared-clips/<card-key>.json` alongside the video, captions and optional
+JPEG poster. Its result timestamp must match the release.
+
+Live actions default to off. To enable owner decisions, set `tinsnips.liveActions`
+to `true`, list permitted Jira keys in `tinsnips.live_action_cards` and list
+devices that may only read in `tinsnips.no_write_hosts`. An empty host list
+or a failed `tailscale whois` lookup blocks owner writes.
+
+For a separate test copy, run `npm run tinsnips` with a built client and a
+separate `TINSTAR_CONFIG_HOME`. The pilot listens on loopback port 8454 by
+default. Only the pilot uses [`tinsnips.test_identity`](../../src/server/tinsnips/config.ts).
+It makes real Jira transitions under the test name without the owner device
+check. Restrict both card lists to test keys and start each title with
+`TEST CARD`.
+
 ## Inspector reviewer CLI
 
 Set `REVIEW_DIR` to a private directory outside the checkout. Run the examples
