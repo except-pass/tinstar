@@ -680,7 +680,8 @@ export class ReconciliationMcp {
     const path = (req.url ?? '').split('?')[0]
     const report = path === '/api/reconciliation/worker-links/report'
     const attachments = path === '/api/reconciliation/attachments'
-    if (!report && !attachments && path !== '/api/reconciliation/mcp' && path !== '/api/reconciliation/ui' && path !== '/api/reconciliation/workflow') return false
+    const comments = path === '/api/reconciliation/comments'
+    if (!report && !attachments && !comments && path !== '/api/reconciliation/mcp' && path !== '/api/reconciliation/ui' && path !== '/api/reconciliation/workflow') return false
     const allowlist = currentOriginAllowlist()
     const headers = { ...resolveCorsHeaders({ origin: req.headers.origin, allowlist }), 'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Tinstar-UI, X-Tinstar-Caller, MCP-Protocol-Version', 'Cache-Control': 'no-store' }
     if (!privatePeer(req.socket.remoteAddress) || req.headers.origin && !allowlist.includes(req.headers.origin)) return fail(res, 'FORBIDDEN', 'Unauthorized private interface', { headers })
@@ -691,7 +692,7 @@ export class ReconciliationMcp {
       if (req.method !== 'GET') return fail(res, 'BAD_REQUEST', 'Read-only endpoint; use GET', { headers, status: 405 })
       return ok(res, await this.readers.workerLinkReport(), { headers })
     }
-    if (attachments) {
+    if (attachments || comments) {
       const authHeaders = { ...headers, Vary: 'Tailscale-User-Login, Origin' }
       const bearerAuthorized = Boolean(this.token && secretEquals(String(req.headers.authorization ?? ''), `Bearer ${this.token}`))
       const ownerAuthorized = bearerAuthorized ? true : Boolean(await this.readers.authorizePulls?.(req))
@@ -716,13 +717,22 @@ export class ReconciliationMcp {
         }
         if (!jira) {
           outcome = 'failed'
-          return fail(res, 'BACKEND_UNAVAILABLE', 'Jira work attachments unavailable', { headers: authHeaders, status: 503 })
+          return fail(res, 'BACKEND_UNAVAILABLE', `Jira work ${comments ? 'comments' : 'attachments'} unavailable`, { headers: authHeaders, status: 503 })
         }
         if (!jira.cardIdSchema.safeParse(rawCardId).success) {
           outcome = 'refused'
           return fail(res, 'BAD_REQUEST', 'Valid Jira card_id is required', { headers: authHeaders })
         }
         try {
+          if (comments) {
+            // Same fields and redaction as get_work, so a comment's text fingerprint matches.
+            const history = await jira.allNotes(rawCardId)
+            outcome = 'served'
+            return ok(res, jiraWorkReadback({
+              comments: history.comments.map(({ updated_at: _updated, ...comment }) => comment),
+              total: history.total, complete: history.complete, reason: history.reason ?? null,
+            }), { headers: authHeaders })
+          }
           if (!rawAttachmentId) {
             const list = jiraWorkReadback(await jira.listAttachments(rawCardId))
             outcome = 'served'
@@ -780,18 +790,19 @@ export class ReconciliationMcp {
           const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : 0
           if (status === 401 || status === 403) {
             outcome = 'refused'
-            return fail(res, 'FORBIDDEN', 'Jira attachment access denied', { headers: authHeaders, status: 403 })
+            return fail(res, 'FORBIDDEN', `Jira ${comments ? 'comment' : 'attachment'} access denied`, { headers: authHeaders, status: 403 })
           }
           if (status === 404) {
             outcome = 'not found'
-            return fail(res, 'NOT_FOUND', 'Attachment not found', { headers: authHeaders })
+            return fail(res, 'NOT_FOUND', comments ? 'Card not found' : 'Attachment not found', { headers: authHeaders })
           }
           outcome = 'failed'
-          return fail(res, 'BACKEND_UNAVAILABLE', 'Jira attachment read unavailable', { headers: authHeaders, status: 502 })
+          return fail(res, 'BACKEND_UNAVAILABLE', `Jira ${comments ? 'comment' : 'attachment'} read unavailable`, { headers: authHeaders, status: 502 })
         }
       } finally {
         try {
-          log.info('reconciliation.attachments', 'attachment_read', { card, attachment, address, auth, result: outcome })
+          if (comments) log.info('reconciliation.comments', 'comments_read', { card, address, auth, result: outcome })
+          else log.info('reconciliation.attachments', 'attachment_read', { card, attachment, address, auth, result: outcome })
         } catch {
           // Best-effort audit log must never alter the HTTP response.
         }

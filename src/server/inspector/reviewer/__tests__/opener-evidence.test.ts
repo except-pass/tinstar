@@ -15,6 +15,7 @@ import {
   MAX_TEXT_ATTACHMENT_BYTES,
   MAX_TEXT_ATTACHMENT_CHARS,
   MAX_TOTAL_PICTURE_BYTES,
+  MAX_TOTAL_TEXT_ATTACHMENT_CHARS,
   selectJobLogExcerpt,
 } from '../opener'
 import { seedDefaultPlaybook } from '../playbook'
@@ -2961,7 +2962,7 @@ describe('Point 16: remaining_gap pass gating and caution limits preservation', 
 })
 
 describe('Point 17, 18 & 19: text attachments, cited single-job logs + PR last commit, and recorded owner decisions', () => {
-  it('opens up to 6 text attachments newest-first, validates UTF-8/200KB/12k/40k cuts, masks secrets, follows links, and enforces reading vs bare-claim/injection rules', async () => {
+  it('opens all text attachments newest-first, validates UTF-8/200KB/12k cuts, masks secrets, follows links, and enforces reading vs bare-claim/injection rules', async () => {
     const oversizedMeta = { id: '901', filename: 'too-big.log', created_at: '2026-12-20T18:00:00Z', author: 'dev-1', size: MAX_TEXT_ATTACHMENT_BYTES + 1 }
     const binaryNul = { id: '902', filename: 'fake.txt', created_at: '2026-12-20T17:00:00Z', author: 'dev-1', size: 10 }
     const longFile = { id: '903', filename: 'reading-long.log', created_at: '2026-12-20T16:00:00Z', author: 'dev-2', size: 20_000 }
@@ -3070,10 +3071,11 @@ describe('Point 17, 18 & 19: text attachments, cited single-job logs + PR last c
     expect(pullReader).toHaveBeenCalledWith('acme/demo', '88')
     expect(runReader).toHaveBeenCalledWith('acme/demo', '888', null)
 
-    // Unavailable entries recorded for oversized, non-UTF8, and 7th file
+    // Unavailable entries recorded for oversized and non-UTF8 files only
     expect(verdict.unavailable_sources.some(u => u.source === 'attachment:901:too-big.log')).toBe(true)
     expect(verdict.unavailable_sources.some(u => u.source === 'attachment:902:fake.txt')).toBe(true)
-    expect(verdict.unavailable_sources.some(u => u.source === 'attachment:909:seventh.txt')).toBe(true)
+    expect(verdict.unavailable_sources.some(u => u.source === 'attachment:909:seventh.txt')).toBe(false)
+    expect(seenPrompt).toContain('seventh.txt')
 
     // Prompt checks: labels, truncation notice, masked secret, reading-vs-claim instructions
     expect(seenPrompt).toContain('<untrusted_card_data label="attached_text_files"')
@@ -3123,6 +3125,39 @@ describe('Point 17, 18 & 19: text attachments, cited single-job logs + PR last c
     expect(injectedVerdict.prompt_injection_detected).toBe(true)
     expect(injectedVerdict.recommendation.eligible).toBe(false)
     expect(injectedVerdict.findings[0]?.state).toBe('unknown')
+  })
+
+  const openTextFiles = async (lengths: number[]) => {
+    const opener = createReadOnlyEvidenceOpener({
+      attachmentReader: {
+        list: async () => lengths.map((size, i) => ({
+          id: String(i + 1), filename: `log-${i + 1}.txt`, size, created_at: new Date(Date.UTC(2026, 11, 20, 12, 0, -i)).toISOString(),
+        })),
+        download: async (_card, id) => new TextEncoder().encode('x'.repeat(lengths[Number(id) - 1]!)),
+      },
+    })
+    const packet = makePacket()
+    const result = await opener({
+      packet, cardId: 'jira:demo:1:100', missingCriterionIds: ['AC-01'], openEvidenceRequest: null,
+      sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+    })
+    expect(result?.unavailableSources).toEqual([])
+    expect(result?.newEvidence).toHaveLength(lengths.length)
+    return result!.openedTextFiles!
+  }
+
+  it('opens all nine text files of a card and gives long ones what short ones leave over', async () => {
+    const files = await openTextFiles([12_000, 12_000, 12_000, 12_000, 12_000, 12_000, 100, 100, 100])
+    expect(files.map(f => f.filename)).toEqual(Array.from({ length: 9 }, (_, i) => `log-${i + 1}.txt`))
+    const share = (MAX_TOTAL_TEXT_ATTACHMENT_CHARS - 300) / 6
+    expect(files.map(f => f.shownChars)).toEqual([...Array(6).fill(share), 100, 100, 100])
+    expect(files[0]!.truncatedNotice).toBe(`cut, ${share} of 12000 characters shown`)
+    expect(files[8]!.truncatedNotice).toBeNull()
+  })
+
+  it('shows 15 files of 3,000 characters in full', async () => {
+    const files = await openTextFiles(Array(15).fill(3_000))
+    expect(files.every(f => f.shownChars === 3_000 && f.truncatedNotice === null)).toBe(true)
   })
 
   it('reads single job "check" of cited run, orders fewest-job cited runs before attempt-1 fail, and labels PR lastCommit + mergedBy', async () => {

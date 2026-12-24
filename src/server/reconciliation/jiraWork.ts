@@ -3320,6 +3320,7 @@ export class JiraWork extends JiraClient {
     for (let page = 0; page < maxPages; page++) {
       try {
         const batch = await this.notes(id, startAt, signal)
+        const changed = page > 0 && batch.total !== expectedTotal
         expectedTotal = batch.total
         for (const comment of batch.comments) {
           if (seen.has(comment.id)) continue
@@ -3327,6 +3328,8 @@ export class JiraWork extends JiraClient {
           comments.push(comment)
         }
         startAt += batch.comments.length
+        // A comment added or deleted between two pages shifts the next page, which can hide one.
+        if (changed) return { comments, total: batch.total, complete: false, reason: 'Jira comments changed while they were read' }
         if (startAt >= batch.total) {
           return { comments, total: batch.total, complete: true }
         }

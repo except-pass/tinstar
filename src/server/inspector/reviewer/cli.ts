@@ -12,7 +12,7 @@ import {
   inferCardKey,
   reconstructReviewEpisodes,
 } from './history'
-import { createReadOnlyEvidenceOpener, type JiraCardReader } from './opener'
+import { createReadOnlyEvidenceOpener, readAllComments, type JiraCardReader } from './opener'
 import { retrievePlaybookLessons, seedDefaultPlaybook } from './playbook'
 import {
   applyConflictingComments,
@@ -174,6 +174,19 @@ async function loadExportedContract(record: RawWorkCardRecord, mcpToolPath: stri
   }
 }
 
+/** get_work gives only the newest comments. On any failure the record keeps saying that its history was cut. */
+async function loadFullComments(record: RawWorkCardRecord, serverUrl: string | null, serverToken: string | null) {
+  if (!record.more_comments || !serverUrl || !record.card.id) return
+  try {
+    const comments = await readAllComments(serverUrl, serverToken, record.card.id)
+    if (!comments) throw new Error('the server could not read all comments')
+    record.comments = comments
+    record.more_comments = false
+  } catch (error) {
+    process.stderr.write(`${inferCardKey(record)}: comment history stays cut: ${error instanceof Error ? error.message : String(error)}\n`)
+  }
+}
+
 function createReadOnlyJiraReader(
   cardsDir: string,
   preloadedByKey: Map<string, RawWorkCardRecord>,
@@ -306,6 +319,7 @@ export async function runInspectorCli(
   if (serverUrl.notice && values.mode === 'queue') {
     process.stderr.write(`${serverUrl.notice}\n`)
   }
+  const serverToken = process.env.TINSTAR_INSPECTOR_SERVER_TOKEN ?? process.env.TINSTAR_MCP_TOKEN ?? null
   const jiraReader = createReadOnlyJiraReader(values.cards, preloadedByKey, mcpTool.path)
   const runnerOptions: ReviewerRunnerOptions = {
     model: values.model,
@@ -314,7 +328,7 @@ export async function runInspectorCli(
       jiraReader,
       allowedProjects,
       serverUrl: serverUrl.url,
-      serverToken: process.env.TINSTAR_INSPECTOR_SERVER_TOKEN ?? process.env.TINSTAR_MCP_TOKEN ?? null,
+      serverToken,
     }),
   }
 
@@ -414,6 +428,8 @@ export async function runInspectorCli(
           blocked_action: 'read-only implementation contract inspection',
         })
       }
+
+      await loadFullComments(record, serverUrl.url, serverToken)
 
       const episodes = reconstructReviewEpisodes(record, { teachingKeys, allowedProjects, includeOpenEpisode: true })
       const openEp = episodes.at(-1)

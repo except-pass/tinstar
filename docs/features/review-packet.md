@@ -188,7 +188,9 @@ cards or reviews, sending messages or releasing work.
 Incomplete comment history blocks acceptance for both supplied and rebuilt
 packets. If the export sets `more_comments` to true or the packet sets
 `coverage_notes.comments_complete` to false, fetch all comment pages and
-refresh the affected inputs.
+refresh the affected inputs. With `--server`, queue mode fetches the full
+history of an export that sets `more_comments` and clears the mark only when
+the server read every comment.
 
 ```sh
 npx tsx src/server/inspector/reviewer/cli.ts --mode queue --cards "$REVIEW_DIR/queue" \
@@ -234,9 +236,10 @@ To read pictures and text attachments, pass `--server <url>` or set
   total), prioritizing those named in the latest submission or a criterion,
   then newest first. Pictures support only what they show. The reviewer
   reports unreadable pictures and counts videos without watching them.
-- It reads up to 6 UTF-8 text files (`.txt`, `.log`, `.md`, `.csv`, `.json`)
-  newest first, up to 200 KiB each. It shows up to 12,000 characters per file
-  and 40,000 total. A written claim alone remains a worker report.
+- It reads every UTF-8 text file (`.txt`, `.log`, `.md`, `.csv`, `.json`) up
+  to 200 KiB each. It shows up to 12,000 characters per file and 60,000 total.
+  When the files do not fit, each gets an equal share, short files pass on what
+  they do not use, and a cut file says so. A written claim alone remains a worker report.
 
 To ask for more proof, include an open request in the card's packet and rerun
 queue mode. Check the logged verdict's `evidence_request_resolution` for new

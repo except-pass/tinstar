@@ -21,6 +21,8 @@ import type { VerificationPlan } from '../../../shared/workflow'
 import { JiraWork } from '../../reconciliation/jiraWork'
 import type { JiraWorkConfig } from '../../reconciliation/config'
 import { ReconciliationMcp } from '../../reconciliation/mcp'
+import { jiraWorkReadback } from '../../reconciliation/workReadback'
+import { log } from '../../logger'
 import { seedOriginAllowlist } from '../../api/originAllowlist'
 import { buildQueue } from '../../reconciliation/queue'
 import { fixtureQueue, fixtureScene } from '../../../../test-fixtures/reconciliation/scenes'
@@ -886,6 +888,28 @@ describe('Inspector assembler', () => {
     ['## AC-01 and AC-02\nAC-01\nPASS\nAC-02\nPASS', ['pass', 'pass']],
   ] as const)('keeps the clear reading of %s', (text, expected) => {
     expectStates(text, expected)
+  })
+
+  it('reads a test case name in a proof table as a name, not as a failed result', () => {
+    const table = [
+      '| Point | File | Version |', '| --- | --- | --- |',
+      '| AC-05: failed restore, reserved, repaired | failed-restore.png | v2.4.1 |',
+    ]
+    // The table stands outside every section, so one failure in it counts for all requirements.
+    const proof = (rows: string[]) => [...rows, '## AC-01', 'PASS', '## AC-02', 'PASS'].join('\n')
+    expectStates(proof(table), ['pass', 'pass'])
+    expectStates(proof([...table, '| AC-06: failed |  | v2.4.1 |']), ['fail', 'fail'])
+  })
+
+  it.each([
+    'AC-01: failed', 'AC-01: FAILED', 'AC-01 failed: reason', 'AC-01: 3 tests failed', 'AC-01: 3 failed',
+    'AC-01: failed restore', 'AC-01 failed validation',
+    '| AC-01: failed | run.log | v2 |', '| AC-01: FAILED | run.log | v2 |', '| AC-01 failed: timeout | run.log | v2 |',
+    '| AC-01: failed on Safari | run.log | v2 |', '| AC-01 failed validation | run.log | v2 |',
+    '| AC-01: failed restore | failed | v2 |', '| AC-01: failed restore | 3 tests failed | v2 |',
+    '| AC-01: failed restore: failed | run.log | v2 |', '| AC-01: failed restore | FAILED | v2 |',
+  ])('keeps the failure in %s', line => {
+    for (const packet of [logPacket(line), commentPacket(line)]) expect(packet.findings[0]?.state).toBe('fail')
   })
 
   it('keeps the clear reading of a bare label under a heading that names several requirements', () => {
@@ -1767,6 +1791,102 @@ describe('Signed-in read-only attachment route', () => {
     expect((await fetch(`${base}?card_id=${encodeURIComponent(cardId)}&attachment_id=702`, {
       headers: { Authorization: `Bearer ${token}` },
     })).status).toBe(413)
+  })
+})
+
+describe('Signed-in read-only comment history route', () => {
+  const cardId = 'jira:example.atlassian.net:10001:425'
+  const at = (n: number) => new Date(Date.UTC(2026, 11, 1, 0, n)).toISOString()
+  // Newest first, as Jira returns them. One text needs the same redaction as get_work.
+  const all = Array.from({ length: 60 }, (_, i) => 60 - i).map(n => ({
+    id: String(n), created: at(n), updated: at(n), author: { accountId: 'worker-a' },
+    body: { type: 'doc', version: 1, content: [{ type: 'paragraph', content: [{ type: 'text', text: n === 55 ? 'token=private-value' : `Note ${n} – “ok”` }] }] },
+  }))
+
+  async function start(secondPage: () => Response) {
+    const root = await mkdtemp(join(tmpdir(), 'tinstar-comments-route-'))
+    dirs.push(root)
+    const fetcher: typeof fetch = async input => {
+      const url = new URL(String(input))
+      const path = url.pathname.replace(/^.*\/rest\/api\/3\//, '')
+      if (path === 'issue/425') {
+        return Response.json({ id: '425', key: 'DEMO-425', fields: {
+          project: { id: '10001', key: 'DEMO' }, issuetype: { id: '10100', name: 'Task' }, summary: 'Sample',
+          status: { id: '10078', name: 'Ready for Review' }, updated: at(60), duedate: null, labels: [], assignee: null,
+          description: null, issuelinks: [], customfield_10010: { value: 'Firstmate' }, customfield_10011: '',
+          customfield_10012: null, customfield_10013: null, customfield_10014: null,
+        }, properties: {} })
+      }
+      if (path === 'issue/425/comment') {
+        const startAt = Number(url.searchParams.get('startAt'))
+        return startAt ? secondPage() : Response.json({ startAt, total: 60, comments: all.slice(0, 50) })
+      }
+      throw new Error(`Unexpected path: ${path}`)
+    }
+    const jira = new JiraWork(jiraWorkConfig, root, fetcher)
+    const mcp = new ReconciliationMcp({
+      jiraWork: jira,
+      authorizePulls: async req => req?.headers['tailscale-user-login'] === 'demo-owner',
+      scene: async () => fixtureScene(),
+      queue: async () => buildQueue(fixtureQueue() as any),
+      card: async () => ({}),
+      workerLinkReport: async () => buildWorkerLinkReport({ fleet: [], warnings: [] } as any),
+    }, root)
+    const server = createServer((req, res) => {
+      void mcp.handle(req, res).then(handled => { if (!handled) { res.writeHead(404); res.end() } })
+    })
+    servers.push(server)
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as { port: number }).port
+    seedOriginAllowlist(port)
+    const token = (await readFile(join(root, 'mcp-token'), 'utf8')).trim()
+    const url = `http://127.0.0.1:${port}/api/reconciliation/comments?card_id=`
+    return { jira, url, headers: { Authorization: `Bearer ${token}` } }
+  }
+
+  it('returns all 60 comments over two pages with the same text as get_work', async () => {
+    const { jira, url, headers } = await start(() => Response.json({ startAt: 50, total: 60, comments: all.slice(50) }))
+    const res = await fetch(url + encodeURIComponent(cardId), { headers })
+    expect(res.status).toBe(200)
+    const { data } = await res.json()
+    expect(data).toMatchObject({ total: 60, complete: true, reason: null })
+    expect(data.comments.map((c: { id: string }) => c.id)).toEqual(all.map(c => c.id))
+    const card = jiraWorkReadback(await jira.get(cardId, true)) as { comments: unknown[]; more_comments: boolean }
+    expect(card.more_comments).toBe(true)
+    expect(JSON.stringify(data.comments.slice(0, 50))).toBe(JSON.stringify(card.comments))
+    expect(JSON.stringify(data)).not.toContain('private-value')
+  })
+
+  it.each([
+    ['fails', () => Response.json({}, { status: 500 })],
+    ['shows that a comment was deleted meanwhile', () => Response.json({ startAt: 50, total: 59, comments: all.slice(51) })],
+  ])('never calls the history complete when the second page %s', async (_, secondPage) => {
+    const { url, headers } = await start(secondPage)
+    const res = await fetch(url + encodeURIComponent(cardId), { headers })
+    const { data } = await res.json()
+    expect(data.complete).toBe(false)
+    expect(data.reason).toEqual(expect.any(String))
+  })
+
+  it('uses the sign-in, origin, method and logging rules of the attachments route', async () => {
+    const { url, headers } = await start(() => Response.json({ startAt: 50, total: 60, comments: all.slice(50) }))
+    const info = vi.spyOn(log, 'info').mockImplementation(() => {})
+    try {
+      const card = url + encodeURIComponent(cardId)
+      expect((await fetch(card)).status).toBe(401)
+      expect((await fetch(card, { headers: { ...headers, Origin: 'https://other.example' } })).status).toBe(403)
+      expect(info).not.toHaveBeenCalled()
+      expect((await fetch(card, { method: 'POST', headers })).status).toBe(405)
+      expect((await fetch(url + 'bad-card', { headers })).status).toBe(400)
+      expect((await fetch(card, { headers: { 'Tailscale-User-Login': 'demo-owner' } })).status).toBe(200)
+      expect(info.mock.calls).toEqual([
+        ['reconciliation.comments', 'comments_read', { card: cardId, address: '127.0.0.1', auth: 'server-token', result: 'refused' }],
+        ['reconciliation.comments', 'comments_read', { card: 'invalid', address: '127.0.0.1', auth: 'server-token', result: 'refused' }],
+        ['reconciliation.comments', 'comments_read', { card: cardId, address: '127.0.0.1', auth: 'owner-session', result: 'served' }],
+      ])
+    } finally {
+      info.mockRestore()
+    }
   })
 })
 

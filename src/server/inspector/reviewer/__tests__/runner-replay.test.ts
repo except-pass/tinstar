@@ -1,3 +1,4 @@
+import { createServer } from 'node:http'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -2211,6 +2212,43 @@ describe('review boundaries', () => {
       expect(entry!.verdict.recommendation.action).not.toBe('accept')
     } finally {
       queue.mockRestore()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it.each([
+    ['complete', true], ['incomplete', false], ['unavailable', false],
+  ] as const)('reads the full comment history from the server when it is %s', async (answer, complete) => {
+    const dir = mkdtempSync(join(tmpdir(), 'sample-comments-'))
+    const packet = makeBasePacket()
+    const comments = Array.from({ length: 60 }, (_, i) => ({ id: String(60 - i), created_at: packet.assembled_at, body: `Note ${60 - i}` }))
+    const server = createServer((req, res) => {
+      if (!req.url?.startsWith('/api/reconciliation/comments?card_id=sample') || answer === 'unavailable') {
+        res.writeHead(502).end()
+        return
+      }
+      res.end(JSON.stringify({ ok: true, data: { comments, total: 60, complete, reason: complete ? null : 'Second page failed' } }))
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const original = runner.reviewQueueSequentially
+    const queue = vi.spyOn(runner, 'reviewQueueSequentially').mockImplementation((contexts, options) =>
+      original(contexts, { ...options, invokeModel: passModel, independentCheck: undefined }))
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+    try {
+      writeFileSync(join(dir, 'packet.json'), JSON.stringify(packet))
+      writeFileSync(join(dir, 'card.json'), JSON.stringify({
+        card: { id: 'sample', key: packet.card_key, name: packet.card_title, description: 'Export once.', status: 'Ready for Review', last_edited_time: packet.assembled_at },
+        comments: comments.slice(0, 50), more_comments: true,
+      }))
+      const { port } = server.address() as { port: number }
+      await runInspectorCli(['--cards', dir, '--packets', dir, '--server', `http://127.0.0.1:${port}`], () => {})
+      const context = queue.mock.calls[0]![0][0]!
+      expect(context.recentComments).toHaveLength(complete ? 60 : 50)
+      expect(context.commentsComplete).toBe(complete)
+    } finally {
+      stderr.mockRestore()
+      queue.mockRestore()
+      server.close()
       rmSync(dir, { recursive: true, force: true })
     }
   })

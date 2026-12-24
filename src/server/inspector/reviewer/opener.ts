@@ -44,12 +44,16 @@ const MAX_LINKED_CARDS = 6
 const MAX_PICTURES_PER_CARD = 24
 export const MAX_PICTURE_BYTES = 5 * 1024 * 1024
 export const MAX_TOTAL_PICTURE_BYTES = 40 * 1024 * 1024
-const MAX_TEXT_FILES_PER_CARD = 6
 export const MAX_TEXT_ATTACHMENT_BYTES = 200 * 1024
 export const MAX_TEXT_ATTACHMENT_CHARS = 12_000
-export const MAX_TOTAL_TEXT_ATTACHMENT_CHARS = 40_000
+// Fits 20 files of 3,000 characters. The prompt carries this text twice (evidence captions and
+// attached files), so it costs up to 120,000 characters, roughly 30,000-40,000 tokens. The default
+// model takes 272,000 tokens, which leaves room for the diffs, logs, contract and comments.
+export const MAX_TOTAL_TEXT_ATTACHMENT_CHARS = 60_000
 const GITHUB_READ_TIMEOUT_MS = 20_000
 const ATTACHMENT_READ_TIMEOUT_MS = 20_000
+// The server reads a long history page by page before it answers.
+const COMMENT_HISTORY_READ_TIMEOUT_MS = 60_000
 const MAX_COMMENTS_PER_LINKED_CARD = 6
 const MAX_BODY_CHARS = 3_000
 export const MAX_PR_VIEW_CHARS = 12_000
@@ -68,6 +72,18 @@ function clip(text: string, maxChars: number): string {
   const clean = text.trim()
   if (clean.length <= maxChars) return clean
   return clean.slice(0, maxChars - 1) + '…'
+}
+
+/** Equal shares of the total text budget; what a short file leaves over goes to the longer ones. */
+function shareTextBudget(lengths: number[]): number[] {
+  const shares = lengths.map(length => Math.min(length, MAX_TEXT_ATTACHMENT_CHARS))
+  let remaining = MAX_TOTAL_TEXT_ATTACHMENT_CHARS
+  const shortestFirst = [...shares.keys()].sort((a, b) => shares[a]! - shares[b]!)
+  for (const [done, index] of shortestFirst.entries()) {
+    shares[index] = Math.min(shares[index]!, Math.floor(remaining / (shares.length - done)))
+    remaining -= shares[index]!
+  }
+  return shares
 }
 
 function normalizeIsoTimestamp(value: string | null | undefined): string {
@@ -365,6 +381,19 @@ export function createHttpAttachmentReader(serverUrl: string, bearerToken?: stri
       return buf
     },
   }
+}
+
+/** The complete comment history of a card, or null when the server could not read all of it. */
+export async function readAllComments(serverUrl: string, bearerToken: string | null, cardId: string): Promise<RawWorkComment[] | null> {
+  const url = `${serverUrl.trim().replace(/\/+$/, '')}/api/reconciliation/comments?card_id=${encodeURIComponent(cardId)}`
+  const token = bearerToken?.trim()
+  const res = await fetch(url, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    signal: AbortSignal.timeout(COMMENT_HISTORY_READ_TIMEOUT_MS),
+  })
+  if (!res.ok) throw new Error(`Comment history request failed with HTTP ${res.status}`)
+  const { data } = await res.json() as { data?: { comments?: RawWorkComment[]; complete?: boolean } }
+  return data?.complete === true && Array.isArray(data.comments) ? data.comments : null
 }
 
 export const defaultPullReader: PullReader = async (repo, prNumber) => {
@@ -1280,7 +1309,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     let videoRecordingCount = 0
     let pictureSelectionSummary: string | null = null
 
-    // List attachments once (if configured) and open up to MAX_TEXT_FILES_PER_CARD text files first
+    // List attachments once (if configured) and open every text file first
     // so links inside worker-supplied text files to PRs, commits, or runs are followed like comments.
     const shouldListAttachments = Boolean(attachmentReader && cardId)
       && (!openEvidenceRequest || wantsPicture || wantsTextFile || linkedEvidence)
@@ -1309,17 +1338,9 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     const shouldFetchTextFiles = Boolean(sortedAttachments && cardId)
       && (!openEvidenceRequest || wantsTextFile || linkedEvidence)
     if (shouldFetchTextFiles && sortedAttachments && attachmentReader && cardId) {
-      let remainingTextBudget = MAX_TOTAL_TEXT_ATTACHMENT_CHARS
+      const readable: Array<{ att: AttachmentMeta; bytes: number; masked: string }> = []
       for (const att of sortedAttachments) {
         if (!isCandidateTextAttachment(att)) continue
-        if (openedTextFiles.length >= MAX_TEXT_FILES_PER_CARD) {
-          unavailableSources.push({
-            source: `attachment:${att.id}:${att.filename}`,
-            reason: `Text file not opened: exceeded ${MAX_TEXT_FILES_PER_CARD}-file limit per card`,
-            blocked_action: 'read-only text attachment inspection',
-          })
-          continue
-        }
         if (typeof att.size === 'number' && att.size > MAX_TEXT_ATTACHMENT_BYTES) {
           unavailableSources.push({
             source: `attachment:${att.id}:${att.filename}`,
@@ -1349,22 +1370,25 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
             })
             continue
           }
-          const masked = maskLogSecrets(decoded)
+          readable.push({ att, bytes: bytes.byteLength, masked: maskLogSecrets(decoded) })
+        } catch (error) {
+          unavailableSources.push({
+            source: `attachment:${att.id}:${att.filename}`,
+            reason: clip(error instanceof Error ? error.message : String(error), 1000) || 'Could not read text attachment',
+            blocked_action: 'read-only text attachment inspection',
+          })
+        }
+      }
+
+      const shares = shareTextBudget(readable.map(file => file.masked.length))
+      for (const [index, { att, bytes, masked }] of readable.entries()) {
+        try {
           const totalChars = masked.length
-          const allowedForFile = Math.min(MAX_TEXT_ATTACHMENT_CHARS, remainingTextBudget)
-          if (allowedForFile <= 0) {
-            unavailableSources.push({
-              source: `attachment:${att.id}:${att.filename}`,
-              reason: `Text file skipped: exceeded ${MAX_TOTAL_TEXT_ATTACHMENT_CHARS}-character total budget (cut, 0 of ${totalChars} characters shown)`,
-              blocked_action: 'read-only text attachment inspection',
-            })
-            continue
-          }
+          const allowedForFile = shares[index]!
           const shownContent = totalChars > allowedForFile ? masked.slice(0, allowedForFile) : masked
           const truncatedNotice = totalChars > allowedForFile
             ? `cut, ${shownContent.length} of ${totalChars} characters shown`
             : null
-          remainingTextBudget = Math.max(0, remainingTextBudget - shownContent.length)
 
           const fileNumber = openedTextFiles.length + 1
           const evidenceId = `opened-text-attachment-${att.id}`
@@ -1380,7 +1404,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
             filename: att.filename,
             createdAt: att.created_at ?? null,
             author: att.author ?? null,
-            bytes: bytes.byteLength,
+            bytes,
             totalChars,
             shownChars: shownContent.length,
             truncatedNotice,
