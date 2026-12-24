@@ -260,7 +260,6 @@ export class Actions {
       const items = []
       if (request.purpose === 'topic') {
         const file = this.topicFile(scope)
-        let topicName: string | null = null
         for (const ref of request.items) {
           const entry = file[ref.card_key]
           const listed = snapshot.data.topics?.flatMap(group => group.cards).find(card => card.card_key === ref.card_key)
@@ -273,8 +272,6 @@ export class Actions {
             || (ref.text_version !== undefined && ref.text_version !== row.text_version)
             || (ref.comment_marks && !sameComments(row.comment_marks, ref.comment_marks))
             || row.packet_version !== ref.packet_version || row.hold || row.read_status !== 'found') throw new Conflict(topicChanged)
-          if (topicName && topicName !== entry.topic) throw new Conflict(topicChanged)
-          topicName = entry.topic
           const destination = entry.destination
           items.push({ comment_marks: entry.comment_marks, text_version: entry.text_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at ?? null,
             approval_text: null, open_text: null, question: row.owner_question ?? null, review_cycle_id: row.review_cycle_id, packet_version: row.packet_version, contract_version: row.contract_version,
@@ -328,7 +325,7 @@ export class Actions {
     const fromTopic = selection.purpose === 'topic'
     if (fromTopic) answer.recommended_by = null
     answer.approval = { operation_id: request.operation_id, selection_id: selection.selection_id, approved_by: answer.approved_by!,
-      recommended_by: fromTopic ? null : 'Inspector', approved_at: now(), items: selection.items.map((item, index) => ({ ...answer.items[index]!, ...item })) }
+      recommended_by: fromTopic ? 'review page' : 'Inspector', approved_at: now(), items: selection.items.map((item, index) => ({ ...answer.items[index]!, ...item })) }
     this.save(scope, entry)
     for (const [index, frozen] of selection.items.entries()) {
       const item = answer.items[index]!

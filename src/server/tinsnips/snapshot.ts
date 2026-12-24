@@ -3,9 +3,10 @@ import { readReleases } from './openPoints'
 import type { ReviewPacket } from '../../shared/reviewPacket'
 import { tinsnipsQueueAnswerSchema, type TinsnipsQueueAnswer, type TinsnipsScope } from '../../shared/tinsnipsApi'
 import type { ChapterService } from './chapters/service'
-import type { CardSource } from './source'
+import type { CardListResult, CardSource } from './source'
 import type { TinsnipsStore } from './store'
-import { buildQueueAnswer, resultVersion, type QueueCopy } from './queue'
+import { buildQueueAnswer, cardHold, resultVersion, reusable, type QueueCopy } from './queue'
+import { runWithConcurrency } from '../inspector/reader'
 import { loadTinsnipsConfig } from './config'
 import { getConfigRoot } from '../configRoot'
 import { IsolatedSource } from './isolated'
@@ -17,12 +18,18 @@ interface CachedSnapshot {
   packets: Map<string, ReviewPacket>
   copies: Map<string, QueueCopy>
   topicsFile: string
+  pendingTopics?: CardListResult['targets']
+  liveActions?: boolean
+  liveActionCards?: string[] | null
+  released?: Record<string, string>
+  topics?: ReturnType<typeof topicsForScope>
 }
 
 export class SnapshotKeeper {
   private readonly memory = new Map<TinsnipsScope, CachedSnapshot>()
   private readonly counts = new Map<TinsnipsScope, Promise<number>>()
   private readonly inflight = new Map<TinsnipsScope, Promise<CachedSnapshot>>()
+  private readonly topicFill = new Map<TinsnipsScope, Promise<void>>()
 
   constructor(
     private readonly store: TinsnipsStore,
@@ -39,14 +46,16 @@ export class SnapshotKeeper {
       void this.start(source).catch(() => {})
       return this.withAge(last)
     }
-    const running = this.inflight.get(scope)
-    if (running) {
-      const snapshot = await this.start(source, options.onListed)
-      if (this.current(snapshot, source)) return snapshot
+    if (options.wait && this.topicFill.get(scope) && !this.inflight.get(scope)) {
+      await this.topicFill.get(scope)
+      const filled = this.memory.get(scope)
+      if (filled && this.current(filled, source)) return filled
     }
     const snapshot = await this.start(source, options.onListed)
-    if (!this.current(snapshot, source)) throw new Error('The review queue changed during the read.')
-    return snapshot
+    if (options.wait) await this.topicFill.get(scope)
+    const latest = this.memory.get(scope) ?? snapshot
+    if (!this.current(latest, source)) throw new Error('The review queue changed during the read.')
+    return latest
   }
 
   private current(snapshot: CachedSnapshot, source: CardSource) {
@@ -72,6 +81,7 @@ export class SnapshotKeeper {
     }
     this.store.invalidateSnapshots(scope)
     this.inflight.delete(scope)
+    this.topicFill.delete(scope)
   }
 
   latestId(scope: TinsnipsScope): string | null {
@@ -113,6 +123,12 @@ export class SnapshotKeeper {
       if (this.inflight.get(scope) === pending) {
         this.memory.set(scope, snapshot)
         this.store.saveSnapshot(snapshot.answer.snapshot_id, scope, snapshot.answer)
+        if (snapshot.pendingTopics?.length) {
+          const fill = this.fillTopics(source, snapshot).finally(() => {
+            if (this.topicFill.get(scope) === fill) this.topicFill.delete(scope)
+          })
+          this.topicFill.set(scope, fill)
+        }
       }
       return snapshot
     }).finally(() => {
@@ -130,6 +146,9 @@ export class SnapshotKeeper {
     const config = await loadTinsnipsConfig(this.root ?? getConfigRoot())
     const packets = new Map<string, ReviewPacket>()
     const copies = new Map<string, QueueCopy>()
+    const pendingTopics: CardListResult['targets'] = []
+    const topics = topicsForScope(source.kind, this.root ?? getConfigRoot(),
+      source instanceof IsolatedSource ? source.sampleTopics : undefined)
     const answer = await buildQueueAnswer({
       open: source.kind === 'live' ? readReleases(this.root).open : undefined,
       released, clips: this.clips, onListed, copies, previous: this.memory.get(source.kind)?.copies,
@@ -139,11 +158,49 @@ export class SnapshotKeeper {
       packets,
       root: this.root ?? getConfigRoot(),
       liveActionCards: source.kind === 'isolated' ? null : config.liveActionCards,
-      topics: topicsForScope(source.kind, this.root ?? getConfigRoot(),
-        source instanceof IsolatedSource ? source.sampleTopics : undefined),
+      topics,
+      deferTopicReads: source.kind === 'live',
+      pendingTopics,
     })
-    return { valid: true, answer, packets, copies,
-      topicsFile: JSON.stringify(topicsForScope(source.kind, this.root ?? getConfigRoot(),
-        source instanceof IsolatedSource ? source.sampleTopics : undefined)) }
+    const snapshot: CachedSnapshot = { valid: true, answer, packets, copies,
+      topicsFile: JSON.stringify(topics) }
+    if (pendingTopics.length) snapshot.answer = { ...answer, refreshing: true }
+    snapshot.pendingTopics = pendingTopics
+    snapshot.liveActions = liveActions
+    snapshot.liveActionCards = config.liveActionCards
+    snapshot.released = released
+    snapshot.topics = topics
+    return snapshot
+  }
+
+  /** Reads only the cards named in topics.json, three at a time, after the list is already served. */
+  private async fillTopics(source: CardSource, snapshot: CachedSnapshot) {
+    const pending = snapshot.pendingTopics ?? []
+    await runWithConcurrency(pending, 3, async target => {
+      try {
+        const packet = await source.readPacket(target)
+        const hold = cardHold(packet, await source.readHold?.(target))
+        const facts = await source.readFacts?.(target).catch(() => null) ?? null
+        snapshot.packets.set(target.key, packet)
+        if (reusable(packet, hold, facts, Boolean(source.readFacts)))
+          snapshot.copies.set(target.id, { lastEdited: target.lastEdited ?? '', packet, facts, hold })
+      } catch { /* The card stays out of its topic until a later read succeeds. */ }
+    })
+    const packets = new Map<string, ReviewPacket>()
+    const copies = new Map<string, QueueCopy>()
+    const answer = await buildQueueAnswer({
+      open: source.kind === 'live' ? readReleases(this.root).open : undefined,
+      released: snapshot.released, clips: this.clips, copies, previous: snapshot.copies,
+      source, store: this.store, liveActions: Boolean(snapshot.liveActions), packets,
+      root: this.root ?? getConfigRoot(),
+      liveActionCards: source.kind === 'isolated' ? null : snapshot.liveActionCards ?? null,
+      topics: snapshot.topics, deferTopicReads: source.kind === 'live',
+    })
+    if (!snapshot.valid) return
+    const current = this.memory.get(source.kind)
+    if (current && current !== snapshot && current.answer.snapshot_id !== snapshot.answer.snapshot_id) return
+    const next = { valid: true, answer, packets, copies: copies.size ? copies : snapshot.copies, topicsFile: snapshot.topicsFile }
+    this.memory.set(source.kind, next)
+    this.store.saveSnapshot(answer.snapshot_id, source.kind, answer)
   }
 }
