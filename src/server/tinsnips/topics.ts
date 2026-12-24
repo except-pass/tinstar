@@ -46,6 +46,7 @@ export function belongsToTopic(input: {
 }) {
   const { packet, entry } = input
   if (!entry || input.released || !packet || packet.read_failed || input.readStatus !== 'found') return false
+  if (!packet.packet_version || !packet.review_cycle_id || !packet.build?.revision) return false
   if (input.hold || input.skipped || input.ownerQuestion || packet.owner_choice !== null) return false
   return textVersion(packet) === entry.text_version && sameComments(packet.comment_marks, entry.comment_marks)
 }

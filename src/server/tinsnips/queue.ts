@@ -32,7 +32,7 @@ import { readOwnerNote } from '../../shared/ownerNote'
 import { matchSavedInput, textChanged, textVersion } from './savedInput'
 import { faultLine, TinsnipsNotFoundError } from './errors'
 import { buildPresentationOverlay, cardArea, packetMediaFallback } from './overlay'
-import type { CardSource, CardFacts } from './source'
+import type { CardSource, CardFacts, CardListResult } from './source'
 import type { TinsnipsStore } from './store'
 import type { ChapterService } from './chapters/service'
 import { releasedResults } from './config'
@@ -104,7 +104,7 @@ export function staleReason(packet: ReviewPacket | null, verdict: ReviewerVerdic
 }
 
 /** A copy is only worth keeping when it is complete and nothing outside the card can change it. */
-function reusable(packet: ReviewPacket, hold: TinsnipsHold | null, facts: CardFacts | null, readsFacts: boolean) {
+export function reusable(packet: ReviewPacket, hold: TinsnipsHold | null, facts: CardFacts | null, readsFacts: boolean) {
   const notes = packet.coverage_notes as { attachments_status?: string } | undefined
   return hold?.kind !== 'unreadable' && packet.read_failed !== true && notes?.attachments_status !== 'unavailable'
     && !packet.evidence.some(item => item.source.kind === 'jira_attachment' && item.access.status === 'inaccessible')
@@ -179,6 +179,9 @@ export async function buildQueueAnswer(input: {
   root?: string
   liveActionCards?: string[] | null
   topics?: Record<string, TopicEntry>
+  /** Live topic cards without a kept copy are left unread so the list is not delayed. */
+  deferTopicReads?: boolean
+  pendingTopics?: CardListResult['targets']
 }): Promise<TinsnipsQueueAnswer> {
   const root = input.root ?? getConfigRoot()
   const released = input.source.kind === 'live' ? input.released ?? releasedResults(root) : undefined
@@ -198,7 +201,13 @@ export async function buildQueueAnswer(input: {
       : input.liveActions && input.liveActionCards.includes(target.key))
     const topicEntry = topicFile[target.key]
     const releasedResult = Boolean(live && released?.[target.key])
-    if (!ready && !(topicEntry && !releasedResult)) {
+    const topicOnly = live && Boolean(topicEntry) && !releasedResult && !ready
+    const previousCopy = input.previous?.get(target.id)
+    const keptCopy = Boolean(listed.complete && previousCopy?.packet.card_key === target.key && (
+      (target.lastEdited && previousCopy.lastEdited === target.lastEdited) || (topicOnly && !target.lastEdited)
+    ))
+    if (!ready && (!topicOnly || (input.deferTopicReads && !keptCopy))) {
+      if (topicOnly && input.deferTopicReads && !keptCopy) input.pendingTopics?.push(target)
       return {
         card_key: target.key,
         card_title: target.title,
@@ -342,17 +351,22 @@ export async function buildQueueAnswer(input: {
 }
 
 function topicAnswer(file: Record<string, TopicEntry>, cards: TinsnipsQueueCard[]): TinsnipsTopic[] {
-  const found = new Map(cards.filter(card => card.topic).map(card => {
-    const entry = file[card.card_key]!
-    const row: TinsnipsTopicCard = {
+  const found = new Map<string, TinsnipsTopicCard>()
+  for (const card of cards) {
+    if (!card.topic || !card.packet_version || !card.text_version || !card.review_cycle_id || !card.build_revision) continue
+    const entry = file[card.card_key]
+    if (!entry) continue
+    const contract = card.contract_version
+    found.set(card.card_key, {
       card_key: card.card_key, title: card.card_title, line: entry.line, destination: entry.destination,
       live_action_allowed: card.live_action_allowed, card_url: card.card_url, packet_version: card.packet_version,
       text_version: card.text_version, result_version: card.result_version, comment_marks: card.comment_marks,
       verdict_at: card.verdict_at ?? null, owner_question: card.owner_question ?? null, review_cycle_id: card.review_cycle_id,
-      contract_version: card.contract_version, build_revision: card.build_revision, target_id: String(card.target_id ?? ''),
-    }
-    return [card.card_key, row]
-  }))
+      contract_version: contract === null || typeof contract === 'string' ? contract : null,
+      build_revision: card.build_revision,
+      target_id: typeof card.target_id === 'string' && card.target_id ? card.target_id : undefined,
+    })
+  }
   return groupTopics(file, found)
 }
 
