@@ -353,10 +353,7 @@ export function DetailView({
             ) : <>
             {((card.media.chapterUnavailable && !noClipWords) || (clipSrc && failure?.src === clipSrc)) &&
               <p className="subtitle">The saved clip needs to be refreshed.</p>}
-            {(mediaLabel || card.environment) && <div className="ehead">
-              {mediaLabel && <span>{mediaLabel}</span>}
-              {card.environment && <span>{card.environment}</span>}
-            </div>}
+            {mediaLabel && <div className="ehead"><span>{mediaLabel}</span></div>}
             {card.voiceNotice && !noClipWords && card.media.kind === 'video' && mediaSrc ? <p className="source-state">{card.voiceNotice}</p> : null}
             {card.media.kind === 'video' && mediaSrc ? (
               <>
