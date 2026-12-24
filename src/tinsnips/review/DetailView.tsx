@@ -7,6 +7,7 @@ import { readSwipe, swipeAllowed } from './gestures'
 import { Icon } from './icons'
 import { ContextAnchor, LinkedText, isSafeHttpUrl, sameOriginMediaUrl, sourceStateLabel } from './links'
 import type { CardDetail, ChapterView } from './types'
+import type { ReadingPlace } from './returnState'
 
 export interface PlaybackSnapshot {
   chapterId: string | null
@@ -29,6 +30,8 @@ interface DetailViewProps {
   changedMeanwhile: boolean
   stagedApproval: boolean
   restore: PlaybackSnapshot | null
+  /** Where to open this card, after the page was loaded again. */
+  place?: ReadingPlace | null
   busy: boolean
   actionError: string | null
   receiptMessage: string | null
@@ -69,6 +72,7 @@ export function DetailView({
   changedMeanwhile,
   stagedApproval,
   restore,
+  place = null,
   busy,
   actionError,
   receiptMessage,
@@ -195,10 +199,21 @@ export function DetailView({
     }
   }, [restore, onRestoreUsed, card.id])
 
-  // Only another card starts at the top. Coming back from a link keeps the place.
+  // Only another card starts at the top. Coming back from a link keeps the place, also when the page was loaded again.
   useEffect(() => {
     const body = dialogRef.current?.querySelector('.body')
-    if (body) body.scrollTop = 0
+    if (!body) return
+    body.querySelectorAll('details').forEach((item, index) => { if (place?.parts?.[index]) item.open = true })
+    const top = place?.scrollTop ?? 0
+    const toPlace = () => { body.scrollTop = top }
+    toPlace()
+    if (!top) return
+    // Pictures and clips get their height later. The place is kept until the owner scrolls.
+    const listening = new AbortController()
+    const stop = () => listening.abort()
+    for (const event of ['load', 'loadedmetadata']) body.addEventListener(event, toPlace, { capture: true, signal: listening.signal })
+    for (const event of ['pointerdown', 'wheel', 'keydown']) body.addEventListener(event, stop, { signal: listening.signal })
+    return stop
   }, [card.id])
 
   useEffect(() => {
@@ -325,7 +340,7 @@ export function DetailView({
         ) : null}
         {actionError ? <p className="action-error">{actionError}</p> : null}
         <div className="card-layout">
-          {fromTopic && (!hasVisual || sourceNotice) ? null : <figure className="jump" id="visual">
+          {(fromTopic && (!hasVisual || sourceNotice)) || (gathering && mediaMessage === missing) ? null : <figure className="jump" id="visual">
             {mediaMessage ? (
               <p className="subtitle" role={failed ? 'alert' : undefined}>
                 {mediaMessage}
@@ -468,7 +483,7 @@ export function DetailView({
             {card.ownerNote.question ? <p className="owner-question">{card.ownerNote.question}</p> : null}
           </div>
         ) : gathering && !fromTopic ? <p className="notice">This card is still being prepared.</p> : null}
-        <details open={moreOpen} onToggle={event => setMoreOpen((event.target as HTMLDetailsElement).open)}>
+        <details open={moreOpen} onToggle={event => setMoreOpen(event.currentTarget.open)}>
           <summary>more</summary>
         <div className="crumb">
           {showArea && <span className="area">{card.area}</span>}

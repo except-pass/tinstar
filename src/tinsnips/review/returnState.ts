@@ -1,4 +1,16 @@
-export interface PlaybackReturn {
+/** Where the owner was reading in the open card. */
+export interface ReadingPlace {
+  scrollTop?: number
+  /** For "more" and the parts in it, in their order: open or not. */
+  parts?: boolean[]
+}
+
+export function readingPlace(): ReadingPlace {
+  const body = document.querySelector('dialog.reading .body')
+  return body ? { scrollTop: body.scrollTop, parts: [...body.querySelectorAll('details')].map(item => item.open) } : {}
+}
+
+export interface PlaybackReturn extends ReadingPlace {
   cardId: string
   chapterId: string | null
   recording?: string | null

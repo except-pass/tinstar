@@ -9,7 +9,7 @@ import { errorMessage, mayHaveArrived, newOperationId } from './operationId'
 import { ContextAnchor } from './links'
 import { QueueView } from './QueueView'
 import { needsInput, recommended } from './queue'
-import { clearReturnState, loadReturnState, saveReturnState } from './returnState'
+import { clearReturnState, loadReturnState, readingPlace, saveReturnState } from './returnState'
 import { TestRecordsBand } from './TestRecordsBand'
 import { SkipSheet } from './SkipSheet'
 import type { CardDetail, CardReceipt, QueueAnswer, QueueCard, QueueFilter, TopicGroup } from './types'
@@ -121,6 +121,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const versionReloadFor = useRef<string | null>(null)
   const restored = useRef(false)
   const returning = useRef<ReturnType<typeof loadReturnState>>(null)
+  /** Where the card opens again. Not state: React may show the card before a state that was set together with it. */
+  const reopenAt = useRef<ReturnType<typeof loadReturnState>>(null)
   const onRestoreUsed = useCallback(() => setRestore(null), [])
   const detailCache = useRef(new Map<string, CardDetail>())
   const prefetched = useRef(false)
@@ -401,8 +403,14 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
 
   useEffect(() => {
     const save = () => {
+      // A decision about this card is on its way. After loading again it must not open by itself.
+      if (busy) return clearReturnState()
       if (!queue || !current || !detail) return
+      // While a link is open, the state from the moment of leaving is there already. Only the place is new.
+      const left = loadReturnState()
+      if (left?.cardId === current.id) return saveReturnState({ ...left, ...readingPlace() })
       saveReturnState({
+        ...readingPlace(),
         cardId: current.id,
         chapterId: restore?.chapterId ?? null,
         recording: restore?.recording ?? null,
@@ -417,7 +425,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     }
     window.addEventListener('pagehide', save)
     return () => window.removeEventListener('pagehide', save)
-  }, [queue, current, detail, flow, restore])
+  }, [queue, current, detail, flow, restore, busy])
 
   useEffect(() => {
     if (!current) return
@@ -569,6 +577,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }, [current?.id])
 
   useEffect(() => {
+    reopenAt.current = returning.current
     if (!current?.id) {
       setDetail(null)
       return
@@ -646,6 +655,13 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const openTakenOut = useRef<string | null>(null)
   useEffect(() => {
     const id = current?.id ?? null
+    // Skipped elsewhere, or before the page was loaded again. The list shows it under the skipped cards.
+    if (current?.group === 'skipped' && !busy) {
+      openTakenOut.current = null
+      closeDetail()
+      dropCardHistory()
+      return
+    }
     if (!id || taken[id]) {
       openTakenOut.current = id
       return
@@ -655,7 +671,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     closeDetail()
     dropCardHistory()
     setMessage('This card changed.')
-  }, [taken, current?.id, busy])
+  }, [taken, current?.id, current?.group, busy])
 
   const advance = () => {
     setChangedMeanwhile(false)
@@ -959,6 +975,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           changedMeanwhile={changedMeanwhile}
           stagedApproval={stagedApproval}
           restore={restore}
+          place={reopenAt.current?.cardId === detail.id && reopenAt.current.revision === revision(detail) ? reopenAt.current : null}
           busy={busy}
           actionError={cardError}
           receiptMessage={message}
@@ -993,6 +1010,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           }}
           onLeaveForEvidence={(snapshot) => {
             saveReturnState({
+              ...readingPlace(),
               cardId: detail.id,
               recording: snapshot.recording,
               playback: snapshot.playback,
