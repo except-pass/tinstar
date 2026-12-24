@@ -1271,6 +1271,7 @@ describe('Inspector assembler', () => {
       attachments: { status: 'available', items: [] },
     })
     expect(packet.build.revision).toBe('unidentified')
+    expect(packet.plan[0]).toMatchObject({ criterion_id: 'no-criteria', source_kind: 'placeholder' })
     expect(packet.findings[0]).toMatchObject({ state: 'missing', note: 'The card states no criteria.' })
   })
 

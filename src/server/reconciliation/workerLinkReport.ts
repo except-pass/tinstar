@@ -128,7 +128,7 @@ function groupBackfill(scene: ReturnType<typeof reconcileScene>, proposals: Back
       c.sources.includes(`${jiraWorkIdentity(c.cardId) ? 'jira' : 'notion'}.${FIRST_MATE_TASKS}`) && !scene.executions.some(e => e.id === c.executionId))
     for (const claim of missing) {
       const absent = scene.findings.some(finding => finding.cardIds.includes(claim.cardId) &&
-        finding.homeIds.includes(source.home) && finding.workerLinkDetectors?.includes('declared-absent'))
+        finding.executionIds.includes(claim.executionId) && finding.workerLinkDetectors?.includes('declared-absent'))
       const tier = claim.verification === 'conflicting' || absent ? 'conflicts' : 'unavailable'
       tiers[tier].push({ kind: 'declaration', task_id: claim.identity.task_id, spawn_gen: claim.identity.spawn_gen,
         cardIds: [claim.cardId], sources: sorted(claim.sources), proposals: [],

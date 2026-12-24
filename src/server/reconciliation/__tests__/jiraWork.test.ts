@@ -2707,6 +2707,22 @@ it.each([
   }
 })
 
+it('resolves a standalone backlog wait alongside a different live dispatch in search_work', async () => {
+  const f = await tswFixture()
+  const live = await f.create('live')
+  const waiting = await f.create('waiting')
+  for (const issue of f.issues.values()) {
+    issue.fields.status = { name: 'In Progress' }
+    issue.fields[config.fields.owner] = { value: 'Firstmate' }
+  }
+  await f.publish([tswTask(live.card.key)], [{ id: 'queued', state: 'queued', body_lines: [`card: ${waiting.card.key}`] }])
+  const result = await f.call('search_work', { refresh: true })
+  expect(result.records).toContainEqual(expect.objectContaining({
+    card: expect.objectContaining({ id: waiting.card.id, expectation: 'expected-now' }),
+    findings: expect.arrayContaining([expect.objectContaining({ kind: 'legitimate-wait-planned' })]),
+  }))
+})
+
 it('links a running worker from a remote backlog record and leaves undeclared work unlinked', async () => {
   const f = await fixture(tswProjectId)
   const key = 'TSW-70001', id = '987654321', home = '/fixture/remote-crew'

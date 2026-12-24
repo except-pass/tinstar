@@ -84,7 +84,8 @@ in card-to-worker matching or candidate detection.
 | Valid declaration + unavailable, stale, partial or unconfigured home | Last-known claim and unknown/unavailable diagnostic; no broken-link or absence conclusion, no deletion or invented worker. |
 | Observed executing worker without a declaration + positive Notion-origin evidence | Investigation candidate (`untracked-worker`) only with complete fresh sources and readable declarations; never automatically assigned. |
 | Independent/ad hoc worker without a declaration | No invented association; [spawn card exceptions](#spawn-card-and-backlog-closure-exceptions) apply separately. |
-| Declared task absent from a complete fresh home | Unverified declared relationship with an investigation diagnostic; never switch to a similarly named worker. |
+| Declared task missing from a complete fresh home and [listed as in flight without local metadata](#published-home-freshness-and-completeness) | The claim stays last-known. Other missing tasks in the same home are assessed independently. |
+| Declared task absent from a complete fresh home and outside that exception | Unverified declared relationship with an investigation diagnostic; never switch to a similarly named worker. |
 | Same worker on two current primary cards, multiple observed attempts with the same ID, or different spawn evidence for a current declaration | Conflicting claims; request First Mate investigation. Display filters do not remove current cards from duplicate detection. |
 | Done/archived card or changed Owner with a declared relationship | Historical claim retained. Card status/ownership alone is not an identity conflict. Operational expectations are evaluated separately. |
 | Notion missing, inaccessible, stale, expired or incomplete card pagination | Unknown/last-known; no confirmation or absence-based mismatch claims. Declaration availability follows the [property format rules](#property-format). |
@@ -297,10 +298,16 @@ nonempty `spawn_gen`. Persistent second-mate rows stay in the snapshot but do
 not need a spawn generation. Tin Star normalizes a row's `kind` to `secondmate`
 when its `kind` or `role` is `secondmate`, or its `id` matches a record's `id` in
 `secondmate_current.records`. Also publish
-`main_inventory.valid: true` and `backlog: { present: true, records: [...] }`,
-with unique nonempty backlog record IDs. Explicit empty arrays are valid only
+`backlog: { present: true, records: [...] }` with unique nonempty backlog record IDs. Explicit empty arrays are valid only
 when they are the actual complete inventory. Preserve incomplete data as partial;
 never invent generations or omit registered managers to claim completeness.
+
+Complete coverage normally requires `main_inventory.valid: true`. A home can
+still establish local inventory coverage with `valid: false` when its exact
+`reason` is `in-flight backlog item has no child metadata` and
+`main_inventory.orphan_in_flight` is a nonempty array of nonblank string IDs
+that each match an `in_flight` backlog record. All other inventory checks still
+apply. These tasks may run elsewhere.
 
 Publish the [coordinator dispatch line](#coordinator-adapter) with the backlog
 note. Runtime state, endpoints and observation freshness remain independent

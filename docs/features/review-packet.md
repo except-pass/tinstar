@@ -121,7 +121,7 @@ npx tsx src/server/inspector/reviewer/cli.ts --mode queue --cards "$REVIEW_DIR/q
   --packets "$REVIEW_DIR/packets" --out "$REVIEW_DIR/review.md" --log "$REVIEW_DIR/queue.jsonl"
 ```
 
-Each fresh review uses a separate read-only `codex exec` session. The CLI uses
+Each model call uses a separate read-only `codex exec` session. The CLI uses
 a matching packet from `--packets` when available and otherwise infers one from
 card history. For missing proof or the first open evidence request, it makes one
 bounded check. It uses `gh-axi` for up to 3 PRs sharing an 80,000-character
@@ -167,7 +167,13 @@ Mentioning a regression test, withdrawing a numbered question or describing
 cancelled items in an attachment caption can prompt `Gather Evidence` before
 acceptance. An actual regression or withdrawal of proof still triggers a hold.
 
-For free-text descriptions, the reviewer considers the title and up to 40
+When a supplied inferred packet contains only the `no-criteria` placeholder,
+Inspector looks for testable requirements before opening evidence. Each
+`FOUND-*` criterion cites exact words from the description or a recorded
+owner decision. The owner's words take precedence. The placeholder itself
+can never pass.
+
+For a reconstructed free-text plan, the reviewer checks the title and up to 40
 sentences. Overflow blocks acceptance. The report explains which sentences
 count as background and distinguishes cautions from gaps in required proof.
 
@@ -180,8 +186,16 @@ remain unproven, the reviewer proposes `Hold / Needs Owner` and asks
 If other proof is also missing, it normally proposes
 `Gather Evidence` and names the untested parts.
 
-A requirement omitted from the plan blocks acceptance. An untracked
-failure takes precedence over untested parts and normally leads to
+If the first judgment traces missing requirements to the description or a
+recorded owner decision, Inspector verifies the quotes, adds the supported
+requirements and judges the full plan once more with the same evidence.
+Only whole-card evidence can extend to the additions. Unresolved omissions
+still block acceptance.
+Plans with Inspector-found, title or free-text criteria require an explicit
+independent acceptance recommendation, all required proof and no outstanding
+questions or holds. A worker's pass alone is insufficient.
+
+An untracked failure takes precedence over untested parts and normally leads to
 `Reject Review`. If all untracked failures concern omitted requirements,
 the reviewer can instead ask the owner whether to approve a departure
 that already happened.
@@ -254,7 +268,15 @@ npx tsx src/server/inspector/reviewer/cli.ts --mode replay --cards "$REVIEW_DIR/
 
 Both modes print Markdown to stdout. Keep that output private along with the
 Markdown and companion JSON written by `--out`. Use `--resume` with a separate
-`--log` for each mode and snapshot to reuse completed work.
+`--log` for each mode and snapshot to reuse completed work. Queue mode always
+rechecks prior acceptances. It can reuse other verdicts only when it can
+verify the same build, review cycle and requirements, with no staged owner
+choice or unanswered evidence request.
+
+The queue JSON includes the judged plan and, when available, the problem
+and request with supporting quotes. Compare each card's model calls,
+judging passes and elapsed seconds in the Markdown report. Planning counts
+as a model call but does not count as a judgment.
 
 ## Field guide
 

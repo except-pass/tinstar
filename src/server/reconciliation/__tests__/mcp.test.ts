@@ -88,7 +88,8 @@ describe('authenticated real MCP transport', () => {
       expect((await client!.listTools()).tools.map(entry => entry.name)).toContain(tool)
       const deliver = async (args: Record<string, unknown>) => parse(await client!.callTool({ name: tool, arguments: args }))
       const search = parse(await client!.callTool({ name: 'search_work', arguments: {} }))
-      expect(search.routing_homes).toContainEqual({ home: join(root, 'fm-main'), label: 'main' })
+      expect(search.routing_homes).toContainEqual({ home: inferredMain, label: 'main', coordinator: false })
+      expect(search.routing_homes).toContainEqual({ home: main, label: 'Main', coordinator: true })
       const pending = { saved: false, error: null, home: null, pending: true }
       expect(await deliver(note)).toEqual(pending)
       const original = await readPending()

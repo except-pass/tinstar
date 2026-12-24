@@ -37,7 +37,7 @@ import type { EventerService } from '../eventer/service'
 import { eventsToolSchema, publishToolSchema, subscriptionsToolSchema } from '../eventer/schemas'
 import { createToolCatalog } from './toolCatalog'
 import { SessionProbe } from './sessionProbe'
-import type { CockpitFleet } from '../fleet/cockpit'
+import { watchdogCoordinatorHome, type CockpitFleet } from '../fleet/cockpit'
 import { loadReviewHomes } from '../fleet/reviewHomes.mjs'
 import { homeLabel } from '../../shared/reconciliationLabels'
 import { log } from '../logger'
@@ -513,7 +513,9 @@ export class ReconciliationMcp {
     catalog.registerTool('search_work', { description: 'Find configured-board work by owner, status, initiative, epic or checkpoint. Independent of browser filters; default scope excludes Done/Archived. Paginated bounded property reads share UI links and Smart Search patterns (unknown is not none). No scene/window required. For next card use claim_next_card. Keep lease_token from the previous claim result in tool arguments across turns; never print it in visible chat, card text or URLs. Present it on every later call for that card. Only holder changes renew the 60-minute lease; release_claim returns it to the queue.', inputSchema: searchWorkSchema, annotations: readAnnotations }, async input => {
       const work = await this.readers.searchWork?.(input) ?? { outcome: 'unavailable' }
       if (!watchdogCaller || input.offset || typeof work !== 'object') return result(work)
-      const routing_homes = loadReviewHomes(this.root).map(row => ({ home: row.home, label: homeLabel(row) }))
+      const homes = loadReviewHomes(this.root)
+      const coordinator = watchdogCoordinatorHome(homes)
+      const routing_homes = homes.map(row => ({ home: row.home, label: homeLabel(row), coordinator: row.home === coordinator }))
       return result({ ...work, routing_homes })
     })
     const deliverFinding = this.deliverWatchdogFinding
