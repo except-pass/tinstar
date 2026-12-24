@@ -1107,9 +1107,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               leaveOverlay()
             }}
             onConfirm={() => acceptTopic(topic)}
-            onTakeAllOut={() => {
-              takeOut(group.cards)
+            onTakeOut={() => {
+              takeOut(group.cards.filter(card => ticks[card.id] === false))
               setTopicTicks(({ [group.name]: _done, ...others }) => others)
+              const cards = group.cards.filter(card => ticks[card.id] !== false)
+              if (cards.length) return setTopic({ ...topic, group: { ...group, cards } })
               closeTopic()
               leaveOverlay()
             }}

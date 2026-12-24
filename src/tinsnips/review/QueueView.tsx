@@ -73,7 +73,8 @@ export function QueueView({
   const age = ageLabel(answer.ageMs)
   const inTopics = (answer.topics ?? []).length > 0
   const emptyText = term ? inTopics ? 'No matching single card. Search does not look inside the topics.' : 'No matching cards.'
-    : inTopics && readyCount === 0 && !(answer.takenOut ?? []).length ? 'No single cards. The finished cards are in the topics above.'
+    : (answer.takenOut ?? []).length || (inTopics && readyCount > 0) ? null
+    : inTopics ? 'No single cards. The finished cards are in the topics above.'
     : 'No cards left in this view.'
 
   return (
@@ -158,7 +159,7 @@ export function QueueView({
                   <span className="card-key gold">{card.id}</span>
                   {card.area && card.area !== 'Not recorded' && <span className="area">· {card.area}</span>}
                 </span>
-                <h3>{card.line}</h3>
+                <h3>{card.title}</h3>
               </span>
             </button>
           ))}
@@ -214,7 +215,7 @@ export function QueueView({
           </button>
         )}
         {visible.length === 0 ? (
-          showGathering || skipped.length ? null : <p className="empty">{emptyText}</p>
+          showGathering || skipped.length ? null : emptyText && <p className="empty">{emptyText}</p>
         ) : (
           visible.map((card) => {
             const ask = needs.includes(card)
