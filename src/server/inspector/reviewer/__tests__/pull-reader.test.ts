@@ -96,6 +96,7 @@ function installFakeGithub(options: {
   files?: Array<{ path: string }>
   changedFiles?: number
   diffFails?: boolean
+  paginatedPaths?: string[]
 }): { dir: string; restore: () => void } {
   const dir = mkdtempSync(join(tmpdir(), 'inspector-gh-'))
   const rawDiff = options.rawDiff ?? makeMultiFileDiff()
@@ -104,15 +105,17 @@ function installFakeGithub(options: {
   const changedFiles = options.changedFiles ?? files.length
   const gh = `#!/usr/bin/env node
 const args = process.argv.slice(2).join(' ')
+if (args.startsWith('api --paginate repos/demo/app/pulls/42/files') && ${!!options.paginatedPaths}) {
+  process.stdout.write(${JSON.stringify(options.paginatedPaths?.map(path => JSON.stringify(path)).join('\n'))})
+  process.exit(0)
+}
 if (args.startsWith('pr diff')) {
   if (${options.diffFails ? 'true' : 'false'}) {
     process.stderr.write('HTTP 406: Sorry, the diff is taking too long to generate.\\n')
     process.exit(1)
   }
   process.stdout.write(${JSON.stringify(rawDiff)})
-  process.exit(0)
-}
-if (args.includes('--json')) {
+} else if (args.includes('--json')) {
   process.stdout.write(JSON.stringify({
     mergeCommit: null,
     mergedAt: null,
@@ -122,9 +125,10 @@ if (args.includes('--json')) {
     changedFiles: ${changedFiles},
   }))
   process.exit(0)
+} else {
+  process.stderr.write('unexpected gh ' + args + '\\n')
+  process.exit(1)
 }
-process.stderr.write('unexpected gh ' + args + '\\n')
-process.exit(1)
 `
   const axi = `#!/usr/bin/env node
 const args = process.argv.slice(2).join(' ')
@@ -224,6 +228,41 @@ describe('Inspector pull request reader', () => {
     expect(captions).not.toMatch(/no files changed/i)
   })
 
+  it.each(['', '  \n '])('marks a blank change as unread and retains metadata (%j)', async rawDiff => {
+    restores.push(installFakeGithub({ rawDiff }).restore)
+    const readback = await defaultPullReader('demo/app', '42')
+    expect(readback.diffText).toBeNull()
+    expect(readback.changedFiles).toEqual(FILES)
+    expect(readback.diffUnreadReason).toMatch(/could not be read/i)
+  })
+
+  it('splits Git-quoted filenames and reports metadata-only files as omitted', async () => {
+    const rawDiff = makeFileDiff('a.ts', 10) + '\n' + String.raw`diff --git "a/docs/\303\251.txt" "b/docs/\303\251.txt"` + '\n+' + 'x'.repeat(90000)
+    const paths = ['a.ts', 'docs/é.txt', 'missing.ts']
+    restores.push(installFakeGithub({ rawDiff, files: paths.map(path => ({ path })) }).restore)
+    const opened = await createReadOnlyEvidenceOpener({ pullReader: defaultPullReader })({
+      packet: makePacket(), missingCriterionIds: ['AC-01'], openEvidenceRequest: null,
+      sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+      cardDescription: 'https://github.com/demo/app/pull/42',
+    })
+    const evidence = opened?.newEvidence[0]
+    expect(evidence?.changed_files).toEqual(paths)
+    expect(evidence?.cut_diff_files).toEqual(['docs/é.txt'])
+    expect(evidence?.omitted_diff_files).toEqual(['missing.ts'])
+    expect(evidence?.opened_scope).toBe('pr_metadata_only')
+  })
+
+  it('retrieves all filename pages when the diff fails', async () => {
+    const paths = Array.from({ length: 137 }, (_, i) => `src/file-${i}.ts`)
+    restores.push(installFakeGithub({
+      diffFails: true, files: paths.slice(0, 100).map(path => ({ path })),
+      changedFiles: paths.length, paginatedPaths: paths,
+    }).restore)
+    const readback = await defaultPullReader('demo/app', '42')
+    expect(readback.changedFiles).toEqual(paths)
+    expect(readback.changedFilesPartial).toBe(false)
+  })
+
   it('falls back to the metadata file list and says when that list is partial', async () => {
     const listed = Array.from({ length: 100 }, (_, index) => ({ path: `src/file-${index + 1}.ts` }))
     const fake = installFakeGithub({
@@ -250,6 +289,7 @@ describe('Inspector pull request reader', () => {
     })
     const evidence = opened?.newEvidence.find(item => item.evidence_id === 'opened-pr-demo/app-42')
     expect(evidence?.changed_files).toHaveLength(100)
+    expect(evidence?.media.find(item => item.kind === 'pr_diff_unread')?.caption).not.toContain('src/file-')
     const captions = (evidence?.media ?? []).map(item => item.caption).join('\n')
     expect(captions).toMatch(/could not be read/i)
     expect(captions).toMatch(/partial/i)

@@ -1,3 +1,4 @@
+import { withoutReviewerCommands } from './reviewer/criteria'
 import { DESIGN_CONTEXT_SCHEMA, type HierarchyRef } from '../../shared/designContext'
 import { designHistory, unassignedParent } from '../reconciliation/designContext'
 import { jiraWorkReadback, redactJiraText } from '../reconciliation/workReadback'
@@ -380,7 +381,8 @@ function inferPlanFromCard(card: AssembleReviewPacketInput['card'], contract?: I
 
   const history = contract?.design_context
   const effective = history?.amendments.at(-1)?.revision ?? history?.original
-  const lines = effective?.acceptance_criteria.length ? effective.acceptance_criteria : statedCriteria(card.description ?? '')
+  const lines = (effective?.acceptance_criteria.length ? effective.acceptance_criteria : statedCriteria(card.description ?? ''))
+    .map(text => withoutReviewerCommands(text).trim()).filter(Boolean)
   const rawCriteria = lines.length ? lines : ['The card states no criteria.']
   const reviewer = clampLabel(card.assignee ? `owner:${card.assignee}` : 'owner:review')
   const reserved = new Set<string>()

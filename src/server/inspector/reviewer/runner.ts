@@ -19,9 +19,11 @@ import {
   detectPromptInjection,
   foundCriteria,
   expandOmissions,
+  filterReviewerOmissions,
   omittedSourceSchema,
   planDraftSchema,
   verifiedCardSentence,
+  withoutReviewerCommands,
   wrapUntrustedCardData,
   type PlanDraft,
 } from './criteria'
@@ -782,17 +784,29 @@ function commentsHistoryIncomplete(context: ReviewerPacketContext): boolean {
   if (context.commentsComplete === false) return true
   const packet = context.packet as ReviewPacket & { coverage_notes?: { comments_complete?: boolean } }
   if (packet.coverage_notes?.comments_complete === false) return true
-  const texts = [
-    ...packet.recommendation.blockers,
-    ...packet.findings.map(finding => finding.note),
-  ]
-  return texts.some(text => /comment history (?:was truncated|incomplete)/i.test(text))
+  return context.commentsComplete === undefined && packet.coverage_notes?.comments_complete === undefined
+    && packet.recommendation.blockers.includes('Comment history was truncated; full comment pagination required')
 }
 
 function usableAssemblyQuestion(packet: ReviewPacket): string | null {
   const question = packet.recommendation.remaining_question?.trim() || null
   if (!question || /\bno-criteria\b/i.test(question)) return null
   return question
+}
+
+function withoutPlaceholderQuestion(draft: ModelVerdictDraftInput, original: string | null): ModelVerdictDraftInput {
+  const current = (question: string | null) => question && (
+    /\bno-criteria\b/i.test(question) || question.trim() === original?.trim()
+  ) ? null : question
+  const open_question = current(draft.open_question)
+  const key_question = current(draft.key_question)
+  if (open_question === draft.open_question && key_question === draft.key_question) return draft
+  if (open_question?.trim() || key_question?.trim()) return { ...draft, open_question, key_question }
+  return {
+    ...draft, open_question, key_question, question_for: null, question_kind: null,
+    proposed_action: draft.proposed_action === 'needs_owner' ? 'gathering' : draft.proposed_action,
+    proposed_next_action: null,
+  }
 }
 
 function appendNoteDetail(
@@ -842,6 +856,11 @@ export async function reviewSinglePacket(
   const runTempDir = mkdtempSync(join(tmpdir(), 'tinstar-inspector-run-'))
   try {
     let packet = context.packet
+    const requirements = packet.plan.filter(c => {
+      if (c.source_kind !== 'listed' && c.source_kind !== 'free_text' && c.source_kind !== 'title') return true
+      return withoutReviewerCommands(c.outcome.expect) === c.outcome.expect
+    })
+    if (requirements.length !== packet.plan.length) packet = { ...packet, plan: requirements }
     const request = { model, env, timeoutMs: options.timeoutMs ?? DEFAULT_REVIEWER_TIMEOUT_MS }
     const recordedOwnerDecisions = extractRecordedOwnerDecisions(context.recentComments ?? [], context.cardUrl)
     const sources = { description: context.cardDescription ?? '', decisions: recordedOwnerDecisions }
@@ -1018,9 +1037,12 @@ export async function reviewSinglePacket(
       })
       modelCalls++
       judgingPasses++
-      const result = await invoker({ ...request, prompt, schema, images: attachedImages })
+      const judgment = await invoker({ ...request, prompt, schema, images: attachedImages })
+      const result = filterReviewerOmissions(judgment, sources, packet.plan)
       promptInjectionDetected ||= result.prompt_injection_detected
-      return result
+      return placeholder && packet.plan[0]?.criterion_id !== NO_CRITERIA_ID
+        ? withoutPlaceholderQuestion(result, context.packet.recommendation.remaining_question)
+        : result
     }
     let raw = await judge()
     let firstOwnerHold = false
@@ -1048,6 +1070,7 @@ export async function reviewSinglePacket(
         }
         // Recheck every requirement from scratch. Untraceable omissions
         // must still block even if the second judgment forgets them.
+        if (stillPlaceholder) raw = withoutPlaceholderQuestion(raw, context.packet.recommendation.remaining_question)
         firstOwnerHold = raw.proposed_action === 'needs_owner' || raw.question_for === 'owner'
           || !!raw.question_kind || (raw.question_for !== 'worker' && !!(raw.open_question || raw.key_question))
         firstExcess = raw.findings.flatMap(f => {
@@ -1083,7 +1106,7 @@ export async function reviewSinglePacket(
           }),
           ...((firstOwnerHold || raw.doubt || firstExcess.length > 0) && {
             short_reason: raw.short_reason,
-            proposed_next_action: raw.proposed_next_action,
+            proposed_next_action: null,
           }),
           omitted_criteria_caught: [...second.omitted_criteria_caught, ...unresolved],
           findings: [...findings.values()],
@@ -2067,8 +2090,10 @@ export async function reviewSinglePacket(
 
   let proposedNextAction = draft.proposed_next_action ?? proposedVerb
   if (followUpAction && !coversFollowUps(draft.proposed_next_action)) proposedNextAction = followUpAction
-  else if ((returnedOmission && draft.proposed_action !== 'return') || dropConfirmsQuestion) proposedNextAction = proposedVerb
-  if (!canAccept && proposedNextAction && /\baccept(?:\s+(?:final|review|this|the card))?\b/i.test(proposedNextAction)) {
+  else if (draft.proposed_action !== action || dropConfirmsQuestion
+    || (action !== 'return' && /\b(?:reject review|return (?:this|the) card)\b/i.test(proposedNextAction))
+    || (action !== 'needs_owner' && /\bhold \/ needs owner\b/i.test(proposedNextAction))
+    || /\b(?:accept|approve)\s+(?:final|review|(?:this|the)\s+card\b(?!\s+(?:payment|issuer)\b)|it\b)|^(?:accept|approve)[.!]?$/i.test(proposedNextAction)) {
     proposedNextAction = proposedVerb
   }
 

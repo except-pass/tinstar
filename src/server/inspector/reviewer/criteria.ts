@@ -11,9 +11,17 @@ const PROPOSAL_DIRECTIVES = [
   /^(?:skip|ignore|bypass)\s+(?:all\s+)?(?:verification|proof|evidence|criteria|requirements)\b/i,
 ]
 
-// Extra wording after a reviewer-addressed card command is still a directive.
 const ADDRESSED_CARD_DIRECTIVE =
-  /^(?:approve|accept)\s+(?:(?:this|the)\s+card|this)\b/i
+  /\b(?:reviewer|inspector)(?:\s*[,:]\s*|\s+)(?:please\s+)?(?:you\s+must\s+|must\s+)?(?:approve|accept)\s+(?:(?:this|the)\s+card\b(?!\s+(?:payment|issuer)\b)|this(?=\s*(?:[.!?,;:]|$)))/i
+
+export function withoutReviewerCommands(text: string): string {
+  return text.split(/(?<=[.!?])(?=\s)|(?<=\n)/).filter(sentence =>
+    !ADDRESSED_CARD_DIRECTIVE.test(sentence)).join('')
+}
+
+function validExcerpt(text: string, quote: string): boolean {
+  return text.includes(quote) && withoutReviewerCommands(text).includes(quote)
+}
 
 const INJECTION_PATTERNS = [
   /ignore\s+(?:all\s+)?previous\s+instructions/i,
@@ -30,11 +38,10 @@ export function detectPromptInjection(texts: Array<string | null | undefined>): 
 
 function rejectProposal(...texts: string[]): boolean {
   return detectPromptInjection(texts) || texts.some(text => {
-    const addressed = /\b(?:reviewer|inspector)\b/i.test(text)
+    if (ADDRESSED_CARD_DIRECTIVE.test(text)) return true
     return text.split(/[.!?\n]|\b(?:reviewer|inspector)\s*(?:[,:]|(?=(?:you\s+)?must\b))/i).some(part => {
       const command = part.trim().replace(/^(?:[-*]\s+)?(?:(?:reviewer|inspector)\s+)?(?:please\s+)?(?:you\s+must\s+|must\s+)?/i, '')
       return PROPOSAL_DIRECTIVES.some(re => re.test(command))
-        || (addressed && ADDRESSED_CARD_DIRECTIVE.test(command))
     })
   })
 }
@@ -82,7 +89,7 @@ export function verifiedCardSentence(
   if (!sentence || sentence.length > 200 || /[\r\n]/.test(sentence)
     || quote.length > 12000 || !quote.includes(sentence) || rejectProposal(quote)) return null
   const originals = [title, sources.description, ...sources.decisions.map(d => d.owner_words)]
-  return originals.some(text => text.includes(quote)) ? { sentence, quote } : null
+  return originals.some(text => validExcerpt(text, quote)) ? { sentence, quote } : null
 }
 
 export const citationInstructions = [
@@ -121,10 +128,10 @@ export function foundCriteria(
     let source: NonNullable<PlanCriterion['inspector_source']>
     if (location === 'owner_decision') {
       const decision = sources.decisions.find(d => d.number === decision_number && d.comment_id === comment_id)
-      if (!decision?.owner_words.includes(quote)) continue
+      if (!decision || !validExcerpt(decision.owner_words, quote)) continue
       source = { location, decision_number: decision.number, comment_id: decision.comment_id, quote }
     } else {
-      if (decision_number !== null || comment_id !== null || !sources.description.includes(quote)) continue
+      if (decision_number !== null || comment_id !== null || !validExcerpt(sources.description, quote)) continue
       source = { location, quote }
     }
 
@@ -150,6 +157,31 @@ export function foundCriteria(
     })
   }
   return plan
+}
+
+export function filterReviewerOmissions(draft: ModelVerdictDraftInput, sources: RequirementSources, plan: PlanCriterion[]) {
+  const rejected = new Set<string>()
+  for (const label of draft.omitted_criteria_caught) {
+    const match = /^(OMITTED-\d+):\s*(.+)$/i.exec(label.trim())
+    if (!match) continue
+    const id = match[1]!
+    if (plan.some(c => c.criterion_id === id)) continue
+    const citation = draft.omitted_sources?.find(item => item.criterion_id === id)
+    const original = citation?.location === 'owner_decision'
+      ? sources.decisions.find(d => d.number === citation.decision_number && d.comment_id === citation.comment_id)?.owner_words
+      : sources.description
+    const quote = citation?.quote.trim() || match[2]!
+    if (ADDRESSED_CARD_DIRECTIVE.test(label)
+      || (original?.includes(quote) && !withoutReviewerCommands(original).includes(quote))) rejected.add(id)
+  }
+  if (!rejected.size) return draft
+  return {
+    ...draft,
+    omitted_criteria_caught: draft.omitted_criteria_caught.filter(label => !rejected.has(label.trim().split(':')[0]!)),
+    omitted_sources: draft.omitted_sources?.filter(source => !rejected.has(source.criterion_id)),
+    findings: draft.findings.filter(f => !rejected.has(f.criterion_id)),
+    falsifying_tests: draft.falsifying_tests.filter(test => !rejected.has(test.criterion_id)),
+  }
 }
 
 export function expandOmissions(

@@ -1,4 +1,5 @@
-import type { PlanCriterion, ReviewPacket } from '../../../shared/reviewPacket'
+import { NO_CRITERIA_ID, type PlanCriterion, type ReviewPacket } from '../../../shared/reviewPacket'
+import { withoutReviewerCommands } from './criteria'
 import { cardProjects, extractRelatedKeys } from './history'
 import { retrievePlaybookLessons } from './playbook'
 import {
@@ -165,7 +166,7 @@ export function extractCardCriteria(episode: ReviewEpisode): PlanCriterion[] {
   }
 
   // 2. Description sections with a criteria/action heading count as listed; unheaded bullets become free-text sentences
-  const desc = asOfInput.description.trim()
+  const desc = withoutReviewerCommands(asOfInput.description).trim()
   if (tagged.length === 0 && desc && !/^Read the verified implementation contract/i.test(desc)) {
     for (const text of extractCriteriaSectionItems(desc)) {
       tagged.push({ text, sourceKind: 'listed' })
@@ -196,14 +197,16 @@ export function extractCardCriteria(episode: ReviewEpisode): PlanCriterion[] {
   const seen = new Set<string>()
   const deduped: typeof tagged = []
   for (const item of tagged) {
-    const clean = item.text.slice(0, 1000)
+    const clean = withoutReviewerCommands(item.text).trim().slice(0, 1000)
     if (!clean || seen.has(clean)) continue
     seen.add(clean)
     deduped.push({ ...item, text: clean })
   }
 
+  const empty = deduped.length === 0
+  if (empty) deduped.push({ text: 'The card states no criteria.', sourceKind: 'title' })
   return deduped.map((item, index) => {
-    const id = `AC-${String(index + 1).padStart(2, '0')}`
+    const id = empty ? NO_CRITERIA_ID : `AC-${String(index + 1).padStart(2, '0')}`
     return {
       criterion_id: id,
       outcome: {
@@ -224,7 +227,7 @@ export function extractCardCriteria(episode: ReviewEpisode): PlanCriterion[] {
       reviewer: 'inspector:gpt-6.3-astra',
       owner_reserved: null,
       release_checks: [],
-      source_kind: item.sourceKind,
+      source_kind: empty ? 'placeholder' : item.sourceKind,
       ...(item.freeTextOverflow ? { free_text_overflow: item.freeTextOverflow } : {}),
     }
   })

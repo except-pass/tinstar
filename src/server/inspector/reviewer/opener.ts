@@ -78,15 +78,16 @@ function normalizeIsoTimestamp(value: string | null | undefined): string {
   return new Date().toISOString()
 }
 
-function extractChangedFilesFromDiff(diffText: string): string[] {
-  const files: string[] = []
-  for (const line of diffText.split('\n')) {
-    const match = line.match(/^diff --git a\/(.+?) b\/(.+)$/)
-    if (match?.[2] && !files.includes(match[2])) {
-      files.push(match[2])
-    }
-  }
-  return files
+function diffHeaderPath(line: string): string | null {
+  const same = /^diff --git a\/(.+) b\/\1$/.exec(line)
+  if (same) return same[1]!
+  const match = /^diff --git (?:"a\/(?:[^"\\]|\\.)+"|a\/.+?) (?:"b\/((?:[^"\\]|\\.)+)"|b\/(.+))$/.exec(line)
+  if (!match) return null
+  if (match[2]) return match[2]
+  const escapes: Record<string, string> = { a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r' }
+  return match[1]!.replace(/(?:\\[0-7]{3})+|\\(.)/g, (token, escaped) =>
+    escaped ? escapes[escaped] ?? escaped
+      : Buffer.from(token.split('\\').slice(1).map(byte => parseInt(byte, 8))).toString())
 }
 
 function chunkCaptionMedia(kind: string, url: string | null, text: string): EvidenceItem['media'] {
@@ -112,12 +113,12 @@ function splitDiffByFile(diffText: string): DiffFileSection[] {
   let currentPath: string | null = null
   let lines: string[] = []
   for (const line of diffText.split('\n')) {
-    const match = line.match(/^diff --git a\/(.+?) b\/(.+)$/)
-    if (match?.[2]) {
+    const path = diffHeaderPath(line)
+    if (path) {
       if (currentPath !== null) {
         sections.push({ path: currentPath, text: lines.join('\n') })
       }
-      currentPath = match[2]
+      currentPath = path
       lines = [line]
     } else {
       lines.push(line)
@@ -404,29 +405,38 @@ export const defaultPullReader: PullReader = async (repo, prNumber) => {
       mergedAt = meta.mergedAt ?? null
       lastCommit = meta.headRefOid ?? null
       mergedBy = meta.mergedBy?.login ?? null
-      listedFiles = (meta.files ?? []).map(file => file.path?.trim() ?? '').filter(Boolean)
-      listedFileCount = typeof meta.changedFiles === 'number' ? meta.changedFiles : listedFiles.length
+      listedFiles = (meta.files ?? []).map(file => file.path ?? '').filter(Boolean)
+      listedFileCount = typeof meta.changedFiles === 'number' ? meta.changedFiles : null
     } catch {
       // Optional merge metadata fallback stays null if unparseable
     }
   }
 
-  let diffText = diffRes.status === 'fulfilled' ? diffRes.value.stdout : null
-  let changedFiles = diffText !== null ? extractChangedFilesFromDiff(diffText) : []
-  let diffUnreadReason: string | null = null
-  if (diffRes.status !== 'fulfilled') {
-    diffUnreadReason = 'The pull request change could not be read'
-    diffText = null
-  } else if (diffText && diffText.trim() && changedFiles.length === 0) {
-    diffUnreadReason = 'The pull request change could not be split by file'
-    diffText = null
+  const raw = diffRes.status === 'fulfilled' ? diffRes.value.stdout : ''
+  const paths = new Set(splitDiffByFile(raw).map(section => section.path))
+  const diffText = paths.size ? raw : null
+  const files = new Set([...paths, ...listedFiles])
+  let paginationFailed = false
+  if (listedFileCount === null || files.size < listedFileCount) {
+    try {
+      const { stdout } = await execFileAsync('gh', [
+        'api', '--paginate', `repos/${repo}/pulls/${prNumber}/files?per_page=100`, '--jq', '.[] | .filename | @json',
+      ], { timeout: GITHUB_READ_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024 })
+      for (const line of stdout.split('\n')) {
+        if (!line) continue
+        const path = JSON.parse(line)
+        if (typeof path === 'string' && path) files.add(path)
+      }
+    } catch {
+      paginationFailed = true
+    }
   }
-  if (diffUnreadReason && listedFiles.length > 0) {
-    changedFiles = listedFiles
-  }
-  const changedFilesPartial = Boolean(
-    diffUnreadReason && listedFileCount !== null && listedFileCount > changedFiles.length,
-  )
+  const changedFiles = [...files]
+  const changedFilesPartial = paginationFailed || (listedFileCount !== null && listedFileCount > files.size)
+  const diffUnreadReason = !raw.trim() ? 'The pull request change could not be read'
+    : !diffText ? 'The pull request change could not be split by file'
+    : changedFilesPartial || files.size > paths.size ? 'Part of the pull request change could not be read'
+    : null
   const checksText = checksRes.status === 'fulfilled' ? clip(checksRes.value.stdout, MAX_CHECKS_CHARS) : null
 
   return {
@@ -1506,7 +1516,11 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           remainingTotalDiffBudget = Math.max(0, remainingTotalDiffBudget - diffSelection.diff.length)
         }
 
-        const hasDiffAndChecks = Boolean(readback.diffText && readback.checksText)
+        if (readback.diffText && readback.diffUnreadReason) {
+          const covered = new Set([...diffSelection.includedWholeFiles, ...diffSelection.cutFiles, ...diffSelection.omittedFiles])
+          diffSelection.omittedFiles.push(...readback.changedFiles.filter(path => !covered.has(path)))
+        }
+        const hasDiffAndChecks = Boolean(readback.diffText && !readback.diffUnreadReason && readback.checksText)
         const openedScope = hasDiffAndChecks ? 'pr_full_readback' : 'pr_metadata_only'
         const boundedViewText = clip(readback.viewText, MAX_PR_VIEW_CHARS)
         const media: EvidenceItem['media'] = [
@@ -1531,12 +1545,9 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         if (readback.diffUnreadReason) {
           const unreadParts = [
             readback.diffUnreadReason,
-            readback.changedFiles.length > 0
-              ? `Changed-file list from pull request metadata (${readback.changedFiles.length}${readback.changedFilesPartial && readback.changedFileCount ? ` of ${readback.changedFileCount}` : ''}): ${readback.changedFiles.join(', ')}`
-              : 'Changed-file list is unavailable',
             readback.changedFilesPartial && readback.changedFileCount
               ? `The changed-file list is partial: GitHub returned ${readback.changedFiles.length} of ${readback.changedFileCount} files`
-              : null,
+              : readback.changedFilesPartial ? 'The changed-file list may be partial' : null,
           ].filter(Boolean)
           media.push(...chunkCaptionMedia('pr_diff_unread', pr.url, unreadParts.join('. ')))
         }
@@ -1593,7 +1604,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           ...(lastCommit ? { last_commit: lastCommit } : {}),
           ...(mergedBy ? { merged_by: mergedBy } : {}),
           cut_diff_files: diffSelection.cutFiles,
-          omitted_diff_files: diffSelection.omittedFiles,
+          omitted_diff_files: readback.diffText ? diffSelection.omittedFiles : readback.changedFiles,
         }))
       } catch (error) {
         unavailableSources.push({
