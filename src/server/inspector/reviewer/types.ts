@@ -139,6 +139,7 @@ export interface EpisodeAsOfInput {
   contractText: string | null
   verificationPlan: PlanCriterion[]
   priorComments: RawWorkComment[]
+  commentsComplete: boolean
   linkedUrls: string[]
   buildRevision: string | null
   submittedAt: string | null
@@ -487,6 +488,7 @@ export interface ReviewerPacketContext {
   flagged?: boolean
   submittedAt?: string | null
   recentComments?: RawWorkComment[]
+  commentsComplete?: boolean
   playbookLessons?: PlaybookEntry[]
   relatedExamples?: Array<{
     card_key: string
