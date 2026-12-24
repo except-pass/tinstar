@@ -195,7 +195,7 @@ describe('TinSnips action honesty', () => {
       return client.cardAnswer(cardId)
     }
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('button', { name: /Spot-check/ }))
+    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     expect(await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
     expect(await screen.findByText('2 of 2')).toBeInTheDocument()
@@ -241,7 +241,7 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
     fireEvent.click(screen.getByRole('button', { name: /Send back/ }))
     fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Make the third row clearer.' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save and continue' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Send back' }))
     await waitFor(() => expect(client.skipCalls).toHaveLength(1))
     expect(await screen.findByText(/with your reason: Make the third row clearer\. If this was a mistake/)).toBeInTheDocument()
     expect(screen.queryByText(/clearer\.\./)).toBeNull()
@@ -343,7 +343,7 @@ describe('TinSnips action honesty', () => {
     await screen.findByText('Lost answer')
     fireEvent.click(screen.getByText('Send back'))
     fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Fix the button' } })
-    fireEvent.click(screen.getByText('Save and continue'))
+    fireEvent.click(screen.getByRole('button', { name: 'Send back' }))
     await waitFor(() => expect(client.skipCalls).toHaveLength(2))
     expect(client.skipCalls[1]?.note).toBe('Fix the button')
     expect(client.skipCalls[1]?.operationId).not.toBe(client.skipCalls[0]?.operationId)
@@ -430,7 +430,7 @@ it('retries definite refusals with new ids and uncertain approvals and skips wit
   const queue = liveQueue()
   const client = new FakeClient(queue, detailsFromQueue(queue))
   render(<TinSnipsApp client={client} />)
-  fireEvent.click(await screen.findByText('Spot-check'))
+  fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
   const approve = await screen.findByRole('button', { name: 'Approve' })
   for (const result of ['failed', 'skipped', 'uncertain', 'failed'] as const) {
     client.approveImpl = async items => [receipt(items[0]!.id, result, 'Approval ' + result)]

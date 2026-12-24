@@ -16,7 +16,6 @@ interface QueueViewProps {
   onToggleSearch: () => void
   onSearch: (value: string) => void
   onReview: () => void
-  onSpotCheck: () => void
   onApproveBatch: () => void
   onOpenCard: (card: QueueCard) => void
 }
@@ -41,7 +40,6 @@ export function QueueView({
   onToggleSearch,
   onSearch,
   onReview,
-  onSpotCheck,
   onApproveBatch,
   onOpenCard,
 }: QueueViewProps) {
@@ -88,12 +86,6 @@ export function QueueView({
             Recommended for approval
           </div>
           <div className="actions">
-            {rec.length > 0 ? (
-              <button className="btn" type="button" onClick={onSpotCheck}>
-                <Icon id="play" size={17} />
-                Spot-check
-              </button>
-            ) : null}
             {(answer.sample || answer.liveActionsEnabled) && rec.length > 0 ? (
               <button className="btn green" type="button" onClick={onApproveBatch} disabled={selectedCount === 0}>
                 <Icon id="yes" size={17} />

@@ -83,7 +83,7 @@ export function SkipSheet({ cardId, busy, error, onCancel, onLater, onNote }: Sk
               disabled={!note.trim() || busy}
               onClick={() => onNote(mode, note)}
             >
-              Save and continue
+              {mode === 'request_changes' ? 'Send back' : 'Save and continue'}
             </button>
           </div>
         </>

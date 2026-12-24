@@ -590,7 +590,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         }}
         onSearch={setSearch}
         onReview={() => openFlow(needsInput(liveQueue.cards))}
-        onSpotCheck={() => openFlow(recommended(liveQueue.cards))}
         onApproveBatch={() => {
           setReceipts(null)
           setBatchError(null)
