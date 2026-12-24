@@ -166,9 +166,10 @@ To read pictures and text attachments, pass `--server <url>` or set
   then newest first. Pictures support only what they show. The reviewer
   reports unreadable pictures. Attached recordings are opened as still
   pictures with their times, sharing that same 24-picture budget; named
-  still pictures keep their place. Spoken words, when a speech command is
-  set, and measured pauses in the sound are written into the recording
-  notes for the reviewer.
+  still pictures keep their place. Recordings share the remaining picture
+  slots so later recordings still get pictures. Spoken words, when a speech
+  command is set, and measured pauses in the sound are written into the
+  recording notes for the reviewer.
 - It reads up to 6 UTF-8 text files (`.txt`, `.log`, `.md`, `.csv`, `.json`)
   newest first, up to 200 KiB each. It shows up to 12,000 characters per file
   and 40,000 total. A written claim alone remains a worker report.

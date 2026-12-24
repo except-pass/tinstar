@@ -3,7 +3,7 @@ import { chmodSync, copyFileSync, existsSync, mkdtempSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { resolveFfmpegBinary } from '../../producer/ffmpegRunner'
+import { createMemoryLimitedCommandExecutor, resolveFfmpegBinary } from '../../producer/ffmpegRunner'
 import {
   createReadOnlyEvidenceOpener,
   MAX_RECORDING_BYTES,
@@ -187,6 +187,23 @@ function writeSoundRecording(
     outputPath,
   )
   execFileSync(ffmpeg, args, { stdio: 'ignore' })
+}
+
+function writeLowFpsRecording(outputPath: string): void {
+  const ffmpeg = resolveFfmpegBinary()
+  execFileSync(ffmpeg, [
+    '-y',
+    '-f', 'lavfi', '-i', 'color=c=red:s=320x240:d=10:r=1',
+    '-f', 'lavfi', '-i', 'color=c=blue:s=320x240:d=11:r=1',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100:duration=21',
+    '-filter_complex', 'concat=n=2:v=1:a=0[v]',
+    '-map', '[v]',
+    '-map', '2:a',
+    '-r', '1',
+    '-pix_fmt', 'yuv420p',
+    '-shortest',
+    outputPath,
+  ], { stdio: 'ignore' })
 }
 
 function writeSpeechCommand(dir: string, lines: Array<{ start: number; end: number; text: string }>): string {
@@ -787,6 +804,133 @@ describe('Inspector recording pauses as proof', () => {
     expect(seenPrompt).toMatch(/Measured pauses in the sound: \d+:\d{2} to /)
     expect(seenPrompt).toContain('A real gap or a repeated opening in the words must count against')
     expect(verdict.findings[0]?.state).not.toBe('pass')
+  })
+})
+
+describe('Inspector recording still retry and picture share', () => {
+  it('keeps a low-fps recording open when the last frame is earlier than duration, and still reads words and pauses if pictures fail', async () => {
+    const dir = makeTempDir()
+    const clipPath = join(dir, 'lowfps.mp4')
+    writeLowFpsRecording(clipPath)
+    const clipBytes = statSync(clipPath).size
+    const speechPath = writeSpeechCommand(dir, [{ start: 0.4, end: 1.2, text: 'low fps answer' }])
+
+    const stills = await extractRecordingStills({
+      recordingPath: clipPath,
+      outputDir: join(dir, 'stills'),
+      ...recordingRead(dir),
+    })
+    expect(stills.length).toBeGreaterThan(0)
+    expect(stills[stills.length - 1]!.timeS).toBeGreaterThan(18)
+
+    const opened = await createReadOnlyEvidenceOpener({
+      attachmentReader: {
+        list: async () => [{ id: '90', filename: 'lowfps.mp4', mime_type: 'video/mp4', size: clipBytes, created_at: '2026-12-22T10:00:00Z' }],
+        download: async () => VALID_PNG,
+        downloadToFile: async (_cardId, _attachmentId, _maxBytes, destPath) => {
+          copyFileSync(clipPath, destPath)
+          return clipBytes
+        },
+      },
+      recordingRead: { ...recordingRead(dir), speechCommand: speechPath },
+    })({
+      packet: makePacket({ card_key: 'DEMO-630' }),
+      cardId: 'jira:demo:1:630',
+      missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: null,
+      sourceAvailability,
+      tempDir: dir,
+    })
+    expect((opened?.openedImages ?? []).some(image => image.filename.startsWith('recording lowfps.mp4, at '))).toBe(true)
+    expect(opened?.recordingNotes).toContain('low fps answer')
+    expect(opened?.recordingNotes).toContain('Measured pauses in the sound:')
+    expect(opened?.recordingNotes).not.toContain('Recording lowfps.mp4 was not opened')
+
+    const binary = resolveFfmpegBinary()
+    const run = createMemoryLimitedCommandExecutor({ lockFilePath: join(dir, 'media-fail.lock') })
+    const openedWithoutPictures = await createReadOnlyEvidenceOpener({
+      attachmentReader: {
+        list: async () => [{ id: '91', filename: 'lowfps.mp4', mime_type: 'video/mp4', size: clipBytes, created_at: '2026-12-22T10:00:00Z' }],
+        download: async () => VALID_PNG,
+        downloadToFile: async (_cardId, _attachmentId, _maxBytes, destPath) => {
+          copyFileSync(clipPath, destPath)
+          return clipBytes
+        },
+      },
+      recordingRead: {
+        ...recordingRead(dir),
+        speechCommand: speechPath,
+        ffmpegExec: async (args, opts) => {
+          if (args.includes('-frames:v')) {
+            return { exitCode: 1, stderr: 'no picture extracted', stdout: '', busy: false, timedOut: false }
+          }
+          return run(binary, args, opts)
+        },
+      },
+    })({
+      packet: makePacket({ card_key: 'DEMO-631' }),
+      cardId: 'jira:demo:1:631',
+      missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: null,
+      sourceAvailability,
+      tempDir: dir,
+    })
+    expect((openedWithoutPictures?.openedImages ?? []).filter(image => image.filename.startsWith('recording '))).toHaveLength(0)
+    expect(openedWithoutPictures?.recordingNotes).toContain('low fps answer')
+    expect(openedWithoutPictures?.recordingNotes).toContain('Measured pauses in the sound:')
+    expect(openedWithoutPictures?.recordingNotes).not.toContain('Recording lowfps.mp4 was not opened')
+  })
+
+  it('shares the 24 picture slots so later recordings still get pictures', async () => {
+    const dir = makeTempDir()
+    const colors = ['red', 'blue', 'green', 'white', 'yellow']
+    const clips = colors.map((color, idx) => {
+      const path = join(dir, `clip-${idx + 1}.mp4`)
+      writeColorRecording(path, [
+        { color, seconds: 4 },
+        { color: 'black', seconds: 4 },
+        { color: 'white', seconds: 4 },
+        { color: 'gray', seconds: 4 },
+        { color: 'navy', seconds: 4 },
+      ])
+      return { id: String(300 + idx), filename: `clip-${idx + 1}.mp4`, path, bytes: statSync(path).size }
+    })
+
+    const opened = await createReadOnlyEvidenceOpener({
+      attachmentReader: {
+        list: async () => clips.map(clip => ({
+          id: clip.id,
+          filename: clip.filename,
+          mime_type: 'video/mp4',
+          size: clip.bytes,
+          created_at: '2026-12-22T10:00:00Z',
+        })),
+        download: async () => VALID_PNG,
+        downloadToFile: async (_cardId, attachmentId, _maxBytes, destPath) => {
+          const clip = clips.find(item => item.id === attachmentId)
+          if (!clip) throw new Error('unexpected recording download')
+          copyFileSync(clip.path, destPath)
+          return clip.bytes
+        },
+      },
+      recordingRead: { ...recordingRead(dir), speechCommand: null },
+    })({
+      packet: makePacket({ card_key: 'DEMO-632' }),
+      cardId: 'jira:demo:1:632',
+      missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: null,
+      sourceAvailability,
+      tempDir: dir,
+    })
+
+    const pictures = opened?.openedImages ?? []
+    expect(pictures.length).toBeLessThanOrEqual(24)
+    const counts = clips.map(clip => pictures.filter(image => image.filename.startsWith(`recording ${clip.filename}, at `)).length)
+    expect(counts.every(count => count > 0)).toBe(true)
+    expect(counts[0]!).toBeLessThanOrEqual(24 - Math.floor(24 / clips.length) * (clips.length - 1))
+    for (const count of counts) {
+      expect(count).toBeGreaterThanOrEqual(Math.min(Math.floor(24 / clips.length), 4))
+    }
   })
 })
 

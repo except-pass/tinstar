@@ -32,6 +32,7 @@ export interface MeasuredPause {
 const SCENE_THRESHOLD = 0.3
 const NEAR_IDENTICAL_SSIM = 0.98
 const TIME_EPSILON_S = 0.05
+const STILL_RETRY_EARLIER_S = [0, 0.5, 1, 2]
 
 export interface RecordingStill {
   timeS: number
@@ -298,30 +299,39 @@ export async function extractRecordingStills(
   const extracted: RecordingStill[] = []
   for (const [index, timeS] of times.entries()) {
     const outputPath = join(params.outputDir, `still-${String(index + 1).padStart(2, '0')}.jpg`)
-    await runFfmpeg(exec, [
-      '-hide_banner',
-      '-threads', String(MAX_CLIP_THREADS),
-      '-ss', timeS.toFixed(3),
-      '-i', params.recordingPath,
-      '-threads', String(MAX_CLIP_THREADS),
-      '-frames:v', '1',
-      '-vf', `scale='min(${MAX_RECORDING_WIDTH},iw)':-2`,
-      '-q:v', '2',
-      '-y', outputPath,
-    ])
-    if (!existsSync(outputPath) || statSync(outputPath).size === 0) {
-      throw new RecordingOpenError(`no picture extracted at ${formatRecordingTime(timeS)}`)
+    let taken: RecordingStill | null = null
+    for (const earlierS of STILL_RETRY_EARLIER_S) {
+      const tryTimeS = Math.max(0, timeS - earlierS)
+      try {
+        await runFfmpeg(exec, [
+          '-hide_banner',
+          '-threads', String(MAX_CLIP_THREADS),
+          '-ss', tryTimeS.toFixed(3),
+          '-i', params.recordingPath,
+          '-threads', String(MAX_CLIP_THREADS),
+          '-frames:v', '1',
+          '-vf', `scale='min(${MAX_RECORDING_WIDTH},iw)':-2`,
+          '-q:v', '2',
+          '-y', outputPath,
+        ])
+      } catch (error) {
+        if (error instanceof ClipJobBusyError || error instanceof ClipResourceLimitError) throw error
+        continue
+      }
+      if (!existsSync(outputPath) || statSync(outputPath).size === 0) continue
+      const bytes = readFileSync(outputPath)
+      const size = jpegSize(bytes)
+      taken = {
+        timeS: tryTimeS,
+        path: outputPath,
+        bytes: bytes.byteLength,
+        mimeType: 'image/jpeg',
+        width: size?.width ?? 0,
+        height: size?.height ?? 0,
+      }
+      break
     }
-    const bytes = readFileSync(outputPath)
-    const size = jpegSize(bytes)
-    extracted.push({
-      timeS,
-      path: outputPath,
-      bytes: bytes.byteLength,
-      mimeType: 'image/jpeg',
-      width: size?.width ?? 0,
-      height: size?.height ?? 0,
-    })
+    if (taken) extracted.push(taken)
   }
 
   if (extracted.length === 0) {

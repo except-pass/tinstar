@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, extname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { criterionMatcher, evidenceItemSchema, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
+import { ClipJobBusyError, ClipResourceLimitError } from '../producer/ffmpegRunner'
 import { redactSourceText } from '../../../shared/searchDocuments'
 import { cardProjects, normalizeCommentsChronological, reconstructReviewEpisodes } from './history'
 import {
@@ -2482,6 +2483,15 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
 
       let openedRecordingCount = 0
       let totalRecordingBytes = 0
+      const recordingPictureBudget = Math.max(0, MAX_PICTURES_PER_CARD - openedImages.length)
+      const shareableRecordingCount = Math.min(
+        MAX_RECORDINGS_PER_CARD,
+        recordingCandidates.filter(att => !(typeof att.size === 'number' && att.size > MAX_RECORDING_BYTES)).length,
+      )
+      const minRecordingPictureShare = shareableRecordingCount > 0
+        ? Math.floor(recordingPictureBudget / shareableRecordingCount)
+        : 0
+      let shareableRecordingsSeen = 0
       for (const att of recordingCandidates) {
         if (openedRecordingCount >= MAX_RECORDINGS_PER_CARD) {
           markRecordingUnopened(att, `exceeded ${MAX_RECORDINGS_PER_CARD} recordings per card`)
@@ -2496,10 +2506,10 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           continue
         }
         const remainingPictureSlots = MAX_PICTURES_PER_CARD - openedImages.length
-        if (remainingPictureSlots <= 0) {
-          markRecordingUnopened(att, `max ${MAX_PICTURES_PER_CARD} pictures`)
-          continue
-        }
+        const laterShareable = Math.max(0, shareableRecordingCount - shareableRecordingsSeen - 1)
+        const reservedForLater = laterShareable * minRecordingPictureShare
+        const recordingPictureSlots = Math.max(0, remainingPictureSlots - reservedForLater)
+        shareableRecordingsSeen++
         try {
           const ext = extname(att.filename).toLowerCase() || '.mp4'
           const recordingPath = join(mediaDir, `rec-${att.id}${ext}`)
@@ -2531,12 +2541,24 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
             continue
           }
           const stillDir = join(mediaDir, `rec-${att.id}-stills`)
-          const stills = await extractRecordingStills({
-            recordingPath,
-            outputDir: stillDir,
-            maxPictures: Math.min(MAX_RECORDING_STILLS_PER_FILE, remainingPictureSlots),
-            ...recordingRead,
-          })
+          let stills: Awaited<ReturnType<typeof extractRecordingStills>> = []
+          let stillFailure: string | null = null
+          if (recordingPictureSlots > 0) {
+            try {
+              stills = await extractRecordingStills({
+                recordingPath,
+                outputDir: stillDir,
+                maxPictures: Math.min(MAX_RECORDING_STILLS_PER_FILE, recordingPictureSlots),
+                ...recordingRead,
+              })
+            } catch (error) {
+              if (error instanceof ClipJobBusyError || error instanceof ClipResourceLimitError) {
+                throw error
+              }
+              stillFailure = recordingOpenFailureReason(error)
+              stills = []
+            }
+          }
           const baseAttachmentUrl = serverUrl
             ? `${serverUrl.replace(/\/+$/, '')}/api/reconciliation/attachments?card_id=${encodeURIComponent(cardId)}&attachment_id=${encodeURIComponent(att.id)}`
             : null
@@ -2546,6 +2568,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
               hitCountCap = true
               break
             }
+            if (keptFromRecording >= recordingPictureSlots) break
             if (still.bytes > MAX_PICTURE_BYTES) continue
             if (totalOpenedPictureBytes + still.bytes > MAX_TOTAL_PICTURE_BYTES) {
               hitTotalByteCap = true
@@ -2600,10 +2623,6 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
               recording_time_label: label,
             }))
           }
-          if (keptFromRecording === 0) {
-            markRecordingUnopened(att, 'no recording pictures fit the remaining picture budget')
-            continue
-          }
           const speech = await transcribeRecordingSpeech({
             recordingPath,
             ...recordingRead,
@@ -2614,6 +2633,15 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
             ...recordingRead,
           })
           recordingPauseNotes.push({ filename: att.filename, line: pauses.line })
+          if (keptFromRecording === 0 && stills.length === 0 && recordingPictureSlots > 0) {
+            unavailableSources.push({
+              source: `attachment:${att.id}:${att.filename}`,
+              reason: stillFailure
+                ? `Recording ${att.filename} pictures were not opened: ${stillFailure}`
+                : `Recording ${att.filename} pictures were not opened`,
+              blocked_action: 'read-only recording inspection',
+            })
+          }
           for (const line of speech.lines) {
             const evidenceId = recordingSpeechEvidenceId(att.id, line.start)
             newEvidence.push(evidenceItemSchema.parse({
