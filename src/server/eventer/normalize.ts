@@ -448,7 +448,7 @@ function scalarFieldsFrom(raw: Record<string, unknown>): Record<string, boolean 
   }
   const ref = (raw.evidence as Record<string, unknown> | undefined)?.source_reference as Record<string, unknown> | undefined
   if (ref && typeof ref === 'object') {
-    for (const key of ['repo', 'repository', 'issue_key', 'issue_id', 'base_branch', 'tag', 'task_id', 'spawn_gen']) {
+    for (const key of ['repo', 'repository', 'issue_key', 'issue_id', 'comment_id', 'base_branch', 'tag', 'task_id', 'spawn_gen']) {
       if (Object.hasOwn(ref, key)) addScalar(key === 'repository' ? 'repo' : key, ref[key])
     }
     if (typeof ref.number === 'number') addScalar('pr_number', ref.number)
