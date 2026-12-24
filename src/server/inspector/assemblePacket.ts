@@ -1017,11 +1017,16 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
       finding: ReviewFinding,
       deciding: ParsedSignal,
       allowed: ParsedSignal[],
+      seen: ParsedSignal[],
       reported: boolean,
     ): ReviewFinding => {
       const marked = (signal: ParsedSignal) => signal.unconfirmedPassIds?.includes(cid) === true
       if (!marked(deciding)) return finding
-      const clear = [...allowed].reverse().find(signal => !marked(signal))
+      const clear = [...allowed].reverse().find(signal => {
+        if (marked(signal)) return false
+        const at = seen.indexOf(signal)
+        return at >= 0 && !seen.slice(at + 1).some(later => later.outcome === 'fail')
+      })
       if (clear) {
         return {
           criterion_id: cid,
@@ -1049,8 +1054,9 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
         checked_at: latestCheck.capturedAt,
         evidence_ids: [latestCheck.evidenceId],
         note: latestCheck.note,
-      }, latestCheck, currentAvailable.filter(signal => signal.basis === 'independent'
-        && signal.outcome === 'pass' && signal.buildRevision !== 'unreported' && build.revision !== 'unidentified'), false)
+      }, latestCheck, available.filter(signal => signal.basis === 'independent'
+        && signal.outcome === 'pass' && signal.buildRevision !== 'unreported' && build.revision !== 'unidentified'),
+      available, false)
     }
 
     const reportedPass = [...currentAvailable].reverse().find(s => s.basis === 'reported' && s.outcome === 'pass' && s.buildRevision !== 'unreported')
@@ -1064,7 +1070,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
         evidence_ids: [reportedPass.evidenceId],
         note: `Worker reported pass (not yet independently verified): ${reportedPass.note}`,
       }, reportedPass, currentAvailable.filter(signal => signal.basis === 'reported'
-        && signal.outcome === 'pass' && signal.buildRevision !== 'unreported'), true)
+        && signal.outcome === 'pass' && signal.buildRevision !== 'unreported'), currentAvailable, true)
     }
 
     if (currentAvailable.length > 0) {

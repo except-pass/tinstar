@@ -939,6 +939,27 @@ describe('Inspector assembler', () => {
     }
   })
 
+  it.each([
+    ['worker', false, ['pass', 'pass']],
+    ['worker', true, ['fail', 'fail']],
+    ['independent', false, ['pass', 'pass']],
+    ['independent', true, ['unknown', 'unknown']],
+  ] as const)('lets a clear earlier %s pass confirm only without a later failure (%s)', (path, failed, expected) => {
+    const independent = path === 'independent'
+    const kind = independent ? 'independent_check' as const : 'worker_report' as const
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [
+        { id: '1', created_at: old, body: 'AC-01: PASS\nAC-02: PASS', build_revision: 'rev-2', kind },
+        ...(failed ? [{ id: '2', created_at: recent, body: 'AC-01: FAIL timeout\nAC-02: FAIL timeout', build_revision: 'rev-2', kind }] : []),
+        { id: '3', created_at: '2026-12-22T13:30:00Z', body: '## AC-01 and AC-02\nPASS', build_revision: 'rev-2', kind },
+      ] },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.findings.map(f => f.state)).toEqual([...expected])
+    if (failed) expect(packet.findings.every(f => f.state !== 'pass')).toBe(true)
+  })
+
   it('changes a finished pass to unknown only when every deciding pass is unconfirmed', () => {
     const bodies = {
       waiver: 'Waiver: AC-01 — skipped on the sample build\nWaiver: AC-02 — skipped on the sample build',
