@@ -9,7 +9,7 @@ import { ContextAnchor, LinkedText, isSafeHttpUrl, sameOriginMediaUrl, sourceSta
 import type { CardDetail, ChapterView } from './types'
 import type { ReadingPlace } from './returnState'
 
-export interface PlaybackSnapshot extends ReadingPlace {
+export interface PlaybackSnapshot {
   chapterId: string | null
   playback?: 'original' | 'clip'
   recording?: string | null
@@ -30,6 +30,8 @@ interface DetailViewProps {
   changedMeanwhile: boolean
   stagedApproval: boolean
   restore: PlaybackSnapshot | null
+  /** Where to open this card, after the page was loaded again. */
+  place?: ReadingPlace | null
   busy: boolean
   actionError: string | null
   receiptMessage: string | null
@@ -70,6 +72,7 @@ export function DetailView({
   changedMeanwhile,
   stagedApproval,
   restore,
+  place = null,
   busy,
   actionError,
   receiptMessage,
@@ -200,15 +203,15 @@ export function DetailView({
   useEffect(() => {
     const body = dialogRef.current?.querySelector('.body')
     if (!body) return
-    body.querySelectorAll('details').forEach((item, index) => { if (restore?.parts?.[index]) item.open = true })
-    const top = restore?.scrollTop ?? 0
-    const place = () => { body.scrollTop = top }
-    place()
+    body.querySelectorAll('details').forEach((item, index) => { if (place?.parts?.[index]) item.open = true })
+    const top = place?.scrollTop ?? 0
+    const toPlace = () => { body.scrollTop = top }
+    toPlace()
     if (!top) return
     // Pictures and clips get their height later. The place is kept until the owner scrolls.
     const listening = new AbortController()
     const stop = () => listening.abort()
-    for (const event of ['load', 'loadedmetadata']) body.addEventListener(event, place, { capture: true, signal: listening.signal })
+    for (const event of ['load', 'loadedmetadata']) body.addEventListener(event, toPlace, { capture: true, signal: listening.signal })
     for (const event of ['pointerdown', 'wheel', 'keydown']) body.addEventListener(event, stop, { signal: listening.signal })
     return stop
   }, [card.id])

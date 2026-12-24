@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { flushSync } from 'react-dom'
 import { afterEach, expect, it, vi } from 'vitest'
 import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
@@ -227,4 +228,24 @@ it('keeps "more" closed after loading again when only a part inside it was open'
   fireEvent(parts().nested, new Event('toggle'))
   expect(parts().more.open).toBe(false)
   expect(parts().nested.open).toBe(true)
+})
+
+it('opens at the reading place when the fresh card is shown before the page has taken over the saved state', async () => {
+  const title = 'Confirm sample cart footer spacing'
+  const client = new SampleTinSnipsClient()
+  const load = client.loadCard.bind(client)
+  const answer = await load('DEMO-201')
+  saveReturnState({ cardId: 'DEMO-201', chapterId: null, timeS: 0, playing: false, selectedIds: [],
+    revision: answer.card.revision!, scrollTop: 300, parts: [true, true] })
+  let reads = 0
+  // The first read is the one ahead of time. The second answer is shown at once, ahead of all other changes.
+  client.loadCard = id => {
+    if (id !== 'DEMO-201' || ++reads !== 2) return load(id)
+    return { then: (show: (value: typeof answer) => void) => { flushSync(() => show(answer)); return Promise.resolve() } } as unknown as ReturnType<typeof load>
+  }
+  render(<TinSnipsApp client={client} />)
+  const dialog = await screen.findByRole('dialog', { name: title })
+  await waitFor(() => expect(dialog.querySelector('.body')!.scrollTop).toBe(300))
+  expect(reads).toBe(2)
+  expect([...dialog.querySelectorAll('details')].slice(0, 3).map(item => item.open)).toEqual([true, true, false])
 })
