@@ -26,9 +26,11 @@ import { inspectorChecks } from './findings'
 import { inspectorPlan, inspectorProvedAll } from './inspectorPlan'
 import { openDecision, type OpenRelease } from './openPoints'
 import { createHash } from 'node:crypto'
+import { readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 import { readOwnerNote } from '../../shared/ownerNote'
 import { matchSavedInput, textChanged, textVersion } from './savedInput'
-import { faultLine, TinsnipsNotFoundError } from './errors'
+import { faultLine, TinsnipsNotFoundError, TinsnipsReadError } from './errors'
 import { buildPresentationOverlay, cardArea, packetMediaFallback } from './overlay'
 import type { CardSource, CardFacts } from './source'
 import type { TinsnipsStore } from './store'
@@ -41,17 +43,61 @@ import { loadTinsnipsConfigSync, liveActionAllowed } from './config'
 import { preparedChapter, preparedClip } from './prepared'
 
 let sourceReads = 0
-const sourceWait: Array<() => void> = []
+const openingWait: Array<() => void> = []
+const otherWait: Array<() => void> = []
 
-export async function withSourceRead<T>(read: () => Promise<T>): Promise<T> {
-  while (sourceReads >= 2) await new Promise<void>(resolve => sourceWait.push(resolve))
-  sourceReads++
+/** Decision checks and clips read the source outside this limit. */
+export async function withSourceRead<T>(read: () => Promise<T>, opening = false): Promise<T> {
+  if (sourceReads >= 2) await new Promise<void>(resolve => (opening ? openingWait : otherWait).push(resolve))
+  else sourceReads++
   try {
     return await read()
   } finally {
-    sourceReads--
-    sourceWait.shift()?.()
+    const next = openingWait.shift() ?? otherWait.shift()
+    if (next) next()
+    else sourceReads--
   }
+}
+
+function fileBits(path: string): string {
+  try {
+    const stat = statSync(path)
+    return `${stat.size}:${stat.mtimeMs}`
+  } catch {
+    return 'missing'
+  }
+}
+
+/** Local things that shape one card. A build may rename packet_version and review_cycle_id, so those stay out. */
+export function localInputs(cardKey: string, store: TinsnipsStore, live: boolean, root = getConfigRoot()): string {
+  const released = live ? releasedResults(root) : undefined
+  const verdict = store.latestVerdict(cardKey, undefined, released)
+  const keptVerdict = verdict
+    ? JSON.stringify(Object.fromEntries(Object.entries(verdict).filter(([key]) => key !== 'packet_version' && key !== 'review_cycle_id')))
+    : ''
+  const prepared = join(root, 'prepared-clips')
+  const meta = join(prepared, `${cardKey}.json`)
+  let named = ''
+  try {
+    const parsed = JSON.parse(readFileSync(meta, 'utf8')) as { video?: string; captions?: string; poster?: string }
+    named = [parsed.video, parsed.captions, parsed.poster].filter(Boolean).map(name => `${name}:${fileBits(join(prepared, String(name)))}`).join(',')
+  } catch { }
+  return [
+    live ? String(released?.[cardKey] ?? '') : '',
+    keptVerdict,
+    fileBits(meta),
+    named,
+    fileBits(join(root, 'tinsnips', 'chapters', 'cards', `${encodeURIComponent(cardKey)}.json`)),
+  ].join('\0')
+}
+
+export function cardReadComplete(packet: ReviewPacket): boolean {
+  if (packet.read_failed === true) return false
+  const notes = packet.coverage_notes as { comments_complete?: boolean; comments_reason?: string; attachments_status?: string } | undefined
+  if (notes?.attachments_status && notes.attachments_status !== 'available') return false
+  if (packet.evidence.some(item => item.source.kind === 'jira_attachment' && item.access.status === 'inaccessible')) return false
+  if (notes?.comments_complete === false && !/page cap|truncat/i.test(notes.comments_reason ?? '')) return false
+  return true
 }
 
 /** Clips help to read a card. Without them the card stays open. */
@@ -165,6 +211,14 @@ export async function resolveCardTarget(source: CardSource, cardKey: string) {
   return listed.targets.find(item => item.key === cardKey) ?? null
 }
 
+async function listedCard(source: CardSource, cardKey: string) {
+  const target = await resolveCardTarget(source, cardKey)
+  if (target) return target
+  const listed = await source.listReviewCards()
+  if (!listed.complete) throw new TinsnipsReadError()
+  throw new TinsnipsNotFoundError(`Card ${cardKey} is not in the current queue`)
+}
+
 export interface QueueCopy {
   lastEdited: string
   packet: ReviewPacket
@@ -185,6 +239,8 @@ export async function buildQueueAnswer(input: {
   onListed?: (count: number) => void
   copies?: Map<string, QueueCopy>
   previous?: Map<string, QueueCopy>
+  previousAnswer?: TinsnipsQueueAnswer
+  previousInputs?: Map<string, string>
   packets?: Map<string, ReviewPacket>
   root?: string
   liveActionCards?: string[] | null
@@ -195,6 +251,7 @@ export async function buildQueueAnswer(input: {
   const listed = await input.source.listReviewCards().catch(() => ({
     targets: [], complete: false, expected: null, reason: 'Queue search failed',
   }))
+  if (!listed.complete && input.previousAnswer) return input.previousAnswer
   input.onListed?.(listed.targets.length)
   const cards = await runWithConcurrency(listed.targets, 2, async (target): Promise<TinsnipsQueueCard> => withSourceRead(async () => {
     const live = input.source.kind === 'live'
@@ -254,6 +311,9 @@ export async function buildQueueAnswer(input: {
         input.copies?.set(target.id, { lastEdited: target.lastEdited, packet, facts, hold })
       input.packets?.set(target.key, packet)
     } catch {
+      const previousRow = input.previousAnswer?.cards.find(card => card.card_key === target.key)
+      const inputs = localInputs(target.key, input.store, live, root)
+      if (previousRow && previousRow.read_status === 'found' && input.previousInputs?.get(target.key) === inputs) return previousRow
       readStatus = 'failed'
       readReason = 'This card could not be read.'
     }
@@ -354,10 +414,9 @@ export async function buildCardAnswer(input: {
   /** Clips made from the live card. Without it the stored sample chapters are used. */
   clips?: ChapterService
   root?: string
-}): Promise<TinsnipsCardAnswer> {
+}): Promise<{ answer: TinsnipsCardAnswer; complete: boolean }> {
   const released = input.source.kind === 'live' ? input.released ?? releasedResults(input.root ?? getConfigRoot()) : undefined
-  const target = await resolveCardTarget(input.source, input.cardKey)
-  if (!target) throw new TinsnipsNotFoundError(`Card ${input.cardKey} is not in the current queue`)
+  const target = await listedCard(input.source, input.cardKey)
   const raw = await input.source.readPacket(target)
   const live = input.source.kind === 'live'
   const saved = await matchSavedInput(input.source, input.store, target, raw, input.store.latestVerdict(target.key, target.id, released))
@@ -407,7 +466,7 @@ export async function buildCardAnswer(input: {
   const storedChapters: TinsnipsChapter[] = clips.chapters
   const voice = cardVoiceState(storedChapters)
   const prepared = live && !raw.read_failed ? preparedClip(target.key, verdict?.logged_at, input.root ?? getConfigRoot()) : null
-  return tinsnipsCardAnswerSchema.parse({
+  const answer = tinsnipsCardAnswerSchema.parse({
     schema: TINSNIPS_API_SCHEMA,
     snapshot_id: input.snapshotId,
     record_kind: input.source.kind,
@@ -465,6 +524,7 @@ export async function buildCardAnswer(input: {
     prepared_title: prepared?.title ?? null,
     read_at: new Date().toISOString(),
   })
+  return { answer, complete: cardReadComplete(raw) }
 }
 
 export type { ReviewerVerdictRef }

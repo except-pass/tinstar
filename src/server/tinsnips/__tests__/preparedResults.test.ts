@@ -152,7 +152,7 @@ it('serves a matching prepared clip with ranges and skips clip generation', asyn
   const stale = tinsnipsCardOkSchema.parse(await (await call('card/DEMO-202?wait=1')).json()).data
   expect(stale).toMatchObject({ verdict_currency: 'stale', destination: null, eligible: false, owner_note: null,
     chapters: [{ chapter_id: 'prepared' }] })
-  source.replace([])
+  source.replace([{ ...packet, card_key: 'DEMO-203', card_title: 'Hold sample checkout until production verification' }])
   await call('queue?wait=1')
   for (const file of ['prepared', 'prepared-poster', 'prepared-captions'])
     expect((await call('media/DEMO-202/' + file)).status).toBe(404)

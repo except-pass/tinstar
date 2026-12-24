@@ -8,7 +8,6 @@ import { errorMessage, newOperationId } from './operationId'
 import { ContextAnchor } from './links'
 import { QueueView } from './QueueView'
 import { needsInput, recommended } from './queue'
-import { dropSavedCard, loadSavedCards, saveSavedCard } from './cardStore'
 import { clearReturnState, loadReturnState, saveReturnState } from './returnState'
 import { TestRecordsBand } from './TestRecordsBand'
 import { SkipSheet } from './SkipSheet'
@@ -39,7 +38,7 @@ function versionsDiffer(queueCard: QueueCard | null, detail: CardDetail | null):
 }
 
 function cardMissing(err: unknown): boolean {
-  return /is not in the current queue/i.test(errorMessage(err, ''))
+  return Boolean(err && typeof err === 'object' && 'status' in err && (err as { status?: number }).status === 404)
 }
 
 export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
@@ -125,7 +124,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
 
   const forgetCard = (cardId: string) => {
     detailCache.current.delete(cardId)
-    dropSavedCard(cardId)
   }
 
   const markHandled = (ids: string[]) => {
@@ -142,7 +140,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
 
   const rememberCard = (card: CardDetail) => {
     detailCache.current.set(card.id, card)
-    saveSavedCard(card)
   }
 
   const reloadCard = async (cardId: string) => {
@@ -180,7 +177,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }, [client])
 
   useEffect(() => {
-    detailCache.current = new Map(loadSavedCards().map(card => [card.id, card]))
+    detailCache.current = new Map()
     cardLoads.current = new Map()
     prefetched.current = false
   }, [client])

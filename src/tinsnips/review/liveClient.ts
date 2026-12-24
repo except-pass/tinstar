@@ -67,7 +67,7 @@ async function readOk<T>(response: Response, parse: (value: unknown) => T): Prom
       body && typeof body === 'object' && 'error' in body
         ? String((body as { error?: { message?: string } }).error?.message ?? response.statusText)
         : response.statusText
-    throw new Error(message || 'TinSnips request failed')
+    throw Object.assign(new Error(message || 'TinSnips request failed'), { status: response.status })
   }
   try {
     return parse(body)

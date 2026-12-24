@@ -74,7 +74,13 @@ export class TinsnipsApi {
   private warmReady(scope: 'live' | 'isolated', source: CardSource, cards: { card_key: string; packet_version?: string | null; text_version?: string; comment_marks?: unknown }[], snapshotId: string) {
     const running = this.warming.get(scope)
     if (running) return running
-    const pending = this.cards[scope].warm(source, cards, snapshotId).finally(() => {
+    const pending = (async () => {
+      const config = await loadTinsnipsConfig(this.root)
+      const ordered = scope === 'live'
+        ? [...cards].sort((a, b) => Number(liveActionAllowed(config, b.card_key)) - Number(liveActionAllowed(config, a.card_key)))
+        : cards
+      await this.cards[scope].warm(source, ordered, snapshotId)
+    })().finally(() => {
       if (this.warming.get(scope) === pending) this.warming.delete(scope)
     })
     this.warming.set(scope, pending)
@@ -128,7 +134,6 @@ export class TinsnipsApi {
       if (await refreshSavedResults(this.actions.scopes.live.store, this.root ?? getConfigRoot())) {
         this.snapshots.live.invalidate('live')
       }
-      this.cards.live.syncFiles()
       const route = url.pathname.slice(BASE.length + 1)
       if (req.method === 'POST' && /^review\/[^/]+$/.test(route)) {
         const body = JSON.parse(await readBody(req))

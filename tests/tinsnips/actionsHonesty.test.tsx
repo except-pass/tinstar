@@ -4,7 +4,6 @@ import { SelectionChanged, type ApproveIntent, type ApproveItem, type SkipInput,
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
 import { SAMPLE_QUEUE } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
-import { loadSavedCards, saveSavedCard } from '../../src/tinsnips/review/cardStore'
 import type { CardAnswer, CardDetail, CardReceipt, QueueAnswer, QueueCard } from '../../src/tinsnips/review/types'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 
@@ -236,16 +235,14 @@ describe('TinSnips action honesty', () => {
   it('drops a saved card and shows the error when the card is no longer in review', async () => {
     const queue = liveQueue()
     const details = detailsFromQueue(queue)
-    saveSavedCard(details['DEMO-202']!)
     const client = new FakeClient(queue, details)
     client.loadCardImpl = async () => {
-      throw new Error('Card DEMO-202 is not in the current queue')
+      throw Object.assign(new Error('Card DEMO-202 is not in the current queue'), { status: 404 })
     }
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     expect(await screen.findByText('Card DEMO-202 is not in the current queue')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull()
-    expect(loadSavedCards().some(card => card.id === 'DEMO-202')).toBe(false)
   })
 
   it('refuses to send when the card version differs from the queue snapshot', async () => {
