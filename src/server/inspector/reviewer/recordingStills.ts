@@ -6,6 +6,7 @@ import {
   DEFAULT_CLIP_JOB_TIMEOUT_MS,
   MAX_CLIP_THREADS,
   createMemoryLimitedCommandExecutor,
+  detectSpeechMemoryLimiter,
   ffmpegBinaryAvailable,
   resolveFfmpegBinary,
   type ClipJobRunOptions,
@@ -150,33 +151,42 @@ export function chooseRecordingTimes(params: {
   const sceneTimes = uniqueSortedTimes(params.sceneTimes, durationS)
     .filter(timeS => timeS > TIME_EPSILON_S && timeS < lastS - TIME_EPSILON_S)
 
-  const selected = uniqueSortedTimes([firstS, lastS, ...sceneTimes], durationS)
-  const filled = [...selected]
-  for (let i = 0; i < filled.length - 1; i++) {
-    const start = filled[i]!
-    const end = filled[i + 1]!
-    let cursor = start
-    while (end - cursor > RECORDING_GAP_FILL_S + TIME_EPSILON_S) {
-      cursor += RECORDING_GAP_FILL_S
-      if (end - cursor > TIME_EPSILON_S) filled.push(cursor)
-    }
-  }
-
-  const ordered = uniqueSortedTimes(filled, durationS)
   const cap = Math.max(1, Math.min(MAX_RECORDING_STILLS, params.maxPictures))
-  if (ordered.length <= cap) return ordered
+  const kept = uniqueSortedTimes([firstS, lastS], durationS)
 
-  const keep = new Set<number>([ordered[0]!, ordered[ordered.length - 1]!])
-  for (const timeS of sceneTimes) {
-    if (keep.size >= cap) break
-    const nearest = ordered.find(candidate => Math.abs(candidate - timeS) <= TIME_EPSILON_S)
-    if (nearest !== undefined) keep.add(nearest)
+  const largestGapIndex = (times: number[]): number => {
+    let best = 0
+    let bestGap = -1
+    for (let i = 0; i < times.length - 1; i++) {
+      const gap = times[i + 1]! - times[i]!
+      if (gap > bestGap) {
+        bestGap = gap
+        best = i
+      }
+    }
+    return best
   }
-  for (const timeS of ordered) {
-    if (keep.size >= cap) break
-    keep.add(timeS)
+
+  while (kept.length < cap) {
+    const gapIndex = largestGapIndex(kept)
+    const start = kept[gapIndex]!
+    const end = kept[gapIndex + 1]!
+    const gap = end - start
+    const scenesInGap = sceneTimes.filter(timeS => timeS > start + TIME_EPSILON_S && timeS < end - TIME_EPSILON_S)
+    if (gap <= RECORDING_GAP_FILL_S + TIME_EPSILON_S && scenesInGap.length === 0) break
+    const midpoint = (start + end) / 2
+    const nearestScene = scenesInGap.length > 0
+      ? scenesInGap.reduce((best, timeS) => Math.abs(timeS - midpoint) < Math.abs(best - midpoint) ? timeS : best)
+      : null
+    const sceneFitsGap = nearestScene !== null
+      && Math.abs(nearestScene - midpoint) <= Math.max(RECORDING_GAP_FILL_S, gap / 4)
+    const pick = sceneFitsGap ? nearestScene : midpoint
+    if (pick - start <= TIME_EPSILON_S || end - pick <= TIME_EPSILON_S) break
+    kept.push(pick)
+    kept.sort((a, b) => a - b)
   }
-  return [...keep].sort((a, b) => a - b)
+
+  return uniqueSortedTimes(kept, durationS)
 }
 
 function jobFailureReason(kind: string, result: { busy?: boolean; timedOut?: boolean; exitCode: number; stderr: string }): string {
@@ -381,7 +391,7 @@ export async function transcribeRecordingSpeech(
   }
 
   const run = params.commandExec ?? createMemoryLimitedCommandExecutor({
-    detectLimiter: params.detectMemoryLimiter,
+    detectLimiter: params.detectMemoryLimiter ?? detectSpeechMemoryLimiter,
     detectFlock: params.detectFlock,
     lockFilePath: params.lockFilePath,
     lockMode: params.lockMode,
@@ -390,18 +400,24 @@ export async function transcribeRecordingSpeech(
     maxLogBytes: 1024 * 1024,
   })
 
+  const failedNotice = (reason: string) => {
+    const short = reason.trim().split('\n').map(line => line.trim()).filter(Boolean).slice(-2).join(' ').slice(0, 160)
+    return short ? `the words were not written down: ${short}` : 'the words were not written down'
+  }
+
   try {
     const result = await run(binary, [...args, params.recordingPath], { timeoutMs: SPEECH_JOB_TIMEOUT_MS })
-    if (result.busy || result.timedOut || result.exitCode !== 0) {
-      return { lines: [], notice: 'the words were not written down' }
+    if (result.busy) return { lines: [], notice: failedNotice('busy lock') }
+    if (result.timedOut) return { lines: [], notice: failedNotice('speech command timed out') }
+    if (result.exitCode !== 0) {
+      return { lines: [], notice: failedNotice(result.stderr || `speech command exited ${result.exitCode}`) }
     }
     const lines = parseSpeechJson(result.stdout ?? '')
-    if (!lines || lines.length === 0) {
-      return { lines: [], notice: 'the words were not written down' }
-    }
+    if (!lines) return { lines: [], notice: failedNotice('speech command did not print the expected JSON') }
+    if (lines.length === 0) return { lines: [], notice: failedNotice('speech command printed no words') }
     return { lines, notice: null }
-  } catch {
-    return { lines: [], notice: 'the words were not written down' }
+  } catch (error) {
+    return { lines: [], notice: failedNotice(error instanceof Error ? error.message : String(error)) }
   }
 }
 

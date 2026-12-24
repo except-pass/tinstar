@@ -119,6 +119,40 @@ export function defaultDetectMemoryLimiter(): MemoryLimitWrapper | null {
   return null
 }
 
+/**
+ * Speech models reserve more address space than they use, so `--as=2G` kills
+ * them. Prefer a real-memory systemd scope and keep prlimit only as fallback.
+ */
+export function detectSpeechMemoryLimiter(): MemoryLimitWrapper | null {
+  if (systemdUserScopeAvailable()) {
+    return (binary, args) => ({
+      command: 'systemd-run',
+      args: [
+        '--user',
+        '--scope',
+        '--quiet',
+        '-p',
+        'MemoryMax=2G',
+        '-p',
+        'MemorySwapMax=0',
+        '-p',
+        'CPUQuota=200%',
+        binary,
+        ...args,
+      ],
+      kind: 'systemd-run',
+    })
+  }
+  if (commandExists('prlimit')) {
+    return (binary, args) => ({
+      command: 'prlimit',
+      args: [`--as=${MAX_CLIP_MEMORY_BYTES}`, '--', binary, ...args],
+      kind: 'prlimit',
+    })
+  }
+  return null
+}
+
 export interface MemoryLimitedExecutorConfig {
   detectLimiter?: () => MemoryLimitWrapper | null
   detectFlock?: () => boolean

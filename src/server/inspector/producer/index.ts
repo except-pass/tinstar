@@ -28,6 +28,7 @@ export {
   cutClipWithOriginalTiming,
   defaultDetectFlock,
   defaultDetectMemoryLimiter,
+  detectSpeechMemoryLimiter,
   defaultFfmpegExecutor,
   extractPosterFrame,
   ffmpegBinaryAvailable,

@@ -8,11 +8,13 @@ import {
   createReadOnlyEvidenceOpener,
   MAX_RECORDING_BYTES,
 } from '../opener'
+import { detectSpeechMemoryLimiter } from '../../producer/ffmpegRunner'
 import {
   chooseRecordingTimes,
   extractRecordingStills,
   formatRecordingTime,
   recordingStillEvidenceId,
+  transcribeRecordingSpeech,
 } from '../recordingStills'
 import { reviewSinglePacket, type ModelVerdictDraftInput } from '../runner'
 import type { ReviewPacket } from '../../../../shared/reviewPacket'
@@ -199,6 +201,26 @@ describe('Inspector recording stills', () => {
     }
   })
 
+  it('spreads capped pictures across a long recording even when scene changes bunch at the start', () => {
+    const even = chooseRecordingTimes({ durationS: 165, sceneTimes: [], maxPictures: 12 })
+    expect(even).toHaveLength(12)
+    expect(even[0]).toBe(0)
+    expect(even[even.length - 1]!).toBeGreaterThan(164)
+    for (let i = 1; i < even.length; i++) {
+      expect(even[i]! - even[i - 1]!).toBeLessThanOrEqual(21)
+    }
+
+    const bunchedScenes = Array.from({ length: 20 }, (_, idx) => 1 + idx * 1.4)
+    const spread = chooseRecordingTimes({ durationS: 165, sceneTimes: bunchedScenes, maxPictures: 12 })
+    expect(spread).toHaveLength(12)
+    expect(spread[0]).toBe(0)
+    expect(spread[spread.length - 1]!).toBeGreaterThan(164)
+    expect(spread.some(timeS => timeS > 30)).toBe(true)
+    for (let i = 1; i < spread.length; i++) {
+      expect(spread[i]! - spread[i - 1]!).toBeLessThanOrEqual(21)
+    }
+  })
+
   it('reads a webm recording as well as mp4', async () => {
     const dir = makeTempDir()
     const recordingPath = join(dir, 'clip.webm')
@@ -213,6 +235,36 @@ describe('Inspector recording stills', () => {
     })
     expect(stills.length).toBeGreaterThanOrEqual(2)
     expect(stills[0]!.timeS).toBeLessThan(1)
+  })
+})
+
+describe('Inspector recording speech', () => {
+  it('uses a real-memory limiter for speech and names the short reason when speech fails', async () => {
+    const limiter = detectSpeechMemoryLimiter()
+    expect(limiter).toBeTruthy()
+    const wrapped = limiter!('speech-cmd', ['clip.mp4'])
+    if (wrapped.kind === 'systemd-run') {
+      expect(wrapped.args).toContain('MemoryMax=2G')
+      expect(wrapped.args).toContain('MemorySwapMax=0')
+    } else {
+      expect(wrapped.kind).toBe('prlimit')
+    }
+
+    const dir = makeTempDir()
+    const speechPath = join(dir, 'failing-speech')
+    writeFileSync(speechPath, `#!/usr/bin/env node
+process.stderr.write('std::bad_alloc')
+process.exit(1)
+`)
+    chmodSync(speechPath, 0o755)
+    const spoken = await transcribeRecordingSpeech({
+      recordingPath: join(dir, 'clip.mp4'),
+      speechCommand: speechPath,
+      ...recordingRead(dir),
+    })
+    expect(spoken.lines).toEqual([])
+    expect(spoken.notice).toContain('the words were not written down')
+    expect(spoken.notice).toContain('std::bad_alloc')
   })
 })
 
