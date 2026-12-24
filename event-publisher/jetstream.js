@@ -122,6 +122,16 @@ function relayFrame(journal, config, event) {
   if (!config.eventTypes.has(event.event_type) || event.stateObservation || event.inboxDelivery || restrictedComment(event)) return
   const { jiraOwnerRoute: _, jiraOwnerNotice: _notice, ...fact } = event
   if (fact.event_type === 'ticket.blockerCondition.changed') fact.change = { field: 'blockerCondition' }
+  if (fact.event_type === 'ticket.comment.created') {
+    const change = fact.change && typeof fact.change === 'object' ? fact.change : {}
+    fact.change = { field: typeof change.field === 'string' ? change.field : 'comment' }
+    const evidence = fact.evidence && typeof fact.evidence === 'object' ? fact.evidence : null
+    const ref = evidence?.source_reference && typeof evidence.source_reference === 'object' ? evidence.source_reference : null
+    if (ref) {
+      const { account_id: _account, comment_author_id: _author, ...kept } = ref
+      fact.evidence = { ...evidence, source_reference: kept }
+    }
+  }
   return { ...fact, kind: 'fact', topic: factTopic(event) }
 }
 
