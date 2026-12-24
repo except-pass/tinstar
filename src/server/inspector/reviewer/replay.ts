@@ -131,10 +131,9 @@ function splitFreeTextSentences(text: string): string[] {
 export type CriterionSourceKind = 'contract' | 'listed' | 'title' | 'free_text'
 
 /**
- * Extract every real acceptance criterion from the card's contract or description
- * in the card's own words. Contract and listed criteria stay unchanged; free-text
- * descriptions list the card title first followed by every sentence (up to 40,
- * flagging overflow when longer so acceptance is blocked rather than silently cut).
+ * Prefer the verification plan over criteria inferred from card text.
+ * Free-text overflow belongs to the whole plan, even when filtering removes
+ * the title that would otherwise carry the marker.
  */
 export function extractCardCriteria(episode: ReviewEpisode): PlanCriterion[] {
   const { asOfInput } = episode
