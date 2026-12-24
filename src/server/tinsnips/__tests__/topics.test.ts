@@ -2,13 +2,14 @@ import { createServer } from 'node:http'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { expect, it, onTestFinished } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
 import { tinsnipsCardOkSchema, tinsnipsOperationOkSchema, tinsnipsQueueOkSchema, tinsnipsSelectionOkSchema } from '../../../shared/tinsnipsApi'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
 import { TinsnipsStore } from '../store'
 import { readTopics, type TopicEntry } from '../topics'
+import { LiveTinSnipsClient } from '../../../tinsnips/review/liveClient'
 import { liveApi } from './liveApi'
 
 const keys = ['DEMO-241', 'DEMO-242', 'DEMO-243'] as const
@@ -65,7 +66,7 @@ async function isolatedTopics(packets = topicPackets()) {
     return response.json()
   }
   const queue = async () => tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated&wait=1')).data
-  return { root, call, source, packets, queue, store }
+  return { root, base, call, source, packets, queue, store }
 }
 
 function selectionBody(queue: Awaited<ReturnType<typeof tinsnipsQueueOkSchema.parse>>['data'], cardKeys: string[], operation_id: string) {
@@ -279,7 +280,7 @@ it('does not delay the list while a topic card is still being read', async () =>
     const started = Date.now()
     const first = tinsnipsQueueOkSchema.parse(await call('192.0.2.10', 'queue?scope=live')).data
     expect(Date.now() - started).toBeLessThan(1000)
-    expect(first.topics ?? []).toEqual([])
+    expect(first.topics).toEqual([{ name: 'Checkout', cards: [], reading: { left: 1, total: 1 } }])
     expect(first.topics_reading).toEqual({ done: 0, total: 1 })
     expect(first.cards.find(card => card.card_key === 'DEMO-241')?.topic ?? null).toBeNull()
     expect(reads.filter(key => key !== 'DEMO-241')).toEqual([])
@@ -499,8 +500,10 @@ it('accepts 11 cards one after the other while a second acceptance waits its tur
   while (!source.writes.length) await new Promise(resolve => setTimeout(resolve, 5))
   const seen = tinsnipsOperationOkSchema.parse(await call('operation/apr-many')).data
   expect(seen.items.filter(item => item.result === 'accepted').length).toBeLessThan(10)
+  expect(seen.working).toBe(true)
   const [many, few] = (await Promise.all([running, call('approve', other)])).map(value => tinsnipsOperationOkSchema.parse(value).data)
   expect(many!.items.map(item => item.card_key)).toEqual(first)
+  expect(tinsnipsOperationOkSchema.parse(await call('operation/apr-many')).data.working).toBeUndefined()
   expect(many!.items.map(item => item.result)).toEqual(first.map(key => key === 'DEMO-246' ? 'failed' : 'accepted'))
   expect(few!.items.map(item => item.result)).toEqual(['accepted', 'accepted'])
   expect(source.writes).toHaveLength(12)
@@ -532,4 +535,43 @@ it('sends a finished live card back with a reason, and shows a skipped one again
   expect(later).toMatchObject({ bucket: 'skipped', skip_id: 'skip-DEMO-242', topic: null })
   await call(phone, 'restore-skip', { scope: 'live', card_key: 'DEMO-242', skip_id: 'skip-DEMO-242' })
   expect((await queue(phone)).topics?.flatMap(group => group.cards.map(card => card.card_key))).toEqual(['DEMO-242'])
+})
+
+it('takes the real requests of the page for a card without an Inspector result', async () => {
+  const { base, source } = await isolatedTopics()
+  const send = globalThis.fetch
+  onTestFinished(() => { vi.unstubAllGlobals() })
+  vi.stubGlobal('fetch', (path: string, init: RequestInit = {}) => send(new URL(path, base), {
+    ...init, headers: { ...init.headers as Record<string, string>, 'Tailscale-User-Login': 'demo' } }))
+  const page = new LiveTinSnipsClient('isolated')
+  const skip = async (cardId: string, path: 'later' | 'request_changes', note: string | null) => {
+    const { card } = await page.loadCard(cardId)
+    expect(card.verdictAt).toBeNull()
+    return page.skip({ cardId, path, note, operationId: `real-${cardId}-${path}`, reviewCycleId: card.reviewCycleId, packetVersion: card.packetVersion,
+      textVersion: card.textVersion, resultVersion: card.resultVersion, verdictAt: card.verdictAt, commentMarks: card.commentMarks })
+  }
+  const listed = async () => (await page.loadQueue(undefined, true)).topics.flatMap(group => group.cards.map(card => card.id))
+
+  // Skip for later, and show it again.
+  expect((await skip('DEMO-241', 'later', null)).result).toBe('skipped')
+  const later = (await page.loadQueue(undefined, true)).cards.find(card => card.id === 'DEMO-241')!
+  expect(later.group).toBe('skipped')
+  await page.restoreSkip('DEMO-241', later.skipId!)
+  expect(await listed()).toContain('DEMO-241')
+
+  // Send back, and get more evidence. The page sends both with the words of the owner.
+  const notes = () => JSON.stringify([...(source as unknown as { notes: Map<string, unknown> }).notes])
+  expect((await skip('DEMO-242', 'request_changes', 'Keep the pay button visible.')).result).toBe('skipped')
+  expect(notes()).toContain('Keep the pay button visible.')
+  expect((await skip('DEMO-243', 'request_changes', 'Proof missing: show the export clock.')).result).toBe('skipped')
+  expect(notes()).toContain('Proof missing: show the export clock.')
+
+  // Approve the one that is left.
+  const queue = await page.loadQueue(undefined, true)
+  const card = queue.topics[0]!.cards[0]!
+  const receipts = await page.approve([{ id: card.id, packetVersion: card.packetVersion!, textVersion: card.textVersion, resultVersion: card.resultVersion,
+    commentMarks: card.commentMarks, verdictAt: null, ownerQuestion: null, destination: card.destination }],
+  queue.snapshotId, { selectionOperationId: 'real-select', approveOperationId: 'real-approve' }, 'topic')
+  expect(receipts.map(item => [item.id, item.result])).toEqual([['DEMO-241', 'accepted']])
+  expect(await listed()).toEqual([])
 })

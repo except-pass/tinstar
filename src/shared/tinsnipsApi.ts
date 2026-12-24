@@ -170,6 +170,8 @@ export type TinsnipsTopicCard = z.infer<typeof tinsnipsTopicCardSchema>
 export const tinsnipsTopicSchema = z.object({
   name: shortLabel,
   cards: z.array(tinsnipsTopicCardSchema),
+  /** Set while cards of this topic are still to be read. A card that could not be read is not counted. */
+  reading: z.object({ left: nonNegInt, total: nonNegInt }).optional(),
 }).passthrough()
 export type TinsnipsTopic = z.infer<typeof tinsnipsTopicSchema>
 
@@ -486,7 +488,8 @@ export const tinsnipsSkipRequestSchema = z.object({
   packet_version: shortLabel,
   path: skipPathSchema,
   text_version: nonEmptyText.optional(),
-  verdict_at: shortLabel.optional(),
+  /** Null for a finished card, which has no Inspector result. */
+  verdict_at: shortLabel.nullable().optional(),
   result_version: shortLabel.optional(),
   comment_marks: z.array(commentMarkSchema).optional(),
   reason: z.string().min(1).max(12000).nullable().optional().default(null),
@@ -523,6 +526,8 @@ export const tinsnipsOperationAnswerSchema = z.object({
   recommended_by: shortLabel.nullable(),
   recorded_at: isoDateTime,
   reconciled: z.boolean(),
+  /** This server process still works on it. Without this the answer is final. */
+  working: z.boolean().optional(),
   live_write: z.boolean(),
   approval: approvalRecordSchema.nullable(),
   skip: tinsnipsSkipReceiptSchema.nullable(),

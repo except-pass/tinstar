@@ -46,6 +46,8 @@ export interface TopicCard {
 export interface TopicGroup {
   name: string
   cards: TopicCard[]
+  /** Set while the server still reads cards of this topic. */
+  reading?: { left: number; total: number }
 }
 
 export interface QueueAnswer {
@@ -65,8 +67,6 @@ export interface QueueAnswer {
   }
   cards: QueueCard[]
   topics: TopicGroup[]
-  /** The snapshot that the topics came from. Older topics stay on the page while newer ones are read. */
-  topicsSnapshotId?: string
   takenOut?: QueueCard[]
 }
 

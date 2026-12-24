@@ -116,7 +116,7 @@ export class Actions {
     if (pending) {
       const current = this.lookup(id)
       if (current && current.entry.login === login && current.entry.answer.items.length)
-        return tinsnipsOperationAnswerSchema.parse({ ...current.entry.answer, reconciled: false })
+        return tinsnipsOperationAnswerSchema.parse({ ...current.entry.answer, reconciled: false, working: true })
       await pending.catch(() => {})
     }
     const found = this.lookup(id)

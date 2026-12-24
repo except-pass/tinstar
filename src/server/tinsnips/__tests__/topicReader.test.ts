@@ -157,8 +157,9 @@ it.each(['throws', 'read_failed', 'unreadable hold'])('names a card that could n
   expect(reads).toEqual(keys)
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(Date.now() + 30_000)
-  // Still named while it is tried again.
-  expect(await shown()).toMatchObject({ unread: [keys[0]], reading: { done: 1, total: 2 } })
+  // Still named while it is tried again, and not counted as reading.
+  expect(await shown()).toMatchObject({ unread: [keys[0]], reading: undefined })
+  await tick(20)
   const end = await finished()
   expect(end.unread).toBeUndefined()
   expect(end.cards).toEqual(keys)
@@ -326,4 +327,72 @@ it('looks ten times every 30 seconds, then every five minutes, and never delays 
   await vi.advanceTimersByTimeAsync(4 * 60_000)
   reader.ensure(source)
   expect(reads).toHaveLength(15)
+})
+
+it('tries a failed card again by itself, ten times every 30 seconds and then every five minutes', async () => {
+  vi.useFakeTimers()
+  onTestFinished(() => { vi.useRealTimers() })
+  const packet = Object.assign(structuredClone(fixture.cards[1]!.packet), { card_key: 'DEMO-301', card_title: 'DEMO-301', comment_marks: [] })
+  const source = new MemoryCardSource('live', [packet])
+  const bad = { on: true }
+  let reads = 0
+  const read = source.readPacket.bind(source)
+  source.readPacket = async target => {
+    reads += 1
+    if (bad.on) throw new Error('Sample fault')
+    return read(target)
+  }
+  const reader = new TopicReader()
+  const target = { id: 'DEMO-301', key: 'DEMO-301', title: 'DEMO-301', lastEdited: 'first' }
+  // Asked once. No other request comes.
+  reader.ensure(source, [target], { 'DEMO-301': { topic: 'Checkout', line: 'Ready.', destination: 'Done', text_version: 'DEMO-301', comment_marks: [] } })
+  await vi.advanceTimersByTimeAsync(29_000)
+  expect(reads).toBe(1)
+  await vi.advanceTimersByTimeAsync(1_000)
+  expect(reads).toBe(2)
+  await vi.advanceTimersByTimeAsync(270_000)
+  expect(reads).toBe(11)
+  await vi.advanceTimersByTimeAsync(299_000)
+  expect(reads).toBe(11)
+  expect([reader.progress(), reader.topicsReading(0).size, reader.unread().length]).toEqual([undefined, 0, 1])
+  bad.on = false
+  await vi.advanceTimersByTimeAsync(1_000)
+  expect(reads).toBe(12)
+  expect(reader.unread()).toEqual([])
+  expect(reader.copy(target)).toBeDefined()
+  await vi.advanceTimersByTimeAsync(20 * 60_000)
+  expect(reads).toBe(12)
+})
+
+it('says per topic how many cards are still to be read, without the failed one', async () => {
+  const { source, keys, waiting, releaseAll, shown, finished } = await board(5)
+  const read = source.readPacket
+  source.readPacket = async target => {
+    const packet = await read(target)
+    if (target.key === keys[4]) throw new Error('Sample fault')
+    return packet
+  }
+  const topic = async () => (await shown()).answer.topics![0]!
+  expect(await topic()).toMatchObject({ name: 'Checkout', cards: [], reading: { left: 5, total: 5 } })
+  waiting.shift()!()
+  waiting.shift()!()
+  await tick()
+  const partly = await topic()
+  expect(partly.cards).toHaveLength(2)
+  expect(partly.reading).toEqual({ left: 3, total: 5 })
+  releaseAll()
+  const end = await finished()
+  expect(end.unread).toEqual([keys[4]])
+  expect(end.answer.topics![0]!.cards).toHaveLength(4)
+  expect(end.answer.topics![0]!.reading).toBeUndefined()
+})
+
+it('keeps the number of a half-read topic in the list that is restored after a restart', async () => {
+  const { waiting, shown, newKeeper } = await board(3)
+  await shown()
+  waiting.shift()!()
+  await tick()
+  await shown()
+  const restored = await shown(false, newKeeper())
+  expect(restored.answer.topics![0]!.reading).toEqual({ left: 2, total: 3 })
 })

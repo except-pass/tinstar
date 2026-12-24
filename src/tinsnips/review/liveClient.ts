@@ -59,8 +59,6 @@ function offlineNow(): boolean {
 }
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
-/** How long an operation may stand still before the page stops waiting for it. */
-const QUIET_MS = 60_000
 /** Operations that were sent at least once. Of these the page never says that nothing was changed. */
 const sent = new Set<string>()
 
@@ -199,7 +197,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     return this.loadCard(cardId)
   }
 
-  async skip(input: SkipInput): Promise<CardReceipt> {
+  async skip(input: SkipInput, onProgress?: (progress: ApproveProgress) => void): Promise<CardReceipt> {
     const post = async () => {
       const response = await apiFetch(`${TINSNIPS_API_BASE}/skip`, {
         method: 'POST',
@@ -223,7 +221,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return skipReceiptFrom(operation.data, input.cardId)
     }
     return writeWithReadBack(input.operationId, post, async () => {
-      const found = await this.waitForOperation(input.operationId)
+      const found = await this.waitForOperation(input.operationId, onProgress)
       return found ? skipReceiptFrom(found, input.cardId) : null
     })
   }
@@ -328,31 +326,25 @@ export class LiveTinSnipsClient implements TinSnipsClient {
   }
 
   /**
-   * Reads an operation until nothing in it is open, or until nothing has moved for a minute. A failed read
-   * only counts towards that minute. Null means that the server does not know the operation.
-   * With `watch` the request itself is still under way: then only its end stops the waiting.
+   * Follows an operation for as long as the server works on it. A failed look, also after the phone slept,
+   * says nothing about the operation: the page looks again. Null means that the server does not know it.
+   * With `watch` the request itself is still under way, so an unknown operation may only not be there yet.
    */
   private async waitForOperation(id: string, onProgress?: (progress: ApproveProgress) => void,
     watch?: { sending: boolean }): Promise<TinsnipsOperationAnswer | null> {
-    let last: TinsnipsOperationAnswer | null = null
-    let most = -1
-    let moved = Date.now()
+    let done = 0
+    let total = 0
     if (watch) await pause(1000)
     while (!watch || watch.sending) {
       const read = await this.readOperationAnswer(id)
       if (watch && !watch.sending) return null
       if (read === null && !watch) return null
       if (read && read !== 'lost') {
-        last = read
-        const done = countDone(read)
-        if (done > most) { most = done; moved = Date.now() }
-        if (settled(read)) return read
+        if (!read.working) return read
+        done = countDone(read)
+        total = read.items.length
       }
-      if (last || read === 'lost') onProgress?.({ done: Math.max(0, most), total: last?.items.length ?? 0, lost: read === 'lost' })
-      if (!watch && Date.now() - moved >= QUIET_MS) {
-        if (last) return last
-        throw new Error(MAY_HAVE_ARRIVED)
-      }
+      if (read) onProgress?.({ done, total, lost: read === 'lost' })
       await pause(1000)
     }
     return null
