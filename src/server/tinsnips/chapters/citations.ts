@@ -15,6 +15,7 @@ export interface CitationScan {
   ambiguous: string[]
 }
 
+export const NAMED_RECORDING = /[\w.-]+\.(?:mp4|webm|mov|m4v|mkv|m4a|mp3|wav|ogg)\b/gi
 const TIME = /(?<![\d:T.\-/])(\d{1,2}):(\d{2})(?::(\d{2}))?(?![\d:])|\bat\s+(\d{1,4}(?:\.\d+)?)\s*(?:s|sec|seconds)\b/g
 const ZONE = String.raw`(?:Z\b|UTC\b|GMT\b|BST\b|CES?T\b|[ECMP][SD]T\b|[AaPp]\.?[Mm]\b)`
 const CLOCK_AFTER = new RegExp(String.raw`^\s*(?:(?:to|and|until|-|–|—)\s*\d{1,2}:\d{2}(?::\d{2})?\s*)?${ZONE}`)
@@ -33,10 +34,10 @@ export function formatTime(seconds: number): string {
 
 const escapeRegex = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
-function mentionPattern(media: TinsnipsMediaDescriptor): RegExp {
+function mentionPattern(media: TinsnipsMediaDescriptor, filenameOnly = false): RegExp {
   // A short or word-like id would match ordinary text, so only long numbers count as a reference.
-  const id = /^\d{4,}$/.test(media.media_id) ? `|(?<!\\d)${media.media_id}(?!\\d)` : ''
-  return new RegExp(`(?<![\\w-])${escapeRegex(media.filename)}(?!\\w)${id}`, 'gi')
+  const id = !filenameOnly && /^\d{4,}$/.test(media.media_id) ? `|(?<!\\d)${media.media_id}(?!\\d)` : ''
+  return new RegExp(`(?<![\\w.-])${escapeRegex(media.filename)}(?!\\w)${id}`, 'gi')
 }
 
 export function mentionsMedia(text: string, media: TinsnipsMediaDescriptor): boolean {
@@ -78,7 +79,9 @@ export function scanCitations(text: string, recordings: TinsnipsMediaDescriptor[
   const citations: TimeCitation[] = []
   const ambiguous: string[] = []
   const namedInText = recordings.filter(item => mentionsMedia(text, item))
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of text.split(/\r?\n|(?<=[.!?])\s+/)) {
+    const unmatched = recordings.reduce((rest, media) => rest.replace(mentionPattern(media, true), ''), line)
+    if (unmatched.match(NAMED_RECORDING)) continue
     const mentions = recordings
       .flatMap(media => [...line.matchAll(mentionPattern(media))].map(match => ({ media, at: match.index })))
       .sort((a, b) => a.at - b.at)

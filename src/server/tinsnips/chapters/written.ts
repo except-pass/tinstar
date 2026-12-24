@@ -56,17 +56,22 @@ export function findMeasurements(packet: ReviewPacket, findings: Finding[], medi
     if (!source) return []
     const requirement = packet.plan.find(item => item.criterion_id === finding.criterion_id)?.outcome.expect ?? ''
     const note = finding.note ?? ''
-    const limits = [...`${requirement}. ${note}`.matchAll(QUANTITY)].filter(match =>
-      /(?:\b(?:limit|maximum|minimum|target|required|requirement|requires?|within|under|at most|at least|less than|more than|below|above)\s*(?:(?:is|was|of)\s*)?[:=]?|[<>≤≥]=?)\s*$/i.test(match.input!.slice(0, match.index)))
+    const limits = [...`${requirement}. ${note}`.matchAll(QUANTITY)].flatMap(match => {
+      const prefix = match.input!.slice(0, match.index).split(/[.;\n]/).at(-1)!
+      const marker = /(?:\b(?:limit|maximum|minimum|target|required|requirement|requires?|within|under|at most|at least|less than|more than|below|above)\s*(?:(?:is|was|of)\s*)?[:=]?|[<>≤≥]=?)\s*$/i.exec(prefix)
+      return marker ? [{ subject: prefix.slice(0, marker.index).trim().toLowerCase(), value: match[1]!, unit: match[2] }] : []
+    })
     return sentences(note).flatMap(context => [...context.matchAll(QUANTITY)].flatMap(match => {
       const before = context.slice(0, match.index)
-      if (!/\b(?:observed|measured|recorded|actual|observation|took|lasted|read|returned|median was|average was)\s*(?:(?:value|time|latency|was|is|of|at)\s*)*[:=]?\s*$/i.test(before)) return []
-      if (/\b(?:must|shall|should|required|expected|target|limit|maximum|minimum)\b/i.test(before.split(/[.,;]|\b(?:but|and)\b/i).at(-1)!)) return []
-      const expected = limits.find(limit => limit[2] === match[2])?.[1] ?? null
+      const marker = /\b(?:observed|measured|recorded|actual|observation|took|lasted|read|returned|median was|average was)\s*(?:(?:value|time|latency|was|is|of|at)\s*)*[:=]?\s*$/i.exec(before)
+      if (!marker || /\b(?:must|shall|should|required|expected|target|limit|maximum|minimum)\b/i.test(before.split(/[.,;]|\b(?:but|and)\b/i).at(-1)!)) return []
+      const subject = before.slice(0, marker.index).trim().toLowerCase()
+      const related = limits.filter(limit => limit.unit === match[2] && limit.subject === subject)
+      const expected = related.length === 1 ? related[0]!.value : null
       return [{ criterion_id: finding.criterion_id, expected, observed: match[1]!, unit: match[2]!, context, source }]
     }))
   })
-  return rows.filter((row, index) => rows.findIndex(item => item.observed === row.observed && item.unit === row.unit) === index).slice(0, MAX_ROWS)
+  return rows.filter((row, index) => rows.findIndex(item => item.criterion_id === row.criterion_id && item.source.media_id === row.source.media_id && item.observed === row.observed && item.unit === row.unit) === index).slice(0, MAX_ROWS)
 }
 
 /** True when the file really holds the measured number. */
@@ -81,11 +86,12 @@ export function findHold(packet: ReviewPacket): CardHold | null {
     .map(item => ({ captured_at: item.captured_at, observation: item.observation ?? '' }))
   const released = new Set<string>()
   for (const item of [...comments].reverse().sort((a, b) => b.captured_at.localeCompare(a.captured_at))) {
-    for (const text of sentences(item.observation).reverse()) {
+    for (const text of sentences(item.observation).flatMap(line => line.split(/[,;]?\s+but\s+|;\s*/i)).reverse()) {
       const keys = text.match(CARD_KEY)?.filter(key => key !== packet.card_key) ?? []
-      if (/\b(?:unblocked|no longer blocked|blocker (?:is )?(?:resolved|removed|gone))\b/i.test(text)) {
-        for (const key of keys) released.add(key)
-      } else if (/^(?:blocker|blocked|on hold|hold)\b/i.test(text)) {
+      if (keys.length === 1 && text.startsWith(keys[0]!)
+        && /^ (?:is (?:now )?(?:unblocked|no longer blocked)|is live, so this is unblocked|blocker (?:is )?(?:resolved|removed|gone))[.,!]?$/i.test(text.slice(keys[0]!.length))) {
+        released.add(keys[0]!)
+      } else if (/^(?:(?:we are |this is )?(?:still )?blocked|blocker|on hold|hold)\b/i.test(text)) {
         const key = keys.find(value => !released.has(value))
         if (key) return { waits_for: key, text, recorded_at: item.captured_at }
       }

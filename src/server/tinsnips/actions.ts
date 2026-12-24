@@ -10,7 +10,7 @@ import {
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { tinsnipsOwnerGrant, type JiraWork } from '../reconciliation/jiraWork'
 import type { JiraTransition } from '../reconciliation/jiraWorkRules'
-import { loadTinsnipsConfig, TINSNIPS_OWNER_PATH } from './config'
+import { releasedResults, loadTinsnipsConfig, TINSNIPS_OWNER_PATH } from './config'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed } from './identity'
 import { approvalDestination } from './hold'
 import { cardHold, rankCard, resolveCardTarget, reviewedPacket, staleReason } from './queue'
@@ -112,14 +112,17 @@ export class Actions {
     }
     const run = this.execute(kind, input, login, req)
     this.running.set(id, run)
-    try { return await run } finally { this.running.delete(id) }
+    try { return await run } catch (error) {
+      if (kind === 'selection' && error instanceof Conflict) {
+        const request = tinsnipsSelectionRequestSchema.parse(input)
+        this.scopes[request.scope].invalidate(request.items.map(item => item.card_key))
+      }
+      throw error
+    } finally { this.running.delete(id) }
   }
 
   private save(scope: Scope, entry: RecordEntry) {
     const answer = entry.answer
-    answer.reconciled = answer.items.every(item => item.result !== 'uncertain')
-    if (answer.approval) answer.approval.items = answer.approval.items.map((base, i) => ({ ...base, ...answer.items[i], destination: base.destination }))
-    if (answer.skip) Object.assign(answer.skip, answer.items[0])
     scope.store.saveOperation(answer.operation_id, entry)
     scope.invalidate(answer.review ? [answer.review.review_run.card_key] : answer.items.map(item => item.card_key))
   }
@@ -129,7 +132,7 @@ export class Actions {
     if (!target || target.id !== frozen.target_id) throw new Conflict(changed)
     const raw = await scope.source.readPacket(target)
     const hold = cardHold(raw, await scope.source.readHold?.(target))
-    const verdict = scope.store.latestVerdict(target.key, target.id)
+    const verdict = scope.store.latestVerdict(target.key, target.id, scope.source.kind === 'live' ? releasedResults(this.root) : undefined)
     // A result that was current when the owner chose the card must still be current.
     const stale = staleReason(raw, verdict)
     if (stale && frozen.verdict_currency === 'current') throw new Conflict(stale)
@@ -141,6 +144,7 @@ export class Actions {
       || packet.contract_version !== frozen.contract_version || packet.packet_version !== frozen.packet_version
       || packet.build.revision !== frozen.build_revision || (verdict?.logged_at ?? null) !== frozen.verdict_at
       || (rank.decision?.question ?? null) !== (frozen.question ?? null)
+      || (rank.approvalText ?? null) !== (frozen.approval_text ?? null)
       || hold || rank.destination !== frozen.destination || (skip?.path ?? null) !== frozen.skip_path
       || (purpose === 'batch' ? !rank.eligible || skip : rank.bucket === 'gathering')) throw new Conflict(changed)
   }
@@ -170,10 +174,10 @@ export class Actions {
         const row = snapshot.data.cards.find(row => row.card_key === ref.card_key)
         const destination = approvalDestination(row?.destination)
         if (row?.question_incomplete) throw new Conflict(QUESTION_INCOMPLETE)
-        if (!row || row.packet_version !== ref.packet_version || !destination || row.hold || row.read_status !== 'found'
+        if (!row || row.verdict_at !== ref.verdict_at || (row.owner_question ?? null) !== ref.question || row.packet_version !== ref.packet_version || !destination || row.hold || row.read_status !== 'found'
           || (!row.eligible && (request.purpose === 'batch' || row.bucket !== 'needs_input'))) throw new Conflict(changed)
         return { card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at,
-          question: row.owner_question ?? null, review_cycle_id: row.review_cycle_id, packet_version: row.packet_version, contract_version: row.contract_version,
+          approval_text: row.approval_text, question: row.owner_question ?? null, review_cycle_id: row.review_cycle_id, packet_version: row.packet_version, contract_version: row.contract_version,
           build_revision: row.build_revision, verdict_currency: row.verdict_currency, destination, skip_path: row.skip_path,
           verb: destination === 'Done' ? 'Accept Final' : 'Accept Review' }
       })
@@ -202,7 +206,7 @@ export class Actions {
     await this.authorize(scope, req, login)
     if (scope.store.claim(selection.selection_id, request.operation_id) === false) throw new Conflict('Selection already submitted.')
     answer.selection_id = selection.selection_id
-    answer.items = selection.items.map(item => ({ card_key: item.card_key, card_title: String(item.card_title), question: item.question,
+    answer.items = selection.items.map(item => ({ card_key: item.card_key, card_title: String(item.card_title), question: item.question, approval_text: item.approval_text,
       result: 'uncertain', reason: 'Submission has not finished.', receipt: null, destination: item.destination, read_back_at: null }))
     answer.approval = { operation_id: request.operation_id, selection_id: selection.selection_id, approved_by: login,
       recommended_by: 'Inspector', approved_at: now(), items: selection.items.map((item, index) => ({ ...answer.items[index]!, ...item })) }
@@ -262,7 +266,7 @@ export class Actions {
       answer.review = this.reviewAnswer(request.operation_id, target.key, 'refresh', packet.packet_version)
       await this.reviews.run(scope, target, packet, answer.review, answer.skip.evidence_request, () => this.save(scope, entry), true)
       item.result = 'skipped'
-      item.reason = answer.skip.evidence_request.result?.blocker ?? 'Inspector returned the requested evidence.'
+      item.reason = answer.skip.evidence_request.result?.blocker ?? answer.review.review_run.message
     }
     this.save(scope, entry)
     return tinsnipsOperationAnswerSchema.parse(answer)
@@ -295,7 +299,7 @@ export class Actions {
           return
         }
         item.result = write.verb === 'Reject Review' ? 'skipped' : 'accepted'
-        item.reason = write.reason ?? null
+        item.reason = typeof item.approval_text === 'string' ? item.approval_text : write.reason ?? null
       } else if (result.outcome === 'not-saved') {
         // A skipped approval leaves the card alone. A refused return is a failure: the owner asked for it.
         item.result = stale && write.verb !== 'Reject Review' ? 'skipped' : 'failed'

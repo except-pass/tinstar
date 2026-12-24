@@ -15,6 +15,8 @@ export interface ApproveIntent {
 }
 
 export interface ApproveItem {
+  verdictAt: string | null
+  ownerQuestion: string | null
   destination: string | null
   id: string
   packetVersion: string

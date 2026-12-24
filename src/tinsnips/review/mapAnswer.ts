@@ -51,6 +51,8 @@ function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     batchEligible: card.eligible && !card.hold && Boolean(approvalDestination(card.destination)),
     poster: card.poster_url ?? null,
     packetVersion: card.packet_version,
+    verdictAt: card.verdict_at ?? null,
+    ownerQuestion: card.owner_question ?? null,
   }
 }
 
@@ -140,7 +142,7 @@ function criterionFromDetail(
     gap: !inspector && worker?.state === 'pass' ? 'Not checked independently.' :
       supplied(detail?.gap) ?? ((inspector ?? worker)?.state === 'pass' ? null : supplied((inspector ?? worker)?.note) ?? 'Proof is missing.'),
     sourceLabel: supplied(detail?.source_label) ?? evidence?.source.kind ?? '',
-    sourceUrl: detail?.source_url ?? evidence?.source.url ?? evidence?.media[0]?.url ?? null,
+    sourceUrl: detail ? detail.source_url : evidence?.source.url ?? evidence?.media[0]?.url ?? null,
     sourceState: state,
     sourceUnavailableReason:
       supplied(detail?.source_unavailable_reason) ??
@@ -362,6 +364,9 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     sourceLine: [context?.site_or_env, context?.date_label, packet.build.revision, answer.record_label].map(supplied).filter(Boolean).join(' · '),
     packetVersion: packet.packet_version,
     revision: JSON.stringify([packet.packet_version, answer.verdict?.logged_at, answer.verdict_currency, answer.verdict_stale_reason]),
+    verdictAt: answer.verdict?.logged_at ?? null,
+    ownerQuestion: answer.decision?.question ?? null,
+    approvalText: answer.approval_text,
     approvalBlocker: answer.approval_blocker,
     reviewCycleId: packet.review_cycle_id,
   }

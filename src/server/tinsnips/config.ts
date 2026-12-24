@@ -58,3 +58,11 @@ export async function loadTinsnipsConfig(root = getConfigRoot()): Promise<Loaded
     return parseLoadedConfig({})
   }
 }
+
+export function releasedResults(root = getConfigRoot()): Record<string, string> {
+  try {
+    return z.record(z.string()).parse(JSON.parse(readFileSync(join(root, 'released.json'), 'utf8')))
+  } catch {
+    return {}
+  }
+}

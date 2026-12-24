@@ -11,7 +11,7 @@ import type { CardSource } from './source'
 import { IsolatedSource } from './isolated'
 import { SnapshotKeeper } from './snapshot'
 import { TinsnipsStore } from './store'
-import { loadTinsnipsConfig } from './config'
+import { loadTinsnipsConfig, releasedResults } from './config'
 import { join } from 'node:path'
 import { getConfigRoot } from '../configRoot'
 import { readBody } from '../api/readBody'
@@ -42,7 +42,7 @@ export class TinsnipsApi {
     this.posters = new Posters(store)
     this.clips = new LiveClips(liveSource, store, root ?? getConfigRoot())
     this.snapshots = {
-      live: new SnapshotKeeper(store, async () => Boolean(liveSource.jiraTarget) && (await loadTinsnipsConfig(this.root)).liveActions, this.clips.service),
+      live: new SnapshotKeeper(store, async () => Boolean(liveSource.jiraTarget) && (await loadTinsnipsConfig(this.root)).liveActions, this.clips.service, root),
       isolated: new SnapshotKeeper(isolatedStore, () => Boolean(isolatedSource.jiraTarget)),
     }
     this.actions = new Actions({
@@ -57,7 +57,7 @@ export class TinsnipsApi {
     const { answer, packets } = await this.snapshots.live.queue(this.liveSource)
     for (const row of answer.cards) {
       const packet = packets.get(row.card_key)
-      if (packet && row.verdict_currency === 'current') await this.clips.request(row.card_key, packet)
+      if (packet && clipResult(packet, this.actions.scopes.live.store.latestVerdict(row.card_key, String(row.target_id))) !== 'stale') await this.clips.request(row.card_key, packet)
     }
   }
 
@@ -160,7 +160,7 @@ export class TinsnipsApi {
             ? await this.posters.open(target.id, descriptor, () => source.openMedia!(target, mediaId, undefined, abort.signal), range)
             : packet
             ? this.clips.service.openMedia(cardKey, mediaId, packet.packet_version, {
-              range, media: descriptors, resultAt: clipResult(packet, this.actions.scopes.live.store.latestVerdict(cardKey, target.id)),
+              range, media: descriptors, resultAt: clipResult(packet, this.actions.scopes.live.store.latestVerdict(cardKey, target.id, releasedResults(this.root))),
             })
             : await source.openMedia(target, mediaId, range, abort.signal)
           if (opened.closedReason || !opened.body) {
@@ -201,6 +201,7 @@ export class TinsnipsApi {
           liveActions: Boolean(source.jiraTarget) && (scope === 'isolated' || config.liveActions),
           cardKey,
           snapshotId,
+          released: scope === 'live' ? releasedResults(this.root) : undefined,
           clips: scope === 'live' ? this.clips.service : undefined,
         })
         if (req.method === 'HEAD') {

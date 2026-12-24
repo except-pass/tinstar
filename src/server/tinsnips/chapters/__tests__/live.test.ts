@@ -44,6 +44,7 @@ beforeEach(() => {
   ] } }))
   store = new TinsnipsStore(join(root, 'live.sqlite'))
   packet = demoPacket()
+  writeFileSync(join(root, 'released.json'), JSON.stringify({ 'DEMO-1': verdict(null).logged_at }))
   opened = []
 })
 afterEach(() => {
@@ -169,4 +170,15 @@ it('keeps a card open when its clips were stored by an earlier version, and make
     server.closeAllConnections()
     server.close()
   }
+})
+
+it('replaces a waiting startup copy when a new result arrives', async () => {
+  const clips = new LiveClips(source(), store, root, { speak, clipJobs: { ffmpegExec } })
+  const waiting = clips.request('DEMO-1', packet)
+  packet = demoPacket({ packet_version: 'pkt-2' })
+  store.saveVerdict('DEMO-1', verdict(null))
+  await clips.request('DEMO-1')
+  await waiting
+  expect(clips.service.madeFor('DEMO-1', 'pkt-2', verdict(null).logged_at)).toBe(true)
+  expect(opened).toEqual(['5001'])
 })

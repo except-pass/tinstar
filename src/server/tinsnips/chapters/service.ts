@@ -4,6 +4,7 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import {
   VOICE_UNAVAILABLE_MESSAGE,
+  tinsnipsChapterSchema,
   tinsnipsReelAnswerSchema,
   type TinsnipsMediaDescriptor,
   type TinsnipsReelAnswer,
@@ -165,7 +166,7 @@ export class ChapterService {
     const voice_available = playable.length > 0 && playable.every(item => item.voice_available)
     return {
       card_key: cardKey,
-      state: current && card.made && chapters.every((item, i) => !card.rows[i]!.clip_path || item.current) ? 'made' : 'not_made',
+      state: current && card.made && chapters.every((item, i) => card.rows[i]!.chapter.fallback_reason !== 'render_failed' && (!card.rows[i]!.clip_path || item.current)) ? 'made' : 'not_made',
       chapters,
       notes: current ? card.notes : [],
       unavailable_reason: card.unavailable_reason,
@@ -224,11 +225,22 @@ export class ChapterService {
   }
 
   /** The private daily list of playable chapters. Written to the private folder only. */
-  buildReel(cards: ReelCard[], date = this.now().slice(0, 10)): DailyReelAnswer {
+  buildReel(cards: ReelCard[], date = this.now().slice(0, 10), unreadable: string[] = []): DailyReelAnswer {
     const chapters: CardChapter[] = []
-    const gaps: DailyReelAnswer['gaps'] = []
+    const gaps: DailyReelAnswer['gaps'] = unreadable.map(card_key => ({
+      card_key, chapter_id: null, kind: 'not_made', reason: 'The card could not be read.',
+    }))
     for (const card of new Map(cards.map(item => [item.card_key, item])).values()) {
-      const { chapters: own, state, notes } = this.read(card.card_key, card.packet_version, card.media, card.result_at)
+      let record: CardChapters
+      try {
+        record = this.read(card.card_key, card.packet_version, card.media, card.result_at)
+        tinsnipsChapterSchema.array().parse(record.chapters)
+        if (record.chapters.some(item => item.card_key !== card.card_key) || !Array.isArray(record.notes)) throw new Error('Invalid chapter record')
+      } catch {
+        gaps.push({ card_key: card.card_key, chapter_id: null, kind: 'not_made', reason: 'The saved clips could not be read.' })
+        continue
+      }
+      const { chapters: own, state, notes } = record
       if (!own.length) {
         gaps.push(state === 'made'
           ? { card_key: card.card_key, chapter_id: null, kind: 'no_clip', reason: notes.join(' ') || 'This card needs no clip.' }

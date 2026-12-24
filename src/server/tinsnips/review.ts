@@ -134,7 +134,10 @@ export class Reviews {
       scope.store.saveVerdict(target.key, { ...verdict, revision_id: run.revision_id, comments_read: packet.comment_marks })
       scope.verdictSaved?.(target.key)
       run.state = 'succeeded'
-      run.message = request?.result?.blocker ?? 'Inspector finished the read-only review.'
+      run.message = request?.result?.blocker ?? (request
+        ? scope.source.kind === 'live' ? 'Evidence received. The result is waiting for release.'
+          : typeof verdict.short_reason === 'string' ? verdict.short_reason : verdict.recommendation.intent
+        : 'Inspector finished the read-only review.')
     } catch (error) {
       const quota = error instanceof QuotaRefusalError || isQuotaRefusalText(String(error))
       fail(quota ? REVIEWER_QUOTA_MESSAGE : 'Inspector could not complete this check. Reopen the sources and try again.', quota)

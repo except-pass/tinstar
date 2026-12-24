@@ -37,7 +37,7 @@ const THIS_ACTION = /\b(?:this|these|that|those|such)\s+actions?\b/i
 const STOCK = new Set(('a an the this these that those such it its they them he she i we you your yours our owner worker is are was were be been do does did '
   + 'has have had may might can could shall should must will would need needs needed want what which who when how or and not no yes if with without '
   + 'for of to in on at by as so also still now here please proceed go ahead just now then today kindly continue see notes note comments comment details approve approves approved approval accept accepts accepted acceptable authorize authorized '
-  + 'allow allowed agree confirm decide decision ok okay fine right answer applies choice action actions change changes step steps item items part point '
+  + 'allow allowed agree confirm decide decision ok okay fine all right answer applies choice action actions change changes step steps item items part point '
   + 'points exception request question tested first below above shown listed described mentioned noted').split(' '))
 
 const names = (text: string) => (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).some(word => !STOCK.has(word))
@@ -47,7 +47,7 @@ export const pointsElsewhere = (question: string) => SHOWN_ELSEWHERE.test(questi
 
 /** Whether the words of the question alone say what it is about. */
 export function namesItsSubject(question: string): boolean {
-  if (pointsElsewhere(question)) return false
+  if (pointsElsewhere(question) || /^(?:see|read|refer to|check) (?:the )?(?:reports?|attachments?|files?|documents?)[.!]?$/i.test(question.trim())) return false
   const pointer = THIS_ACTION.exec(question)
   return names(pointer ? question.slice(0, pointer.index) : question)
 }

@@ -98,6 +98,9 @@ export const tinsnipsQueueCardSchema = z.object({
   remaining_question: nullableText,
   /** True when the question does not show what it is about. Such a card cannot be approved. */
   question_incomplete: z.boolean().optional(),
+  verdict_at: nullableText.optional(),
+  owner_question: nullableText.optional(),
+  approval_text: nullableText.optional(),
   hold: tinsnipsHoldSchema.nullable(),
   skip_path: skipPathSchema.nullable(),
   media_status: tinsnipsMediaStatusSchema,
@@ -322,6 +325,7 @@ export const tinsnipsCardAnswerSchema = z.object({
   /** What the current result asks, and what it is about. */
   decision: ownerDecisionSchema.nullable(),
   approval_blocker: nullableText.optional(),
+  approval_text: nullableText.optional(),
   worker_findings: z.array(reviewFindingSchema).optional(),
   /** The findings of the current result. */
   checks: z.array(tinsnipsCheckSchema).optional(),
@@ -378,6 +382,8 @@ export const tinsnipsSelectionPurposeSchema = z.enum(['single', 'batch'])
 export type TinsnipsSelectionPurpose = z.infer<typeof tinsnipsSelectionPurposeSchema>
 
 export const tinsnipsSelectionItemRefSchema = z.object({
+  verdict_at: shortLabel,
+  question: nullableText,
   card_key: shortLabel,
   packet_version: shortLabel,
 }).passthrough()

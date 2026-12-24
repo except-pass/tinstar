@@ -95,7 +95,11 @@ export async function runPilot(input: PilotInput, log: (line: string) => void = 
   const problems: Array<{ card_key: string; reason: string }> = []
   const cards: Array<{ packet: ReviewPacket; media: TinsnipsMediaDescriptor[] }> = []
   const list = (dir?: string) => dir ? readdirSync(dir).filter(name => name.endsWith('.json')) : []
-  for (const file of [...new Set([...list(input.packets), ...list(input.cards)])].sort()) {
+  const files = new Set([...list(input.packets), ...list(input.cards)])
+  for (const key of new Set(input.only)) {
+    if (!files.has(key + '.json')) problems.push({ card_key: key, reason: 'No card or packet was found.' })
+  }
+  for (const file of [...files].sort()) {
     const card_key = file.slice(0, -5)
     if (input.only?.length && !input.only.includes(card_key)) continue
     try {
@@ -103,6 +107,7 @@ export async function runPilot(input: PilotInput, log: (line: string) => void = 
       const copyPath = input.cards && join(input.cards, file)
       const copy = copyPath && existsSync(copyPath) ? readJson(copyPath) as Record<string, unknown> : undefined
       const packet = path && existsSync(path) ? reviewPacketSchema.parse(readJson(path)) : packetFromCopy(copy!)
+      if (packet.card_key !== card_key) throw new Error('The saved card key differs from the requested card.')
       cards.push({ packet, media: mediaFromPacket(packet, copy as { comments?: Array<{ body?: string }> } | undefined) })
     } catch (error) {
       problems.push({ card_key, reason: `The card could not be read. ${error instanceof Error ? error.message.slice(0, 300) : ''}` })
@@ -117,7 +122,7 @@ export async function runPilot(input: PilotInput, log: (line: string) => void = 
       const saved = verdicts.get(packet.card_key)
       return { card_key: packet.card_key, packet_version: packet.packet_version, media,
         result_at: saved ? usableVerdict(packet, saved)?.logged_at ?? 'stale' : null }
-    }), input.date)
+    }), input.date, problems.map(item => item.card_key))
     log(`Reel: ${reel.chapters.length} clips, ${reel.total_duration_s} s, ${reel.gaps.length} without a clip.`)
     return { results, problems, reel }
   }

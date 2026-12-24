@@ -23,11 +23,16 @@ function approvalIds(): ApproveIntent {
   return { selectionOperationId: newOperationId(), approveOperationId: newOperationId() }
 }
 
+const selectionVersion = (card: QueueCard | CardDetail) => JSON.stringify([card.packetVersion, card.verdictAt, card.ownerQuestion])
+const approvalItem = (card: QueueCard | CardDetail) => ({
+  id: card.id, packetVersion: card.packetVersion!, destination: card.destination,
+  verdictAt: card.verdictAt ?? null, ownerQuestion: card.ownerQuestion ?? null,
+})
 const revision = (card: CardDetail) => card.revision ?? card.packetVersion
 
 function versionsDiffer(queueCard: QueueCard | null, detail: CardDetail | null): boolean {
   if (!queueCard?.packetVersion || !detail) return false
-  return detail.packetVersion !== queueCard.packetVersion
+  return selectionVersion(detail) !== selectionVersion(queueCard)
 }
 
 export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
@@ -133,7 +138,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     returning.current = saved
     if (saved.selectedVersions) setSelection(saved.selectedVersions)
     else if (saved.selectedIds.length) {
-      setSelection(Object.fromEntries(queue.cards.filter(item => saved.selectedIds.includes(item.id)).map(item => [item.id, item.packetVersion])))
+      setSelection(Object.fromEntries(queue.cards.filter(item => saved.selectedIds.includes(item.id)).map(item => [item.id, selectionVersion(item)])))
     }
   }, [client, queue])
 
@@ -291,7 +296,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       return
     }
     if (!(await guardSend())) return
-    const items = [{ id: detail.id, packetVersion: detail.packetVersion, destination: detail.destination }]
+    const items = [approvalItem(detail)]
     const intent = intentFor(approveIntent, [liveQueue.snapshotId, items], approvalIds)
     setBusy(true)
     setCardError(null)
@@ -306,7 +311,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       if (item?.result === 'accepted') {
         approveIntent.current = null
         markHandled([item.id])
-        setMessage([item.id, 'Approved', item.destination ?? detail.destination].join(' · '))
+        setMessage([item.id, 'Approved', item.reason ?? item.destination ?? detail.destination].join(' · '))
         advance()
         await refreshQueue()
         return
@@ -316,6 +321,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     } catch (err: unknown) {
       if (err instanceof SelectionChanged) {
         approveIntent.current = null
+        setStagedApproval(false)
         setChangedMeanwhile(true)
         await reloadBoth(detail.id).catch(() => setQueueError('Could not refresh the queue.'))
       }
@@ -347,7 +353,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       }
       skipIntent.current = null
       markHandled([detail.id])
-      const result = { later: 'Review later', more_evidence: 'Evidence requested', request_changes: 'Changes requested' }
+      const result = { later: 'Review later', more_evidence: 'Evidence check', request_changes: 'Changes requested' }
       setMessage([detail.id, result[path], receipt.reason].filter(Boolean).join(' · '))
       advance()
       await refreshQueue()
@@ -380,11 +386,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }
 
   const selected = recommended(liveQueue.cards).filter(card =>
-    (!selection || selection[card.id] === card.packetVersion) &&
-    (detail?.id !== card.id || (detail.batchEligible && !detail.hold && detail.packetVersion === card.packetVersion)))
-  const versions = (cards: QueueCard[]) => Object.fromEntries(cards.map(card => [card.id, card.packetVersion]))
+    (!selection || selection[card.id] === selectionVersion(card)) &&
+    (detail?.id !== card.id || (detail.batchEligible && !detail.hold && !versionsDiffer(card, detail))))
+  const versions = (cards: QueueCard[]) => Object.fromEntries(cards.map(card => [card.id, selectionVersion(card)]))
   const remaining = selected.filter(card =>
-    flow.some(item => item.id === card.id && item.packetVersion === card.packetVersion))
+    flow.some(item => item.id === card.id && selectionVersion(item) === selectionVersion(card)))
   return (
     <>
       {!current && liveQueue.sample && <TestRecordsBand />}
@@ -424,6 +430,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       {current && !detailReady ? (
         <dialog className="reading" ref={node => { if (node && !node.open) node.showModal() }}
           aria-label={cardError ? current.title : 'Loading card'} onCancel={closeDetail}>
+          {message && <div className="toast" role="status">{message}</div>}
           <nav>
             {liveQueue.sample && <TestRecordsBand />}
             <div className="wrap">
@@ -560,7 +567,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               setBatchError('A selected card is missing its packet version.')
               return
             }
-            const items = batchCards.map(({ id, packetVersion, destination }) => ({ id, packetVersion: packetVersion!, destination }))
+            const items = batchCards.map(approvalItem)
             const intent = intentFor(batchIntent, [liveQueue.snapshotId, items], approvalIds)
             setBusy(true)
             setBatchError(null)
@@ -576,8 +583,13 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             }).catch(async (err: unknown) => {
               if (err instanceof SelectionChanged) {
                 batchIntent.current = null
-                const next = await refreshQueue()
-                setBatchCards(next ? recommended(next.cards).filter(card => items.some(item => item.id === card.id)) : [])
+                setBatchCards(null)
+                setMessage('The selection changed. Review the cards again.')
+                if (current) {
+                  setChangedMeanwhile(true)
+                  await reloadBoth(current.id).catch(() => setQueueError('Could not refresh the queue.'))
+                } else await refreshQueue()
+                return
               }
               setBatchError(errorMessage(err, 'Batch approval was refused.'))
             }).finally(() => {

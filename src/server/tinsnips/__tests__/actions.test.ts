@@ -209,12 +209,13 @@ it('answers the current owner question once and records it in a single approval'
   expect(row).toMatchObject({ destination: 'Done', eligible: false })
   const selection = tinsnipsSelectionOkSchema.parse(await call('selection', {
     scope: 'isolated', purpose: 'single', operation_id: 'select-owner', snapshot_id: queue.snapshot_id,
-    items: [{ card_key: row.card_key, packet_version: row.packet_version }],
+    items: [{ card_key: row.card_key, packet_version: row.packet_version, verdict_at: row.verdict_at, question: row.owner_question }],
   })).data
   const receipt = tinsnipsOperationOkSchema.parse(await call('approve', {
     selection_id: selection.selection_id, operation_id: 'approve-owner', confirmed: true,
   })).data
-  expect(receipt.items[0]).toMatchObject({ result: 'accepted', question: row.remaining_question })
+  expect(row.approval_text).toContain(row.remaining_question!)
+  expect(receipt.items[0]).toMatchObject({ result: 'accepted', question: row.remaining_question, reason: row.approval_text })
   expect(source.writes).toEqual(['DEMO-201'])
 })
 
@@ -231,4 +232,31 @@ it('requires a safe yes and a known destination for owner approval', () => {
     expect(result.destination).toBeNull()
     expect(result.blocker).toBeTruthy()
   }
+})
+
+it('accepts only the existing result or the recorded completed action', () => {
+  const { packet, verdict } = fixture.cards[0]!
+  const rank = (open_question: string, what_was_done: string | null = null) => rankCard({
+    packet, readStatus: 'found', verdict: { ...verdict!, open_question, exception_record: { comparison: { what_was_done } } },
+  })
+  expect(rank('May we deploy the lamp change?').destination).toBeNull()
+  expect(rank('Do you approve replacing the lamp?', 'The switch was repaired.').destination).toBeNull()
+  expect(rank('Do you approve this action?', 'Replace the lamp.').destination).toBeNull()
+  expect(rank('Should the result be accepted?').destination).toBe('Done')
+  expect(rank('Which answer applies, A or B?').blocker).toContain('choice')
+  for (const question of ['Do you approve this action?', 'Do you approve the action shown below?', 'Do you approve replacing the lamp?']) {
+    expect(rank(question, 'The lamp was replaced.')).toMatchObject({ destination: 'Done',
+      approvalText: 'Approve accepts “The lamp was replaced.” and moves this card to Done.' })
+  }
+})
+
+it('refuses a different displayed result for single and batch selections', async () => {
+  const { call, source } = await setup()
+  const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated')).data
+  for (const purpose of ['single', 'batch']) {
+    expect(await call('selection', { ...fixture.requests.selection, snapshot_id: queue.snapshot_id, purpose,
+      operation_id: 'changed-' + purpose, items: [{ ...fixture.requests.selection.items[0], verdict_at: '2026-01-01T00:00:00Z' }] }))
+      .toMatchObject({ error: { code: 'CONFLICT' } })
+  }
+  expect(source.writes).toEqual([])
 })

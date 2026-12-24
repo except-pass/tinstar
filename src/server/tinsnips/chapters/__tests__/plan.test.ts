@@ -169,3 +169,8 @@ describe('chapter plan', () => {
     expect(buildRelation('https://example.test/pull/1', 'a7f05bc433')).toBe('unknown')
   })
 })
+
+it('does not substitute another recording for a missing named file', () => {
+  expect(times('Video missing.mp4 at 0:12 shows the failure.')).toEqual([])
+  expect(times('lamp.mp4 at 0:05. Video missing.mp4 at 0:12.')).toEqual([['lamp.mp4', 5]])
+})

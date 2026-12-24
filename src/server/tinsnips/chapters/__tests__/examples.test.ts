@@ -9,7 +9,7 @@ import { findComparisons } from '../comparisons'
 import { planChapters } from '../plan'
 import { ChapterService } from '../service'
 import type { FetchMedia } from '../types'
-import { findHold, holdsNumber } from '../written'
+import { findMeasurements, findHold, holdsNumber } from '../written'
 import { demoComment, demoContext, demoMedia, demoPacket, demoVerdict } from './demo'
 
 let dir: string
@@ -146,4 +146,17 @@ it('keeps the stated limit out of observed measurements', async () => {
   const packet = demoPacket({ findings: [finding('Limit 100 ms. Observed 150 ms.')] })
   const result = await service().make({ packet, media: [demoMedia('7', 'run.txt')] }, fetchMedia)
   expect(result.chapters[0]!.blocks![0]).toMatchObject({ format: 'measurement', rows: [{ observed: '150', threshold: '100 ms' }] })
+})
+
+it('only lifts the named blocker on an affirmative release', () => {
+  const held = demoComment('1', 'Blocked by DEMO-91 and DEMO-92.')
+  const hold = (text: string) => findHold(demoPacket({ evidence: [held, demoComment('2', text)] }))
+  expect(hold('DEMO-91 is unblocked, but we are still blocked by DEMO-92.')?.waits_for).toBe('DEMO-92')
+  expect(hold('DEMO-91 is not unblocked.')?.waits_for).toBe('DEMO-91')
+})
+
+it('keeps equal measurements separate and matches only the named limit', () => {
+  const note = 'Startup limit 100 ms. Shutdown limit 500 ms. Shutdown took 400 ms.'
+  const rows = findMeasurements(demoPacket(), [finding(note), { ...finding('Startup limit 100 ms. Shutdown took 400 ms.'), criterion_id: 'AC-02' }], [demoMedia('7', 'run.txt')])
+  expect(rows.map(row => row.expected)).toEqual(['500', null])
 })

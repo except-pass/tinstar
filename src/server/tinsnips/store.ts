@@ -87,7 +87,7 @@ export class TinsnipsStore {
     return Number(old.changes) + Number(saved.changes) > 0
   }
 
-  latestVerdict(cardKey: string, cardId?: string): ReviewerVerdictRef | null {
+  latestVerdict(cardKey: string, cardId?: string, released?: Record<string, string>): ReviewerVerdictRef | null {
     const row = this.db.prepare(`
       SELECT payload FROM verdicts WHERE card_key = ? ORDER BY logged_at DESC LIMIT 1
     `).get(cardKey) as { payload: string } | undefined
@@ -97,6 +97,7 @@ export class TinsnipsStore {
       (_, id: string) => `/api/tinsnips/media/${encodeURIComponent(cardKey)}/${id}`)
     const verdict = JSON.parse(payload) as ReviewerVerdictRef
     // A key reused for another record must not inherit the saved review.
+    if (released && released[cardKey] !== verdict.logged_at) return null
     if (cardId && verdict.saved_card_id && verdict.saved_card_id !== cardId) return null
     return verdict
   }
@@ -123,6 +124,8 @@ export class TinsnipsStore {
   skip(cardKey: string, cycle: string, version: string): TinsnipsSkipRequest | null {
     const row = this.db.prepare('SELECT payload FROM skips WHERE card_key = ?').get(cardKey) as { payload: string } | undefined
     const skip = row ? JSON.parse(row.payload) as TinsnipsSkipRequest : null
+    if (skip?.path === 'more_evidence' && this.requests(cardKey, cycle).some(item =>
+      item.request_id === skip.operation_id && item.state === 'answered')) return null
     return skip?.review_cycle_id === cycle && skip.packet_version === version ? skip : null
   }
 
@@ -147,13 +150,16 @@ export class TinsnipsStore {
     const read = <T>(sql: string) => (this.db.prepare(sql).all() as Array<{ payload: string }>).map(row => JSON.parse(row.payload) as T)
     for (const run of read<TinsnipsReviewRun>("SELECT payload FROM review_runs WHERE json_extract(payload, '$.state') = 'running'")) this.saveReviewRun(stop(run))
     for (const request of read<EvidenceRequest>("SELECT payload FROM evidence_requests WHERE json_extract(payload, '$.state') = 'open'")) this.saveRequest(block(request))
-    for (const entry of read<{ answer: TinsnipsOperationAnswer }>("SELECT payload FROM operations WHERE json_extract(payload, '$.answer.review.review_run.state') = 'running'")) {
+    for (const entry of read<{ answer: TinsnipsOperationAnswer; writes: Record<string, unknown> }>(
+      "SELECT payload FROM operations WHERE json_extract(payload, '$.answer.review.review_run.state') = 'running' OR json_extract(payload, '$.answer.reconciled') = 0")) {
       const { answer } = entry
-      stop(answer.review!.review_run)
-      if (answer.skip?.evidence_request) {
-        block(answer.skip.evidence_request)
-        answer.skip.reason = message
-        for (const item of answer.items) item.reason = message
+      if (answer.review?.review_run.state === 'running') stop(answer.review.review_run)
+      const request = answer.skip?.evidence_request
+      if (request?.state === 'open') block(request)
+      for (const item of answer.items) {
+        if (item.result !== 'uncertain' || entry.writes[item.card_key]) continue
+        item.result = 'skipped'
+        item.reason = request?.result?.blocker ?? (request?.state === 'answered' ? 'Evidence received.' : 'The change was never sent.')
       }
       this.saveOperation(answer.operation_id, entry)
     }
@@ -175,7 +181,11 @@ export class TinsnipsStore {
     return row ? JSON.parse(row.payload) : null
   }
 
-  saveOperation(operationId: string, payload: unknown) {
+  saveOperation(operationId: string, payload: { answer: TinsnipsOperationAnswer }) {
+    const { answer } = payload
+    answer.reconciled = answer.items.every(item => item.result !== 'uncertain')
+    if (answer.approval) answer.approval.items = answer.approval.items.map((base, i) => ({ ...base, ...answer.items[i], destination: base.destination }))
+    if (answer.skip) Object.assign(answer.skip, answer.items[0])
     this.db.prepare(`
       INSERT INTO operations (operation_id, payload) VALUES (?, ?)
       ON CONFLICT(operation_id) DO UPDATE SET payload = excluded.payload

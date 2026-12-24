@@ -1,4 +1,5 @@
-import { demoComment } from '../chapters/__tests__/demo'
+import { buildPresentationOverlay } from '../overlay'
+import { demoComment, demoMedia, demoPacket } from '../chapters/__tests__/demo'
 import { createServer, type Server } from 'node:http'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -293,7 +294,8 @@ it('resumes only current saved reviews and remembers versions with no clip to pr
 })
 
 it('honours a blocker comment in queue and detail without overriding the card’s own hold', async () => {
-  const { source, base, liveStore } = await startApi()
+  const { source, base, liveStore, root } = await startApi()
+  await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': TINSNIPS_API_FIXTURE_V1.cards[1]!.verdict!.logged_at }))
   const card = structuredClone(TINSNIPS_API_FIXTURE_V1.cards.find(item => item.packet.card_key === 'DEMO-202')!)
   const text = 'Blocked by DEMO-99.'
   card.packet.evidence.push(demoComment('7', text))
@@ -308,7 +310,8 @@ it('honours a blocker comment in queue and detail without overriding the card’
 })
 
 it('uses only labelled context or the saved review for the two story headings', async () => {
-  const { source, base, liveStore } = await startApi()
+  const { source, base, liveStore, root } = await startApi()
+  await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': TINSNIPS_API_FIXTURE_V1.cards[1]!.verdict!.logged_at }))
   const card = TINSNIPS_API_FIXTURE_V1.cards.find(item => item.packet.card_key === 'DEMO-202')!
   vi.spyOn(source, 'readFacts').mockResolvedValue({
     description: 'These rows overlap. The timer is unrelated.', area: null, card_url: null, parent: null,
@@ -320,4 +323,33 @@ it('uses only labelled context or the saved review for the two story headings', 
   liveStore.saveVerdict(card.packet.card_key, { ...card.verdict!, problem: 'Rows overlap.', asked_for: 'Increase row spacing.' })
   expect(await context()).toMatchObject({ problem: 'Rows overlap.', original_design_intent: 'Increase row spacing.' })
   expect((await context()).from_card).toBeUndefined()
+})
+
+it('shows only the released live result even across cached queue reads', async () => {
+  const { base, source, liveStore, root } = await startApi()
+  const { packet, verdict } = TINSNIPS_API_FIXTURE_V1.cards[0]!
+  source.replace([packet])
+  liveStore.saveVerdict(packet.card_key, verdict!)
+  const row = async () => tinsnipsQueueOkSchema.parse(await (await fetch(base + '/api/tinsnips/queue', { headers: ownerHeaders })).json()).data.cards[0]
+  const hidden = { bucket: 'gathering', eligible: false, remaining_question: null, destination: null, owner_question: null }
+  expect(await row()).toMatchObject(hidden)
+  await writeFile(join(root, 'released.json'), '{}')
+  expect(await row()).toMatchObject(hidden)
+  await writeFile(join(root, 'released.json'), JSON.stringify({ [packet.card_key]: verdict!.logged_at }))
+  expect(await row()).toMatchObject({ bucket: 'needs_input', owner_question: verdict!.recommendation.remaining_question })
+  liveStore.saveVerdict(packet.card_key, { ...verdict!, logged_at: '2026-12-23T12:00:00Z' })
+  vi.spyOn(source, 'readHold').mockResolvedValue({ kind: 'decision', text: 'Which lamp?' })
+  expect(await row()).toMatchObject(hidden)
+  const card = await (await fetch(base + '/api/tinsnips/card/' + packet.card_key, { headers: ownerHeaders })).json()
+  expect(card.data).toMatchObject({ bucket: 'gathering', verdict: null, decision: null, hold: null, chapters: [] })
+})
+
+it('uses the card media address for a worker attachment in checks and history', () => {
+  const media = demoMedia('5001', 'lamp.mp4')
+  const evidence = demoComment('1', 'Lamp on.', { source: { id: '5001', kind: 'jira_attachment', url: null } })
+  const packet = demoPacket({ evidence: [evidence], findings: [{ ...TINSNIPS_API_FIXTURE_V1.cards[0]!.packet.findings[0]!,
+    basis: 'reported', criterion_id: 'AC-01', evidence_ids: [evidence.evidence_id] }] })
+  const { context } = buildPresentationOverlay({ packet, media: [media], chapters: [] })
+  expect(context.check_details['AC-01']?.source_url).toBe(media.media_url)
+  expect(context.sources_history.find(item => item.entry_id === evidence.evidence_id)?.links[0]?.url).toBe(media.media_url)
 })

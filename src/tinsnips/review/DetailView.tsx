@@ -609,13 +609,12 @@ export function DetailView({
       <footer>
         <div className="wrap">
           <div className="transit">
-            {gathering ? 'Still gathering evidence' : !actionsEnabled ? 'Read only. Live actions are off.' : card.destination ? (
-              <>
-                {card.finding.remainingQuestion ? 'Approve answers yes and moves this card to ' : 'Approval moves this card to '}<b>{card.destination}</b>
-              </>
+            {gathering ? 'Still gathering evidence' : card.destination ? (
+              card.approvalText ?? <>Approval moves this card to <b>{card.destination}</b></>
             ) : (
               card.approvalBlocker ?? (card.finding.questionIncomplete ? 'Approve is off until Inspector asks again.' : 'No destination recorded.')
             )}
+            {!enabled && <> <span>Read only. Live actions are off.</span></>}
             {stagedApproval ? ' · Approval staged. Tap Approve to confirm.' : ''}
           </div>
           <div className="rc">

@@ -75,3 +75,9 @@ describe('what the owner is asked', () => {
     expect(result('Is the lamp blue, and 3 more, see the notes?', {}, 'gathering')).toMatchObject({ asks: 'worker', answerable: true })
   })
 })
+
+it('requires a subject beyond a pointer to a report', () => {
+  expect(result('Is that all right?')?.answerable).toBe(false)
+  expect(result('Is this acceptable?\nSee the report.')?.answerable).toBe(false)
+  expect(result('Is the blue lamp all right?')?.answerable).toBe(true)
+})

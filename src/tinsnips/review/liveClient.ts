@@ -178,10 +178,11 @@ export class LiveTinSnipsClient implements TinSnipsClient {
           operation_id: intent.selectionOperationId,
           snapshot_id: snapshotId,
           purpose,
-          items: items.map((item) => ({ card_key: item.id, packet_version: item.packetVersion })),
+          items: items.map((item) => ({ card_key: item.id, packet_version: item.packetVersion, verdict_at: item.verdictAt, question: item.ownerQuestion })),
           filter: purpose === 'batch' ? { filter: 'recommended' } : null,
         }),
       })
+      if (selectionResponse.status === 409) throw new SelectionChanged()
       return readOk(selectionResponse, (value) => tinsnipsSelectionOkSchema.parse(value))
     }
 
@@ -196,8 +197,9 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     const frozen = selection.data
     if (frozen.scope !== this.scope || frozen.snapshot_id !== snapshotId ||
         frozen.items.length !== items.length || frozen.destinations.length !== items.length ||
-        !items.every(({ id, packetVersion, destination }) =>
-          frozen.items.some(item => item.card_key === id && item.packet_version === packetVersion && item.destination === destination) &&
+        !items.every(({ id, packetVersion, destination, verdictAt, ownerQuestion }) =>
+          frozen.items.some(item => item.card_key === id && item.packet_version === packetVersion &&
+            item.verdict_at === verdictAt && (item.question ?? null) === ownerQuestion && item.destination === destination) &&
           frozen.destinations.some(item => item.card_key === id && item.destination === destination))) {
       throw new SelectionChanged()
     }

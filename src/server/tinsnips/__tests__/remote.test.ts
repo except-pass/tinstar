@@ -67,7 +67,7 @@ it('reads remote contract and media, handles ignored Range, and keeps an edited 
     expect(await importVerdicts(root, store)).toMatchObject({ unchanged: 1 })
     expect(lists).not.toHaveBeenCalled()
     expect(reads).not.toHaveBeenCalled()
-    const queue = () => buildQueueAnswer({ source, store, liveActions: false })
+    const queue = () => buildQueueAnswer({ source, store, released: { [key]: at }, liveActions: false })
     expect((await queue()).cards[0]?.verdict_currency).toBe('current')
     expect(reads).toHaveBeenCalledTimes(1)
     record.comments[0]!.body += ' Correction: only one row.'

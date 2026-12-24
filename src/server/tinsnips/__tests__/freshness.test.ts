@@ -48,7 +48,7 @@ async function setup() {
   const queue = async () => {
     const previous = copies
     copies = new Map()
-    return buildQueueAnswer({ source, store, liveActions: false, previous, copies })
+    return buildQueueAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false, previous, copies })
   }
   const packet = () => packetFromCopy({ ...record, attachments: [] })
   return { root, store, source, card, comments, record, remote, queue, packet }
@@ -72,17 +72,17 @@ it('treats a result as outdated after a comment is added or edited, but not afte
   expect((await queue()).cards[0]).toMatchObject({ bucket: 'recommended', eligible: true, verdict_stale_reason: null })
 
   comments.push({ id: '3', body: 'Reject Review via Tin Star (tinsnips-owner:demo)\nReason: Sample', created_at: later })
-  expect((await buildQueueAnswer({ source, store, liveActions: false })).cards[0]?.eligible).toBe(true)
+  expect((await buildQueueAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false })).cards[0]?.eligible).toBe(true)
 
   comments[2] = { id: '3', body: 'Please do not approve this yet.', created_at: later }
   expect(packet().packet_version).toBe(version)
   const stale = { verdict_currency: 'stale', eligible: false, verdict_stale_reason: COMMENT_ADDED_MESSAGE }
-  expect((await buildQueueAnswer({ source, store, liveActions: false })).cards[0]).toMatchObject(stale)
-  expect(await buildCardAnswer({ source, store, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })).toMatchObject(stale)
+  expect((await buildQueueAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false })).cards[0]).toMatchObject(stale)
+  expect(await buildCardAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })).toMatchObject(stale)
 
   comments.pop()
   comments[1]!.body = 'Tested on the phone. It froze.'
-  expect((await buildQueueAnswer({ source, store, liveActions: false })).cards[0]).toMatchObject(stale)
+  expect((await buildQueueAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false })).cards[0]).toMatchObject(stale)
 })
 
 it('takes the comments that an imported result has seen from its saved copy', async () => {
@@ -150,7 +150,8 @@ it('reads a card again after its attachments could not be read', async () => {
 })
 
 it('follows a blocker on another card although this card was not edited', async () => {
-  const { card, queue } = await setup()
+  const { card, queue, store, packet } = await setup()
+  store.saveVerdict('DEMO-51', positive(packet()))
   card.blocker = { type: 'Work' }
   card.prerequisite = { state: 'waiting' }
   expect((await queue()).cards[0]?.hold?.kind).toBe('blocker')
@@ -168,14 +169,15 @@ it('links opened files through TinSnips and keeps the internal address out of th
   verdict.opened_evidence[0]!.media = [{ kind: 'text_attachment', url, caption: 'Log' }]
   store.saveVerdict('DEMO-51', { ...verdict, proof_links: [{ label: 'Log', url, kind: 'attachment' },
     { label: 'Log', url: new URL(url).pathname + new URL(url).search, kind: 'attachment' }] })
-  const answer = await buildCardAnswer({ source, store, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })
+  const answer = await buildCardAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })
   expect(JSON.stringify(answer)).not.toMatch(/backend\.invalid|api\/reconciliation/)
   expect(answer.packet.evidence.find(item => item.evidence_id === 'opened')?.media[0]?.url).toBe('/api/tinsnips/media/DEMO-51/4')
 })
 
 it('keeps every unresolved hold even when its comment is not proof', async () => {
-  const { source, store, comments } = await setup()
-  const card = () => buildCardAnswer({ source, store, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })
+  const { source, store, comments, packet } = await setup()
+  store.saveVerdict('DEMO-51', positive(packet()))
+  const card = () => buildCardAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })
   comments.push({ id: '2', created_at: checked, body: 'Blocked by DEMO-91.' },
     { id: '3', created_at: later, body: 'Blocked by DEMO-92.' },
     { id: '4', created_at: later, body: 'DEMO-92 is unblocked.' })

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { expect, it, onTestFinished } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
 import { COMMENT_ADDED_MESSAGE, type ReviewPacket } from '../../../shared/reviewPacket'
-import { tinsnipsCardOkSchema, tinsnipsOperationOkSchema, tinsnipsQueueOkSchema, tinsnipsReviewOkSchema, tinsnipsSelectionOkSchema, type TinsnipsScope } from '../../../shared/tinsnipsApi'
+import { tinsnipsCardOkSchema, tinsnipsOperationAnswerSchema, tinsnipsOperationOkSchema, tinsnipsQueueOkSchema, tinsnipsReviewOkSchema, tinsnipsSelectionOkSchema, type TinsnipsScope } from '../../../shared/tinsnipsApi'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
 import type { Reviewer } from '../review'
@@ -27,6 +27,7 @@ async function setup(liveActions = false) {
   const switchLive = (on: boolean) => writeFile(join(root, 'config.json'),
     JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) }, tinsnips: { liveActions: on } }))
   await switchLive(liveActions)
+  await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': live.latestVerdict('DEMO-202')!.logged_at }))
   const servers: Array<ReturnType<typeof createServer>> = []
   onTestFinished(async () => {
     for (const server of servers) { server.closeAllConnections(); server.close() }
@@ -53,7 +54,8 @@ const cardOf = async (call: Call, key: string) => tinsnipsCardOkSchema.parse(awa
 async function select(call: Call, scope: TinsnipsScope, key: string) {
   const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=' + scope)).data
   return tinsnipsSelectionOkSchema.parse(await call('selection', { operation_id: 'select', scope, snapshot_id: queue.snapshot_id, purpose: 'batch',
-    items: [{ card_key: key, packet_version: queue.cards.find(row => row.card_key === key)!.packet_version }] })).data
+    items: [{ card_key: key, packet_version: queue.cards.find(row => row.card_key === key)!.packet_version,
+      verdict_at: queue.cards.find(row => row.card_key === key)!.verdict_at, question: null }] })).data
 }
 const evidenceFor = (packet: ReviewPacket) => ({ operation_id: 'request', scope: 'isolated', card_key: packet.card_key,
   review_cycle_id: packet.review_cycle_id, packet_version: packet.packet_version, path: 'more_evidence', request_text: 'Show the receipt after a retry' })
@@ -136,6 +138,8 @@ it('ends a check that was running when the server stopped', async () => {
   expect(card.evidence_requests.at(-1)).toMatchObject({ state: 'blocked', result: { blocker: expect.stringContaining('interrupted') } })
   const replay = tinsnipsOperationOkSchema.parse(await again('skip', fixture.requests.skip_more_evidence)).data
   expect(replay.review?.review_run.state).toBe('failed')
+  expect(replay).toMatchObject({ reconciled: true, skip: { result: 'skipped', reason: expect.stringContaining('interrupted') },
+    items: [{ result: 'skipped', reason: expect.stringContaining('interrupted') }] })
 })
 
 it('runs an evidence request after the check that is already running', async () => {
@@ -172,4 +176,32 @@ it('confirms an unclear approval after live actions were switched off, without a
   await switchLive(false)
   expect(tinsnipsOperationOkSchema.parse(await call('operation/approve')).data.items[0]?.result).toBe('accepted')
   expect(other.writes).toEqual(['DEMO-202'])
+})
+
+it('closes an answered request with its finding and clears the requested label', async () => {
+  const { start, packets } = await setup()
+  const packet = packets.find(item => item.card_key === 'DEMO-202')!
+  const call = await start(async (_source, _target, input) => ({
+    ...verdictFor(input), short_reason: 'The lamp is blue.',
+    evidence_request_resolution: { request_id: input.evidence_requests[0]!.request_id, state: 'answered',
+      evidence_ids: [input.evidence[0]!.evidence_id], blocker: null },
+  }))
+  const answer = tinsnipsOperationOkSchema.parse(await call('skip', evidenceFor(packet))).data
+  expect(answer.skip?.reason).toBe('The lamp is blue.')
+  expect(await cardOf(call, packet.card_key)).toMatchObject({ skip_path: null, evidence_requests: [{ state: 'answered' }] })
+})
+
+it('finalizes only unsent batch items on restart', async () => {
+  const { store, start } = await setup()
+  const answer = tinsnipsOperationAnswerSchema.parse(fixture.operation)
+  answer.items = answer.items.slice(0, 2)
+  answer.approval!.items = answer.approval!.items.slice(0, 2)
+  for (const item of answer.items) item.result = 'uncertain'
+  const entry = { answer, writes: { 'DEMO-202': { operation_id: 'sent' } } }
+  store.saveOperation(answer.operation_id, entry)
+  await start()
+  const saved = store.operation(answer.operation_id) as typeof entry
+  expect(saved.answer.reconciled).toBe(false)
+  expect(saved.answer.items.map(item => item.result)).toEqual(['uncertain', 'skipped'])
+  expect(saved.answer.approval?.items[1]?.reason).toContain('never sent')
 })

@@ -33,6 +33,12 @@ export function buildPresentationOverlay(input: {
   parent?: { label: string; key: string; url: string | null } | null
 }): PacketPresentationOverlay {
   const packet = input.packet
+  const attachment = (item: ReviewPacket['evidence'][number]) => input.media.find(media =>
+    media.card_key === packet.card_key && media.current && media.access === 'available'
+    && media.media_id === item.source.id)
+  const sourceUrl = (item: ReviewPacket['evidence'][number]) => item.source.kind === 'jira_attachment'
+    ? attachment(item)?.media_url ?? null
+    : item.source.url ?? item.media[0]?.url ?? null
   const design = packet.design_context?.original
   const checkDetails: PacketPresentationOverlay['context']['check_details'] = {}
   for (const criterion of packet.plan) {
@@ -41,14 +47,15 @@ export function buildPresentationOverlay(input: {
     const evidence = worker?.evidence_ids.map(id => packet.evidence.find(item => item.evidence_id === id)).find(Boolean)
     const mediaItem = evidence?.media[0]
     const chapter = input.chapters.find(item => item.current && item.criterion_ids.includes(criterion.criterion_id))
-    const source = input.media.find(item => item.current && item.access === 'available'
-      && (item.media_id === evidence?.source.id || item.media_url === mediaItem?.url))
+    const source = evidence?.source.kind === 'jira_attachment' ? attachment(evidence)
+      : input.media.find(item => item.card_key === packet.card_key && item.current && item.access === 'available'
+        && (item.media_id === evidence?.source.id || item.media_url === mediaItem?.url))
     checkDetails[criterion.criterion_id] = {
       worker_observation: recordedText(worker?.note ?? evidence?.observation),
       inspector_result: recordedText(input.verdict && finding?.basis === 'independent' ? finding.note : null),
       gap: finding && finding.state !== 'pass' ? recordedText(finding.note) : null,
       source_label: recordedText(evidence?.source.id ?? mediaItem?.caption),
-      source_url: evidence?.source.url ?? mediaItem?.url ?? null,
+      source_url: evidence ? sourceUrl(evidence) : null,
       source_unavailable_reason: evidence?.access.status === 'inaccessible'
         ? recordedText(evidence.access.reason)
         : evidence ? null : NOT_RECORDED,
@@ -145,14 +152,15 @@ export function buildPresentationOverlay(input: {
         const caption = item.media[0]?.caption.trim()
         const description = recordedText(item.observation)
         const extra = caption && !description.includes(caption) ? caption : null
+        const url = item.source.kind === 'jira_attachment' ? sourceUrl(item) : item.media[0]?.url
         const entry = {
           entry_id: item.evidence_id,
           title: recordedText(item.source.id),
           description,
           superseded: item.build_revision !== packet.build.revision,
           inferred: false,
-          links: item.media[0]?.url
-            ? [{ label: label(caption), url: item.media[0].url, unavailable_reason: null }]
+          links: url
+            ? [{ label: label(caption ?? item.source.id), url, unavailable_reason: null }]
             : [],
         }
         if (!extra) return [entry]
@@ -224,7 +232,7 @@ export function buildPresentationOverlay(input: {
           sources: packet.evidence.map(item => ({
             evidence_id: item.evidence_id,
             label: recordedText(item.source.id),
-            url: item.source.url,
+            url: sourceUrl(item),
             access_note: item.access.reason,
           })),
           reconstruction_disclaimer: chapterValue.current ? null : recordedText(chapterValue.open_question),

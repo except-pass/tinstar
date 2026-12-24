@@ -3,10 +3,11 @@ import { tinsnipsSelectionRequestSchema } from '../../src/shared/tinsnipsApi'
 import { LiveTinSnipsClient } from '../../src/tinsnips/review/liveClient'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
 describe('TinSnips live client', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals()
-  })
 
   it('loads the queue from the same origin with the UI header', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -32,7 +33,7 @@ describe('TinSnips live client', () => {
         const body = JSON.parse(String(init?.body ?? '{}')) as { purpose?: string; items?: Array<{ card_key: string; packet_version: string }> }
         expect(tinsnipsSelectionRequestSchema.parse(body).scope).toBe('isolated')
         expect(body.purpose).toBe('single')
-        expect(body.items).toEqual([{ card_key: 'DEMO-202', packet_version: 'pkt-demo-202-1' }])
+        expect(body.items).toEqual([{ card_key: 'DEMO-202', packet_version: 'pkt-demo-202-1', verdict_at: '2026-12-22T14:50:00Z', question: null }])
         return new Response(JSON.stringify({ ok: true, data: { ...TINSNIPS_API_FIXTURE_V1.selection, items: TINSNIPS_API_FIXTURE_V1.selection.items.slice(0, 1), destinations: TINSNIPS_API_FIXTURE_V1.selection.destinations.slice(0, 1) } }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -50,7 +51,7 @@ describe('TinSnips live client', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const receipts = await new LiveTinSnipsClient('isolated').approve(
-      [{ id: 'DEMO-202', destination: 'Done', packetVersion: 'pkt-demo-202-1' }],
+      [{ id: 'DEMO-202', destination: 'Done', packetVersion: 'pkt-demo-202-1', verdictAt: '2026-12-22T14:50:00Z', ownerQuestion: null }],
       'snap-demo-1',
       {
         selectionOperationId: 'op-select-1',
@@ -68,7 +69,7 @@ describe('TinSnips live client', () => {
     const request = vi.fn(async () => Response.json({ ok: true, data: TINSNIPS_API_FIXTURE_V1.selection }))
     vi.stubGlobal('fetch', request)
     await expect(new LiveTinSnipsClient('isolated').approve(
-      [{ id: 'DEMO-202', destination: 'Done', packetVersion: 'pkt-demo-202-1' }],
+      [{ id: 'DEMO-202', destination: 'Done', packetVersion: 'pkt-demo-202-1', verdictAt: '2026-12-22T14:50:00Z', ownerQuestion: null }],
       'snap-demo-1', { selectionOperationId: 'select-demo', approveOperationId: 'approve-demo' }, 'batch',
     )).rejects.toThrow('selection changed')
     expect(request).toHaveBeenCalledTimes(1)
@@ -100,4 +101,14 @@ describe('TinSnips live client', () => {
     await expect(client.loadCard('DEMO-201')).rejects.toThrow('different record set')
     expect(client.sample).toBe(false)
   })
+})
+
+it('treats a selection conflict as a changed card without confirming', async () => {
+  const request = vi.fn(async () => new Response(null, { status: 409 }))
+  vi.stubGlobal('fetch', request)
+  await expect(new LiveTinSnipsClient('isolated').approve(
+    [{ id: 'DEMO-202', destination: 'Done', packetVersion: 'pkt-demo-202-1', verdictAt: '2026-12-22T14:50:00Z', ownerQuestion: null }],
+    'snap-demo-1', { selectionOperationId: 'select-demo', approveOperationId: 'approve-demo' }, 'single',
+  )).rejects.toThrow('selection changed')
+  expect(request).toHaveBeenCalledTimes(1)
 })

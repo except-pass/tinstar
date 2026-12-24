@@ -137,6 +137,7 @@ describe('chapter service', () => {
     expect((await service.make(demoContext(), fetchMedia)).chapters[0]).toMatchObject({
       current: false, media_url: null, fallback_reason: 'render_failed', original_url: '/api/tinsnips/media/DEMO-1/5001', original_start_s: 4,
     })
+    expect(make().madeFor('DEMO-1', 'pkt-1')).toBe(false)
     failRender = false
     expect((await service.make(demoContext(), fetchMedia)).chapters[0]).toMatchObject({ current: true, fallback_reason: null })
   })
@@ -254,9 +255,11 @@ describe('chapter service', () => {
     const manifest = join(dir, 'pilot', 'cards', 'DEMO-1.json')
     const before = readFileSync(manifest, 'utf8')
     const { reel } = await runPilot({ packets: join(dir, 'packets'), out: join(dir, 'pilot') })
-    expect(reel?.gaps.map(gap => gap.card_key)).toEqual(['DEMO-1', 'DEMO-2'])
+    expect(reel?.gaps.map(gap => gap.card_key).sort()).toEqual(['DEMO-1', 'DEMO-2', 'DEMO-3'])
+    writeFileSync(join(dir, 'pilot', 'cards', 'DEMO-2.json'), '{')
     const current = await runPilot({ packets: join(dir, 'packets'), out: join(dir, 'pilot'), verdicts: [join(dir, 'verdicts.jsonl')] })
     expect(current.reel?.card_keys).toEqual(['DEMO-1'])
+    expect(current.reel?.gaps.map(item => item.card_key).sort()).toEqual(['DEMO-2', 'DEMO-3'])
     expect(readFileSync(manifest, 'utf8')).toBe(before)
     expect(existsSync(results[0]!.files[0]!.file)).toBe(true)
   })

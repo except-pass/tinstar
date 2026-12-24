@@ -89,8 +89,8 @@ describe('tinsnips API types and invented fixture', () => {
   it('selects cards by the packet version the owner saw', () => {
     expect(tinsnipsSelectionRequestSchema.parse(fixture.requests.selection).purpose).toBe('batch')
     expect(tinsnipsSelectionRequestSchema.parse(fixture.requests.selection).items).toEqual([
-      { card_key: 'DEMO-202', packet_version: 'pkt-demo-202-1' },
-      { card_key: 'DEMO-203', packet_version: 'pkt-demo-203-1' },
+      { card_key: 'DEMO-202', packet_version: 'pkt-demo-202-1', verdict_at: '2026-12-22T14:50:00Z', question: null },
+      { card_key: 'DEMO-203', packet_version: 'pkt-demo-203-1', verdict_at: '2026-12-22T14:50:00Z', question: null },
     ])
     expect(tinsnipsSelectionRequestSchema.safeParse({
       ...fixture.requests.selection,
@@ -101,7 +101,7 @@ describe('tinsnips API types and invented fixture', () => {
       scope: 'isolated',
       snapshot_id: 'snap-demo-1',
       purpose: 'single',
-      items: [{ card_key: 'DEMO-201', packet_version: 'pkt-demo-201-1' }],
+      items: [{ card_key: 'DEMO-201', packet_version: 'pkt-demo-201-1', verdict_at: '2026-12-22T14:50:00Z', question: null }],
     }).items).toHaveLength(1)
     expect(tinsnipsSelectionRequestSchema.safeParse({
       ...fixture.requests.selection,

@@ -18,7 +18,7 @@ const listMedia = async (source: CardSource, target: InspectorCardTarget): Promi
  */
 export class LiveClips {
   readonly service: ChapterService
-  private readonly waiting = new Set<string>()
+  private readonly waiting = new Map<string, ReviewPacket | undefined>()
   private work: Promise<void> = Promise.resolve()
 
   constructor(
@@ -33,12 +33,13 @@ export class LiveClips {
   /** Call after a new verdict. Unchanged clips are kept. Resolves when the queue is empty again. */
   request(cardKey: string, startupPacket?: ReviewPacket): Promise<void> {
     if (!this.waiting.has(cardKey)) {
-      this.waiting.add(cardKey)
+      this.waiting.set(cardKey, startupPacket)
       this.work = this.work.then(async () => {
+        const packet = this.waiting.get(cardKey)
         this.waiting.delete(cardKey)
-        await this.make(cardKey, startupPacket).catch(error => console.error('Clips were not made for', cardKey, error instanceof Error ? error.message : error))
+        await this.make(cardKey, packet).catch(error => console.error('Clips were not made for', cardKey, error instanceof Error ? error.message : error))
       })
-    }
+    } else if (this.waiting.get(cardKey)) this.waiting.set(cardKey, startupPacket)
     return this.work
   }
 

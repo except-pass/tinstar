@@ -1,7 +1,7 @@
 import { commentAddedSince, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
 import type { TinsnipsMediaDescriptor } from '../../../shared/tinsnipsApi'
 import { ownerDecision, QUESTION_INCOMPLETE } from '../../../shared/ownerDecision'
-import { formatTime, mentionsMedia, scanCitations, type TimeCitation } from './citations'
+import { NAMED_RECORDING, formatTime, mentionsMedia, scanCitations, type TimeCitation } from './citations'
 import { actionSentence, decisionLines, momentSentence, requestSentence } from './narration'
 import { buildInName, findComparisons, type Comparison } from './comparisons'
 import { checksOnly, findHold, findMeasurements, findUntested } from './written'
@@ -16,7 +16,6 @@ const NAMED_MAX_S = 25
 const MAX_PICTURES = 4
 
 const RECORDING_FILE = /\.(?:mp4|webm|mov|m4v|mkv|m4a|mp3|wav|ogg)$/i
-const NAMED_RECORDING = /[\w.-]+\.(?:mp4|webm|mov|m4v|mkv)\b/gi
 const PICTURE_TYPE = /^image\/(?:png|jpe?g|webp|gif|bmp)$/i
 const UNKNOWN_BUILD = new Set(['', 'unreported', 'unidentified', 'unknown', 'unspecified'])
 /** A still picture cannot show these, so pictures alone would mislead. */

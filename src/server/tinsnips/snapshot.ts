@@ -1,3 +1,4 @@
+import { releasedResults } from './config'
 import type { ReviewPacket } from '../../shared/reviewPacket'
 import type { TinsnipsQueueAnswer, TinsnipsScope } from '../../shared/tinsnipsApi'
 import type { ChapterService } from './chapters/service'
@@ -23,22 +24,27 @@ export class SnapshotKeeper {
     private readonly store: TinsnipsStore,
     private readonly liveActions: () => Promise<boolean> | boolean,
     private readonly clips?: ChapterService,
+    private readonly root?: string,
   ) {}
 
   async queue(source: CardSource, options: { fresh?: boolean; onListed?: (count: number) => void } = {}): Promise<CachedSnapshot> {
     const scope = source.kind
+    const released = scope === 'live' ? releasedResults(this.root) : undefined
+    const current = (snapshot: CachedSnapshot) => !released || snapshot.answer.cards.every(row =>
+      row.verdict_at === (this.store.latestVerdict(row.card_key, String(row.target_id), released)?.logged_at ?? null))
     if (!options.fresh) {
       const cached = this.memory.get(scope)
-      if (cached && cached.expiresAt > Date.now()) return cached
+      if (cached && cached.expiresAt > Date.now() && current(cached)) return cached
       const running = this.inflight.get(scope)
       if (running) {
         if (options.onListed) void this.counts.get(scope)?.then(options.onListed)
-        return running
+        const snapshot = await running
+        if (current(snapshot)) return snapshot
       }
     }
     let listed!: (size: number) => void
     this.counts.set(scope, new Promise<number>(resolve => { listed = resolve }))
-    const pending = this.read(source, count => {
+    const pending = this.read(source, released, count => {
       listed(count)
       options.onListed?.(count)
     }).then(snapshot => {
@@ -67,12 +73,12 @@ export class SnapshotKeeper {
     return this.memory.get(scope)?.answer.snapshot_id ?? this.store.latestSnapshot(scope)?.snapshot_id ?? null
   }
 
-  private async read(source: CardSource, onListed?: (count: number) => void): Promise<CachedSnapshot> {
+  private async read(source: CardSource, released: Record<string, string> | undefined, onListed?: (count: number) => void): Promise<CachedSnapshot> {
     const liveActions = await this.liveActions()
     const packets = new Map<string, ReviewPacket>()
     const copies = new Map<string, QueueCopy>()
     const answer = await buildQueueAnswer({
-      clips: this.clips, onListed, copies, previous: this.memory.get(source.kind)?.copies,
+      released, clips: this.clips, onListed, copies, previous: this.memory.get(source.kind)?.copies,
       source,
       store: this.store,
       liveActions,

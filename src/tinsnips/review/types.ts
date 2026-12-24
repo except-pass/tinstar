@@ -17,6 +17,8 @@ export interface QueueCard {
   destination: string | null
   batchEligible: boolean
   poster: string | null
+  verdictAt?: string | null
+  ownerQuestion?: string | null
   packetVersion: string | null
 }
 
@@ -149,8 +151,11 @@ export interface CardDetail {
   history: Array<{ id: string; title: string; description: string; links: ContextLink[] }>
   sources: ContextLink[]
   sourceLine: string
+  verdictAt?: string | null
+  ownerQuestion?: string | null
   packetVersion: string
   revision?: string
+  approvalText?: string | null
   approvalBlocker?: string | null
   reviewCycleId: string
 }
