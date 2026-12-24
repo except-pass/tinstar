@@ -72,13 +72,13 @@ export const MeasurementView: React.FC<MeasurementViewProps> = ({
                 </span>
               </div>
               <div className="grid grid-cols-3 gap-2 text-[11px]">
-                <div>
+                {row.expected && <div>
                   <div className="text-[10px] text-ink-low">Expected</div>
                   <div className="font-mono text-ink-high">
                     {row.expected}
                     {row.unit ? ` ${row.unit}` : ''}
                   </div>
-                </div>
+                </div>}
                 <div>
                   <div className="text-[10px] text-ink-low">Observed</div>
                   <div className="font-mono text-ink-high">
@@ -86,10 +86,10 @@ export const MeasurementView: React.FC<MeasurementViewProps> = ({
                     {row.unit ? ` ${row.unit}` : ''}
                   </div>
                 </div>
-                <div>
+                {row.difference && <div>
                   <div className="text-[10px] text-ink-low">Difference</div>
                   <div className="font-mono text-primary">{row.difference}</div>
-                </div>
+                </div>}
               </div>
               <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-ink-mid">
                 <span>{row.context}</span>

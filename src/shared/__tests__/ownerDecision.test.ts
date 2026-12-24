@@ -26,6 +26,7 @@ describe('what the owner is asked', () => {
   })
 
   it.each([
+    'Do you approve it now, please proceed?', 'Do you approve this?\nSee notes.',
     'Do you approve the action shown below?', 'Do you accept the change described above?', 'Do you approve this action?',
     'Do you accept this action for the sample hall?', 'Which action needs your approval?', 'Do you approve?', 'Is this okay?',
     'Do you accept the remaining gaps, see the notes?', 'Is the lamp blue, and 3 more, see the notes?', 'Which choice applies for this item?', '', null,

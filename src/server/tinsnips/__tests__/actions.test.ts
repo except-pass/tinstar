@@ -9,6 +9,7 @@ import { QUESTION_INCOMPLETE } from '../../../shared/ownerDecision'
 import { assembleReviewPacket } from '../../inspector/assemblePacket'
 import type { Reviewer } from '../review'
 import { QuotaRefusalError } from '../../inspector/reviewer/runner'
+import { rankCard } from '../queue'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
 import { TinsnipsStore } from '../store'
@@ -97,7 +98,7 @@ it('keeps skip scope and reason exact and refuses a forged owner actor', async (
   expect(await call('skip', { ...skip, path: 'request_changes' })).toMatchObject({ error: { code: 'BAD_REQUEST' } })
   tinsnipsOperationOkSchema.parse(await call('skip', skip))
   expect(store.skip(skip.card_key, 'new-cycle', skip.packet_version)).toBeNull()
-  expect(await call('skip', { ...skip, path: 'more_evidence' })).toMatchObject({ error: { code: 'CONFLICT' } })
+  expect(await call('skip', { ...skip, path: 'more_evidence' })).toMatchObject({ error: { code: 'BAD_REQUEST' } })
   const id = (await source.resolveCard(skip.card_key))!.id
   expect(await source.jiraTarget.transition({ card_id: id, operation_id: 'forged', verb: 'Accept Final', evidence: 'Sample' },
     'tinsnips-owner:demo')).toMatchObject({ code: 'owner-only' })
@@ -199,4 +200,35 @@ it('uses the last worker result within the submission, excluding plans and later
     .toBe('comment-5')
   expect(assemble([...notes, comment(7, 'Proof: https://reports.example/test.png')]).submission_evidence_id)
     .toBe('comment-7')
+})
+
+it('answers the current owner question once and records it in a single approval', async () => {
+  const { call, source } = await setup()
+  const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated')).data
+  const row = queue.cards.find(item => item.card_key === 'DEMO-201')!
+  expect(row).toMatchObject({ destination: 'Done', eligible: false })
+  const selection = tinsnipsSelectionOkSchema.parse(await call('selection', {
+    scope: 'isolated', purpose: 'single', operation_id: 'select-owner', snapshot_id: queue.snapshot_id,
+    items: [{ card_key: row.card_key, packet_version: row.packet_version }],
+  })).data
+  const receipt = tinsnipsOperationOkSchema.parse(await call('approve', {
+    selection_id: selection.selection_id, operation_id: 'approve-owner', confirmed: true,
+  })).data
+  expect(receipt.items[0]).toMatchObject({ result: 'accepted', question: row.remaining_question })
+  expect(source.writes).toEqual(['DEMO-201'])
+})
+
+it('requires a safe yes and a known destination for owner approval', () => {
+  const { packet, verdict } = fixture.cards[0]!
+  const rank = (open_question: string, extra = {}) => rankCard({ packet, readStatus: 'found',
+    verdict: { ...verdict!, recommendation: { ...verdict!.recommendation, destination: null },
+      model_draft: { needs_release: true }, open_question, ...extra } })
+  const question = 'Is the blue lamp acceptable?'
+  expect(rank(question)).toMatchObject({ destination: 'Waiting for Prod Release', eligible: false })
+  for (const result of [rank(question, { model_draft: {} }), rank(question, { findings: [{ criterion_id: 'extra', state: 'fail' }] }),
+    rank('Which lamp applies, red or blue?'), rank('Should the lamp be finished first, or may it stay open?'),
+    rank('Do you authorize replacing the lamp?')]) {
+    expect(result.destination).toBeNull()
+    expect(result.blocker).toBeTruthy()
+  }
 })

@@ -10,7 +10,7 @@ export type ChapterFallback = NonNullable<TinsnipsChapter['fallback_reason']>
 /** The parts of an Inspector verdict a chapter needs, plus the revision it was given for. */
 export interface ChapterVerdict {
   verdict: Pick<InspectorVerdict, 'review_cycle_id' | 'recommendation'>
-    & Partial<Pick<InspectorVerdict, 'open_question' | 'short_reason' | 'findings' | 'falsifying_tests' | 'exception_record'>>
+    & Partial<Pick<InspectorVerdict, 'logged_at' | 'open_question' | 'short_reason' | 'findings' | 'falsifying_tests' | 'exception_record'>>
   build_revision?: string | null
   packet_version?: string | null
 }
@@ -42,8 +42,6 @@ export interface CardContext {
   verdict?: ChapterVerdict | null
   /** Every attachment of the card, with its access as read just now. */
   media: TinsnipsMediaDescriptor[]
-  /** Attachments of related cards. Used only when this card names one of them. */
-  related_media?: TinsnipsMediaDescriptor[]
   moments?: CardMoments
 }
 

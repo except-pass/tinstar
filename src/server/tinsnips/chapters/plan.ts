@@ -1,4 +1,4 @@
-import type { EvidenceItem, ReviewPacket } from '../../../shared/reviewPacket'
+import { commentAddedSince, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
 import type { TinsnipsMediaDescriptor } from '../../../shared/tinsnipsApi'
 import { ownerDecision, QUESTION_INCOMPLETE } from '../../../shared/ownerDecision'
 import { formatTime, mentionsMedia, scanCitations, type TimeCitation } from './citations'
@@ -65,6 +65,7 @@ export function usableVerdict(packet: ReviewPacket, input: ChapterVerdict | null
   if (!input || input.verdict.review_cycle_id !== packet.review_cycle_id) return null
   if (input.packet_version && input.packet_version !== packet.packet_version) return null
   if (input.build_revision && buildRelation(input.build_revision, packet.build.revision) === 'different') return null
+  if (commentAddedSince(packet, { packet_version: packet.packet_version, ...input.verdict })) return null
   return input.verdict
 }
 
@@ -106,7 +107,6 @@ function textSources(packet: ReviewPacket, verdict: ChapterVerdict['verdict'] | 
     const add = (text: string | null | undefined, ids: string[] = []) => {
       if (text) sources.push({ origin: 'inspector', text, criterion_ids: ids })
     }
-    add(verdict.open_question)
     for (const item of verdict.findings ?? []) add([item.note, item.remaining_gap].filter(Boolean).join('\n'), [item.criterion_id])
     for (const item of verdict.falsifying_tests ?? []) add(`${item.check_attempted}\n${item.note}`, [item.criterion_id])
     add(verdict.short_reason)
@@ -161,9 +161,9 @@ export function planChapters(
 
   const sources = textSources(packet, verdict)
   const allText = sources.map(item => item.text).join('\n')
-  const named = (context.related_media ?? []).filter(item => isRecording(item) && mentionsMedia(allText, item))
+  const own = context.media.filter(item => item.card_key === packet.card_key)
   const recordings: TinsnipsMediaDescriptor[] = []
-  for (const item of [...context.media.filter(isRecording), ...named]) {
+  for (const item of own.filter(isRecording)) {
     const twin = recordings.find(other => other.media_id === item.media_id
       || (other.filename === item.filename && other.size_bytes !== null && other.size_bytes === item.size_bytes))
     if (!twin) recordings.push(item)
@@ -195,7 +195,7 @@ export function planChapters(
   const cited: RankedCitation[] = []
   const seenAmbiguous = new Set<string>()
   for (const source of sources) {
-    const scan = scanCitations(source.text, recordings)
+    const scan = scanCitations(source.text.split(/\r?\n/).filter(line => !line.includes('?')).join('\n'), recordings)
     for (const clause of scan.ambiguous) seenAmbiguous.add(clause)
     for (const item of scan.citations) {
       const duration = durations.get(item.media.media_id) ?? item.media.duration_s
@@ -319,14 +319,14 @@ export function planChapters(
   }
 
   const missing = [...new Set(allText.match(NAMED_RECORDING) ?? [])]
-    .filter(name => ![...context.media, ...(context.related_media ?? [])].some(item => item.filename.toLowerCase().endsWith(name.toLowerCase())))
+    .filter(name => !own.some(item => item.filename.toLowerCase().endsWith(name.toLowerCase())))
   if (recordings.length) {
     for (const name of missing) notes.push(`The card names ${name}, but this recording is not attached.`)
     return { card_key: packet.card_key, chapters, notes: [...new Set(notes)] }
   }
 
   const important = new Set((verdict?.findings ?? packet.findings).flatMap(item => item.evidence_ids))
-  const pictures = context.media
+  const pictures = own
     .filter(item => PICTURE_TYPE.test(item.mime_type) && item.access === 'available' && item.current
       && buildRelation(sourceBuild(packet, item), packet.build.revision) !== 'different')
     .sort((a, b) => Number(important.has(evidenceFor(packet, b)?.evidence_id ?? '')) - Number(important.has(evidenceFor(packet, a)?.evidence_id ?? '')))
@@ -371,11 +371,11 @@ export function planChapters(
   else if (!pictures.length) {
     if (closed?.access.reason) explain('access_denied', closed.access.reason)
     else {
-      const files = context.media.filter(item => !isRecording(item) && !PICTURE_TYPE.test(item.mime_type))
+      const files = own.filter(item => !isRecording(item) && !PICTURE_TYPE.test(item.mime_type))
       const findings = [...checksOnly(verdict?.findings ?? []), ...(verdict?.findings ? [] : packet.findings)]
       const reason = `No recording and no picture is attached to this card.${files.length ? ` Its proof is written, in ${plural(files.length, 'file')}.` : ''}`
       explain('missing_media', reason, files.length || findings.length || untested.length || hold ? {
-        summary: (asked.question && open_question) || reason, findings, sources: files, hold, untested, measurements: findMeasurements(packet, findings, context.media),
+        summary: (asked.question && open_question) || reason, findings, sources: files, hold, untested, measurements: findMeasurements(packet, findings, own),
       } : null)
     }
   } else if (!pairs.length && !spokenEnd.question) {

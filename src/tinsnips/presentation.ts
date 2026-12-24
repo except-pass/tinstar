@@ -200,10 +200,10 @@ export const measurementRowSchema = z
   .object({
     metric_id: shortLabel,
     label: shortLabel,
-    expected: shortLabel,
+    expected: shortLabel.nullable(),
     observed: shortLabel,
     unit: z.string().trim().max(64),
-    difference: shortLabel,
+    difference: shortLabel.nullable(),
     threshold: nullableText,
     status: z.enum(['within_threshold', 'exceeded', 'informational', 'untested']),
     context: nonEmptyText,

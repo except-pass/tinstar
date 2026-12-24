@@ -6,7 +6,7 @@ import { ok, fail } from '../api/envelope'
 import { tinsnipsQueueQuerySchema } from '../../shared/tinsnipsApi'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders } from './identity'
 import { faultLine, TinsnipsNotFoundError, TinsnipsReadError } from './errors'
-import { buildCardAnswer, resolveCardTarget } from './queue'
+import { buildCardAnswer, clipResult, resolveCardTarget } from './queue'
 import type { CardSource } from './source'
 import { IsolatedSource } from './isolated'
 import { SnapshotKeeper } from './snapshot'
@@ -155,11 +155,13 @@ export class TinsnipsApi {
           const range = typeof req.headers.range === 'string' ? req.headers.range : undefined
           // The clip service checks the clip's original against the attachments read just now.
           const poster = scope === 'live' && url.searchParams.get('poster') === '1'
+          const packet = isClip ? await source.readPacket(target) : null
           const opened = poster && descriptor
             ? await this.posters.open(target.id, descriptor, () => source.openMedia!(target, mediaId, undefined, abort.signal), range)
-            : isClip
-            ? this.clips.service.openMedia(cardKey, mediaId,
-              (this.snapshots.live.packet('live', cardKey) ?? await source.readPacket(target)).packet_version, { range, media: descriptors })
+            : packet
+            ? this.clips.service.openMedia(cardKey, mediaId, packet.packet_version, {
+              range, media: descriptors, resultAt: clipResult(packet, this.actions.scopes.live.store.latestVerdict(cardKey, target.id)),
+            })
             : await source.openMedia(target, mediaId, range, abort.signal)
           if (opened.closedReason || !opened.body) {
             return fail(res, opened.status === 404 ? 'NOT_FOUND' : 'FORBIDDEN', opened.closedReason ?? 'This source cannot be opened', { headers: { ...headers, ...opened.headers }, status: opened.status === 416 ? 416 : undefined })
@@ -199,7 +201,6 @@ export class TinsnipsApi {
           liveActions: Boolean(source.jiraTarget) && (scope === 'isolated' || config.liveActions),
           cardKey,
           snapshotId,
-          packet: this.snapshots[scope].packet(scope, cardKey),
           clips: scope === 'live' ? this.clips.service : undefined,
         })
         if (req.method === 'HEAD') {

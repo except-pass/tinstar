@@ -23,6 +23,8 @@ function approvalIds(): ApproveIntent {
   return { selectionOperationId: newOperationId(), approveOperationId: newOperationId() }
 }
 
+const revision = (card: CardDetail) => card.revision ?? card.packetVersion
+
 function versionsDiffer(queueCard: QueueCard | null, detail: CardDetail | null): boolean {
   if (!queueCard?.packetVersion || !detail) return false
   return detail.packetVersion !== queueCard.packetVersion
@@ -64,6 +66,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const batchIntent = useRef<{ key: string; value: ApproveIntent } | null>(null)
   const versionReloadFor = useRef<string | null>(null)
   const restored = useRef(false)
+  const returning = useRef<ReturnType<typeof loadReturnState>>(null)
   const onRestoreUsed = useCallback(() => setRestore(null), [])
 
   const reloadQueue = async () => {
@@ -127,8 +130,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       : queue.cards.filter(item => item.group === card.group)
     setFlow(items)
     setPos(Math.max(0, items.findIndex(item => item.id === card.id)))
-    if (card.packetVersion !== saved.revision) setChangedMeanwhile(true)
-    else setRestore(saved)
+    returning.current = saved
     if (saved.selectedVersions) setSelection(saved.selectedVersions)
     else if (saved.selectedIds.length) {
       setSelection(Object.fromEntries(queue.cards.filter(item => saved.selectedIds.includes(item.id)).map(item => [item.id, item.packetVersion])))
@@ -173,11 +175,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         const saved = loadReturnState()
         if (saved?.cardId === current.id) {
           clearReturnState()
-          if (saved.revision === answer.card.packetVersion) setRestore(saved)
+          if (saved.revision === revision(answer.card)) setRestore(saved)
           else setChangedMeanwhile(true)
         }
         setDetail((previous) => {
-          if (previous && previous.id === answer.card.id && previous.packetVersion !== answer.card.packetVersion) {
+          if (previous && previous.id === answer.card.id && revision(previous) !== revision(answer.card)) {
             setChangedMeanwhile(true)
           }
           return answer.card
@@ -211,6 +213,12 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     let cancelled = false
     void client.loadCard(cardId).then(async (answer) => {
       if (cancelled) return
+      const saved = returning.current
+      returning.current = null
+      if (saved?.cardId === cardId) {
+        if (saved.revision === revision(answer.card)) setRestore(saved)
+        else setChangedMeanwhile(true)
+      }
       const queued = currentRef.current
       if (queued && versionsDiffer(queued, answer.card)) {
         setChangedMeanwhile(true)
@@ -445,7 +453,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       ) : null}
       {detailReady && detail ? (
         <DetailView
-          key={`detail-${detail.id}-${detail.packetVersion}`}
+          key={`detail-${detail.id}-${revision(detail)}`}
           card={detail}
           sample={liveQueue.sample}
           gathering={current?.group === 'gathering' || detail.gathering}
@@ -495,7 +503,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               selectedIds: selected.map(card => card.id),
               selectedVersions: versions(selected),
               flowIds: flow.map(card => card.id),
-              revision: detail.packetVersion,
+              revision: revision(detail),
             })
           }}
           onRestoreUsed={onRestoreUsed}

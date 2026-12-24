@@ -73,10 +73,12 @@ export class Actions {
   }
 
   async read(id: string, login: string, req: IncomingMessage) {
+    const pending = this.running.get(id)
+    if (pending) await pending.catch(() => {})
     const found = this.lookup(id)
     if (!found || found.entry.login !== login) throw new TinsnipsNotFoundError('Operation not found')
     const { scope, entry } = found
-    if (!entry.answer.reconciled && !this.running.has(id)) {
+    if (!entry.answer.reconciled) {
       // Reading a receipt back moves nothing, so it also works after live actions were switched off.
       await this.authorizeOwner(req, login)
       const canWrite = await this.authorize(scope, req, login).then(() => true, () => false)
@@ -122,6 +124,27 @@ export class Actions {
     scope.invalidate(answer.review ? [answer.review.review_run.card_key] : answer.items.map(item => item.card_key))
   }
 
+  private async checkApproval(scope: Scope, frozen: Selection['items'][number], purpose: Selection['purpose']) {
+    const target = await resolveCardTarget(scope.source, frozen.card_key)
+    if (!target || target.id !== frozen.target_id) throw new Conflict(changed)
+    const raw = await scope.source.readPacket(target)
+    const hold = cardHold(raw, await scope.source.readHold?.(target))
+    const verdict = scope.store.latestVerdict(target.key, target.id)
+    // A result that was current when the owner chose the card must still be current.
+    const stale = staleReason(raw, verdict)
+    if (stale && frozen.verdict_currency === 'current') throw new Conflict(stale)
+    const packet = reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id))
+    const rank = rankCard({ packet, verdict, readStatus: 'found', hold: hold?.text })
+    if (rank.decision?.answerable === false) throw new Conflict(QUESTION_INCOMPLETE)
+    const skip = scope.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
+    if (packet.card_key !== frozen.card_key || packet.review_cycle_id !== frozen.review_cycle_id
+      || packet.contract_version !== frozen.contract_version || packet.packet_version !== frozen.packet_version
+      || packet.build.revision !== frozen.build_revision || (verdict?.logged_at ?? null) !== frozen.verdict_at
+      || (rank.decision?.question ?? null) !== (frozen.question ?? null)
+      || hold || rank.destination !== frozen.destination || (skip?.path ?? null) !== frozen.skip_path
+      || (purpose === 'batch' ? !rank.eligible || skip : rank.bucket === 'gathering')) throw new Conflict(changed)
+  }
+
   private async execute(kind: Operation['kind'], input: { operation_id: string }, login: string, req: IncomingMessage) {
     const answer = operation(input.operation_id, kind, login)
     const entry: RecordEntry = { request: input, answer, login, writes: {} }
@@ -150,7 +173,7 @@ export class Actions {
         if (!row || row.packet_version !== ref.packet_version || !destination || row.hold || row.read_status !== 'found'
           || (!row.eligible && (request.purpose === 'batch' || row.bucket !== 'needs_input'))) throw new Conflict(changed)
         return { card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at,
-          review_cycle_id: row.review_cycle_id, packet_version: row.packet_version, contract_version: row.contract_version,
+          question: row.owner_question ?? null, review_cycle_id: row.review_cycle_id, packet_version: row.packet_version, contract_version: row.contract_version,
           build_revision: row.build_revision, verdict_currency: row.verdict_currency, destination, skip_path: row.skip_path,
           verb: destination === 'Done' ? 'Accept Final' : 'Accept Review' }
       })
@@ -158,6 +181,7 @@ export class Actions {
         selection_id: randomUUID(), snapshot_id: request.snapshot_id, scope: request.scope, owner: login,
         purpose: request.purpose, filter: request.filter, items, destinations: items.map(({ card_key, verb, destination }) => ({ card_key, verb, destination })),
       })
+      for (const frozen of selection.items) await this.checkApproval(scope, frozen, request.purpose)
       answer.selection_id = selection.selection_id
       scope.store.saveSelection(selection.selection_id, selection)
       this.save(scope, entry)
@@ -178,31 +202,15 @@ export class Actions {
     await this.authorize(scope, req, login)
     if (scope.store.claim(selection.selection_id, request.operation_id) === false) throw new Conflict('Selection already submitted.')
     answer.selection_id = selection.selection_id
-    answer.items = selection.items.map(item => ({ card_key: item.card_key, card_title: String(item.card_title),
-      result: 'skipped', reason: 'Submission was interrupted before this card.', receipt: null, destination: item.destination, read_back_at: null }))
+    answer.items = selection.items.map(item => ({ card_key: item.card_key, card_title: String(item.card_title), question: item.question,
+      result: 'uncertain', reason: 'Submission has not finished.', receipt: null, destination: item.destination, read_back_at: null }))
     answer.approval = { operation_id: request.operation_id, selection_id: selection.selection_id, approved_by: login,
       recommended_by: 'Inspector', approved_at: now(), items: selection.items.map((item, index) => ({ ...answer.items[index]!, ...item })) }
     this.save(scope, entry)
     for (const [index, frozen] of selection.items.entries()) {
       const item = answer.items[index]!
       const check = async () => {
-        const target = await resolveCardTarget(scope.source, frozen.card_key)
-        if (!target || target.id !== frozen.target_id) throw new Conflict(changed)
-        const raw = await scope.source.readPacket(target)
-        const hold = cardHold(raw, await scope.source.readHold?.(target))
-        const verdict = scope.store.latestVerdict(target.key, target.id)
-        // A result that was current when the owner chose the card must still be current.
-        const stale = staleReason(raw, verdict)
-        if (stale && frozen.verdict_currency === 'current') throw new Conflict(stale)
-        const packet = reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id))
-        const rank = rankCard({ packet, verdict, readStatus: 'found', hold: hold?.text })
-        if (rank.decision?.answerable === false) throw new Conflict(QUESTION_INCOMPLETE)
-        const skip = scope.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
-        if (packet.card_key !== frozen.card_key || packet.review_cycle_id !== frozen.review_cycle_id
-          || packet.contract_version !== frozen.contract_version || packet.packet_version !== frozen.packet_version
-          || packet.build.revision !== frozen.build_revision || (verdict?.logged_at ?? null) !== frozen.verdict_at
-          || hold || rank.destination !== frozen.destination || (skip?.path ?? null) !== frozen.skip_path
-          || (selection.purpose === 'batch' ? !rank.eligible || skip : rank.bucket === 'gathering')) throw new Conflict(changed)
+        await this.checkApproval(scope, frozen, selection.purpose)
         await this.authorize(scope, req, login)
       }
       try {
@@ -236,12 +244,12 @@ export class Actions {
       return packet
     }
     const packet = await check()
-    const item: Item = { card_key: target.key, card_title: packet.card_title, result: 'skipped',
+    const item: Item = { card_key: target.key, card_title: packet.card_title, result: request.path === 'more_evidence' ? 'uncertain' : 'skipped',
       reason: request.reason ?? request.path, receipt: request.operation_id, destination: null, read_back_at: now() }
     answer.items = [item]
     answer.skip = { ...item, path: request.path, evidence_request: request.path !== 'more_evidence' ? null : {
       request_id: request.operation_id, card_key: target.key, review_cycle_id: packet.review_cycle_id,
-      text: request.request_text ?? packet.recommendation.remaining_question ?? 'Check the missing evidence.',
+      text: request.request_text!,
       requested_at: now(), state: 'open', result: null,
     } }
     if (request.path === 'request_changes') {
@@ -253,6 +261,7 @@ export class Actions {
     if (answer.skip.evidence_request) {
       answer.review = this.reviewAnswer(request.operation_id, target.key, 'refresh', packet.packet_version)
       await this.reviews.run(scope, target, packet, answer.review, answer.skip.evidence_request, () => this.save(scope, entry), true)
+      item.result = 'skipped'
       item.reason = answer.skip.evidence_request.result?.blocker ?? 'Inspector returned the requested evidence.'
     }
     this.save(scope, entry)

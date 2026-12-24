@@ -11,7 +11,7 @@ import { authorizeTinsnipsOwner, originAllowed } from './identity'
 import { TinsnipsApi } from './api'
 import { loadTinsnipsConfig } from './config'
 import { TinsnipsStore, tinsnipsStorePath } from './store'
-import { RemoteTinStarSource, MemoryCardSource } from './source'
+import { configuredSource, RemoteTinStarSource } from './source'
 import { importVerdicts } from './import'
 
 export async function startPilot(page: string, port: number, results?: string, root = getConfigRoot()) {
@@ -20,7 +20,7 @@ export async function startPilot(page: string, port: number, results?: string, r
   if (!config.ownerLogins.length) throw new Error('Configure ask.ownerLogins before starting the private pilot.')
   const live = new TinsnipsStore(tinsnipsStorePath(root))
   const isolated = new TinsnipsStore(join(root, 'tinsnips', 'isolated.sqlite'))
-  const source = config.remote ? new RemoteTinStarSource(config.remote) : new MemoryCardSource('live', [])
+  const source = configuredSource(config)
   let ready: Promise<TinsnipsApi>
   const server = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store')
@@ -32,7 +32,7 @@ export async function startPilot(page: string, port: number, results?: string, r
       }
       const url = new URL(req.url ?? '/', 'http://local')
       if (url.pathname === '/' || (url.pathname === '/tinsnips.html' && !url.searchParams.has('scope'))) {
-        if (!url.searchParams.has('scope')) url.searchParams.set('scope', 'live')
+        if (!url.searchParams.has('scope')) url.searchParams.set('scope', config.source === 'isolated' ? 'isolated' : 'live')
         res.writeHead(302, { Location: '/tinsnips.html' + url.search }).end()
         return
       }
@@ -55,10 +55,10 @@ export async function startPilot(page: string, port: number, results?: string, r
   })
   // Serve the page immediately. Only API requests need the local records to be ready.
   ready = (async () => {
-    if (results && config.remote) console.info('Saved reviews', await importVerdicts(results, live))
-    const sample = await createSamples(root, isolated)
+    if (results && source instanceof RemoteTinStarSource) console.info('Saved reviews', await importVerdicts(results, live))
+    const sample = createSamples(root, isolated)
     const api = new TinsnipsApi(source, sample, live, root, isolated)
-    if (config.remote && live.db.prepare('SELECT 1 FROM verdicts LIMIT 1').get()) {
+    if (source instanceof RemoteTinStarSource && live.db.prepare('SELECT 1 FROM verdicts LIMIT 1').get()) {
       void api.resumeClips().catch(() => console.error('Could not resume saved review clips.'))
     }
     return api

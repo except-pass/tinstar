@@ -79,6 +79,12 @@ export function bufferedMedia(bytes: Buffer, mime: string, range?: string): Open
   } }
 }
 
+export function configuredSource(config: Pick<LoadedTinsnipsConfig, 'source' | 'remote'>, jira?: () => CardSource): CardSource {
+  if (config.source === 'jira' && jira) return jira()
+  if (config.source === 'remote' && config.remote) return new RemoteTinStarSource(config.remote)
+  return new MemoryCardSource('live', [])
+}
+
 export class MemoryCardSource implements CardSource {
   constructor(
     readonly kind: 'live' | 'isolated',

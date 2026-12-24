@@ -380,6 +380,7 @@ export const reviewPacketSchema = z.object({
   owner_choice: ownerChoiceSchema.nullable().default(null),
   playback_position_s: nonNegSeconds.default(0),
   evidence_requests: z.array(evidenceRequestSchema).superRefine(uniqueBy('request_id')).default([]),
+  hold_comments: z.array(z.object({ captured_at: isoDateTime, observation: z.string() })).optional(),
   comment_marks: z.array(commentMarkSchema).optional(),
 }).passthrough().superRefine((packet, ctx) => {
   for (const [index, request] of packet.evidence_requests.entries()) {

@@ -26,7 +26,7 @@ import {
 import type { ClipJobRunOptions } from '../../inspector/producer'
 import type { OpenedMedia } from '../source'
 import { buildInName, comparisonBlocks } from './comparisons'
-import { evidenceFor, isRecording, planChapters, sourceBuild } from './plan'
+import { evidenceFor, isRecording, planChapters, sourceBuild, usableVerdict } from './plan'
 import { holdsNumber, writtenBlocks } from './written'
 import { layOutClip, type ClipTimeline } from './timeline'
 import type { CardChapter, CardChapters, CardContext, ChapterFallback, ChapterPlan, FetchMedia, FetchedMedia, PlannedChapter } from './types'
@@ -48,6 +48,7 @@ interface StoredRow {
 
 interface StoredCard {
   /** False until the card was planned once. A planned card may need no clip. */
+  result_at?: string | null
   made: boolean
   packet_version?: string
   card_key: string
@@ -57,6 +58,7 @@ interface StoredCard {
 }
 
 export interface ReelCard {
+  result_at?: string | null
   card_key: string
   packet_version: string
   /** Attachments as read just now, so that lost access also closes the clip. */
@@ -146,28 +148,26 @@ export class ChapterService {
     return planChapters(context)
   }
 
-  madeFor(cardKey: string, version: string) {
-    const stored = this.load(cardKey)
-    // Older records only kept the version on each chapter.
-    return stored.made && (stored.packet_version ?? stored.rows[0]?.chapter.packet_version) === version
-      && stored.rows.every(row => !row.clip_path || existsSync(row.clip_path))
+  madeFor(cardKey: string, version: string, resultAt: string | null = null, media?: TinsnipsMediaDescriptor[]) {
+    return this.read(cardKey, version, media, resultAt).state === 'made'
   }
 
   /** Same call as the review store: chapters for a card at the packet version the page shows. */
-  chapters(cardKey: string, version: string, media?: TinsnipsMediaDescriptor[]): CardChapter[] {
-    return this.load(cardKey).rows.map(row => this.asServed(row.chapter, version, media))
+  chapters(cardKey: string, version: string, media?: TinsnipsMediaDescriptor[], resultAt: string | null = null): CardChapter[] {
+    return this.read(cardKey, version, media, resultAt).chapters
   }
 
-  read(cardKey: string, version: string, media?: TinsnipsMediaDescriptor[]): CardChapters {
+  read(cardKey: string, version: string, media?: TinsnipsMediaDescriptor[], resultAt: string | null = null): CardChapters {
     const card = this.load(cardKey)
-    const chapters = card.rows.map(row => this.asServed(row.chapter, version, media))
+    const current = this.current(card, version, resultAt)
+    const chapters = card.rows.map(row => this.asServed(row, current, media))
     const playable = chapters.filter(item => item.media_url)
     const voice_available = playable.length > 0 && playable.every(item => item.voice_available)
     return {
       card_key: cardKey,
-      state: card.made ? 'made' : 'not_made',
+      state: current && card.made && chapters.every((item, i) => !card.rows[i]!.clip_path || item.current) ? 'made' : 'not_made',
       chapters,
-      notes: card.notes,
+      notes: current ? card.notes : [],
       unavailable_reason: card.unavailable_reason,
       voice_available,
       voice_notice: voice_available || !playable.length ? null : VOICE_UNAVAILABLE_MESSAGE,
@@ -175,12 +175,13 @@ export class ChapterService {
   }
 
   /** Opens a clip or its poster. Answers in the shape the card source uses for attachments. */
-  openMedia(cardKey: string, mediaId: string, version: string, options: { range?: string; media?: TinsnipsMediaDescriptor[] } = {}): OpenedMedia {
+  openMedia(cardKey: string, mediaId: string, version: string, options: { resultAt?: string | null; range?: string; media?: TinsnipsMediaDescriptor[] } = {}): OpenedMedia {
     const closed = (status: number, closedReason: string, headers: Record<string, string> = {}): OpenedMedia =>
       ({ status, headers, body: null, closedReason })
-    const row = this.load(cardKey).rows.find(item => item.chapter.media_id === mediaId || `${item.chapter.media_id}-poster` === mediaId)
+    const card = this.load(cardKey)
+    const row = card.rows.find(item => item.chapter.media_id === mediaId || `${item.chapter.media_id}-poster` === mediaId)
     if (!row?.chapter.media_id) return closed(404, 'This clip does not exist.')
-    const served = this.asServed(row.chapter, version, options.media)
+    const served = this.asServed(row, this.current(card, version, options.resultAt), options.media)
     if (!served.current) return closed(served.fallback_reason === 'access_denied' ? 403 : 404, served.fallback_text ?? CHANGED_TEXT)
     const path = mediaId === row.chapter.media_id ? row.clip_path : row.poster_path
     const size = path ? statSync(path, { throwIfNoEntry: false })?.size : undefined
@@ -227,10 +228,9 @@ export class ChapterService {
     const chapters: CardChapter[] = []
     const gaps: DailyReelAnswer['gaps'] = []
     for (const card of new Map(cards.map(item => [item.card_key, item])).values()) {
-      const own = this.chapters(card.card_key, card.packet_version, card.media)
+      const { chapters: own, state, notes } = this.read(card.card_key, card.packet_version, card.media, card.result_at)
       if (!own.length) {
-        const { made, notes } = this.load(card.card_key)
-        gaps.push(made
+        gaps.push(state === 'made'
           ? { card_key: card.card_key, chapter_id: null, kind: 'no_clip', reason: notes.join(' ') || 'This card needs no clip.' }
           : { card_key: card.card_key, chapter_id: null, kind: 'not_made', reason: 'No clip has been made for this card yet.' })
       }
@@ -271,9 +271,9 @@ export class ChapterService {
    */
   private load(cardKey: string): StoredCard & { unavailable_reason?: string } {
     const stored = this.loadAll(cardKey)
-    const rows = stored.rows.filter(row => Array.isArray(row.chapter.source_media_ids)
+    const rows = stored.rows.filter(row => stored.result_at !== undefined && Array.isArray(row.chapter.source_media_ids)
       && !row.chapter.narration_cues.some(cue => cue.text.endsWith('?') && pointsElsewhere(cue.text)))
-    if (rows.length === stored.rows.length) return stored
+    if (rows.length === stored.rows.length && (!stored.made || stored.result_at !== undefined)) return stored
     return { ...stored, made: false, rows,
       unavailable_reason: rows.length ? undefined : 'The saved clip needs to be refreshed.' }
   }
@@ -284,13 +284,21 @@ export class ChapterService {
     return JSON.parse(readFileSync(path, 'utf8')) as StoredCard
   }
 
-  private asServed(chapter: CardChapter, version: string, media?: TinsnipsMediaDescriptor[]): CardChapter {
+  private current(card: StoredCard, version: string, resultAt: string | null = null) {
+    return card.packet_version === version && card.result_at === resultAt && card.rows.every(row => row.chapter.packet_version === version)
+  }
+
+  private asServed(row: StoredRow, current: boolean, media?: TinsnipsMediaDescriptor[]): CardChapter {
+    const { chapter } = row
     const close = (fallback_reason: ChapterFallback, fallback_text: string): CardChapter =>
       ({ ...chapter, current: false, blocks: undefined, media_url: null, poster_url: null, original_url: null, fallback_reason, fallback_text })
-    if (chapter.packet_version !== version) return close('stale_build', CHANGED_TEXT)
-    if (!media || chapter.source_card_key !== chapter.card_key) return chapter
+    if (!current) return close('stale_build', CHANGED_TEXT)
+    if (chapter.media_url && (!row.clip_path || !statSync(row.clip_path, { throwIfNoEntry: false })?.size))
+      return close('missing_media', 'The finished clip is missing.')
+    if (chapter.source_card_key && chapter.source_card_key !== chapter.card_key) return close('access_denied', CHANGED_TEXT)
+    if (!media) return chapter
     for (const id of chapter.source_media_ids) {
-      const source = media.find(item => item.media_id === id)
+      const source = media.find(item => item.card_key === chapter.card_key && item.media_id === id)
       if (!source) return close('missing_media', 'The original is no longer attached to the card.')
       if (source.access !== 'available') return close('access_denied', source.access_reason ?? 'The original can no longer be opened.')
       if (!source.current) return close('stale_build', CHANGED_TEXT)
@@ -367,7 +375,7 @@ export class ChapterService {
           evidence_version: used.map(item => `${item.media_id}:${item.size_bytes}`).join(','),
           directions: { ...planned, packet_version: '', recording: null, pictures: [], direction } as unknown as ProducerDirections,
         })
-        const kept = stored.rows.find(row => row.input_key === key && row.clip_path && row.files.every(path => existsSync(path)))
+        const kept = stored.rows.find(row => row.input_key === key && row.clip_path && row.files.every(path => statSync(path, { throwIfNoEntry: false })?.size))
         const source_paths: Record<string, string> = { ...kept?.source_paths }
         if (!kept) {
           for (const media of used) {
@@ -446,11 +454,11 @@ export class ChapterService {
         }
       }
 
-      const next: StoredCard = { made: true, packet_version: packet.packet_version, card_key: packet.card_key, notes: plan.notes, probes: stored.probes, rows: rows.filter((row): row is StoredRow => row !== null) }
+      const next: StoredCard = { made: true, result_at: usableVerdict(packet, context.verdict)?.logged_at ?? null, packet_version: packet.packet_version, card_key: packet.card_key, notes: plan.notes, probes: stored.probes, rows: rows.filter((row): row is StoredRow => row !== null) }
       writeFileAtomic(this.cardPath(packet.card_key), JSON.stringify(next, null, 2))
       const inUse = new Set(next.rows.flatMap(row => row.files))
       for (const path of stored.rows.flatMap(row => row.files)) if (!inUse.has(path)) rmSync(path, { force: true })
-      return this.read(packet.card_key, packet.packet_version, context.media)
+      return this.read(packet.card_key, packet.packet_version, context.media, next.result_at)
     } finally {
       for (const file of fetched.values()) if (file.ok) await file.cleanup?.()
     }

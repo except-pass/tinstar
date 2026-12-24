@@ -123,3 +123,32 @@ it('attributes only worker comments to the tester, even with a reported Inspecto
   item.observation = 'I saw the green button.'
   expect(mapCardAnswer(raw).card.finding.observation).toBe(item.observation)
 })
+
+it('keeps the worker citation separate from the independent finding', () => {
+  const answer = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[1]!)
+  const original = answer.packet.evidence[0]!
+  answer.packet.evidence.push({ ...original, evidence_id: 'latest', observation: 'Blue lamp.', source: { ...original.source, id: 'latest' } })
+  answer.worker_findings = [{ ...answer.packet.findings[0]!, basis: 'reported', note: '', evidence_ids: ['latest'] }]
+  answer.presentation = null
+  expect(mapCardAnswer(answer).card.criteria[0]).toMatchObject({
+    workerReport: 'Blue lamp.', independentResult: answer.packet.findings[0]!.note,
+  })
+})
+
+it('shows the proposed action and only explicitly recorded review limits', () => {
+  const answer = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[1]!)
+  answer.verdict!.exception_record = { proposed_next_action: 'Check the blue lamp.' }
+  answer.eligible = false
+  expect(mapCardAnswer(answer).card.finding).toMatchObject({ nextStep: 'Check the blue lamp.', testGap: null })
+  answer.verdict!.limits_named_by_reviewer = [{ criterion_id: 'AC-01', sentences: ['Night mode was not tested.'] }]
+  expect(mapCardAnswer(answer).card.finding.testGap).toBe('Night mode was not tested.')
+})
+
+it('keeps a picture visible when a recording is missing or denied', () => {
+  const answer = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[1]!)
+  answer.media[0]!.mime_type = 'image/png'
+  for (const fallback_reason of ['missing_media', 'access_denied'] as const) {
+    Object.assign(answer.chapters[0]!, { current: false, fallback_reason, media_url: null, original_url: null })
+    expect(mapCardAnswer(answer).card.media).toMatchObject({ kind: 'image', originalSrc: answer.media[0]!.media_url, sourceState: 'available' })
+  }
+})

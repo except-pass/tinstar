@@ -140,3 +140,10 @@ it('continues after an interruption without a double or half clip', async () => 
   expect(kept).toHaveLength(second.chapters.length)
   expect(new Set(second.chapters.map(item => item.media_id)).size).toBe(second.chapters.length)
 })
+
+it('keeps the stated limit out of observed measurements', async () => {
+  files['run.txt'] = 'Limit 100 ms. Actual 150 ms.'
+  const packet = demoPacket({ findings: [finding('Limit 100 ms. Observed 150 ms.')] })
+  const result = await service().make({ packet, media: [demoMedia('7', 'run.txt')] }, fetchMedia)
+  expect(result.chapters[0]!.blocks![0]).toMatchObject({ format: 'measurement', rows: [{ observed: '150', threshold: '100 ms' }] })
+})

@@ -48,22 +48,15 @@ export class LiveClips {
     const raw = startupPacket ?? await this.source.readPacket(target)
     const saved = this.store.latestVerdict(cardKey, target.id)
     const verdict = saved && reviewerVerdictCurrency(raw, saved) === 'current' ? saved : null
-    if (startupPacket && (!verdict || this.service.madeFor(cardKey, raw.packet_version))) return
-    const targets = new Map([[cardKey, target]])
-    const related_media: TinsnipsMediaDescriptor[] = []
-    for (const { key } of raw.related_cards) {
-      const related = await resolveCardTarget(this.source, key).catch(() => null)
-      if (!related) continue
-      targets.set(key, related)
-      related_media.push(...await listMedia(this.source, related).catch(() => []))
-    }
+    if (!verdict) return
+    const media = await listMedia(this.source, target)
+    if (startupPacket && this.service.madeFor(cardKey, raw.packet_version, verdict.logged_at, media)) return
     const incoming = join(this.root, 'tinsnips', 'chapters', 'incoming')
     await this.service.make({
       packet: reviewedPacket(raw, verdict),
-      verdict: verdict && { verdict: verdict as unknown as ChapterVerdict['verdict'], packet_version: verdict.packet_version },
-      media: await listMedia(this.source, target),
-      related_media,
+      verdict: { verdict: verdict as unknown as ChapterVerdict['verdict'], packet_version: verdict.packet_version },
+      media,
       moments: readMoments(join(this.root, 'tinsnips', 'moments.json'))[cardKey],
-    }, media => fetchThrough(id => this.source.openMedia!(targets.get(media.card_key)!, id), incoming)(media))
+    }, fetchThrough(id => this.source.openMedia!(target, id), incoming))
   }
 }

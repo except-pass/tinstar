@@ -588,6 +588,7 @@ function verdictFor(packetValue: ReviewPacket, packetVersion = packetValue.packe
     packet_version: packetVersion,
     recommendation: packetValue.recommendation,
     logged_at: CHECKED,
+    model_draft: { needs_release: packetValue.recommendation.destination === 'Waiting for Prod Release' },
   }
 }
 

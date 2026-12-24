@@ -66,7 +66,7 @@ it('makes the clips after a verdict, keeps unchanged ones, and follows a new que
   const clips = new LiveClips(source(), store, root, { speak, clipJobs: { ffmpegExec } })
   store.saveVerdict('DEMO-1', verdict('Is the short dimming acceptable?'))
   await Promise.all([clips.request('DEMO-1'), clips.request('DEMO-1')])
-  const first = clips.service.chapters('DEMO-1', 'pkt-1')
+  const first = clips.service.chapters('DEMO-1', 'pkt-1', undefined, verdict(null).logged_at)
   expect(first.map(item => [item.title, item.original_start_s, item.current])).toEqual([['Menu', 40, true], ['Lamp', 60, true]])
   expect(first[0]!.captions.map(item => item.text)).toContain('Is the short dimming acceptable?')
   expect(opened).toEqual(['5001'])
@@ -74,11 +74,13 @@ it('makes the clips after a verdict, keeps unchanged ones, and follows a new que
   await clips.request('DEMO-1')
   expect(opened).toEqual(['5001'])
   store.saveVerdict('DEMO-1', { ...verdict('Should the lamp dim at all?'), logged_at: '2026-01-05T14:00:00Z' })
-  await clips.request('DEMO-1')
-  expect(clips.service.chapters('DEMO-1', 'pkt-1')[0]!.captions.map(item => item.text)).toContain('Should the lamp dim at all?')
+  expect(clips.service.madeFor('DEMO-1', 'pkt-1', '2026-01-05T14:00:00Z')).toBe(false)
+  await clips.request('DEMO-1', packet)
+  expect(clips.service.chapters('DEMO-1', 'pkt-1', undefined, '2026-01-05T14:00:00Z')[0]!.captions.map(item => item.text)).toContain('Should the lamp dim at all?')
 })
 
 it('serves the clips through the card answer and the media route', async () => {
+  store.saveVerdict('DEMO-1', verdict(null))
   await new LiveClips(source(), store, root, { speak, clipJobs: { ffmpegExec } }).request('DEMO-1')
   const api = new TinsnipsApi(source(), new MemoryCardSource('isolated', []), store, root)
   const server = createServer((req, res) => void api.handle(req, res))
@@ -96,6 +98,9 @@ it('serves the clips through the card answer and the media route', async () => {
     expect([part.status, part.headers.get('content-type'), await part.text()]).toEqual([206, 'video/mp4', '234'])
     expect((await get('/api/tinsnips/media/DEMO-1/clip-unknown')).status).toBe(404)
     expect((await get(card.chapters[0]!.media_url!, { 'Tailscale-User-Login': 'someone' })).status).toBe(403)
+    packet.comment_marks = [{ id: '2', at: '2026-01-06T13:00:00Z', hash: 'changed' }]
+    expect((await get(card.chapters[0]!.media_url!)).status).toBe(404)
+    expect((await get(card.chapters[0]!.poster_url!)).status).toBe(404)
     // After new proof the old clip is closed.
     packet = demoPacket({ packet_version: 'pkt-2' })
     const later = new TinsnipsApi(source(), new MemoryCardSource('isolated', []), store, root)
@@ -124,7 +129,7 @@ it('keeps a card open when its clips were stored by an earlier version, and make
   const file = join(root, 'tinsnips', 'chapters', 'cards', 'DEMO-1.json')
   const old = JSON.parse(readFileSync(file, 'utf8'))
   const [clip] = old.rows
-  for (const row of old.rows) delete row.chapter.source_media_ids
+  delete old.result_at
   writeFileSync(file, JSON.stringify(old))
 
   const api = new TinsnipsApi(live, new MemoryCardSource('isolated', []), store, root, new TinsnipsStore(join(root, 'isolated.sqlite')))

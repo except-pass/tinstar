@@ -23,6 +23,7 @@ export function cardArea(area: string | null | undefined): string {
 
 export function buildPresentationOverlay(input: {
   packet: ReviewPacket
+  workerFindings?: ReviewPacket['findings']
   verdict?: ReviewerVerdictRef | null
   chapters: TinsnipsChapter[]
   media: TinsnipsMediaDescriptor[]
@@ -36,13 +37,14 @@ export function buildPresentationOverlay(input: {
   const checkDetails: PacketPresentationOverlay['context']['check_details'] = {}
   for (const criterion of packet.plan) {
     const finding = packet.findings.find(item => item.criterion_id === criterion.criterion_id)
-    const evidence = packet.evidence.find(item => item.criterion_ids.includes(criterion.criterion_id))
+    const worker = (input.workerFindings ?? packet.findings).find(item => item.criterion_id === criterion.criterion_id && item.basis === 'reported')
+    const evidence = worker?.evidence_ids.map(id => packet.evidence.find(item => item.evidence_id === id)).find(Boolean)
     const mediaItem = evidence?.media[0]
     const chapter = input.chapters.find(item => item.current && item.criterion_ids.includes(criterion.criterion_id))
     const source = input.media.find(item => item.current && item.access === 'available'
       && (item.media_id === evidence?.source.id || item.media_url === mediaItem?.url))
     checkDetails[criterion.criterion_id] = {
-      worker_observation: recordedText(evidence?.observation),
+      worker_observation: recordedText(worker?.note ?? evidence?.observation),
       inspector_result: recordedText(input.verdict && finding?.basis === 'independent' ? finding.note : null),
       gap: finding && finding.state !== 'pass' ? recordedText(finding.note) : null,
       source_label: recordedText(evidence?.source.id ?? mediaItem?.caption),

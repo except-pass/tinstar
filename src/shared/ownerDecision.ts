@@ -36,7 +36,7 @@ const THIS_ACTION = /\b(?:this|these|that|those|such)\s+actions?\b/i
 /** Words that can stand in any question. A question made only of these names nothing. */
 const STOCK = new Set(('a an the this these that those such it its they them he she i we you your yours our owner worker is are was were be been do does did '
   + 'has have had may might can could shall should must will would need needs needed want what which who when how or and not no yes if with without '
-  + 'for of to in on at by as so also still now here please approve approves approved approval accept accepts accepted acceptable authorize authorized '
+  + 'for of to in on at by as so also still now here please proceed go ahead just now then today kindly continue see notes note comments comment details approve approves approved approval accept accepts accepted acceptable authorize authorized '
   + 'allow allowed agree confirm decide decision ok okay fine right answer applies choice action actions change changes step steps item items part point '
   + 'points exception request question tested first below above shown listed described mentioned noted').split(' '))
 
@@ -82,7 +82,7 @@ export function ownerDecision(result: {
 
   const parsed = comparisonSchema.safeParse(result.exception_record)
   const { what_was_done, owner } = parsed.success ? parsed.data.comparison : { what_was_done: null, owner: null }
-  const content = Boolean(what_was_done) || details.length > 0
+  const content = Boolean(what_was_done && namesItsSubject(what_was_done)) || details.some(namesItsSubject)
   const single = first.replace(MORE_IN_NOTES, '').trim()
   const question = (content ? single.replace(SHOWN_THING, 'this') : single) || null
   const returned = action === 'return'

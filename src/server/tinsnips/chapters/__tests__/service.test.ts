@@ -242,14 +242,22 @@ describe('chapter service', () => {
     writeFileSync(join(dir, 'packets', 'DEMO-3.json'), '{}')
     writeFileSync(join(folder('cards'), 'DEMO-4.json'), '{}')
     writeFileSync(join(folder('media/DEMO-1'), '5001-lamp.mp4'), 'film')
-    writeFileSync(join(dir, 'verdicts.jsonl'), `${JSON.stringify({ card_key: 'DEMO-1', ...demoVerdict() })}\n`)
+    writeFileSync(join(dir, 'verdicts.jsonl'), `${JSON.stringify({ card_key: 'DEMO-1', ...demoVerdict({ logged_at: '2026-01-05T13:00:00Z' }) })}\n`)
     const { results, problems } = await runPilot({
-      packets: join(dir, 'packets'), cards: join(dir, 'cards'), media: join(dir, 'media'), out: join(dir, 'pilot'),
+      command: 'make', packets: join(dir, 'packets'), cards: join(dir, 'cards'), media: join(dir, 'media'), out: join(dir, 'pilot'),
       verdicts: [join(dir, 'verdicts.jsonl')], service: { speak, clipJobs: { ffmpegExec } },
     })
     expect(results[0]).toMatchObject({ card_key: 'DEMO-1', files: [{ bytes: 10 }], chapters: [{ open_question: 'Does the lamp dim too long?' }] })
     expect(results[1]!.chapters[0]).toMatchObject({ fallback_reason: 'missing_media', fallback_text: expect.stringContaining('not downloaded') })
     expect(problems.map(item => item.card_key)).toEqual(['DEMO-3', 'DEMO-4'])
     expect(existsSync(join(dir, 'pilot', 'report.json'))).toBe(true)
+    const manifest = join(dir, 'pilot', 'cards', 'DEMO-1.json')
+    const before = readFileSync(manifest, 'utf8')
+    const { reel } = await runPilot({ packets: join(dir, 'packets'), out: join(dir, 'pilot') })
+    expect(reel?.gaps.map(gap => gap.card_key)).toEqual(['DEMO-1', 'DEMO-2'])
+    const current = await runPilot({ packets: join(dir, 'packets'), out: join(dir, 'pilot'), verdicts: [join(dir, 'verdicts.jsonl')] })
+    expect(current.reel?.card_keys).toEqual(['DEMO-1'])
+    expect(readFileSync(manifest, 'utf8')).toBe(before)
+    expect(existsSync(results[0]!.files[0]!.file)).toBe(true)
   })
 })

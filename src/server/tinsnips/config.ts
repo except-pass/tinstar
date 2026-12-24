@@ -16,7 +16,7 @@ const remoteSourceSchema = z.object({
 export const tinsnipsConfigSchema = z.object({
   liveActions: z.boolean().default(false),
   source: z.enum(['jira', 'remote', 'isolated']).default('jira'),
-  remote: remoteSourceSchema.optional(),
+  remote: remoteSourceSchema.optional().catch(undefined),
 }).passthrough()
 export type TinsnipsConfig = z.infer<typeof tinsnipsConfigSchema>
 

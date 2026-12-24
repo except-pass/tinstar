@@ -12,7 +12,7 @@ import { authorizePrReadGrant } from './reconciliation/prReadGrant'
 import { AskApi } from './ask/routes'
 import { ReconciliationSources, handleReconciliationRequest } from './reconciliation'
 import { DecisionDeskApi } from './reconciliation/decisionDeskApi'
-import { JiraCardSource, MemoryCardSource, RemoteTinStarSource, TinsnipsApi, TinsnipsStore, loadTinsnipsConfigSync } from './tinsnips'
+import { JiraCardSource, MemoryCardSource, configuredSource, TinsnipsApi, TinsnipsStore, loadTinsnipsConfigSync } from './tinsnips'
 import { listLiveReviewCards } from './tinsnips/liveList'
 import { FirstmateUpdates } from './reconciliation/firstmateUpdates'
 import { WaitingOnMain, mainWaitNotifier } from './reconciliation/waitingOnMain'
@@ -154,11 +154,9 @@ export function startServer(opts: ServerOptions) {
     reconciliation.preparedReviews, reconciliation.preparedSubmissions, reconciliation.sourceWriteRecovery())
   const tinsnipsConfig = loadTinsnipsConfigSync(configDir)
   const tinsnipsStore = new TinsnipsStore()
-  const liveTinsnipsSource = tinsnipsConfig.source === 'remote' && tinsnipsConfig.remote
-    ? new RemoteTinStarSource(tinsnipsConfig.remote)
-    : reconciliation.jiraWork
-      ? new JiraCardSource(reconciliation.jiraWork, () => listLiveReviewCards(reconciliation), reconciliation.workflow)
-      : new MemoryCardSource('live', [])
+  const liveTinsnipsSource = configuredSource(tinsnipsConfig, reconciliation.jiraWork
+    ? () => new JiraCardSource(reconciliation.jiraWork!, () => listLiveReviewCards(reconciliation), reconciliation.workflow)
+    : undefined)
   const tinsnips = new TinsnipsApi(liveTinsnipsSource, new MemoryCardSource('isolated', []), tinsnipsStore, configDir)
   const prepTimer = setInterval(() => { void reconciliation.preparation.replenish() }, 5_000)
   prepTimer.unref()

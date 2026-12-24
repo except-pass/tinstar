@@ -8,7 +8,7 @@ type Finding = Pick<ReviewFinding, 'criterion_id' | 'state' | 'evidence_ids'> & 
 /** A measured value the Inspector read in an attached file. */
 export interface Measurement {
   criterion_id: string
-  expected: string
+  expected: string | null
   observed: string
   unit: string
   context: string
@@ -38,7 +38,6 @@ const CARD_KEY = /\b[A-Z][A-Z0-9_]*-[1-9]\d*\b/g
 const sentences = (text: string) => text.split(/(?<=[.!?])\s+(?=[\p{Lu}\d])|\s+\|\s+/u).map(item => item.replace(/^proof:\s*/i, '').trim()).filter(Boolean)
 /** The finding itself, without the lists the review tools add behind it. */
 const plain = (note: string | null | undefined) => note?.split(/\s\|\s/)[0]!.trim() || 'Not recorded'
-const short = (text: string) => text.length <= 256 ? text : 'See the criterion'
 
 /** The Inspector also notes background as "context". That is not a check with a result. */
 export function checksOnly<T extends { state: string }>(findings: T[]) {
@@ -55,10 +54,17 @@ export function findMeasurements(packet: ReviewPacket, findings: Finding[], medi
     const source = media.find(item => isTextFile(item) && item.access === 'available'
       && finding.evidence_ids.some(id => id === item.media_id || id.endsWith(`-${item.media_id}`)))
     if (!source) return []
-    const expected = packet.plan.find(item => item.criterion_id === finding.criterion_id)?.outcome.expect.trim() || 'Not stated'
-    return sentences(finding.note ?? '').flatMap(context => [...context.matchAll(QUANTITY)].map(match => ({
-      criterion_id: finding.criterion_id, expected: short(expected), observed: match[1]!, unit: match[2]!, context, source,
-    })))
+    const requirement = packet.plan.find(item => item.criterion_id === finding.criterion_id)?.outcome.expect ?? ''
+    const note = finding.note ?? ''
+    const limits = [...`${requirement}. ${note}`.matchAll(QUANTITY)].filter(match =>
+      /(?:\b(?:limit|maximum|minimum|target|required|requirement|requires?|within|under|at most|at least|less than|more than|below|above)\s*(?:(?:is|was|of)\s*)?[:=]?|[<>≤≥]=?)\s*$/i.test(match.input!.slice(0, match.index)))
+    return sentences(note).flatMap(context => [...context.matchAll(QUANTITY)].flatMap(match => {
+      const before = context.slice(0, match.index)
+      if (!/\b(?:observed|measured|recorded|actual|observation|took|lasted|read|returned|median was|average was)\s*(?:(?:value|time|latency|was|is|of|at)\s*)*[:=]?\s*$/i.test(before)) return []
+      if (/\b(?:must|shall|should|required|expected|target|limit|maximum|minimum)\b/i.test(before.split(/[.,;]|\b(?:but|and)\b/i).at(-1)!)) return []
+      const expected = limits.find(limit => limit[2] === match[2])?.[1] ?? null
+      return [{ criterion_id: finding.criterion_id, expected, observed: match[1]!, unit: match[2]!, context, source }]
+    }))
   })
   return rows.filter((row, index) => rows.findIndex(item => item.observed === row.observed && item.unit === row.unit) === index).slice(0, MAX_ROWS)
 }
@@ -71,17 +77,19 @@ export function holdsNumber(text: string, observed: string): boolean {
 
 /** A blocker the card records about itself. A card that is merely mentioned elsewhere is not held. */
 export function findHold(packet: ReviewPacket): CardHold | null {
-  const comments = packet.evidence.filter(item => item.source.kind === 'jira_comment')
+  const comments = packet.hold_comments ?? packet.evidence.filter(item => item.source.kind === 'jira_comment')
     .map(item => ({ captured_at: item.captured_at, observation: item.observation ?? '' }))
-    .sort((a, b) => b.captured_at.localeCompare(a.captured_at))
-  for (const item of comments) {
-    if (!/^\s*(?:blocker|blocked|on hold|hold)\b/i.test(item.observation)) continue
-    const [text] = sentences(item.observation)
-    const key = text?.match(CARD_KEY)?.find(value => value !== packet.card_key)
-    if (!key) continue
-    const lifted = comments.some(other => other.captured_at > item.captured_at && other.observation.includes(key)
-      && /\b(?:unblocked|no longer blocked|blocker (?:is )?(?:resolved|removed|gone))\b/i.test(other.observation))
-    return lifted ? null : { waits_for: key, text: text!, recorded_at: item.captured_at }
+  const released = new Set<string>()
+  for (const item of [...comments].reverse().sort((a, b) => b.captured_at.localeCompare(a.captured_at))) {
+    for (const text of sentences(item.observation).reverse()) {
+      const keys = text.match(CARD_KEY)?.filter(key => key !== packet.card_key) ?? []
+      if (/\b(?:unblocked|no longer blocked|blocker (?:is )?(?:resolved|removed|gone))\b/i.test(text)) {
+        for (const key of keys) released.add(key)
+      } else if (/^(?:blocker|blocked|on hold|hold)\b/i.test(text)) {
+        const key = keys.find(value => !released.has(value))
+        if (key) return { waits_for: key, text, recorded_at: item.captured_at }
+      }
+    }
   }
   return null
 }
@@ -108,11 +116,11 @@ export function writtenBlocks(chapterId: string, proof: WrittenProof): Presentat
       ...base('measurement', [...new Set(proof.measurements.map(item => item.criterion_id))]),
       format: 'measurement',
       title: 'Measured values',
-      summary: 'Read by the Inspector and found again in the attached file. The card states no limit to compare them with.',
+      summary: 'Read by the Inspector in the attached file.',
       evidence_categories: ['quantitative'],
       rows: proof.measurements.map((item, index) => ({
         metric_id: `metric-${index + 1}`, label: item.criterion_id, expected: item.expected, observed: item.observed, unit: item.unit,
-        difference: 'No limit stated', threshold: null, status: 'informational' as const, context: item.context,
+        difference: null, threshold: item.expected ? `${item.expected} ${item.unit}` : null, status: 'informational' as const, context: item.context,
         source_label: item.source.filename, source_url: item.source.media_url,
       })),
     })

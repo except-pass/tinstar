@@ -49,8 +49,8 @@ export function requestSentence(candidates: Array<string | null | undefined>): s
 export function momentSentence(moment: { text: string | null; label: string | null; at: string | null; reported?: boolean }, filenames: string[]): string | null {
   const said = oneSentence(moment.text, MOMENT_WORDS, filenames)
   // The viewer still has to judge a worker's claim, so it is not spoken as a fact.
-  if (said) return moment.reported ? `The worker reports: ${said}` : said
-  if (moment.label) {
+  if (said && !said.includes('?')) return moment.reported ? `The worker reports: ${said}` : said
+  if (moment.label && !moment.label.includes('?')) {
     // Keep names and abbreviations as written. Only an ordinary first capital goes.
     const label = /^\p{Lu}\p{Ll}/u.test(moment.label) ? moment.label.charAt(0).toLowerCase() + moment.label.slice(1) : moment.label
     return `Watch for the ${label}.`
@@ -91,10 +91,10 @@ export function decisionLines(decision: OwnerDecision | null): SpokenDecision {
   const named = Boolean(decision.what_was_done && question.includes(decision.what_was_done))
   const done = decision.what_was_done && !named ? wholeSentences(decision.what_was_done, 'The worker did this: ', 'The worker did this, among other things: ') : []
   const approved = decision.approved ? wholeSentences(decision.approved.text, 'You had approved: ', 'You had approved, among other things: ') : []
-  if (quoted.includes(null) || (!namesItsSubject(question) && !quoted.length && !done?.length)) return nothing
+  if (!done || !approved || quoted.includes(null) || (!namesItsSubject(question) && !quoted.length && !done.length)) return nothing
   const count = decision.open_points.length
   return {
-    subject: [...quoted.flatMap(lines => lines ?? []), ...(done ?? []), ...(approved ?? [])],
+    subject: [...quoted.flatMap(lines => lines ?? []), ...done, ...approved],
     question,
     more: count ? `${count} more ${count === 1 ? 'point is' : 'points are'} open.` : null,
   }

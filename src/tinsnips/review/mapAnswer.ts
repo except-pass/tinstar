@@ -126,16 +126,15 @@ function criterionFromDetail(
   expected: string,
   detail: CheckDetailOverlay | undefined,
 ): CriterionView {
-  const worker = findingFor(packet, criterionId, 'reported')
+  const worker = (answer.worker_findings ?? packet.findings).find(item => item.criterion_id === criterionId && item.basis === 'reported')
   const inspector = answer.verdict_currency === 'current' ? findingFor(packet, criterionId, 'independent') : undefined
-  const evidence = packet.evidence.find((item) => item.criterion_ids.includes(criterionId))
-  const citing = answer.chapters.find((item) => item.criterion_ids.includes(criterionId))
-  const state = sourceStateFor(packet, inspector ?? worker)
+  const evidence = worker?.evidence_ids.map(id => packet.evidence.find(item => item.evidence_id === id)).find(Boolean)
+  const citing = answer.chapters.find((item) => item.current && item.criterion_ids.includes(criterionId))
+  const state = sourceStateFor(packet, worker ?? inspector)
   return {
     id: criterionId,
     expected,
-    workerReport: supplied(worker?.note) ?? (evidence?.basis === 'independent' ? null :
-      supplied(detail?.worker_observation) ?? supplied(evidence?.observation)) ?? '',
+    workerReport: supplied(worker?.note) ?? supplied(detail?.worker_observation) ?? supplied(evidence?.observation) ?? '',
     independentResult: supplied(inspector?.note) ?? '',
     statusLabel: !inspector && worker?.state === 'pass' ? 'Reported pass' : labels[(inspector ?? worker)?.state ?? 'unknown'],
     gap: !inspector && worker?.state === 'pass' ? 'Not checked independently.' :
@@ -182,22 +181,21 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   ).find(Boolean) ?? answer.media.find(item => /^(video|image)\//.test(item.mime_type))
   // A failed or outdated clip must not hide a current attachment or supply obsolete timings.
   const chapters = media?.current && media.access === 'available'
-    ? answer.chapters.filter(item => item.fallback_reason !== 'render_failed' && item.fallback_reason !== 'stale_build')
+    ? answer.chapters.filter(item => item.current && !item.fallback_reason)
     : answer.chapters
   const chapter = chapters.find(item => item.current && item.media_url)
-    ?? chapters.find(item => item.original_url && (item.current || item.fallback_reason === 'render_failed'))
+    ?? chapters.find(item => item.current && item.original_url)
     ?? chapters[0]
   const rec = recommendationLabel(answer)
   const independent = packet.findings.filter((finding) => finding.basis === 'independent')
   const verdict = answer.verdict_currency === 'current' ? answer.verdict : null
   const reason = supplied(typeof verdict?.short_reason === 'string' ? verdict.short_reason : null)
     ?? supplied(verdict?.recommendation.intent)
-  const nonBlockingGap =
-    verdict && answer.eligible
-      ? packet.findings.find((finding) => finding.state !== 'pass')?.note ?? null
-      : null
-  const originalMedia = chapter?.original_url
-    ? answer.media.find(item => item.media_url === chapter.original_url) : media
+  const next = (verdict?.exception_record as { proposed_next_action?: unknown } | undefined)?.proposed_next_action
+  const nextStep = typeof next === 'string' ? supplied(next) : null
+  const nonBlockingGap = Array.isArray(verdict?.limits_named_by_reviewer)
+    ? verdict.limits_named_by_reviewer.flatMap(item => Array.isArray(item?.sentences) ? item.sentences : []).join(' ') : null
+  const originalMedia = answer.media.find(item => item.media_url === chapter?.original_url) ?? media
   const originalPicture = originalMedia?.mime_type.startsWith('image/')
   const sourceState = mediaState(
     chapter?.fallback_reason === 'access_denied' ? 'inaccessible'
@@ -237,7 +235,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     .sort((a, b) => b.requested_at.localeCompare(a.requested_at))
     .map(item => item.state === 'blocked' ? `${item.text} · Blocked · ${item.result?.blocker}` : item.text)
     .join(' · ') || null
-  const originalSrc = sourceState === 'available' ? chapter ? chapter.original_url : media?.media_url ?? null : null
+  const originalSrc = sourceState === 'available' ? chapter?.original_url ?? media?.media_url ?? null : null
   const clipSrc = sourceState === 'available' && chapter?.current ? chapter.media_url : null
   const workItem = context?.work_item
   const parentAssigned = Boolean(workItem && workItem.key !== 'not-recorded' && workItem.label !== 'Not recorded')
@@ -286,9 +284,12 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     chapterNotes,
     chapters: chapters.map((item) => ({
       id: item.chapter_id,
-      originalSrc: (item.current || item.fallback_reason === 'render_failed') &&
-        !answer.media.some(media => media.media_url === item.original_url && media.mime_type.startsWith('image/'))
-        ? item.original_url : null,
+      originalSrc: item.current ? item.original_url : null,
+      stills: (item.source_media_ids ?? [item.source_media_id]).flatMap(id => {
+        const picture = answer.media.find(source => source.current && source.access === 'available' && source.mime_type.startsWith('image/')
+          && (id ? source.media_id === id : source.media_url === item.original_url))
+        return picture ? [{ src: picture.media_url, label: picture.filename }] : []
+      }),
       clipSrc: item.current ? item.media_url : null,
       narrated: item.voice_available,
       poster: item.poster_url ?? null,
@@ -327,9 +328,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
       approved: asked?.approved ? { text: asked.approved.text, day: plainDay(asked.approved.day) } : null,
       openPoints: asked?.open_points ?? [],
       questionIncomplete: decision?.answerable === false,
-      nextStep: independentCurrent && !answer.hold && answer.verdict?.recommendation.action === 'accept' &&
-        answer.bucket === 'recommended' && answer.verdict.recommendation.intent !== reason
-        ? supplied(answer.verdict.recommendation.intent) : null,
+      nextStep: nextStep !== reason ? nextStep : null,
       testGap: nonBlockingGap === observationText ? null : supplied(nonBlockingGap),
       requestNote,
     },
@@ -362,6 +361,8 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     })),
     sourceLine: [context?.site_or_env, context?.date_label, packet.build.revision, answer.record_label].map(supplied).filter(Boolean).join(' · '),
     packetVersion: packet.packet_version,
+    revision: JSON.stringify([packet.packet_version, answer.verdict?.logged_at, answer.verdict_currency, answer.verdict_stale_reason]),
+    approvalBlocker: answer.approval_blocker,
     reviewCycleId: packet.review_cycle_id,
   }
 

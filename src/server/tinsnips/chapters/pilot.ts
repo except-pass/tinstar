@@ -1,8 +1,8 @@
 /**
- * Private pilot: makes chapters and the daily reel from folders on disk.
+ * Private pilot: reads finished chapters for the daily reel. Use make to generate chapters separately.
  * It makes no request to any server and changes no card.
  *
- *   npx tsx src/server/tinsnips/chapters/pilot.ts --media <dir> --out <dir> [--packets <dir>]
+ *   npx tsx src/server/tinsnips/chapters/pilot.ts [make --media <dir>] --out <dir> [--packets <dir>]
  *     [--moments <file.json>] [--verdicts <file.jsonl>]... [--cards <dir>] [--card <KEY>]... [--date YYYY-MM-DD]
  *
  * packets  <KEY>.json review packets; optional when --cards holds complete card copies
@@ -18,6 +18,7 @@ import { parseArgs } from 'node:util'
 import { reviewPacketSchema, type ReviewPacket } from '../../../shared/reviewPacket'
 import type { TinsnipsMediaDescriptor } from '../../../shared/tinsnipsApi'
 import { writeFileAtomic } from '../../inspector/producer'
+import { usableVerdict } from './plan'
 import { readMoments } from './moments'
 import { ChapterService, type ChapterServiceOptions } from './service'
 import { packetFromCopy } from '../source'
@@ -71,7 +72,8 @@ function localMedia(root: string): FetchMedia {
 
 export interface PilotInput {
   packets?: string
-  media: string
+  media?: string
+  command?: 'make' | 'reel'
   out: string
   moments?: string
   verdicts?: string[]
@@ -89,7 +91,7 @@ export async function runPilot(input: PilotInput, log: (line: string) => void = 
       verdicts.set(entry.card_key, entry)
     }
   }
-  const moments = input.moments ? readMoments(input.moments) : {}
+  const moments = input.command === 'make' && input.moments ? readMoments(input.moments) : {}
   const problems: Array<{ card_key: string; reason: string }> = []
   const cards: Array<{ packet: ReviewPacket; media: TinsnipsMediaDescriptor[] }> = []
   const list = (dir?: string) => dir ? readdirSync(dir).filter(name => name.endsWith('.json')) : []
@@ -108,19 +110,24 @@ export async function runPilot(input: PilotInput, log: (line: string) => void = 
   }
 
   const service = new ChapterService({ ...input.service, dir: resolve(input.out) })
-  const fetchMedia = localMedia(input.media)
   const results: Array<CardChapters & { files: Array<{ chapter_id: string; file: string; bytes: number }> }> = []
+  for (const item of problems) log(`${item.card_key}  skipped  ${item.reason}`)
+  if (input.command !== 'make') {
+    const reel = service.buildReel(cards.map(({ packet, media }) => {
+      const saved = verdicts.get(packet.card_key)
+      return { card_key: packet.card_key, packet_version: packet.packet_version, media,
+        result_at: saved ? usableVerdict(packet, saved)?.logged_at ?? 'stale' : null }
+    }), input.date)
+    log(`Reel: ${reel.chapters.length} clips, ${reel.total_duration_s} s, ${reel.gaps.length} without a clip.`)
+    return { results, problems, reel }
+  }
+  if (!input.media) throw new Error('Making clips requires a media folder.')
+  const fetchMedia = localMedia(input.media)
   for (const { packet, media } of cards) {
-    const related = new Set(packet.related_cards.map(item => item.key))
-    const made = await service.make({
-      packet,
-      verdict: verdicts.get(packet.card_key) ?? null,
-      media,
-      moments: moments[packet.card_key],
-      related_media: cards.filter(item => related.has(item.packet.card_key)).flatMap(item => item.media),
-    }, fetchMedia)
+    const verdict = verdicts.get(packet.card_key) ?? null
+    const made = await service.make({ packet, verdict, media, moments: moments[packet.card_key] }, fetchMedia)
     const files = made.chapters.flatMap(chapter => {
-      const file = chapter.media_id ? service.clipPath(packet.card_key, chapter.media_id) : null
+      const file = chapter.current && chapter.media_url && chapter.media_id ? service.clipPath(packet.card_key, chapter.media_id) : null
       return file ? [{ chapter_id: chapter.chapter_id, file, bytes: statSync(file).size }] : []
     })
     results.push({ ...made, files })
@@ -129,23 +136,22 @@ export async function runPilot(input: PilotInput, log: (line: string) => void = 
       log(`${packet.card_key}  ${chapter.media_url ? `clip ${chapter.duration_s.toFixed(1)} s` : chapter.fallback_reason}  ${chapter.title}  ${chapter.fallback_text ?? ''}`.trimEnd())
     }
   }
-  const reel = service.buildReel(cards.map(({ packet, media }) => ({ card_key: packet.card_key, packet_version: packet.packet_version, media })), input.date)
-  writeFileAtomic(join(resolve(input.out), 'report.json'), JSON.stringify({ cards: results, problems, reel_id: reel.reel_id }, null, 2))
-  for (const item of problems) log(`${item.card_key}  skipped  ${item.reason}`)
-  log(`Reel: ${reel.chapters.length} clips, ${reel.total_duration_s} s, ${reel.gaps.length} without a clip.`)
-  return { results, problems, reel }
+  writeFileAtomic(join(resolve(input.out), 'report.json'), JSON.stringify({ cards: results, problems }, null, 2))
+  return { results, problems, reel: null }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const command = process.argv[2] === 'make' ? 'make' : 'reel'
   const { values } = parseArgs({
+    args: process.argv.slice(command === 'make' ? 3 : 2),
     options: {
       packets: { type: 'string' }, media: { type: 'string' }, out: { type: 'string' }, cards: { type: 'string' },
       moments: { type: 'string' }, verdicts: { type: 'string', multiple: true }, card: { type: 'string', multiple: true }, date: { type: 'string' },
     },
   })
-  if (!(values.packets || values.cards) || !values.media || !values.out) {
-    console.error('Usage: pilot.ts --media <dir> --out <dir> [--packets <dir>] [--moments <file>] [--verdicts <file>]... [--cards <dir>] [--card <KEY>]... [--date YYYY-MM-DD]')
+  if (!(values.packets || values.cards) || (command === 'make' && !values.media) || !values.out) {
+    console.error('Usage: pilot.ts [make --media <dir>] --out <dir> [--packets <dir>] [--moments <file>] [--verdicts <file>]... [--cards <dir>] [--card <KEY>]... [--date YYYY-MM-DD]')
     process.exit(2)
   }
-  await runPilot({ packets: values.packets, media: values.media, out: values.out, cards: values.cards, moments: values.moments, verdicts: values.verdicts, only: values.card, date: values.date }, line => console.log(line))
+  await runPilot({ command, packets: values.packets, media: values.media, out: values.out, cards: values.cards, moments: values.moments, verdicts: values.verdicts, only: values.card, date: values.date }, line => console.log(line))
 }

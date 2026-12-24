@@ -55,6 +55,10 @@ describe('TinSnips chapter times', () => {
     const original = screen.getByRole('button', { name: 'Original recording' })
     const clip = screen.getByRole('button', { name: 'Narrated clip' })
     expect(video).toHaveAttribute('poster', '/panel.png')
+    video.currentTime = 17
+    fireEvent.click(original)
+    expect(video.currentTime).toBe(29)
+    fireEvent.click(clip)
     video.currentTime = 2
     fireEvent.click(original)
     expect(video.currentTime).toBe(20)
@@ -80,6 +84,22 @@ describe('TinSnips chapter times', () => {
     fireEvent.click(screen.getByRole('button', { name: /Panel opens/ }))
     expect(video.getAttribute('src')).toContain('/clip')
     expect(video.currentTime).toBe(0)
+  })
+
+  it('opens the named picture at the current clip time', async () => {
+    const client = new SampleTinSnipsClient()
+    const answer = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[1]!)
+    answer.media = ['red', 'blue'].map(id => ({ ...answer.media[0]!, media_id: id, filename: id + '.png',
+      media_url: '/' + id + '.png', mime_type: 'image/png' }))
+    Object.assign(answer.chapters[0]!, { source_media_ids: ['blue', 'red'], original_url: '/blue.png', original_start_s: null })
+    vi.spyOn(client, 'loadCard').mockResolvedValue(mapCardAnswer(answer))
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByText('Spot-check'))
+    const video = (await screen.findByRole('dialog', { name: answer.packet.card_title })).querySelector('video')!
+    expect(screen.getByRole('link', { name: /Open original · blue.png/ })).toHaveAttribute('href', '/blue.png')
+    video.currentTime = 18
+    fireEvent.timeUpdate(video)
+    expect(screen.getByRole('link', { name: /Open original · red.png/ })).toHaveAttribute('href', '/red.png')
   })
 
   it.each(['render_failed', 'stale_build', null] as const)('keeps the original available with a reason for %s', async failed => {

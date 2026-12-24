@@ -23,7 +23,7 @@ describe('TinSnips live client', () => {
     expect(queue.counts.recommended).toBe(TINSNIPS_API_FIXTURE_V1.queue.counts.recommended)
   })
 
-  it('asks for the operation after a lost approval answer and reuses the same ids', async () => {
+  it('replays approval after a lost approval answer and reuses the same ids', async () => {
     const calls: string[] = []
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -39,9 +39,8 @@ describe('TinSnips live client', () => {
         })
       }
       if (url.includes('/approve')) {
-        return Response.json({ ok: true, data: {} })
-      }
-      if (url.includes('/operation/')) {
+        expect(JSON.parse(String(init?.body)).operation_id).toBe('op-approve-1')
+        if (calls.length === 2) return Response.json({ ok: true, data: {} })
         return new Response(JSON.stringify({ ok: true, data: TINSNIPS_API_FIXTURE_V1.operation }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -59,8 +58,8 @@ describe('TinSnips live client', () => {
       },
       'single',
     )
-    expect(calls.some((call) => call.includes('/operation/op-approve-1'))).toBe(true)
-    expect(calls.filter((call) => call.includes('/approve')).length).toBe(1)
+    expect(calls).toHaveLength(3)
+    expect(calls.filter((call) => call.includes('/approve')).length).toBe(2)
     expect(receipts[0]?.result).toBe('accepted')
     expect(receipts[0]?.destination).toBe('Done')
   })

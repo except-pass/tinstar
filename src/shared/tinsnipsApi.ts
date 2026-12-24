@@ -10,6 +10,7 @@ import {
   findingStateSchema,
   queueCoverageSchema,
   reviewPacketSchema,
+  reviewFindingSchema,
   reviewQueueBucketSchema,
   reviewRecordKindSchema,
   reviewerVerdictCurrencySchema,
@@ -208,6 +209,7 @@ export const tinsnipsChapterSchema = z.object({
   media_id: nullableText.optional(),
   poster_url: nullableText.optional(),
   source_media_id: nullableText.optional(),
+  source_media_ids: z.array(shortLabel).optional(),
   source_card_key: nullableText.optional(),
   source_label: nullableText.optional(),
   source_build_revision: nullableText.optional(),
@@ -319,6 +321,8 @@ export const tinsnipsCardAnswerSchema = z.object({
   hold: tinsnipsHoldSchema.nullable(),
   /** What the current result asks, and what it is about. */
   decision: ownerDecisionSchema.nullable(),
+  approval_blocker: nullableText.optional(),
+  worker_findings: z.array(reviewFindingSchema).optional(),
   /** The findings of the current result. */
   checks: z.array(tinsnipsCheckSchema).optional(),
   coverage: queueCoverageSchema,
@@ -427,6 +431,9 @@ export const tinsnipsSkipRequestSchema = z.object({
   reason: nullableText.optional().default(null),
   request_text: nullableText.optional().default(null),
 }).passthrough().superRefine((skip, ctx) => {
+  if (skip.path === 'more_evidence' && !skip.request_text) {
+    ctx.addIssue({ code: 'custom', path: ['request_text'], message: 'Get more evidence needs a note' })
+  }
   if (skip.path === 'request_changes' && !skip.reason) {
     ctx.addIssue({ code: 'custom', path: ['reason'], message: 'Request changes needs a reason' })
   }

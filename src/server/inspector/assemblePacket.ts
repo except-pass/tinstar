@@ -1058,6 +1058,8 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
   const enriched = {
     ...draftPacket,
     comment_marks,
+    hold_comments: input.comments.items.filter(item => /\b(?:blocked|blocker|hold|unblocked)\b/i.test(item.body))
+      .map(item => ({ captured_at: item.created_at, observation: item.body })),
     coverage_notes: {
       comments_complete: input.comments.complete,
       ...(input.comments.truncated_reason ? { comments_reason: input.comments.truncated_reason } : {}),

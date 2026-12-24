@@ -107,7 +107,7 @@ it('takes the comments that an imported result has seen from its saved copy', as
   expect(store.latestVerdict('DEMO-51')?.comments_read).toEqual([])
 })
 
-it('makes a result current again that an earlier program version saved under another card version', async () => {
+it('keeps an earlier acceptance on its stored packet version', async () => {
   const { root, store, record, packet, queue } = await setup()
   const { opened_evidence, comments_read: _read, ...result } = positive(packet())
   const verdict = { schema: INSPECTOR_VERDICT_SCHEMA, card_key: 'DEMO-51', ...result, proposed_verb: 'Accept Final', proposed_next_status: 'Done',
@@ -118,9 +118,9 @@ it('makes a result current again that an earlier program version saved under ano
   await writeFile(join(root, 'results.jsonl'), JSON.stringify({ ...verdict, verdict, build_revision: packet().build.revision }))
   store.saveVerdict('DEMO-51', { ...positive(packet()), packet_version: 'pkt-earlier' })
   expect((await queue()).cards[0]?.verdict_currency).toBe('stale')
-  expect(await importVerdicts(root, store)).toEqual({ imported: 0, refreshed: 1, unchanged: 0, unreadable: 0 })
-  expect((await queue()).cards[0]).toMatchObject({ verdict_currency: 'current', eligible: true })
-  expect(store.db.prepare('SELECT packet_version FROM verdicts').all()).toEqual([{ packet_version: packet().packet_version }])
+  expect(await importVerdicts(root, store)).toEqual({ imported: 0, refreshed: 0, unchanged: 1, unreadable: 0 })
+  expect((await queue()).cards[0]).toMatchObject({ verdict_currency: 'stale', eligible: false })
+  expect(store.db.prepare('SELECT packet_version FROM verdicts').all()).toEqual([{ packet_version: 'pkt-earlier' }])
   expect(await importVerdicts(root, store)).toMatchObject({ refreshed: 0, unchanged: 1 })
   // A result made later on the page itself stays.
   store.saveVerdict('DEMO-51', { ...positive(packet()), logged_at: later, short_reason: 'Made on the page.' })
@@ -171,4 +171,15 @@ it('links opened files through TinSnips and keeps the internal address out of th
   const answer = await buildCardAnswer({ source, store, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })
   expect(JSON.stringify(answer)).not.toMatch(/backend\.invalid|api\/reconciliation/)
   expect(answer.packet.evidence.find(item => item.evidence_id === 'opened')?.media[0]?.url).toBe('/api/tinsnips/media/DEMO-51/4')
+})
+
+it('keeps every unresolved hold even when its comment is not proof', async () => {
+  const { source, store, comments } = await setup()
+  const card = () => buildCardAnswer({ source, store, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })
+  comments.push({ id: '2', created_at: checked, body: 'Blocked by DEMO-91.' },
+    { id: '3', created_at: later, body: 'Blocked by DEMO-92.' },
+    { id: '4', created_at: later, body: 'DEMO-92 is unblocked.' })
+  expect((await card()).hold?.text).toBe('Blocked by DEMO-91.')
+  comments.push({ id: '5', created_at: later, body: 'DEMO-91 is unblocked.' })
+  expect((await card()).hold).toBeNull()
 })

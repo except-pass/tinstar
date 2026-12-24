@@ -27,7 +27,9 @@ export async function importVerdicts(folder: string, store: TinsnipsStore) {
       const comments_read = packet.comment_marks?.filter(item => Date.parse(item.at) <= Date.parse(verdict.logged_at))
       const previous = store.latestVerdict(key)
       // A later result was made on the page itself.
-      if (previous && Date.parse(previous.logged_at) > Date.parse(verdict.logged_at)) {
+      if (previous && (Date.parse(previous.logged_at) > Date.parse(verdict.logged_at)
+        || (previous.logged_at === verdict.logged_at && previous.recommendation.action === 'accept'
+          && previous.packet_version !== packet_version))) {
         counts.unchanged++
         continue
       }

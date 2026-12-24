@@ -50,6 +50,13 @@ describe('what the narrator says', () => {
     expect(told(`${long} ${long}`.replaceAll('. ', ' and '))).toEqual({ subject: [], question: null, more: null })
   })
 
+  it('keeps a named question silent if either comparison cannot be spoken', () => {
+    const long = 'lamp '.repeat(50)
+    for (const comparison of [{ what_was_done: long }, { what_was_done: 'Repainted the lamp.', owner: { text: long } }]) {
+      expect(decisionLines(ask('Is the red lamp acceptable?', { exception_record: { comparison } })).question).toBeNull()
+    }
+  })
+
   it('says both quotes of a contradiction, but never a quote that was cut', () => {
     const lines = (last: string) => decisionLines(ask(`Which colour applies?\nRecorded: 'Blue'\nContradiction: '${last}'`))
     expect(lines('Red')).toEqual({ subject: ["Recorded: 'Blue'.", "Contradiction: 'Red'."], question: 'Which colour applies?', more: null })

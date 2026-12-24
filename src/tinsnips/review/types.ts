@@ -73,6 +73,7 @@ export interface ChapterView {
   originalStartS: number | null
   originalEndS: number | null
   originalOffsetS: number
+  stills?: Array<{ src: string; label: string }>
   poster: string | null
   fallbackText: string | null
   narrated: boolean
@@ -149,6 +150,8 @@ export interface CardDetail {
   sources: ContextLink[]
   sourceLine: string
   packetVersion: string
+  revision?: string
+  approvalBlocker?: string | null
   reviewCycleId: string
 }
 

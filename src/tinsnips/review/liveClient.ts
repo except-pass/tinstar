@@ -118,25 +118,6 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     return mapCardAnswer(parsed.data)
   }
 
-  async loadOperation(operationId: string): Promise<TinsnipsOperationAnswer | null> {
-    const response = await fetch(`${TINSNIPS_API_BASE}/operation/${encodeURIComponent(operationId)}?scope=${this.scope}`, {
-      headers: UI_HEADERS,
-    })
-    if (response.status === 404) return null
-    const parsed = await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))
-    return parsed.data
-  }
-
-  private async recover<T>(
-    operationId: string,
-    retry: () => Promise<T>,
-    take: (operation: TinsnipsOperationAnswer) => T,
-  ): Promise<T> {
-    const recorded = await this.loadOperation(operationId)
-    if (recorded) return take(recorded)
-    return retry()
-  }
-
   async refreshEvidence(cardId: string, operationId: string): Promise<CardAnswer> {
     const post = async () => {
       const response = await fetch(`${TINSNIPS_API_BASE}/review/${encodeURIComponent(cardId)}`, {
@@ -151,8 +132,6 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return await post()
     } catch (err) {
       if (!isLostAnswer(err)) throw err
-      const recorded = await this.loadOperation(operationId)
-      if (recorded) return this.loadCard(cardId)
       return post()
     }
   }
@@ -180,7 +159,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return await post()
     } catch (err) {
       if (!isLostAnswer(err)) throw err
-      return this.recover(input.operationId, post, (operation) => skipReceiptFrom(operation, input.cardId))
+      return post()
     }
   }
 
@@ -211,8 +190,6 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       selection = await select()
     } catch (err) {
       if (!isLostAnswer(err)) throw err
-      // Operation lookup returns only an id. Replay selection to verify its full contents.
-      await this.loadOperation(intent.selectionOperationId)
       selection = await select()
     }
 
@@ -244,7 +221,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return await postApprove()
     } catch (err) {
       if (!isLostAnswer(err)) throw err
-      return this.recover(intent.approveOperationId, postApprove, receiptsFrom)
+      return postApprove()
     }
   }
 }

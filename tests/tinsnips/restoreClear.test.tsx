@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SampleTinSnipsClient } from './sampleClient'
 import { clearReturnState, loadReturnState, saveReturnState } from '../../src/tinsnips/review/returnState'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
@@ -13,7 +13,20 @@ describe('TinSnips playback restore', () => {
     clearReturnState()
   })
 
+  it('discards playback when the result changes on the same packet', async () => {
+    const client = new SampleTinSnipsClient()
+    const answer = await client.loadCard('DEMO-202')
+    saveReturnState({ cardId: answer.card.id, chapterId: null, timeS: 12, playing: false,
+      selectedIds: [], revision: answer.card.revision! })
+    answer.card.revision = 'replacement'
+    vi.spyOn(client, 'loadCard').mockResolvedValue(answer)
+    render(<TinSnipsApp client={client} />)
+    expect(await screen.findByText(/Take a fresh look/)).toBeVisible()
+    expect(screen.getByRole('dialog').querySelector('video')!.currentTime).toBe(0)
+  })
+
   it('clears a restored playback time before the next card opens', async () => {
+    const client = new SampleTinSnipsClient()
     saveReturnState({
       cardId: 'DEMO-202',
       chapterId: null,
@@ -22,9 +35,9 @@ describe('TinSnips playback restore', () => {
       playing: false,
       selectedIds: ['DEMO-202'],
       selectedVersions: { 'DEMO-202': 'pkt-demo-202-1' },
-      revision: 'pkt-demo-202-1',
+      revision: (await client.loadCard('DEMO-202')).card.revision!,
     })
-    render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
+    render(<TinSnipsApp client={client} />)
     const first = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' }, { timeout: 5000 })
     const firstVideo = first.querySelector('video')
     expect(firstVideo).toBeTruthy()

@@ -63,12 +63,6 @@ export class SnapshotKeeper {
     this.inflight.delete(scope)
   }
 
-  packet(scope: TinsnipsScope, cardKey: string): ReviewPacket | null {
-    const cached = this.memory.get(scope)
-    if (!cached || cached.expiresAt <= Date.now()) return null
-    return cached.packets.get(cardKey) ?? null
-  }
-
   latestId(scope: TinsnipsScope): string | null {
     return this.memory.get(scope)?.answer.snapshot_id ?? this.store.latestSnapshot(scope)?.snapshot_id ?? null
   }

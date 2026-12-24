@@ -104,11 +104,17 @@ describe('chapter plan', () => {
     ]))
   })
 
-  it('uses a related card\'s recording only when this card names it', () => {
-    const related = demoMedia('7001', 'shared-walk.mp4', { card_key: 'DEMO-2' })
-    const named = demoPacket({ evidence: [demoComment('1', 'shared-walk.mp4 shows the lamp at 0:30')] })
-    expect(planChapters({ packet: named, media: [], related_media: [related] }).chapters[0]!.recording?.card_key).toBe('DEMO-2')
-    expect(planChapters({ packet: demoPacket(), media: [], related_media: [related] }).chapters[0]!.kind).toBe('explanation')
+  it('does not narrate an incomplete question as a cited observation', () => {
+    const open_question = 'Do you approve this?\nSee notes.'
+    const verdict = demoVerdict({ open_question, short_reason: 'Do you approve this at 0:12, please proceed?' })
+    const chapter = planChapters(demoContext({ verdict })).chapters[0]!
+    expect(chapter.spoken.question).toBeNull()
+    expect(chapter.spoken.moment).not.toContain('approve')
+  })
+
+  it('only plans recordings attached to this card', () => {
+    const media = [demoMedia('5001', 'lamp.mp4', { card_key: 'DEMO-2' })]
+    expect(planChapters(demoContext({ media })).chapters.some(item => item.recording)).toBe(false)
   })
 
   it('ends in a clear state for an older build, closed access and a recording that is not attached', () => {

@@ -76,8 +76,8 @@ function blocks(packet: ReviewPacket, index: number, urls: string[]): Presentati
     focus_area: null, jump_to_original_url: urls[0]!, jump_to_original_s: 8 }]
 }
 
-export async function createSamples(root: string, store: TinsnipsStore) {
-  const files = await sampleFiles(root)
+export function createSamples(root: string, store: TinsnipsStore) {
+  const indices = new Map<string, number>()
   const bytes: Record<string, Buffer> = {}
   const types: Record<string, string> = {}
   const templates = TINSNIPS_API_FIXTURE_V1.cards
@@ -93,9 +93,9 @@ export async function createSamples(root: string, store: TinsnipsStore) {
     packet.plan[0]!.outcome.expect = intent
     const evidence = packet.evidence[0]!
     evidence.observation = index === 5 ? 'One result is recorded.' : 'The sample clock advances with a continuous tone.'
-    const urls = files.map((file, i) => {
+    const urls = [0, 1, 2].map(i => {
       const id = evidence.evidence_id + '-' + (i + 1)
-      bytes[key + ':' + id] = file
+      indices.set(key + ':' + id, i)
       types[key + ':' + id] = i ? 'image/png' : 'video/mp4'
       return '/api/tinsnips/media/' + key + '/' + id + '?scope=isolated'
     })
@@ -135,6 +135,22 @@ export async function createSamples(root: string, store: TinsnipsStore) {
     packets.push(packet)
   }
   const source = new IsolatedSource(root, store, packets, bytes, types)
+  let ready: Promise<void> | undefined
+  const prepare = () => ready ??= sampleFiles(root).then(media => {
+    for (const [key, index] of indices) bytes[key] = media[index]!
+  })
+  const list = source.listReviewCards.bind(source)
+  source.listReviewCards = async () => {
+    try { await prepare() } catch {
+      return { targets: [], complete: false, expected: 0, reason: 'Sample media could not be generated.' }
+    }
+    return list()
+  }
+  const listMedia = source.listMedia.bind(source)
+  source.listMedia = async (target, packet) => {
+    await prepare()
+    return listMedia(target, packet)
+  }
   source.failures.add(packets[6]!.card_key)
   source.loseReadback.add(packets[8]!.card_key)
   source.afterSelection = keys => {

@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest'
 import { buildQueueAnswer } from '../queue'
 import { INSPECTOR_VERDICT_SCHEMA } from '../../inspector/reviewer/types'
 import { importVerdicts } from '../import'
-import { packetFromCopy, RemoteTinStarSource } from '../source'
+import { configuredSource, packetFromCopy, RemoteTinStarSource } from '../source'
 import { TinsnipsStore } from '../store'
 
 it('reads remote contract and media, handles ignored Range, and keeps an edited report stale', async () => {
@@ -83,4 +83,14 @@ it('reads remote contract and media, handles ignored Range, and keeps an edited 
     store.close()
     await rm(root, { recursive: true, force: true })
   }
+})
+
+it('never falls back to Jira for an unconfigured selection', async () => {
+  const jira = vi.fn()
+  for (const source of ['isolated', 'remote'] as const) {
+    const selected = configuredSource({ source, remote: null }, jira)
+    expect(await selected.listReviewCards()).toMatchObject({ targets: [], complete: false, reason: expect.stringContaining('configured') })
+    expect(selected.jiraTarget).toBeUndefined()
+  }
+  expect(jira).not.toHaveBeenCalled()
 })
