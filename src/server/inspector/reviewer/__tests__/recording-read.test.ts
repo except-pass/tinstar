@@ -286,6 +286,28 @@ describe('Inspector recording stills', () => {
     }
   })
 
+  it('keeps a picture when SSIM comparison fails', async () => {
+    const dir = makeTempDir()
+    const recordingPath = join(dir, 'clip.mp4')
+    writeColorRecording(recordingPath, [
+      { color: 'red', seconds: 2 },
+      { color: 'blue', seconds: 2 },
+    ])
+    const binary = resolveFfmpegBinary()
+    const run = createMemoryLimitedCommandExecutor({ lockFilePath: join(dir, 'media-ssim.lock') })
+    const stills = await extractRecordingStills({
+      recordingPath,
+      outputDir: join(dir, 'stills-ssim'),
+      ffmpegExec: async (args, opts) => {
+        if (args.includes('ssim')) {
+          return { exitCode: 1, stderr: 'ssim failed', stdout: '', busy: false, timedOut: false }
+        }
+        return run(binary, args, opts)
+      },
+    })
+    expect(stills.length).toBeGreaterThan(1)
+  })
+
   it('reads a webm recording as well as mp4', async () => {
     const dir = makeTempDir()
     const recordingPath = join(dir, 'clip.webm')
@@ -665,6 +687,53 @@ describe('Inspector recording pauses as proof', () => {
       ...recordingRead(dir),
     })
     expect(measured.line).toBe('Measured pauses in the sound: none of 0.5 s or longer')
+
+    const metadataOnly = await measureRecordingPauses({
+      recordingPath: clipPath,
+      ffmpegExec: async args => {
+        if (args.includes('-af')) {
+          return {
+            exitCode: 0,
+            stdout: '',
+            stderr: 'Input #0, mov,mp4\n  comment: silence_end: 4 | silence_duration: 2\n  Duration: 00:00:03.00, start: 0.000000, bitrate: 100 kb/s\n  Stream #0:1: Audio: aac\n',
+            busy: false,
+            timedOut: false,
+          }
+        }
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr: 'Duration: 00:00:03.00, start: 0.000000, bitrate: 100 kb/s\n  Stream #0:1: Audio: aac\n',
+          busy: false,
+          timedOut: false,
+        }
+      },
+    })
+    expect(metadataOnly.pauses).toEqual([])
+    expect(metadataOnly.line).toBe('Measured pauses in the sound: none of 0.5 s or longer')
+
+    const incomplete = await measureRecordingPauses({
+      recordingPath: clipPath,
+      ffmpegExec: async args => {
+        if (args.includes('-af')) {
+          return {
+            exitCode: 0,
+            stdout: '',
+            stderr: '[silencedetect @ 0x1] silence_start: 1.0\n',
+            busy: false,
+            timedOut: false,
+          }
+        }
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr: 'Duration: 00:00:03.00, start: 0.000000, bitrate: 100 kb/s\n  Stream #0:1: Audio: aac\n',
+          busy: false,
+          timedOut: false,
+        }
+      },
+    })
+    expect(incomplete.line).toMatch(/not measured/)
 
     let seenPrompt = ''
     const verdict = await reviewSinglePacket(
@@ -1101,6 +1170,56 @@ describe('Inspector needs_browser with opened recording proof', () => {
     expect(verdict.findings[0]?.note).toMatch(/pass stopped|remaining_gap/i)
   })
 
+  it('does not accept a pass from packet recording proof that was not opened in this run', async () => {
+    const stillId = recordingStillEvidenceId('90', 1)
+    const speechId = recordingSpeechEvidenceId('90', 0.2)
+    const pauseId = recordingPauseEvidenceId('90')
+    for (const [cardKey, evidenceId, scope] of [
+      ['DEMO-645', stillId, 'recording_still_readback'],
+      ['DEMO-646', speechId, 'recording_speech_readback'],
+      ['DEMO-647', pauseId, 'recording_pause_readback'],
+    ] as const) {
+      const verdict = await reviewSinglePacket(
+        {
+          packet: makePacket({
+            card_key: cardKey,
+            evidence: [{
+              evidence_id: evidenceId,
+              criterion_ids: ['AC-01'],
+              source: { kind: scope, id: 'attachment:90', url: 'https://demo.example.com/rec' },
+              captured_at: '2026-12-20T12:00:00Z',
+              environment: 'jira-attachment-read-only',
+              role: 'inspector-attachment-reader',
+              build_revision: 'rev-100-a',
+              reported_by: 'inspector:attachment',
+              access: { status: 'available', reason: null },
+              media: [],
+              opened_scope: scope,
+            }],
+          }),
+        },
+        { invokeModel: async () => completePassDraft(evidenceId, {
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'pass',
+            basis: 'independent',
+            evidence_ids: [evidenceId],
+            opened_proof: 'opened evidence',
+            needs_browser: false,
+            disclosed: 'none',
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            note: 'Opened evidence shows the behaviour',
+          }],
+        }) },
+      )
+      expect(verdict.findings[0]?.state).not.toBe('pass')
+      expect(verdict.findings[0]?.evidence_ids).not.toContain(evidenceId)
+    }
+  })
+
   it('does not lift needs_browser from packet recording proof that was not opened in this run', async () => {
     const stillId = recordingStillEvidenceId('90', 1)
     const verdict = await reviewSinglePacket(
@@ -1216,6 +1335,52 @@ describe('recording request resolution and pause proof', () => {
     })
     expect(speechOnly?.resolvedEvidenceRequest?.state).toBe('answered')
     expect(speechOnly?.newEvidence.some(item => item.opened_scope === 'recording_speech_readback')).toBe(true)
+
+    const missingNamed = await createReadOnlyEvidenceOpener({
+      attachmentReader: {
+        list: async () => [{ id: '91', filename: 'other.mp4', mime_type: 'video/mp4', size: clipBytes, created_at: '2026-12-22T10:00:00Z' }],
+        download: async () => VALID_PNG,
+        downloadToFile: async (_cardId, _attachmentId, _maxBytes, destPath) => {
+          copyFileSync(clipPath, destPath)
+          return clipBytes
+        },
+      },
+      recordingRead: { ...recordingRead(dir), speechCommand: speechPath },
+    })({
+      packet: makePacket({
+        card_key: 'DEMO-654',
+        evidence_requests: [{ ...request, text: 'Open the recording missing.mp4' }],
+      }),
+      cardId: 'jira:demo:1:654',
+      missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: { ...request, text: 'Open the recording missing.mp4' },
+      sourceAvailability,
+      tempDir: dir,
+    })
+    expect(missingNamed?.resolvedEvidenceRequest?.state).toBe('blocked')
+
+    const namedAttachment = await createReadOnlyEvidenceOpener({
+      attachmentReader: {
+        list: async () => [{ id: '90', filename: 'session.mp4', mime_type: 'video/mp4', size: clipBytes, created_at: '2026-12-22T10:00:00Z' }],
+        download: async () => VALID_PNG,
+        downloadToFile: async (_cardId, _attachmentId, _maxBytes, destPath) => {
+          copyFileSync(clipPath, destPath)
+          return clipBytes
+        },
+      },
+      recordingRead: { ...recordingRead(dir), speechCommand: speechPath },
+    })({
+      packet: makePacket({
+        card_key: 'DEMO-655',
+        evidence_requests: [{ ...request, text: 'Open the recording attachment session.mp4' }],
+      }),
+      cardId: 'jira:demo:1:655',
+      missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: { ...request, text: 'Open the recording attachment session.mp4' },
+      sourceAvailability,
+      tempDir: dir,
+    })
+    expect(namedAttachment?.resolvedEvidenceRequest?.state).toBe('answered')
   })
 
   it('emits citable pause measurements even when no long pause is present', async () => {

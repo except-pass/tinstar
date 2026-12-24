@@ -8,7 +8,6 @@ import { reviewPacketSchema, type ReviewPacket } from '../../../shared/reviewPac
 import {
   cardProjects,
   extractRecordedOwnerDecisions,
-  extractRelayedOwnerAnswers,
   inferCardKey,
   reconstructReviewEpisodes,
 } from './history'
@@ -395,7 +394,12 @@ export async function runInspectorCli(
           model: values.model,
           timeoutMs: Number.isFinite(noteTimeoutMs) && noteTimeoutMs > 0 ? noteTimeoutMs : DEFAULT_REVIEWER_TIMEOUT_MS,
         })
-        return noted.verdict
+        return {
+          ...noted.verdict,
+          judging_passes: verdict.judging_passes,
+          model_calls: (verdict.model_calls ?? 0) + noted.calls,
+          elapsed_seconds: Math.round(((verdict.elapsed_seconds ?? 0) + noted.seconds) * 1000) / 1000,
+        }
       } catch (error) {
         if (error instanceof QuotaRefusalError) throw error
         process.stderr.write(`Owner note for ${verdict.card_key} was not written: ${error instanceof Error ? error.message : String(error)}\n`)
@@ -469,14 +473,13 @@ export async function runInspectorCli(
       const packet = supplied ?? buildPacketFromEpisode(openEp)
       const { submittedAt, priorComments, buildRevision, contractText, contractIncomplete, verificationPlan } = openEp.asOfInput
       const { revision } = packet.build
-      const relayed = extractRelayedOwnerAnswers(priorComments, { ownerName: record.card.owner, cardKey: key })
       const requirementsHash = (supplied || (buildRevision?.trim() && submittedAt))
         && !/^(?:unknown|unidentified|asof-\d{4}-\d{2}-\d{2})$/i.test(revision)
         && !contractIncomplete && !record.more_comments
         && typeof record.card.description === 'string'
         ? createHash('sha256').update(JSON.stringify([
             packet.card_title, title, record.card.description, packet.plan, packet.design_context, verificationPlan, contractText,
-            extractRecordedOwnerDecisions(priorComments), record.card.owner, relayed.length ? priorComments : null,
+            extractRecordedOwnerDecisions(priorComments), record.card.owner, priorComments,
             buildRevision, submittedAt,
           ])).digest('hex')
         : undefined

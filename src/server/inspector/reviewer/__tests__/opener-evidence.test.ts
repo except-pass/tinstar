@@ -3642,12 +3642,14 @@ describe('Point 22: 24-picture / 40 MB budget, named priority, summary line, and
       },
       serverUrl: 'https://board.example.test',
     })
+    const sizeDir = mkdtempSync(join(tmpdir(), 'demo-picture-budget-'))
     const sizeRes = await sizeOpener({
       packet: makePacket({ card_key: 'DEMO-601' }),
       cardId: 'jira:demo:1:601',
       missingCriterionIds: ['AC-01'],
       openEvidenceRequest: null,
       sourceAvailability,
+      tempDir: sizeDir,
     })
     expect(sizeRes?.openedImages).toHaveLength(MAX_TOTAL_PICTURE_BYTES / MAX_PICTURE_BYTES) // 8 * 5 MB = 40 MB
     expect(sizeRes?.unavailableSources).toEqual([{
@@ -3655,6 +3657,7 @@ describe('Point 22: 24-picture / 40 MB budget, named priority, summary line, and
       reason: 'Opened 8 of 10 pictures (max 40 MB total)',
       blocked_action: 'read-only picture attachment inspection',
     }])
+    rmSync(sizeDir, { recursive: true, force: true })
   })
 })
 
@@ -3822,8 +3825,10 @@ describe('Evidence selection safeguards', () => {
         },
       },
     })
+    const pictureDir = mkdtempSync(join(tmpdir(), 'demo-request-pictures-'))
     const result = await opener({
       packet: makePacket(), cardId: '100', missingCriterionIds: [], sourceAvailability,
+      tempDir: pictureDir,
       openEvidenceRequest: {
         request_id: 'req', card_key: 'DEMO-100', review_cycle_id: 'rc-100-1', text,
         requested_at: '2026-12-20T12:00:00Z', state: 'open', result: null,
@@ -3831,6 +3836,7 @@ describe('Evidence selection safeguards', () => {
     })
     expect(result?.resolvedEvidenceRequest?.state).toBe(expected)
     if (!pictures) expect(result?.openedTextFiles?.[0]?.content).toBe('Proof\n[private key omitted]')
+    rmSync(pictureDir, { recursive: true, force: true })
   })
 })
 

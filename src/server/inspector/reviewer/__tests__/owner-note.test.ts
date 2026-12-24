@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -291,6 +291,18 @@ describe('owner note', () => {
       },
       proposed_verb: 'Hold / Needs Owner',
       proposed_next_status: 'Ready for Review (Hold)',
+      short_reason: 'Nobody answered why the nightly export is still slow.',
+      open_question: 'Should we accept the slow export?',
+      findings: [{
+        criterion_id: 'check-1',
+        state: 'unknown',
+        basis: 'reported',
+        verifier: null,
+        checked_at: null,
+        evidence_ids: [],
+        remaining_gap: 'Nobody answered why the nightly export is still slow.',
+        note: 'Nobody answered why the nightly export is still slow.',
+      }],
     })
     const result = await writeOwnerNote(verdict, unansweredCard, { invokeNote, invokeReader: matchingReader })
     expect(result.note?.unanswered_owner_question?.exact_words).toBe('Why is the nightly export still slow?')
@@ -368,9 +380,21 @@ describe('owner note', () => {
       },
       proposed_verb: 'Gather Evidence',
       proposed_next_status: 'Ready for Review (Open)',
+      short_reason: 'Need the night-run time.',
+      open_question: 'Can the team show the night-run time?',
+      findings: [{
+        criterion_id: 'check-1',
+        state: 'unknown',
+        basis: 'reported',
+        verifier: null,
+        checked_at: null,
+        evidence_ids: [],
+        remaining_gap: 'Need the night-run time.',
+        note: 'Need the night-run time.',
+      }],
     }), noisy, { invokeNote, invokeReader: matchingReader })
     expect(result.note?.unanswered_owner_question).toBeNull()
-    expect(result.verdict.recommendation.action).toBe('return')
+    expect(result.verdict.recommendation.action).toBe('gathering')
     expect(result.note?.question).toBeNull()
   })
 
@@ -442,7 +466,8 @@ describe('owner note', () => {
         verifier: null,
         checked_at: null,
         evidence_ids: [],
-        note: 'An open blocker is still named.',
+        remaining_gap: 'The spare-disk check is still missing.',
+        note: 'The spare-disk check is still missing.',
       }],
       recommendation: {
         action: 'return',
@@ -501,6 +526,15 @@ describe('owner note', () => {
     }
     expect(ownerNoteCheckErrors({ ...base, got: 'The packet is ready.' }, card, judgment).length).toBeGreaterThan(0)
     expect(ownerNoteCheckErrors({ ...base, got: 'One run finishes in 12 seconds.' }, card, judgment).some(e => e.includes('12'))).toBe(true)
+    expect(ownerNoteCheckErrors({ ...base, got: 'One run finishes in 7 seconds.' }, card, judgment).some(e => e.includes('7'))).toBe(true)
+    expect(ownerNoteCheckErrors({
+      ...base,
+      odd_numbers: {
+        numbers_quoted: '4 sizes',
+        why_they_do_not_fit: 'They do not fit.',
+        question_to_the_team: 'Why?',
+      },
+    }, card, judgment).some(e => e.includes('4'))).toBe(true)
     expect(ownerNoteCheckErrors({
       ...base,
       unanswered_owner_question: { exact_words: 'Why is the sky green?', stands_in: 'description' },
@@ -530,6 +564,25 @@ describe('owner note', () => {
       ...base,
       not_perfect: null,
     }, card, judgment).some(e => e.includes('unresolved gap'))).toBe(true)
+    expect(ownerNoteCheckErrors({
+      ...base,
+      not_perfect: 'Finding the best of 24 sizes still takes 3 hours.',
+    }, card, {
+      ...judgment,
+      action: 'gathering',
+      short_reason: 'Need the timing log.',
+      open_question: 'Need the timing log?',
+      findings: [{
+        criterion_id: 'AC-01',
+        state: 'unknown',
+        basis: 'reported',
+        verifier: null,
+        checked_at: null,
+        evidence_ids: [],
+        remaining_gap: 'Need the timing log',
+        note: 'Need the timing log.',
+      }],
+    }).some(e => e.includes('actual outstanding issue'))).toBe(true)
     const blockerCardInput = buildOwnerNoteCardInput(blockerCard)
     expect(ownerNoteCheckErrors(base, blockerCardInput, judgment).some(e => e.includes('blocker'))).toBe(true)
   })
@@ -645,7 +698,40 @@ describe('owner note', () => {
       team_question: 'Please finish the missing work.',
       question: null,
     }))
-    expect(acceptWithoutQuestion.recommendation.action).toBe('return')
+    expect(acceptWithoutQuestion.recommendation.action).toBe('accept')
+    const gatheringWithoutSendBack = applyOwnerNoteAction(makeVerdict({
+      recommendation: {
+        action: 'gathering',
+        destination: null,
+        eligible: false,
+        blockers: ['Need proof'],
+        remaining_question: 'Where is the timing log?',
+        intent: 'Need the timing log.',
+        unmet_criterion_ids: [],
+      },
+      proposed_verb: 'Gather Evidence',
+      proposed_next_status: 'Ready for Review (Open)',
+    }), sampleNote({
+      odd_numbers: null,
+      unanswered_owner_question: null,
+      team_question: null,
+      question: null,
+    }))
+    expect(gatheringWithoutSendBack.recommendation.action).toBe('gathering')
+    expect(gatheringWithoutSendBack.proposed_verb).toBe('Gather Evidence')
+    const ownerChoice = applyOwnerNoteAction(makeVerdict(), sampleNote({
+      odd_numbers: null,
+      team_question: null,
+      question: 'Keep the slower search or the faster one?',
+      owner_decision: {
+        question: 'Keep the slower search or the faster one?',
+        on_yes: 'The slower search stays.',
+        on_no: 'The faster search stays.',
+        recommendation: 'Keep the slower search.',
+      },
+    }))
+    expect(ownerChoice.recommendation.action).toBe('accept')
+    expect(ownerChoice.recommendation.eligible).toBe(false)
     const injectionHold = applyOwnerNoteAction(makeVerdict({
       prompt_injection_detected: true,
       recommendation: {
@@ -684,6 +770,9 @@ describe('owner note', () => {
         proposed_verb: 'Gather Evidence',
         proposed_next_status: 'Ready for Review (Open)',
         short_reason: 'Need the timing log.',
+        judging_passes: 1,
+        model_calls: 1,
+        elapsed_seconds: 1,
         findings: [{
           criterion_id: 'AC-01',
           state: 'unknown',
@@ -711,16 +800,25 @@ describe('owner note', () => {
           invokeNote: async () => ({
             draft: {
               ...sendBackDraft(),
-              not_perfect: 'Finding the best of 24 sizes still takes 3 hours.',
+              asked_for: 'Picking a battery size should stay quick.',
+              got: 'One run finishes in 70 seconds.',
+              not_perfect: 'Need the timing log.',
+              odd_numbers: null,
+              team_question: null,
             },
           }),
           invokeReader: matchingReader,
         },
       )
       expect(stdout).toMatch(/You asked for:/)
-      expect(stdout).toMatch(/Not perfect:/)
-      const audit = JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8')) as { cards: Array<{ owner_note?: { asked_for: string } }> }
+      expect(stdout).toMatch(/Need the timing log/)
+      const audit = JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8')) as {
+        cards: Array<{ owner_note?: { asked_for: string; not_perfect: string | null }; model_calls?: number; judging_passes?: number }>
+      }
       expect(audit.cards[0]?.owner_note?.asked_for).toMatch(/battery size/)
+      expect(audit.cards[0]?.owner_note?.not_perfect).toMatch(/timing log/)
+      expect(audit.cards[0]?.model_calls).toBeGreaterThan(1)
+      expect(audit.cards[0]?.judging_passes).toBe(1)
     } finally {
       spy.mockRestore()
       rmSync(dir, { recursive: true, force: true })
@@ -732,8 +830,12 @@ describe('owner note', () => {
     try {
       const queue = join(dir, 'queue')
       mkdirSync(queue)
-      writeFileSync(join(queue, 'DEMO-70.json'), JSON.stringify(oddCard))
-      writeFileSync(join(queue, 'DEMO-71.json'), JSON.stringify(unansweredCard))
+      const proven = (record: RawWorkCardRecord, revision: string): RawWorkCardRecord => ({
+        ...record,
+        implementation_contract: { outcome: 'available', manifest: { revision_id: revision } },
+      })
+      writeFileSync(join(queue, 'DEMO-70.json'), JSON.stringify(proven(oddCard, 'rev-70-a')))
+      writeFileSync(join(queue, 'DEMO-71.json'), JSON.stringify(proven(unansweredCard, 'rev-71-a')))
       const log = join(dir, 'results.jsonl')
       const cycleOf = (record: RawWorkCardRecord) => {
         const packet = buildPacketFromEpisode(reconstructReviewEpisodes(record, { includeOpenEpisode: true }).at(-1)!)
@@ -747,9 +849,9 @@ describe('owner note', () => {
         proposed_next_status: verdict.proposed_next_status,
         batch_eligible: verdict.recommendation.eligible,
         owner_acted_at: null,
-        verdict: { ...verdict, review_cycle_id: cycleOf(record).review_cycle_id },
+        verdict: { ...verdict, card_key: key, review_cycle_id: cycleOf(record).review_cycle_id },
       })
-      writeFileSync(log, `${line('DEMO-70', oddCard, makeVerdict())}\n${line('DEMO-71', unansweredCard, makeVerdict({ card_key: 'DEMO-71' }))}\n`)
+      writeFileSync(log, `${line('DEMO-70', proven(oddCard, 'rev-70-a'), makeVerdict())}\n${line('DEMO-71', proven(unansweredCard, 'rev-71-a'), makeVerdict({ card_key: 'DEMO-71' }))}\n`)
       const out = join(dir, 'noted.jsonl')
       let printed = ''
       await runInspectorCli(
@@ -781,8 +883,12 @@ describe('owner note', () => {
     try {
       const queue = join(dir, 'queue')
       mkdirSync(queue)
-      writeFileSync(join(queue, 'DEMO-70.json'), JSON.stringify(oddCard))
-      const packet = buildPacketFromEpisode(reconstructReviewEpisodes(oddCard, { includeOpenEpisode: true }).at(-1)!)
+      const provenCard = {
+        ...oddCard,
+        implementation_contract: { outcome: 'available' as const, manifest: { revision_id: 'rev-70-a' } },
+      }
+      writeFileSync(join(queue, 'DEMO-70.json'), JSON.stringify(provenCard))
+      const packet = buildPacketFromEpisode(reconstructReviewEpisodes(provenCard, { includeOpenEpisode: true }).at(-1)!)
       const log = join(dir, 'results.jsonl')
       writeFileSync(log, `${JSON.stringify({
         logged_at: '2026-12-22T14:00:00.000Z',
@@ -801,6 +907,20 @@ describe('owner note', () => {
         () => {},
       )).rejects.toThrow(/must not be the same file/)
       expect(readFileSync(log, 'utf8')).toBe(original)
+      const symlinkOut = join(dir, 'log-link.jsonl')
+      symlinkSync(log, symlinkOut)
+      await expect(runInspectorCli(
+        ['note', '--log', log, '--queue', queue, '--cards', 'DEMO-70', '--out', symlinkOut],
+        () => {},
+      )).rejects.toThrow(/must not be the same file/)
+      expect(readFileSync(log, 'utf8')).toBe(original)
+      const hardOut = join(dir, 'log-hard.jsonl')
+      linkSync(log, hardOut)
+      await expect(runInspectorCli(
+        ['note', '--log', log, '--queue', queue, '--cards', 'DEMO-70', '--out', hardOut],
+        () => {},
+      )).rejects.toThrow(/must not be the same file/)
+      expect(readFileSync(log, 'utf8')).toBe(original)
       const out = join(dir, 'noted.jsonl')
       let printed = ''
       await runInspectorCli(
@@ -810,6 +930,160 @@ describe('owner note', () => {
       )
       expect(printed).toMatch(/DEMO-70 failed: No saved result for DEMO-70 matching this review cycle and build/)
     } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a saved judgment when the card build cannot be proven', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'owner-note-unproven-'))
+    try {
+      const queue = join(dir, 'queue')
+      mkdirSync(queue)
+      writeFileSync(join(queue, 'DEMO-70.json'), JSON.stringify(oddCard))
+      const packet = buildPacketFromEpisode(reconstructReviewEpisodes(oddCard, { includeOpenEpisode: true }).at(-1)!)
+      const log = join(dir, 'results.jsonl')
+      writeFileSync(log, `${JSON.stringify({
+        logged_at: '2026-12-22T14:00:00.000Z',
+        card_key: 'DEMO-70',
+        review_cycle_id: packet.review_cycle_id,
+        build_revision: packet.build.revision,
+        proposed_verb: 'Accept Final',
+        proposed_next_status: 'Done',
+        batch_eligible: true,
+        owner_acted_at: null,
+        verdict: makeVerdict({ review_cycle_id: packet.review_cycle_id }),
+      })}\n`)
+      const out = join(dir, 'noted.jsonl')
+      let printed = ''
+      await runInspectorCli(
+        ['note', '--log', log, '--queue', queue, '--cards', 'DEMO-70', '--out', out],
+        text => { printed += text },
+        { invokeNote: async () => ({ draft: sendBackDraft() }), invokeReader: matchingReader },
+      )
+      expect(printed).toMatch(/DEMO-70 failed: Cannot prove review cycle and build for DEMO-70/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejudges a resumed card when a later comment answers the owner question', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'owner-note-resume-'))
+    const invokeModel = vi.fn(async () => ({
+      falsifying_tests: [{
+        criterion_id: 'AC-01',
+        hypothesis: 'h',
+        check_attempted: 'c',
+        result: 'missing_proof',
+        evidence_ids: [],
+        note: 'Need the export answer',
+      }],
+      findings: [{
+        criterion_id: 'AC-01',
+        state: 'unknown',
+        basis: 'reported',
+        evidence_ids: [],
+        opened_proof: null,
+        needs_browser: false,
+        disclosed: 'none',
+        waiver_source: null,
+        follow_up_card: null,
+        follow_up_status: null,
+        remaining_gap: 'Need the export answer',
+        note: 'Need the export answer',
+      }],
+      omitted_criteria_caught: [],
+      proposed_action: 'gathering',
+      doubt: true,
+      open_question: 'Need the export answer',
+      needs_release: false,
+      short_reason: 'Need the export answer.',
+      exact_consequence: 'Stay open',
+      key_question: 'Need the export answer',
+      proposed_next_action: 'gathering',
+      playbook_refs_used: [],
+      prompt_injection_detected: false,
+    }))
+    const original = runner.reviewQueueSequentially
+    const queue = vi.spyOn(runner, 'reviewQueueSequentially').mockImplementation((contexts, options) =>
+      original(contexts, { ...options, invokeModel, independentCheck: undefined }))
+    try {
+      const packet = {
+        schema: 'tinstar.review-packet.v1',
+        card_key: 'DEMO-71',
+        card_title: 'Keep export times short',
+        review_cycle_id: 'rc-71-1',
+        contract_version: null,
+        build: { kind: 'app', revision: 'rev-71-a', url: null },
+        packet_version: 'pkt-1',
+        assembled_at: '2026-12-20T12:00:00Z',
+        import_kind: 'live',
+        related_cards: [],
+        plan: [{
+          criterion_id: 'AC-01',
+          outcome: { given: 'g', when: 'w', expect: 'Export stays quick', fails_if: 'Export is slow' },
+          method: 'independent_check',
+          setup: { environment: 'isolated-ci', role: 'inspector', data: 'sample', equipment: 'read-only check', steps: ['Inspect'] },
+          proof_required: 'Independent evidence',
+          reviewer: 'inspector:gpt-6.3-astra',
+          owner_reserved: null,
+          release_checks: [],
+        }],
+        evidence: [],
+        findings: [],
+        recommendation: {
+          action: 'gathering',
+          destination: null,
+          eligible: false,
+          blockers: [],
+          remaining_question: null,
+          intent: 'Pending review',
+          unmet_criterion_ids: ['AC-01'],
+        },
+        tin_snip: null,
+        owner_choice: null,
+        playback_position_s: 0,
+        evidence_requests: [],
+      }
+      writeFileSync(join(dir, 'packet.json'), JSON.stringify(packet))
+      writeFileSync(join(dir, 'DEMO-71.json'), JSON.stringify({
+        ...unansweredCard,
+        card: { ...unansweredCard.card, status: 'Ready for Review', description: 'Make the nightly export finish quickly.' },
+        implementation_contract: { outcome: 'available', manifest: { revision_id: 'rev-71-a' } },
+      }))
+      const args = ['--mode', 'queue', '--cards', dir, '--packets', dir, '--resume', '--log', join(dir, 'log.jsonl'), '--out', join(dir, 'report.md')]
+      await runInspectorCli(args, () => {}, {
+        invokeNote: async () => ({
+          draft: {
+            ...unansweredDraft(),
+            not_perfect: 'Need the export answer.',
+          },
+        }),
+        invokeReader: matchingReader,
+      })
+      expect(invokeModel).toHaveBeenCalledTimes(1)
+      writeFileSync(join(dir, 'DEMO-71.json'), JSON.stringify({
+        ...unansweredCard,
+        card: { ...unansweredCard.card, status: 'Ready for Review', description: 'Make the nightly export finish quickly.' },
+        implementation_contract: { outcome: 'available', manifest: { revision_id: 'rev-71-a' } },
+        comments: [
+          ...unansweredCard.comments,
+          { id: '3', created_at: '2026-12-22T10:00:00Z', author_id: 'shared-account', body: 'The nightly export is slow because the disk is full.' },
+        ],
+      }))
+      await runInspectorCli(args, () => {}, {
+        invokeNote: async () => ({
+          draft: {
+            ...unansweredDraft(),
+            unanswered_owner_question: null,
+            team_question: null,
+            not_perfect: 'Need the export answer.',
+          },
+        }),
+        invokeReader: matchingReader,
+      })
+      expect(invokeModel).toHaveBeenCalledTimes(2)
+    } finally {
+      queue.mockRestore()
       rmSync(dir, { recursive: true, force: true })
     }
   })

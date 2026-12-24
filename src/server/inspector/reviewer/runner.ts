@@ -635,11 +635,26 @@ export function latestAvailableProofTime(packet: ReviewPacket, submittedAt?: str
   return times.sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null
 }
 
+const RECORDING_OPENED_SCOPES = new Set([
+  'recording_still_readback',
+  'recording_speech_readback',
+  'recording_pause_readback',
+])
+
+function recordingEvidenceOpenedThisRun(
+  item: { opened_scope?: string } | undefined,
+  evidenceId: string,
+  openedThisRun: ReadonlySet<string>,
+): boolean {
+  return !RECORDING_OPENED_SCOPES.has(item?.opened_scope ?? '') || openedThisRun.has(evidenceId)
+}
+
 function openedInspectorEvidenceIds(
   packet: ReviewPacket,
   criterionId: string,
   evidenceIds: string[],
   forPass: boolean,
+  openedThisRun: ReadonlySet<string>,
 ): string[] {
   const byId = new Map(packet.evidence.map(e => [e.evidence_id, e]))
   return evidenceIds.filter(id => {
@@ -649,6 +664,7 @@ function openedInspectorEvidenceIds(
     if (item.access.status !== 'available') return false
     if (!item.criterion_ids.includes(criterionId)) return false
     if (isEvidenceStaleForBuild(item, packet.build.revision)) return false
+    if (!recordingEvidenceOpenedThisRun(item, id, openedThisRun)) return false
     if (forPass && (item.opened_scope === 'pr_metadata_only' || item.proves_behavior === false)) {
       return false
     }
@@ -656,11 +672,7 @@ function openedInspectorEvidenceIds(
   })
 }
 
-const BROWSER_LIFT_OPENED_SCOPES = new Set([
-  'recording_still_readback',
-  'recording_speech_readback',
-  'recording_pause_readback',
-])
+const BROWSER_LIFT_OPENED_SCOPES = RECORDING_OPENED_SCOPES
 
 function citedOpenedEvidenceLiftsBrowser(
   packet: ReviewPacket,
@@ -1256,8 +1268,12 @@ export async function reviewSinglePacket(
     const existingFinding = packetFindingByCriterion.get(criterion.criterion_id)
     const modelFinding = draftFindingByCriterion.get(criterion.criterion_id)
     const draftCheck = draft.falsifying_tests.find(t => t.criterion_id === criterion.criterion_id)
-    const candidateEvidenceIds = (modelFinding?.evidence_ids ?? []).filter(id =>
-      criterion.source_kind !== 'inspector_found' || openedThisRun.has(id))
+    const evidenceById = new Map(packet.evidence.map(item => [item.evidence_id, item]))
+    const candidateEvidenceIds = (modelFinding?.evidence_ids ?? []).filter(id => {
+      if (criterion.source_kind === 'inspector_found' && !openedThisRun.has(id)) return false
+      const item = evidenceById.get(id) as { opened_scope?: string } | undefined
+      return recordingEvidenceOpenedThisRun(item, id, openedThisRun)
+    })
     const rawState = modelFinding?.state ?? 'unknown'
     const followUpCard = normalizeCardKey((modelFinding as { follow_up_card?: string | null } | undefined)?.follow_up_card)
     const followUpStatus = (modelFinding as { follow_up_status?: 'unfixed' | 'reported_fixed' | 'unclear' | null } | undefined)?.follow_up_status ?? null
@@ -1268,6 +1284,7 @@ export async function reviewSinglePacket(
       criterion.criterion_id,
       candidateEvidenceIds,
       rawState === 'pass',
+      openedThisRun,
     )
     const openedBacked = openedIds.length > 0
     const rawNote = [modelFinding?.note, modelFinding?.opened_proof ? `proof: ${modelFinding.opened_proof}` : '']

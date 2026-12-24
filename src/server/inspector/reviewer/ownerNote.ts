@@ -167,11 +167,18 @@ export function ownerMainText(note: Pick<OwnerNote, 'asked_for' | 'got' | 'not_p
     .join(' ')
 }
 
-export function ownerFacingRecommendationText(verdict: InspectorVerdict): string {
-  if (verdict.owner_note && !verdict.owner_note.reader_failed && !verdict.owner_note_reader_failed) {
-    return ownerFacingNoteText(verdict.owner_note)
+export function visibleOwnerFacingNoteText(
+  source: { owner_note?: OwnerNote | null; owner_note_reader_failed?: boolean },
+): string | null {
+  if (source.owner_note && !source.owner_note.reader_failed && !source.owner_note_reader_failed) {
+    const text = ownerFacingNoteText(source.owner_note)
+    return text || null
   }
-  return verdict.short_reason
+  return null
+}
+
+export function ownerFacingRecommendationText(verdict: InspectorVerdict): string {
+  return visibleOwnerFacingNoteText(verdict) ?? verdict.short_reason
 }
 
 function countWords(text: string): number {
@@ -279,6 +286,45 @@ function numbersIn(text: string): string[] {
   return [...text.matchAll(NUMBER_RE)].map(match => match[0]!)
 }
 
+function numberTokens(text: string): Set<string> {
+  return new Set(numbersIn(text))
+}
+
+const ISSUE_STOP_WORDS = new Set([
+  'that', 'this', 'with', 'from', 'still', 'have', 'been', 'were', 'they', 'them',
+  'then', 'than', 'when', 'what', 'which', 'into', 'over', 'need', 'needs',
+])
+
+function issueTokens(text: string): string[] {
+  return text.toLowerCase().split(/[^a-z0-9]+/).filter(token => token.length >= 4 && !ISSUE_STOP_WORDS.has(token))
+    .map(token => token.endsWith('s') && token.length > 4 ? token.slice(0, -1) : token)
+}
+
+export function outstandingIssueTexts(judgment: OwnerNoteJudgmentInput): string[] {
+  const texts: string[] = []
+  if (judgment.action !== 'accept') {
+    if (judgment.short_reason.trim()) texts.push(judgment.short_reason)
+    if (judgment.open_question?.trim()) texts.push(judgment.open_question)
+  }
+  for (const finding of judgment.findings) {
+    if (finding.remaining_gap?.trim()) texts.push(finding.remaining_gap)
+    else if (
+      finding.state !== 'pass' && finding.state !== 'waived' && finding.state !== 'substitute' && finding.state !== 'context'
+      && finding.note.trim()
+    ) {
+      texts.push(finding.note)
+    }
+  }
+  return texts
+}
+
+function noteNamesOutstandingIssue(notPerfect: string, judgment: OwnerNoteJudgmentInput): boolean {
+  const noteTokens = new Set(issueTokens(notPerfect))
+  const issues = outstandingIssueTexts(judgment)
+  if (issues.length === 0) return Boolean(notPerfect.trim())
+  return issues.some(issue => issueTokens(issue).some(token => noteTokens.has(token)))
+}
+
 export function validOwnerDecision(decision: OwnerNote['owner_decision']): boolean {
   if (!decision) return false
   const fields = [decision.question, decision.on_yes, decision.on_no, decision.recommendation]
@@ -340,16 +386,16 @@ export function ownerNoteCheckErrors(
     || COMMIT_HASH_RE.test(facing) || FILE_PATH_RE.test(facing)) {
     errors.push('owner note uses a forbidden word, id, hash, path, or comment number')
   }
-  const allowed = `${card.cardText}\n${judgmentCorpus(judgment)}`
+  const allowedNumbers = numberTokens(`${card.cardText}\n${judgmentCorpus(judgment)}`)
   for (const number of numbersIn(facing)) {
-    if (!allowed.includes(number)) errors.push(`number ${number} is not in the card or the judgment`)
+    if (!allowedNumbers.has(number)) errors.push(`number ${number} is not in the card or the judgment`)
   }
   if (note.unanswered_owner_question && !exactWordsStandInCard(note.unanswered_owner_question.exact_words, card.cardText)) {
     errors.push('unanswered owner question exact words are not in the card text')
   }
   if (note.odd_numbers) {
     for (const number of numbersIn(note.odd_numbers.numbers_quoted)) {
-      if (!card.cardText.includes(number) && !judgmentCorpus(judgment).includes(number)) {
+      if (!allowedNumbers.has(number)) {
         errors.push(`odd number ${number} is not in the card or the judgment`)
       }
     }
@@ -362,6 +408,10 @@ export function ownerNoteCheckErrors(
   }
   if (judgmentHasUnresolvedGap(judgment) && !note.not_perfect?.trim()) {
     errors.push('a judgment with an unresolved gap must name that gap in not_perfect')
+  }
+  if (judgmentHasUnresolvedGap(judgment) && note.not_perfect?.trim()
+    && !noteNamesOutstandingIssue(note.not_perfect, judgment)) {
+    errors.push('not_perfect must name the actual outstanding issue from the judgment')
   }
   const sendBack = Boolean(note.unanswered_owner_question || note.odd_numbers || note.team_question)
   if (sendBack && note.question) {
@@ -402,8 +452,8 @@ function shapeSendBack(draft: OwnerNoteDraft, judgment: OwnerNoteJudgmentInput):
     on_no: draft.owner_decision.on_no.trim(),
     recommendation: draft.owner_decision.recommendation.trim(),
   } : null
-  const unfinished = Boolean(draft.unanswered_owner_question || draft.odd_numbers || draft.team_question?.trim())
-  if (decision && !unfinished) {
+  const sendBack = Boolean(draft.unanswered_owner_question || draft.odd_numbers || judgment.action === 'return')
+  if (decision && !sendBack) {
     return {
       ...draft,
       owner_decision: decision,
@@ -414,7 +464,7 @@ function shapeSendBack(draft: OwnerNoteDraft, judgment: OwnerNoteJudgmentInput):
       blocker: draft.blocker?.trim() || null,
     }
   }
-  if (!unfinished && judgment.action === 'accept') {
+  if (!sendBack && judgment.action === 'accept') {
     return {
       ...draft,
       owner_decision: null,
@@ -425,10 +475,21 @@ function shapeSendBack(draft: OwnerNoteDraft, judgment: OwnerNoteJudgmentInput):
       blocker: draft.blocker?.trim() || null,
     }
   }
+  if (!sendBack) {
+    return {
+      ...draft,
+      owner_decision: null,
+      question: draft.question?.trim() || null,
+      team_question: draft.team_question?.trim() || null,
+      not_perfect: draft.not_perfect?.trim() || null,
+      more: draft.more?.trim() || null,
+      blocker: draft.blocker?.trim() || null,
+    }
+  }
   const teamQuestion = draft.team_question?.trim()
     || draft.unanswered_owner_question?.exact_words
     || draft.odd_numbers?.question_to_the_team
-    || 'Please finish the missing work and say what changed.'
+    || (judgment.action === 'return' ? judgment.next_step : null)
   return {
     ...draft,
     owner_decision: null,
@@ -457,13 +518,14 @@ export function applyOwnerNoteAction(
   }
   const withNote = { ...verdict, owner_note: note, owner_note_reader_failed: false }
   if (preservesJudgedHold(verdict)) return withNote
-  const unfinished = Boolean(note.unanswered_owner_question || note.odd_numbers || note.team_question)
-  if (!unfinished && validOwnerDecision(note.owner_decision)) {
+  const sendBack = Boolean(note.unanswered_owner_question || note.odd_numbers)
+  if (!sendBack && validOwnerDecision(note.owner_decision)) {
     if (verdict.recommendation.action === 'accept') {
       return {
         ...withNote,
         recommendation: {
           ...verdict.recommendation,
+          eligible: false,
           remaining_question: note.owner_decision!.question,
         },
         open_question: note.owner_decision!.question,
@@ -471,7 +533,7 @@ export function applyOwnerNoteAction(
     }
     return withNote
   }
-  if (!unfinished && verdict.recommendation.action === 'accept' && note.question === ACCEPT_THIS_QUESTION) {
+  if (!sendBack && verdict.recommendation.action === 'accept' && note.question === ACCEPT_THIS_QUESTION) {
     return {
       ...withNote,
       recommendation: {
@@ -482,10 +544,11 @@ export function applyOwnerNoteAction(
     }
   }
   if (verdict.recommendation.action === 'return') return withNote
+  if (!sendBack) return withNote
   const teamQuestion = note.team_question
     ?? note.unanswered_owner_question?.exact_words
     ?? note.odd_numbers?.question_to_the_team
-    ?? 'Please finish the missing work and say what changed.'
+  if (!teamQuestion) return withNote
   return {
     ...withNote,
     recommendation: {
@@ -804,8 +867,24 @@ function asCardRecord(raw: unknown): RawWorkCardRecord | null {
 
 interface OwnerNoteQueueCard {
   record: RawWorkCardRecord
-  reviewCycleId: string
-  buildRevision: string
+  reviewCycleId: string | null
+  buildRevision: string | null
+}
+
+const UNPROVEN_IDENTITY_RE = /^(?:unknown|unidentified|asof-\d{4}-\d{2}-\d{2})$/i
+
+function provenIdentity(value: string | null | undefined): string | null {
+  const trimmed = value?.trim() ?? ''
+  if (!trimmed || UNPROVEN_IDENTITY_RE.test(trimmed)) return null
+  return trimmed
+}
+
+function sameExistingFile(left: string, right: string): boolean {
+  if (resolve(left) === resolve(right)) return true
+  if (!existsSync(left) || !existsSync(right)) return false
+  const leftStat = statSync(left)
+  const rightStat = statSync(right)
+  return leftStat.dev === rightStat.dev && leftStat.ino === rightStat.ino
 }
 
 function packetAsRecord(packet: ReviewPacket): RawWorkCardRecord {
@@ -820,20 +899,27 @@ function packetAsRecord(packet: ReviewPacket): RawWorkCardRecord {
   }
 }
 
-function cycleAndBuildFromRecord(record: RawWorkCardRecord): { reviewCycleId: string; buildRevision: string } | null {
+function cycleAndBuildFromRecord(record: RawWorkCardRecord): { reviewCycleId: string | null; buildRevision: string | null } | null {
   const episodes = reconstructReviewEpisodes(record, { includeOpenEpisode: true })
   const openEp = episodes.at(-1)
   if (!openEp) return null
   const packet = buildPacketFromEpisode(openEp)
-  return { reviewCycleId: packet.review_cycle_id, buildRevision: packet.build.revision }
+  return {
+    reviewCycleId: provenIdentity(packet.review_cycle_id),
+    buildRevision: provenIdentity(openEp.asOfInput.buildRevision) ?? provenIdentity(packet.build.revision),
+  }
 }
 
 export function loadOwnerNoteQueue(queuePath: string): Map<string, OwnerNoteQueueCard> {
   const map = new Map<string, OwnerNoteQueueCard>()
-  const add = (record: RawWorkCardRecord, cycle?: { reviewCycleId: string; buildRevision: string } | null) => {
+  const add = (record: RawWorkCardRecord, cycle?: { reviewCycleId: string | null; buildRevision: string | null } | null) => {
     const resolved = cycle ?? cycleAndBuildFromRecord(record)
     if (!resolved) return
-    map.set(inferCardKey(record), { record, ...resolved })
+    map.set(inferCardKey(record), {
+      record,
+      reviewCycleId: provenIdentity(resolved.reviewCycleId),
+      buildRevision: provenIdentity(resolved.buildRevision),
+    })
   }
   const stats = statSync(queuePath)
   if (stats.isDirectory()) {
@@ -848,8 +934,8 @@ export function loadOwnerNoteQueue(queuePath: string): Map<string, OwnerNoteQueu
       const packet = reviewPacketSchema.safeParse(raw)
       if (packet.success) {
         add(packetAsRecord(packet.data), {
-          reviewCycleId: packet.data.review_cycle_id,
-          buildRevision: packet.data.build.revision,
+          reviewCycleId: provenIdentity(packet.data.review_cycle_id),
+          buildRevision: provenIdentity(packet.data.build.revision),
         })
       }
     }
@@ -916,7 +1002,7 @@ export async function runOwnerNoteCli(
   if (!values.log || !values.queue || !values.cards || !values.out) {
     throw new Error('--log, --queue, --cards and --out are required')
   }
-  if (resolve(values.out) === resolve(values.log)) {
+  if (sameExistingFile(values.out, values.log)) {
     throw new Error('--out must not be the same file as --log')
   }
   const keys = parseCardKeys(values.cards)
@@ -928,16 +1014,22 @@ export async function runOwnerNoteCli(
 
   for (const key of keys) {
     const card = queue.get(key)
-    const entry = card
-      ? [...logged].reverse().find(item =>
+    const matches = card?.reviewCycleId && card.buildRevision
+      ? logged.filter(item =>
         item.card_key === key
+        && item.verdict.card_key === key
         && item.review_cycle_id === card.reviewCycleId
         && item.build_revision === card.buildRevision
         && item.verdict.review_cycle_id === card.reviewCycleId)
-      : undefined
+      : []
+    const entry = matches.length === 1 ? matches[0] : undefined
     let written: LoggedRecommendationEntry
     try {
       if (!card) throw new Error(`No queue card for ${key}`)
+      if (!card.reviewCycleId || !card.buildRevision) {
+        throw new Error(`Cannot prove review cycle and build for ${key}`)
+      }
+      if (matches.length > 1) throw new Error(`Ambiguous saved results for ${key} matching this review cycle and build`)
       if (!entry) throw new Error(`No saved result for ${key} matching this review cycle and build`)
       const result = await writeOwnerNote(entry.verdict, card.record, {
         ...options,

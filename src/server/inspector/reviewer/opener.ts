@@ -1,8 +1,7 @@
 import { execFile } from 'node:child_process'
-import { createWriteStream, mkdirSync, mkdtempSync, openSync, readSync, closeSync, writeFileSync } from 'node:fs'
+import { createWriteStream, mkdirSync, openSync, readSync, closeSync, writeFileSync } from 'node:fs'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { tmpdir } from 'node:os'
 import { dirname, extname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { criterionMatcher, evidenceItemSchema, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
@@ -51,6 +50,7 @@ const WANTS_RUN_RE = /\b(?:actions?\s+runs?|workflow\s+runs?|github\s+(?:actions
 const WANTS_PICTURE_RE = /\b(?:pictures?|images?|screenshots?|photos?)\b/i
 const WANTS_RECORDING_RE = /\b(?:recordings?|videos?|clips?)\b/i
 const WANTS_TEXT_FILE_RE = /\b(?:attachments?|files?|logs?|txt|csv|json|markdown|readings?|outputs?)\b/i
+const REQUESTED_RECORDING_NAME_RE = /\b[\w.-]+\.(?:mp4|webm|mov)\b/gi
 
 const MAX_PRS_PER_CARD = 3
 const MAX_RUNS_PER_CARD = 8
@@ -1334,7 +1334,11 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     const wantsCard = WANTS_CARD_RE.test(requestText)
     const wantsPicture = WANTS_PICTURE_RE.test(requestText)
     const wantsRecording = WANTS_RECORDING_RE.test(requestText)
-    const wantsTextFile = WANTS_TEXT_FILE_RE.test(requestText)
+    const requestedRecordingNames = [...requestText.matchAll(REQUESTED_RECORDING_NAME_RE)].map(match => match[0]!)
+    const textRequestCorpus = wantsRecording
+      ? requestText.replace(WANTS_RECORDING_RE, ' ').replace(REQUESTED_RECORDING_NAME_RE, ' ').replace(/\battachments?\b/gi, ' ')
+      : requestText
+    const wantsTextFile = WANTS_TEXT_FILE_RE.test(textRequestCorpus)
     const linkedEvidence = /\blinked evidence\b/i.test(requestText)
 
     const newEvidence: EvidenceItem[] = []
@@ -1545,7 +1549,10 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     if (!keys.length && (wantsCard || linkedEvidence)) {
       keys.push(...linkedCards.keys)
     }
+    const missingNamedRecording = requestedRecordingNames.some(name =>
+      !(sortedAttachments ?? []).some(att => isCandidateVideoAttachment(att) && att.filename === name))
     const missingTarget = (wantsPull && !prs.length) || (wantsRun && !runs.length) || (wantsCard && !keys.length)
+      || missingNamedRecording
     const noTarget = openEvidenceRequest
       && !prs.length
       && !runs.length
@@ -2364,8 +2371,15 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       const recordingSpeechNotes: Array<{ filename: string; lines: SpeechLine[]; notice: string | null }> = []
       const recordingPauseNotes: Array<{ filename: string; line: string }> = []
       const unopenedRecordings: Array<{ filename: string; reason: string }> = []
-      const mediaDir = tempDir ?? mkdtempSync(join(tmpdir(), 'tinstar-inspector-rec-'))
-      if (tempDir) mkdirSync(tempDir, { recursive: true })
+      if (!tempDir) {
+        unavailableSources.push({
+          source: `attachments:${packet.card_key}:media`,
+          reason: 'Picture and recording files need a caller-owned directory',
+          blocked_action: 'read-only picture attachment inspection',
+        })
+      } else {
+      const mediaDir = tempDir
+      mkdirSync(tempDir, { recursive: true })
 
       const markRecordingUnopened = (att: AttachmentMeta, reason: string) => {
         unopenedRecordings.push({ filename: att.filename, reason })
@@ -2744,6 +2758,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           unopened: unopenedRecordings,
         })
       }
+      }
     }
 
     const unopenedLinkedCards = allNamedKeys.filter(key => key !== packet.card_key && !openedCardKeys.has(key))
@@ -2756,15 +2771,17 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           || item.opened_scope === 'recording_speech_readback'
           || item.opened_scope === 'recording_pause_readback')
         && item.access.status === 'available')
-      const namedRecordingIds = (sortedAttachments ?? [])
-        .filter(att => isCandidateVideoAttachment(att) && requestText.includes(att.filename))
-        .map(att => att.id)
       const pictureRequirementMet = !wantsPicture
         || (openedStillPictures.length > 0 && !unavailableSources.some(s =>
           s.blocked_action === 'read-only picture attachment inspection'))
       const recordingRequirementMet = !wantsRecording
-        || (namedRecordingIds.length > 0
-          ? namedRecordingIds.every(id => openedRecordingEvidence.some(item => item.attachment_id === id))
+        || (requestedRecordingNames.length > 0
+          ? requestedRecordingNames.every(name => {
+            const ids = (sortedAttachments ?? [])
+              .filter(att => isCandidateVideoAttachment(att) && att.filename === name)
+              .map(att => att.id)
+            return ids.length > 0 && ids.every(id => openedRecordingEvidence.some(item => item.attachment_id === id))
+          })
           : openedRecordingEvidence.length > 0)
       const textFileRequirementMet = !wantsTextFile
         || (openedTextFiles.length > 0 && !unavailableSources.some(s => s.blocked_action === 'read-only text attachment inspection'))

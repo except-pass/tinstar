@@ -366,7 +366,7 @@ export async function extractRecordingStills(
       identical = score !== null && score >= NEAR_IDENTICAL_SSIM
     } catch (error) {
       if (error instanceof ClipJobBusyError || error instanceof ClipResourceLimitError) throw error
-      identical = previous.bytes === current.bytes
+      identical = false
     }
     const isLast = i === extracted.length - 1
     if (!identical || isLast) kept.push(current)
@@ -452,10 +452,11 @@ export async function transcribeRecordingSpeech(
   }
 }
 
-function parseSilencePauses(stderr: string): MeasuredPause[] {
+function parseSilencePauses(stderr: string): { pauses: MeasuredPause[]; incomplete: boolean } {
   const pauses: MeasuredPause[] = []
   let pendingStart: number | null = null
   for (const line of stderr.split('\n')) {
+    if (!/silencedetect/i.test(line)) continue
     const startMatch = /silence_start:\s*(-?\d+(?:\.\d+)?)/.exec(line)
     if (startMatch) {
       pendingStart = Number(startMatch[1])
@@ -472,7 +473,7 @@ function parseSilencePauses(stderr: string): MeasuredPause[] {
       pendingStart = null
     }
   }
-  return pauses
+  return { pauses, incomplete: pendingStart !== null }
 }
 
 export function formatMeasuredPausesLine(pauses: MeasuredPause[], failureReason?: string | null): string {
@@ -515,8 +516,11 @@ export async function measureRecordingPauses(
       '-f', 'null',
       '-',
     ])
-    const pauses = parseSilencePauses(detected.stderr)
-    return { pauses, line: formatMeasuredPausesLine(pauses) }
+    const parsed = parseSilencePauses(detected.stderr)
+    if (!detected.stderr.trim() || parsed.incomplete || detected.stderr.length >= 256 * 1024) {
+      return { pauses: [], line: formatMeasuredPausesLine([], 'pause measurement log is incomplete') }
+    }
+    return { pauses: parsed.pauses, line: formatMeasuredPausesLine(parsed.pauses) }
   } catch (error) {
     const reason = recordingOpenFailureReason(error).slice(0, 160)
     return { pauses: [], line: formatMeasuredPausesLine([], reason) }

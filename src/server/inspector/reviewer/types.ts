@@ -608,6 +608,7 @@ export interface QueueAuditCardLine extends Pick<InspectorVerdict,
   batch_eligible: boolean
   short_reason: string
   owner_note?: OwnerNote
+  owner_note_reader_failed?: boolean
   exact_consequence: string
   proof_links: ProofLink[]
   effort_saved_estimate: string
