@@ -575,3 +575,18 @@ it('takes the real requests of the page for a card without an Inspector result',
   expect(receipts.map(item => [item.id, item.result])).toEqual([['DEMO-241', 'accepted']])
   expect(await listed()).toEqual([])
 })
+
+it.each([
+  ['its comments came only in part', (packet: ReturnType<typeof topicPackets>[number]) => { Object.assign(packet, { coverage_notes: { comments_complete: false } }) }],
+  ['the read failed', (packet: ReturnType<typeof topicPackets>[number]) => { packet.read_failed = true }],
+])('leaves a card on the list and does not call it changed when %s', async (_name, fault) => {
+  const { call, queue, source, packets } = await isolatedTopics()
+  const answer = await queue()
+  const selection = tinsnipsSelectionOkSchema.parse(await call('selection', selectionBody(answer, ['DEMO-241', 'DEMO-242'], 'sel-unread'))).data
+  fault(packets[0]!)
+  const approved = tinsnipsOperationOkSchema.parse(await call('approve', { operation_id: 'apr-unread', selection_id: selection.selection_id, confirmed: true })).data
+  expect(approved.items.map(item => [item.result, item.reason])).toEqual([
+    ['skipped', 'The card could not be read. It stays on the list.'], ['accepted', null]])
+  expect(source.writes).toEqual(['DEMO-242'])
+  expect((await queue()).topics?.flatMap(group => group.cards.map(card => card.card_key))).toEqual(['DEMO-243'])
+})

@@ -5,7 +5,7 @@ import { BatchDialog } from './BatchDialog'
 import { progressSentence, TopicDialog } from './TopicDialog'
 import { SelectionChanged, type ApproveIntent, type ApproveProgress, type TinSnipsClient } from './client'
 import { DetailView, type PlaybackSnapshot } from './DetailView'
-import { errorMessage, MAY_HAVE_ARRIVED, newOperationId } from './operationId'
+import { errorMessage, mayHaveArrived, newOperationId } from './operationId'
 import { ContextAnchor } from './links'
 import { QueueView } from './QueueView'
 import { needsInput, recommended } from './queue'
@@ -15,6 +15,7 @@ import { SkipSheet } from './SkipSheet'
 import type { CardDetail, CardReceipt, QueueAnswer, QueueCard, QueueFilter, TopicGroup } from './types'
 import { readTakenOut, stillTakenOut, takenOutDetail, takenOutRecord, topicCard, withTakenOut, writeTakenOut, type TakenOut } from './takenOut'
 import { forgetRun, runActive, storedRuns, storeRun, type TopicRun } from './topicRuns'
+import { useTapGuard } from './tapGuard'
 import './tinsnips.css'
 
 const RETRY_MS = 30_000
@@ -84,6 +85,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   // What the server says about a card in a topic is put over it here, at each showing, and kept nowhere.
   const detail = useMemo(() => loaded && currentTopicCard?.id === loaded.id ? takenOutDetail(loaded, currentTopicCard) : loaded,
     [loaded, currentTopicCard])
+  const rereadNotice = !fromTopic || currentTopicCard ? null
+    : queue?.topicUnread?.some(card => card.id === current?.id) ? 'This card could not be read just now. The page tries again.'
+    : 'This card is being read again.'
   const cardActions = (card: QueueCard | CardDetail | null) => {
     if (!liveQueue) return false
     if (liveQueue.sample) return true
@@ -94,6 +98,14 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }
   const actionsEnabled = current?.group !== 'skipped' && (!fromTopic || Boolean(currentTopicCard)) && cardActions(current)
   const detailReady = Boolean(detail && current && detail.id === current.id)
+  // After an approval the next card comes by itself, with its Approve button in the same place.
+  const movedOn = useRef(false)
+  const approveTap = useTapGuard()
+  useEffect(() => {
+    if (!detailReady || !movedOn.current) return
+    movedOn.current = false
+    approveTap.changed()
+  }, [detailReady, current?.id])
   const approveIntent = useRef<{ key: string; value: ApproveIntent } | null>(null)
   const skipIntent = useRef<{ key: string; value: string } | null>(null)
   const refreshIntent = useRef<{ key: string; value: string } | null>(null)
@@ -300,7 +312,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     void client.approve(items, snapshotId, intent, 'topic', showProgress(id)).then(receipts => finishRun(id, group.name, receipts)).catch(async (err: unknown) => {
       const listIsNew = err instanceof SelectionChanged
       const error = listIsNew ? 'The list is new. Please look again.' : errorMessage(err, 'The cards could not be accepted.')
-      if (error !== MAY_HAVE_ARRIVED) forgetRun(client.sample, id)
+      if (!mayHaveArrived(error)) forgetRun(client.sample, id)
       patchRun(id, { error })
       if (!listIsNew) return
       topicIntents.current.delete(group.name)
@@ -689,7 +701,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           : `${item.id} moved to ${item.destination ?? detail.destination} in Jira. If this was a mistake, move it back to Ready for Review in Jira.`
         ).replace(/\.{2,}/g, '.')
         setMessage(text)
-        if (pos + 1 >= flow.length) setFinished({ text })
+        movedOn.current = pos + 1 < flow.length
+        if (!movedOn.current) setFinished({ text })
         advance()
         setBusy(false)
         void refreshQueue()
@@ -911,7 +924,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           gathering={!fromTopic && (current?.group === 'gathering' || detail.gathering)}
           fromTopic={fromTopic}
           actionsEnabled={actionsEnabled}
-          actionsNotice={liveQueue.liveActionsNotice === LIVE_ACTIONS_OFF_MESSAGE ? null : liveQueue.liveActionsNotice}
+          actionsNotice={rereadNotice ?? (liveQueue.liveActionsNotice === LIVE_ACTIONS_OFF_MESSAGE ? null : liveQueue.liveActionsNotice)}
           position={pos + 1}
           total={flow.length}
           changedMeanwhile={changedMeanwhile}
@@ -928,7 +941,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           onSkip={() => { if (actionsEnabled && !busy) setSkipOpen(true) }}
           onStageApproval={() => setStagedApproval(true)}
           onApprove={() => {
-            void runApprove()
+            if (approveTap.counts()) void runApprove()
           }}
           onRefreshEvidence={() => {
             if (!detailReady || !detail) return
@@ -1073,7 +1086,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             ticked={ticks}
             receipts={run?.receipts ?? null}
             progress={run && runActive(run) ? run.progress : null}
-            actionsEnabled={Boolean(liveQueue.sample || (liveQueue.liveActionsEnabled && group.cards.filter(card => ticks[card.id] !== false).every(card => card.liveActionAllowed)))}
+            actionsEnabled={liveQueue.sample || liveQueue.liveActionsEnabled}
+            blocked={liveQueue.sample ? [] : group.cards.filter(card => ticks[card.id] !== false && !card.liveActionAllowed).map(card => card.id)}
             reading={now ? now.reading : group.reading}
             liveActionsNotice={liveQueue.liveActionsNotice}
             error={run?.error ?? null}

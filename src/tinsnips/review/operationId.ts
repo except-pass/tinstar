@@ -5,7 +5,11 @@ export function newOperationId(): string {
 const NEVER_ARRIVED = 'No connection. Nothing was changed. Try again.'
 /** For a read. It says nothing about an action that was sent before. */
 const NOT_READ = 'No connection. The review page could not be read. Try again.'
-const MAY_HAVE_ARRIVED = 'No answer. It may have been saved. Check the card before trying again.'
+const HINT = 'It may have been saved. Check the card before trying again.'
+const MAY_HAVE_ARRIVED = `No answer. ${HINT}`
+/** The server refused to say what happened to an action that was sent. */
+export const refusedAnswer = (sentence: string) => `${sentence} ${HINT}`
+export const mayHaveArrived = (message: string) => message.endsWith(HINT)
 
 export function neverArrived(err: unknown): boolean {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return true

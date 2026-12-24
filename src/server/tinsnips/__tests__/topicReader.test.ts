@@ -135,7 +135,7 @@ it('does not read an accepted card again', async () => {
   expect(reads).toEqual(keys)
 })
 
-it.each(['throws', 'read_failed', 'unreadable hold'])('names a card that could not be read (%s), tries again after 30 seconds and shows it', async fault => {
+it.each(['throws', 'read_failed', 'unreadable hold', 'part of the comments'])('names a card that could not be read (%s), tries again after 30 seconds and shows it', async fault => {
   const { source, keys, reads, shown, finished } = await board(2, { hold: false })
   const bad = { on: true }
   const read = source.readPacket.bind(source)
@@ -143,6 +143,7 @@ it.each(['throws', 'read_failed', 'unreadable hold'])('names a card that could n
     const packet = await read(target)
     if (!bad.on || target.key !== keys[0]) return packet
     if (fault === 'throws') throw new Error('Sample fault')
+    if (fault === 'part of the comments') return { ...packet, coverage_notes: { comments_complete: false } }
     return fault === 'read_failed' ? { ...packet, read_failed: true } : packet
   }
   source.readHold = async target => bad.on && fault === 'unreadable hold' && target.key === keys[0] ? { kind: 'unreadable', text: 'Sample' } : null

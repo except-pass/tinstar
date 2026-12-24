@@ -117,8 +117,8 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 .reading .demo{grid-template-columns:minmax(0,1.44fr) minmax(0,1fr);align-items:start;gap:24px;margin-bottom:23px}
 .reading figure{margin:0;min-width:0}
 .reading .viewer{background:#080a0f;border-radius:13px;overflow:hidden;position:relative;border:1px solid #323a46}
-.reading .viewer.clip{aspect-ratio:16/9}
-.reading .viewer.clip video{height:100%}
+/* The real size wins. Until it is known, 4:5 keeps the room free. */
+.reading .viewer.clip video{aspect-ratio:auto 4/5}
 .reading video{display:block;width:100%;height:auto;max-height:50dvh;object-fit:contain;background:black;margin-inline:auto}
 .reading .chapters{gap:5px;margin-top:9px}
 .reading .chapters button{font-size:.82rem;color:var(--dim);font-weight:550;flex:1;padding:6px 4px;min-height:36px;gap:6px}

@@ -34,6 +34,10 @@ export function topicsForScope(kind: 'live' | 'isolated', root: string, sample?:
   return kind === 'isolated' ? sample ?? {} : readTopics(root)
 }
 
+/** False when only a part of the comments came. A newer one could be missing then. */
+export const hasAllComments = (packet: ReviewPacket) =>
+  (packet.coverage_notes as { comments_complete?: boolean } | undefined)?.comments_complete !== false
+
 export function belongsToTopic(input: {
   packet: ReviewPacket | null
   readStatus: string
@@ -44,7 +48,7 @@ export function belongsToTopic(input: {
   entry: TopicEntry | undefined
 }) {
   const { packet, entry } = input
-  if (!entry || input.released || !packet || packet.read_failed || input.readStatus !== 'found') return false
+  if (!entry || input.released || !packet || packet.read_failed || !hasAllComments(packet) || input.readStatus !== 'found') return false
   if (!packet.packet_version || !packet.review_cycle_id || !packet.build?.revision) return false
   if (input.hold || input.skipped || input.ownerQuestion || packet.owner_choice !== null) return false
   return textVersion(packet) === entry.text_version && sameComments(packet.comment_marks, entry.comment_marks)

@@ -20,7 +20,7 @@ import { textVersion } from './savedInput'
 import { cardReady } from './ready'
 import { Reviews, type Reviewer } from './review'
 import { readReleases } from './openPoints'
-import { belongsToTopic, sameComments, sameTopicEntry, topicsForScope } from './topics'
+import { belongsToTopic, hasAllComments, sameComments, sameTopicEntry, topicsForScope } from './topics'
 import { IsolatedSource } from './isolated'
 import type { CardSource } from './source'
 import type { TinsnipsStore } from './store'
@@ -47,12 +47,13 @@ type Selection = TinsnipsSelectionAnswer & { owner: string; purpose: 'single' | 
 type RecordEntry = { request: unknown; login: string; answer: Operation; writes: Record<string, JiraTransition> }
 const now = () => new Date().toISOString()
 const changed = 'The card changed or is no longer eligible. Review it again.'
+const unread = 'The card could not be read. It stays on the list.'
 const topicChanged = 'The card changed. It stays on the list.'
 const topicLineChanged = 'The line changed. It stays on the list.'
 const topicMissing = 'This card is not on the list.'
 const reasonMissing = 'The card was returned, but your reason is not on it yet. Try again to add it.'
-/** These errors are written for the owner. Any other error keeps its text out of the answer. */
-const refusal = (error: unknown) => error instanceof Conflict || error instanceof Refused ? error.message : changed
+/** These errors are written for the owner. Any other error comes from a read, and keeps its text out of the answer. */
+const refusal = (error: unknown) => error instanceof Conflict || error instanceof Refused ? error.message : unread
 /** The Jira note the owner reads after a decision on the review page. */
 function reviewPageNote(actor: string, version: string, verb: string, lines: string[]) {
   return [...lines, verb, `(${version})`, `via Tin Star (${actor})`].join('\n')
@@ -202,12 +203,13 @@ export class Actions {
     if (!target || target.id !== frozen.target_id) throw new Conflict(topicChanged)
     const raw = await scope.source.readPacket(target)
     const hold = cardHold(raw, await scope.source.readHold?.(target))
+    if (raw.read_failed || hold?.kind === 'unreadable' || !hasAllComments(raw)) throw new Conflict(unread)
     const live = scope.source.kind === 'live'
     const released = live ? releasedResults(this.root) : undefined
     const skip = scope.store.skip(target.key, raw.review_cycle_id, raw.packet_version)
     const verdict = scope.store.latestVerdict(target.key, target.id, released)
     const rank = rankCard({ packet: raw, verdict, readStatus: 'found', hold: hold?.text, release: live ? readReleases(this.root).open[target.key] : undefined })
-    if (raw.read_failed || textVersion(raw) !== frozen.text_version || !sameComments(raw.comment_marks, frozen.comment_marks)
+    if (textVersion(raw) !== frozen.text_version || !sameComments(raw.comment_marks, frozen.comment_marks)
       || raw.packet_version !== frozen.packet_version || !belongsToTopic({
         packet: raw, readStatus: 'found', hold, skipped: Boolean(skip), ownerQuestion: rank.decision?.question ?? null,
         released: Boolean(live && released?.[target.key]), entry,
@@ -224,13 +226,14 @@ export class Actions {
     if (!target || target.id !== frozen.target_id) throw new Conflict(changed)
     const raw = await scope.source.readPacket(target)
     const hold = cardHold(raw, await scope.source.readHold?.(target))
+    if (raw.read_failed || hold?.kind === 'unreadable') throw new Conflict(unread)
     const live = scope.source.kind === 'live'
     const released = live ? releasedResults(this.root) : undefined
     const verdict = scope.store.latestVerdict(target.key, target.id, released)
     if (!cardReady(target.key, verdict, released, live)) throw new Conflict(changed)
     // A result that was current when the owner chose the card must still be current.
     const stale = staleReason(raw, verdict)
-    if (raw.read_failed || textVersion(raw) !== frozen.text_version) throw new Conflict(changed)
+    if (textVersion(raw) !== frozen.text_version) throw new Conflict(changed)
     if (stale && frozen.verdict_currency === 'current') throw new Conflict(stale)
     if (!Array.isArray(frozen.comment_marks) || !sameComments(raw.comment_marks, frozen.comment_marks)) throw new Conflict(changed)
     const packet = reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id))
@@ -401,9 +404,10 @@ export class Actions {
       if (packet.packet_version !== request.packet_version || packet.review_cycle_id !== request.review_cycle_id
         || packet.card_key !== request.card_key || (request.text_version !== undefined && textVersion(packet) !== request.text_version)) throw new Conflict(changed)
       if (request.path !== 'later' && !fromTopic) {
+        if (packet.read_failed) throw new Conflict(unread)
         const release = live ? readReleases(this.root) : undefined
         const verdict = scope.store.latestVerdict(target.key, target.id, release?.results)
-        if (packet.read_failed || !verdict || !cardReady(target.key, verdict, release?.results, live)
+        if (!verdict || !cardReady(target.key, verdict, release?.results, live)
           || clipResult(packet, verdict) === 'stale' || verdict.logged_at !== request.verdict_at
           || resultVersion(verdict, release?.open[target.key]) !== request.result_version
           || request.text_version === undefined

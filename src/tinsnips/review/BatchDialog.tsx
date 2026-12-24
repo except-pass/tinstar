@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { Icon } from './icons'
+import { useTapGuard } from './tapGuard'
 import type { CardReceipt, QueueCard } from './types'
 
 interface BatchDialogProps {
@@ -35,12 +36,14 @@ export function BatchDialog({
   onCloseReceipts,
 }: BatchDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
+  const confirmTap = useTapGuard()
   const n = cards.length
   const done = cards.filter((card) => card.destination === 'Done').length
   const waiting = cards.filter((card) => card.destination === 'Waiting for Prod Release').length
   const titles = new Map(cards.map((card) => [card.id, card.title]))
 
   useEffect(() => {
+    confirmTap.changed()
     const dialog = dialogRef.current
     if (dialog && !dialog.open) {
       if (typeof dialog.showModal === 'function') dialog.showModal()
@@ -134,7 +137,7 @@ export function BatchDialog({
               <button
                 className="btn green"
                 type="button"
-                onClick={onConfirm}
+                onClick={() => { if (confirmTap.counts()) onConfirm() }}
                 disabled={n === 0 || busy}
               >
                 <Icon id="yes" size={17} />

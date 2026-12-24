@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { SampleTinSnipsClient } from './sampleClient'
+import { afterDoubleTap } from './taps'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 
 describe('TinSnips skip and batch', () => {
@@ -52,6 +53,7 @@ describe('TinSnips skip and batch', () => {
     fireEvent.click(await screen.findByRole('button', { name: /Approve 2/ }))
     fireEvent.click(screen.getAllByRole('button', { name: 'Remove' })[0]!)
     const dialog = screen.getByRole('dialog', { name: 'Approve 1 card?' })
+    afterDoubleTap()
     fireEvent.click(within(dialog).getByRole('button', { name: /Approve 1/ }))
     expect(await screen.findByText('Approval receipts')).toBeInTheDocument()
     const receipts = screen.getByRole('dialog', { name: /^1 accepted$/ })
@@ -66,6 +68,7 @@ describe('TinSnips skip and batch', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Approve all 2' }))
     const dialog = screen.getByRole('dialog', { name: 'Approve 2 cards?' })
     expect(within(dialog).getByText('Inspector’s recommendations')).toBeInTheDocument()
+    afterDoubleTap()
     fireEvent.click(within(dialog).getByRole('button', { name: 'Approve 2' }))
     await screen.findByText(/2 accepted/)
     expect(screen.queryByText('2 of 2')).not.toBeInTheDocument()
