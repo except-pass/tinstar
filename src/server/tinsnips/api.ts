@@ -31,8 +31,8 @@ export class TinsnipsApi {
   private readonly snapshots: Record<'live' | 'isolated', SnapshotKeeper>
   private readonly cards: Record<'live' | 'isolated', CardKeeper>
   private warming = false
-  /** The time of the list that the last run was for. */
-  private warmed?: string
+  private toWarm?: TinsnipsQueueAnswer
+  private warmed = ''
   private readonly actions: Actions
   readonly clips: LiveClips
   private readonly posters: Posters
@@ -73,15 +73,21 @@ export class TinsnipsApi {
     this.cards[scope].drop(keys)
   }
 
-  /** Builds the cards after each refresh of the live list, first those with live actions. One run at a time. */
-  private async warmCards({ cards, snapshot_id, taken_at }: TinsnipsQueueAnswer) {
-    if (this.warming || this.warmed === taken_at) return
+  /** Builds the cards after each refresh of the live list, first those with live actions. One run at a time, which goes on with a newer list. */
+  private async warmCards(answer: TinsnipsQueueAnswer) {
+    if (this.warmed >= answer.taken_at) return
+    this.warmed = answer.taken_at
+    this.toWarm = answer
+    if (this.warming) return
     this.warming = true
-    this.warmed = taken_at
     try {
       const config = await loadTinsnipsConfig(this.root)
       const first = (card: { card_key: string }) => Number(liveActionAllowed(config, card.card_key))
-      await this.cards.live.warm([...cards].sort((a, b) => first(b) - first(a)), snapshot_id)
+      while (this.toWarm) {
+        const { cards, snapshot_id } = this.toWarm
+        this.toWarm = undefined
+        await this.cards.live.warm([...cards].sort((a, b) => first(b) - first(a)), snapshot_id, () => Boolean(this.toWarm))
+      }
     } finally { this.warming = false }
   }
 
@@ -91,6 +97,11 @@ export class TinsnipsApi {
     const allowed = Boolean(this.sourceFor(scope).jiraTarget) && liveActionAllowed(await loadTinsnipsConfig(this.root), cardKey, scope === 'isolated')
       && card.verdict_currency !== 'stale' && card.packet.read_failed !== true
     return { ...card, live_actions_enabled: allowed && !(scope === 'live' && await this.refuseWrite(req)) }
+  }
+
+  /** Reads the live list anew and builds its cards. Makes no clips. */
+  async warmLive() {
+    await this.warmCards((await this.snapshots.live.queue(this.liveSource, { wait: true })).answer)
   }
 
   /** Share the first live read with the page, even if startup was interrupted last time. */

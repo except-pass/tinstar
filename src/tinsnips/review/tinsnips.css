@@ -181,7 +181,7 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 .reading .card-layout{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px}
 .reading video{max-height:calc(100dvh - 168px)}
 .reading .viewer.prepared-clip{aspect-ratio:4/5;width:auto;height:min(calc(100dvh - 168px),100%);max-width:100%;margin-inline:auto;background:transparent}
-.reading .viewer.prepared-clip video{width:100%;height:100%;max-height:none;object-fit:cover;background:transparent}
+.reading .viewer.prepared-clip video{width:100%;height:100%;max-height:none;object-fit:contain;background:transparent}
 }
 @media(max-width:760px){
 .reading .wrap{padding-inline:17px}

@@ -380,7 +380,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     prefetched.current = new Set()
   }, [client])
 
-  // The next card, or the first two of the list. Each version once: the list is asked for often.
+  // The next card, or the first two of the list. Each version once, and after the open card.
   useEffect(() => {
     if (!queue) return
     const ahead = current ? flow.slice(pos + 1, pos + 2)
@@ -389,7 +389,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       const version = card.id + selectionVersion(card)
       if (prefetched.current.has(version)) continue
       prefetched.current.add(version)
-      void fetchCard(card.id).then(answer => rememberCard(answer.card)).catch(() => {})
+      void Promise.resolve().then(() => fetchCard(card.id)).then(answer => rememberCard(answer.card)).catch(() => {})
       if (card.poster) new Image().src = card.poster
     }
   }, [client, queue, current?.id, pos])

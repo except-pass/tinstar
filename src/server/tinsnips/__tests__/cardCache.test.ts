@@ -8,6 +8,7 @@ import { tinsnipsCardOkSchema, tinsnipsOperationOkSchema, tinsnipsQueueOkSchema,
 import { seedOriginAllowlist } from '../../api/originAllowlist'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
+import { openFirst, withSourceRead } from '../queue'
 import type { CardSource } from '../source'
 import { TinsnipsStore } from '../store'
 import type { Whois } from '../writeGate'
@@ -166,6 +167,13 @@ it('waits for a fresh read after a release, verdict, or clip file changes, but n
 it('keeps a complete card when a later comment page fails, and does not keep a first incomplete read', async () => {
   const { source, cards, call } = await startLive()
   const first = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live&wait=1')).data
+  for (const refused of [{ readHold: async () => ({ kind: 'unreadable' as const, text: 'Card hold could not be read' }) },
+    { readFacts: async () => ({ area: null, card_url: null, parent: null }) }]) {
+    const { readHold, readFacts } = source
+    Object.assign(source, refused)
+    expect(tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live&wait=1')).data).toEqual(first)
+    Object.assign(source, { readHold, readFacts })
+  }
   const read = cards.readPacket.bind(cards)
   source.readPacket = async target => {
     source.reads++
@@ -423,4 +431,29 @@ it('forgets only the card of a decision, and does not bring its old row back whe
   expect(queue.cards.map(row => [row.card_key, row.read_status]).sort()).toEqual([['DEMO-202', 'failed'], ['DEMO-203', 'found']])
   expect(tinsnipsCardOkSchema.parse(await call('card/DEMO-203?scope=live', undefined, phone)).data.packet.card_title).toBe(other.packet.card_title)
   expect(await call('card/DEMO-202?scope=live', undefined, phone)).toMatchObject({ ok: false })
+})
+
+it.each(['card', 'hold'])('keeps undecided rows and drops an accepted card when the list and each %s read are refused', async refused => {
+  const { source, call } = await startLive({ whois, keys: ['DEMO-202', 'DEMO-203'] })
+  const shown = tinsnipsQueueOkSchema.parse(await call('queue?scope=live&wait=1', undefined, phone)).data
+  const [row, other] = ['DEMO-202', 'DEMO-203'].map(key => shown.cards.find(card => card.card_key === key)!)
+  const selection = tinsnipsSelectionOkSchema.parse(await call('selection', { operation_id: 'sel-list', scope: 'live', snapshot_id: shown.snapshot_id,
+    purpose: 'single', items: [{ card_key: row!.card_key, packet_version: row!.packet_version, verdict_at: row!.verdict_at, question: row!.owner_question }], filter: null }, phone)).data
+  expect((await call('approve', { operation_id: 'apr-list', selection_id: selection.selection_id, confirmed: true }, phone)).data.items[0].result).toBe('accepted')
+  source.listReviewCards = async () => ({ targets: [], expected: null, complete: false, reason: 'Sample refusal' })
+  if (refused === 'card') source.readPacket = async () => { throw new Error('Sample refusal') }
+  else source.readHold = async () => ({ kind: 'unreadable', text: 'Card hold could not be read' })
+  for (let again = 0; again < 2; again++) {
+    const { cards, coverage } = tinsnipsQueueOkSchema.parse(await call('queue?scope=live&wait=1', undefined, phone)).data
+    expect({ cards, coverage }).toMatchObject({ coverage: { complete: false, reason: 'Sample refusal' },
+      cards: [{ card_key: 'DEMO-203', bucket: other!.bucket, hold: other!.hold, read_status: 'found' }] })
+  }
+})
+
+it('moves every waiting read of an opened card to the front', async () => {
+  const order: string[] = []
+  const reads = ['A', 'B', 'C', 'D', 'D'].map(key => withSourceRead(key, async () => { order.push(key) }))
+  openFirst('D')
+  await Promise.all(reads)
+  expect(order).toEqual(['A', 'B', 'D', 'D', 'C'])
 })

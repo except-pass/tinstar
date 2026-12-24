@@ -69,8 +69,7 @@ export async function withSourceRead<T>(key: string, read: () => Promise<T>, ope
 
 /** The owner opens a card whose read is still waiting in the line. */
 export function openFirst(key: string) {
-  const at = otherWait.findIndex(item => item.key === key)
-  if (at >= 0) openingWait.push(...otherWait.splice(at, 1))
+  for (const item of otherWait.splice(0)) (item.key === key ? openingWait : otherWait).push(item)
 }
 
 function fileBits(path: string): string {
@@ -108,6 +107,11 @@ export function cardReadComplete(packet: ReviewPacket): boolean {
   if (notes?.comments_complete === false && !/page cap|truncat/i.test(notes.comments_reason ?? '')) return false
   return true
 }
+
+/** Jira names no web address and no blocker state when it refused the facts. */
+const readComplete = (packet: ReviewPacket, hold: TinsnipsHold | null, facts: CardFacts | null, source: CardSource) =>
+  cardReadComplete(packet) && hold?.kind !== 'unreadable' && (!source.jiraTarget || !source.readFacts
+    || Boolean(facts?.card_url) || facts?.has_blocker !== undefined)
 
 /** Clips help to read a card. Without them the card stays open. */
 function readClips<T>(cardKey: string, read: () => T): T | undefined {
@@ -272,8 +276,10 @@ export async function buildQueueAnswer(input: {
   topicCopy?: (target: CardListResult['targets'][number]) => QueueCopy | undefined
   /** The board as it was listed before. Without it the board is listed now. */
   listed?: CardListResult
-  /** Topic cards that an incomplete listing did not return. They stay on the page. */
+  /** Cards that an incomplete listing did not return. They stay on the page. */
   carried?: CardListResult['targets']
+  /** Cards with a decision since then. A carried one stays only when its read shows it is still in review. */
+  decided?: Set<string>
   /** Rows of an earlier answer for the same listing. Only cards in topics are built again. */
   keptRows?: Map<string, TinsnipsQueueCard>
   rows?: Map<string, TinsnipsQueueCard>
@@ -285,7 +291,8 @@ export async function buildQueueAnswer(input: {
   const now = input.now ?? (() => new Date().toISOString())
   const listed = input.listed ?? await listCards(input.source)
   input.onListed?.(listed.targets.length)
-  const cards = await runWithConcurrency([...listed.targets, ...input.carried ?? []], 6, async (target): Promise<TinsnipsQueueCard> => {
+  const carried = new Set(input.carried?.map(target => target.key))
+  const cards = (await runWithConcurrency([...listed.targets, ...input.carried ?? []], 6, async (target): Promise<TinsnipsQueueCard | null> => {
     const topicOnly = onlyInTopic(input.source, target.key, topicFile, released)
     const kept = topicOnly ? undefined : input.keptRows?.get(target.key)
     if (kept) return kept
@@ -337,7 +344,7 @@ export async function buildQueueAnswer(input: {
     const previous = input.previous?.get(target.id)
     const inputs = topicCopy ? '' : localInputs(target.key, input.store,
       live ? { results: released, open: input.open, topics: topicFile } : undefined, root)
-    if (!topicCopy) input.inputs?.set(target.key, inputs)
+    let failed = false
     try {
       if (topicCopy) {
         packet = topicCopy.packet
@@ -353,15 +360,21 @@ export async function buildQueueAnswer(input: {
           return [read, cardHold(read, await input.source.readHold?.(target)), await input.source.readFacts?.(target).catch(() => null) ?? null] as const
         })
       }
-      if (!topicCopy && target.lastEdited && reusable(packet, hold, facts, Boolean(input.source.readFacts)))
+      failed = !topicCopy && !readComplete(packet, hold, facts, input.source)
+      if (!topicCopy && !failed && target.lastEdited && reusable(packet, hold, facts, Boolean(input.source.readFacts)))
         input.copies?.set(target.id, { lastEdited: target.lastEdited, packet, facts, hold })
       input.packets?.set(target.key, packet)
     } catch {
-      const previousRow = input.previousAnswer?.cards.find(card => card.card_key === target.key)
-      if (previousRow && previousRow.read_status === 'found' && input.previousInputs?.get(target.key) === inputs) return previousRow
+      failed = true
       readStatus = 'failed'
       readReason = 'This card could not be read.'
     }
+    const previousRow = failed && input.previousInputs?.get(target.key) === inputs
+      ? input.previousAnswer?.cards.find(card => card.card_key === target.key && card.read_status === 'found') : undefined
+    if (!topicCopy && (!failed || previousRow)) input.inputs?.set(target.key, inputs)
+    // Opening the card may have renamed its result since.
+    if (previousRow) return { ...previousRow, result_version: resultVersion(saved, input.open?.[target.key]) }
+    if (carried.has(target.key) && input.decided?.has(target.key) && (failed || hold?.text === 'Card left review')) return null
     const latest = input.store.latestVerdict(target.key, target.id, released)
     const match = () => matchSavedInput(input.source, input.store, target, packet!, latest)
     // Only a result with another version can need the source here.
@@ -374,7 +387,7 @@ export async function buildQueueAnswer(input: {
       && (item.build_revision === 'unreported' || revision === 'unreported' || item.build_revision === revision))
     const prepared = live ? preparedClip(target.key, verdict?.logged_at, root) : null
     const clipMedia = !picture && !prepared && packet && verdict && input.clips && input.source.listMedia
-      ? await input.source.listMedia(target, packet).catch(() => []) : []
+      ? await withSourceRead(target.key, () => input.source.listMedia!(target, packet!)).catch(() => []) : []
     const poster = picture
       ? `/api/tinsnips/media/${encodeURIComponent(target.key)}/${encodeURIComponent(picture.source.id)}?poster=1`
       : packet && verdict && readClips(target.key, () =>
@@ -426,7 +439,7 @@ export async function buildQueueAnswer(input: {
       read_status: readStatus,
       live_action_allowed: allowed,
     }
-  })
+  })).filter(card => card !== null)
 
   for (const card of cards) input.rows?.set(card.card_key, card)
 
@@ -435,7 +448,6 @@ export async function buildQueueAnswer(input: {
     : cards
   const dropped = cards.length - visible.length
   const expected = listed.expected === null ? null : Math.max(0, listed.expected - dropped)
-  const carried = new Set(input.carried?.map(target => target.key))
   const read = visible.filter(card => card.read_status === 'found' && !carried.has(card.card_key)).length
   const complete = listed.complete && read === visible.length && (expected === null || read === expected)
   const takenAt = now()
@@ -621,7 +633,7 @@ export async function buildCardAnswer(input: {
     prepared_title: prepared?.title ?? null,
     read_at: new Date().toISOString(),
   })
-  return { answer, complete: cardReadComplete(raw) }
+  return { answer, complete: readComplete(raw, holdNow, facts, input.source) }
 }
 
 export type { ReviewerVerdictRef }
