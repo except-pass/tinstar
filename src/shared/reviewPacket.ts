@@ -606,6 +606,7 @@ export const reviewerVerdictRefSchema = z.object({
   comments_read: z.array(commentMarkSchema).optional(),
   problem: z.string().trim().min(1).optional(),
   asked_for: z.string().trim().min(1).optional(),
+  owner_note: z.unknown().optional(),
   review_cycle_id: shortLabel,
   packet_version: shortLabel,
   recommendation: reviewRecommendationSchema,

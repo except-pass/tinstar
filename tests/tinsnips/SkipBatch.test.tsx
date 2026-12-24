@@ -11,7 +11,7 @@ describe('TinSnips skip and batch', () => {
     expect(screen.getByText('Skip DEMO-201?')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Review later/ })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Get more evidence/ })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Request changes/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Send back/ })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Close panel' }))
     expect(screen.queryByText('Skip DEMO-201?')).not.toBeInTheDocument()
     const detail = screen.getByRole('dialog', { name: 'Confirm sample cart footer spacing' })

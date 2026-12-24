@@ -103,6 +103,19 @@ describe('TinSnips live client', () => {
   })
 })
 
+it('retries a lost queue read and never says the server answer was lost', async () => {
+  let calls = 0
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    calls++
+    if (calls < 3) throw new TypeError('Failed to fetch')
+    return Response.json({ ok: true, data: { ...TINSNIPS_API_FIXTURE_V1.queue, scope: 'live',
+      cards: TINSNIPS_API_FIXTURE_V1.queue.cards.map(card => ({ ...card, record_kind: 'live', record_label: null })) } })
+  }))
+  const queue = await new LiveTinSnipsClient().loadQueue()
+  expect(queue.cards.length).toBeGreaterThan(0)
+  expect(calls).toBe(3)
+})
+
 it('treats a selection conflict as a changed card without confirming', async () => {
   const request = vi.fn(async () => new Response(null, { status: 409 }))
   vi.stubGlobal('fetch', request)

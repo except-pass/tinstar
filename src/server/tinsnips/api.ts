@@ -11,7 +11,7 @@ import type { CardSource } from './source'
 import { IsolatedSource } from './isolated'
 import { SnapshotKeeper } from './snapshot'
 import { TinsnipsStore } from './store'
-import { loadTinsnipsConfig, releasedResults } from './config'
+import { loadTinsnipsConfig, liveActionAllowed, releasedResults } from './config'
 import { join } from 'node:path'
 import { getConfigRoot } from '../configRoot'
 import { readBody } from '../api/readBody'
@@ -43,7 +43,7 @@ export class TinsnipsApi {
     this.clips = new LiveClips(liveSource, store, root ?? getConfigRoot())
     this.snapshots = {
       live: new SnapshotKeeper(store, async () => Boolean(liveSource.jiraTarget) && (await loadTinsnipsConfig(this.root)).liveActions, this.clips.service, root),
-      isolated: new SnapshotKeeper(isolatedStore, () => Boolean(isolatedSource.jiraTarget)),
+      isolated: new SnapshotKeeper(isolatedStore, () => Boolean(isolatedSource.jiraTarget), undefined, root),
     }
     this.actions = new Actions({
       live: { source: liveSource, store, target: liveSource.jiraTarget, invalidate: keys => this.snapshots.live.invalidate('live', keys),
@@ -110,7 +110,9 @@ export class TinsnipsApi {
           res.end()
           return true
         }
-        const snapshot = await this.snapshots[query.scope].queue(this.sourceFor(query.scope))
+        const snapshot = await this.snapshots[query.scope].queue(this.sourceFor(query.scope), {
+          wait: url.searchParams.get('wait') === '1',
+        })
         const search = query.search?.trim().toLowerCase()
         const cards = snapshot.answer.cards.filter(card => {
           if (query.filter !== 'all' && card.bucket !== query.filter) return false
@@ -130,6 +132,7 @@ export class TinsnipsApi {
             gathering: cards.filter(card => card.bucket === 'gathering').length,
             needs_input: cards.filter(card => card.bucket === 'needs_input').length,
           },
+          age_ms: snapshot.answer.age_ms ?? Math.max(0, Date.now() - Date.parse(snapshot.answer.taken_at)),
         }, { headers })
       }
 
@@ -198,11 +201,12 @@ export class TinsnipsApi {
         const card = await buildCardAnswer({
           source,
           store: this.actions.scopes[scope].store,
-          liveActions: Boolean(source.jiraTarget) && (scope === 'isolated' || config.liveActions),
+          liveActions: Boolean(source.jiraTarget) && liveActionAllowed(config, cardKey, scope === 'isolated'),
           cardKey,
           snapshotId,
           released: scope === 'live' ? releasedResults(this.root) : undefined,
           clips: scope === 'live' ? this.clips.service : undefined,
+          root: this.root ?? getConfigRoot(),
         })
         if (req.method === 'HEAD') {
           res.writeHead(200, { ...headers, 'Content-Type': 'application/json' })

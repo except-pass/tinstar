@@ -103,6 +103,7 @@ export function DetailView({
   const [recording, setRecording] = useState(restore?.recording ?? null)
   const [picture, setPicture] = useState(0)
   const [paused, setPaused] = useState(true)
+  const [moreOpen, setMoreOpen] = useState(false)
   const activeChapter = card.chapters.find(chapter => chapter.id === chapterId)
   const stills = activeChapter?.stills ?? []
   const still = !recording && playback === 'clip' ? stills[Math.min(stills.length - 1, Math.floor(timeS * stills.length / (activeChapter?.durationS || 1)))] : undefined
@@ -306,31 +307,6 @@ export function DetailView({
           <p className="question">This card changed. Take a fresh look before you decide.</p>
         ) : null}
         {actionError ? <p className="action-error">{actionError}</p> : null}
-        <div className="crumb">
-          {showArea && <span className="area">{card.area}</span>}
-          {card.workItem ? (
-            <>
-              {showArea && <span> / </span>}
-              <span className="area"><ContextAnchor link={card.workItem} onLeave={leaveForEvidence} /></span>
-            </>
-          ) : null}
-          {(showArea || card.workItem) && <span> · </span>}
-          <span className="card-key"><ContextAnchor link={card.cardLink} onLeave={leaveForEvidence} /></span>
-        </div>
-        <h2 id="title">{card.title}</h2>
-        {(showProblem || showRequest || card.fromCard) && (
-          <div className="story">
-            {card.fromCard && <div><strong>From the card</strong><p>{prose(card.fromCard)}</p></div>}
-            {showProblem && <div>
-              <strong>The problem</strong>
-              <p>{prose(card.problem)}</p>
-            </div>}
-            {showRequest && <div>
-              <strong>What we asked for</strong>
-              <p>{prose(card.askedFor)}</p>
-            </div>}
-          </div>
-        )}
         <div className="demo">
           <figure className="jump" id="visual">
             {mediaMessage ? (
@@ -379,6 +355,16 @@ export function DetailView({
                   </div>
                 ) : null}
                 <div className="viewer">
+                  {paused && (
+                    <button className="play-clip" type="button" aria-label="Play clip with sound" onClick={() => {
+                      const video = videoRef.current
+                      if (!video) return
+                      video.muted = false
+                      void video.play()?.catch(() => setPlayHint(true))
+                    }}>
+                      <Icon id="play" size={28} />
+                    </button>
+                  )}
                   <video
                     onError={event => {
                       if (mediaSrc === clipSrc && originalSrc && originalSrc !== clipSrc) switchFile('original')
@@ -390,6 +376,7 @@ export function DetailView({
                     ref={videoRef}
                     playsInline
                     controls
+                    muted={false}
                     preload="metadata"
                     src={mediaSrc}
                     poster={playback === 'clip' ? sameOriginMediaUrl(activeChapter?.poster ?? null) ?? undefined : undefined}
@@ -451,6 +438,43 @@ export function DetailView({
             {chapterNotes.map(note => <p className="subtitle" key={note}>{prose(note)}</p>)}
             </>}
           </figure>
+        </div>
+        <h2 id="title">{card.title}</h2>
+        {card.ownerNote ? (
+          <div className="owner-note">
+            <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div>
+            <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div>
+            {card.ownerNote.notPerfect ? <div><strong>Not perfect</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
+            <div className="question"><strong>{card.ownerNote.question}</strong></div>
+          </div>
+        ) : gathering ? <p className="notice">This card is still being prepared.</p> : null}
+        <details open={moreOpen} onToggle={event => setMoreOpen((event.target as HTMLDetailsElement).open)}>
+          <summary>more</summary>
+        <div className="crumb">
+          {showArea && <span className="area">{card.area}</span>}
+          {card.workItem ? (
+            <>
+              {showArea && <span> / </span>}
+              <span className="area"><ContextAnchor link={card.workItem} onLeave={leaveForEvidence} /></span>
+            </>
+          ) : null}
+          {(showArea || card.workItem) && <span> · </span>}
+          <span className="card-key"><ContextAnchor link={card.cardLink} onLeave={leaveForEvidence} /></span>
+        </div>
+        {(showProblem || showRequest || card.fromCard) && (
+          <div className="story">
+            {card.fromCard && <div><strong>From the card</strong><p>{prose(card.fromCard)}</p></div>}
+            {showProblem && <div>
+              <strong>The problem</strong>
+              <p>{prose(card.problem)}</p>
+            </div>}
+            {showRequest && <div>
+              <strong>What we asked for</strong>
+              <p>{prose(card.askedFor)}</p>
+            </div>}
+          </div>
+        )}
+        <div className="demo">
           <aside className="finding">
             {runLabel(card, refreshing) && <p className="source-state">{runLabel(card, refreshing)}</p>}
             {card.finding.form === 'recommend' ? (
@@ -605,11 +629,13 @@ export function DetailView({
             ))}
           </div>
         </details>
+        {card.ownerNote?.more ? <p>{prose(card.ownerNote.more)}</p> : null}
+        </details>
       </section>
       <footer>
         <div className="wrap">
           <div className="transit">
-            {gathering ? 'Still gathering evidence' : card.destination ? (
+            {gathering ? 'This card is still being prepared.' : !actionsEnabled ? 'Live actions are switched off.' : card.destination ? (
               card.approvalText ?? <>Approval moves this card to <b>{card.destination}</b></>
             ) : (
               card.approvalBlocker ?? (card.finding.questionIncomplete ? 'Approve is off until Inspector asks again.' : 'No destination recorded.')

@@ -229,3 +229,8 @@ body,button,dialog{overflow-wrap:anywhere}
 .test-records{position:sticky;top:0;z-index:5;background:var(--gold);color:#101216;font-size:.82rem;font-weight:750;letter-spacing:.09em;text-align:center;padding:calc(6px + env(safe-area-inset-top)) 12px 6px}
 .reading nav .test-records{position:static}
 .reading:has(.test-records) .jump{scroll-margin-top:calc(100px + env(safe-area-inset-top))}
+.prepared{width:100%;min-height:48px;text-align:left;color:var(--text,inherit);background:none;border:0}.prepared strong{margin-left:auto;color:var(--mint,inherit)}
+.owner-note{display:grid;gap:12px;margin:16px 0}
+.owner-note strong{display:block;margin-bottom:4px}
+.play-clip{position:absolute;inset:0;margin:auto;width:72px;height:72px;border-radius:50%;background:#101216cc;color:var(--ink);z-index:2}
+.viewer{position:relative}

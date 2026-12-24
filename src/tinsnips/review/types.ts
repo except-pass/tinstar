@@ -20,6 +20,7 @@ export interface QueueCard {
   verdictAt?: string | null
   ownerQuestion?: string | null
   packetVersion: string | null
+  liveActionAllowed: boolean
 }
 
 export interface QueueAnswer {
@@ -28,6 +29,8 @@ export interface QueueAnswer {
   liveActionsEnabled: boolean
   liveActionsNotice: string | null
   coverageReason?: string | null
+  ageMs?: number
+  refreshing?: boolean
   counts: {
     needs: number
     recommended: number
@@ -136,6 +139,7 @@ export interface CardDetail {
   fromCard: string | null
   problem: string
   askedFor: string
+  ownerNote: { askedFor: string; got: string; notPerfect: string | null; question: string; more: string } | null
   environment: string | null
   recordings: Array<{ src: string; label: string }>
   pictures: Array<{ src: string; label: string }>

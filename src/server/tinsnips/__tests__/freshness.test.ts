@@ -61,7 +61,8 @@ function positive(packet: ReviewPacket) {
   return { packet_version: packet.packet_version, review_cycle_id: packet.review_cycle_id, logged_at: checked, comments_read: packet.comment_marks,
     opened_evidence: [evidence],
     findings: [{ criterion_id: 'AC-01', state: 'pass', basis: 'independent', verifier: 'inspector:sample', checked_at: at, evidence_ids: ['opened'], note: 'All rows.', waiver: null }],
-    recommendation: { action: 'accept' as const, eligible: true, intent: 'Accept', destination: 'Done', blockers: [], remaining_question: null, unmet_criterion_ids: [] } }
+    recommendation: { action: 'accept' as const, eligible: true, intent: 'Accept', destination: 'Done', blockers: [], remaining_question: null, unmet_criterion_ids: [] },
+    owner_note: { asked_for: 'Keep the timer visible.', got: 'All rows are visible.', not_perfect: null, question: 'Accept this?', more: 'Inspector recorded the sample proof for this card.' } }
 }
 
 it('treats a result as outdated after a comment is added or edited, but not after its own notes', async () => {

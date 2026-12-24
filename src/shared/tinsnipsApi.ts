@@ -110,6 +110,7 @@ export const tinsnipsQueueCardSchema = z.object({
   /** Why the result is outdated, when the card version itself did not change. */
   verdict_stale_reason: nullableText.optional(),
   read_status: z.enum(['found', 'inaccessible', 'incomplete', 'stale', 'failed']),
+  live_action_allowed: z.boolean().optional(),
 }).passthrough().superRefine((card, ctx) => {
   if (card.eligible && card.bucket !== 'recommended') {
     ctx.addIssue({ code: 'custom', path: ['eligible'], message: 'Only recommended cards can be eligible' })
@@ -147,6 +148,8 @@ export const tinsnipsQueueAnswerSchema = z.object({
   live_actions_enabled: z.boolean(),
   live_actions_notice: nullableText,
   cards: z.array(tinsnipsQueueCardSchema),
+  age_ms: nonNegInt.optional(),
+  refreshing: z.boolean().optional(),
 }).passthrough().superRefine((queue, ctx) => {
   const needs = queue.cards.filter(card => card.bucket === 'needs_input').length
   const recommended = queue.cards.filter(card => card.bucket === 'recommended').length
@@ -341,6 +344,7 @@ export const tinsnipsCardAnswerSchema = z.object({
   live_actions_enabled: z.boolean(),
   voice_available: z.boolean(),
   voice_notice: nullableText,
+  owner_note: z.unknown().optional(),
 }).passthrough().superRefine((card, ctx) => {
   if (card.record_kind === 'isolated' && !card.record_label) {
     ctx.addIssue({ code: 'custom', path: ['record_label'], message: 'Isolated records need a visible label' })

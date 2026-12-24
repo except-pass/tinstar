@@ -108,7 +108,9 @@ export function createSamples(root: string, store: TinsnipsStore) {
     packet.recommendation.remaining_question = index === 0 ? text : null
     packet.findings[0]!.note = text
     if (!store.latestVerdict(key)) store.saveVerdict(key, { packet_version: packet.packet_version, review_cycle_id: packet.review_cycle_id,
-      recommendation: packet.recommendation, logged_at: packet.assembled_at, short_reason: text })
+      recommendation: packet.recommendation, logged_at: packet.assembled_at, short_reason: text,
+      owner_note: { asked_for: intent, got: evidence.observation, not_perfect: null,
+        question: packet.recommendation.remaining_question ?? 'Accept this?', more: text } })
     const chapter: TinsnipsChapter = {
       chapter_id: 'sample-' + key, card_key: key, title, start_s: 0, end_s: 16, duration_s: 16, criterion_ids: ['AC-01'],
       open_question: packet.recommendation.remaining_question, proposed_action: index ? 'Spot-check the sample result.' : text,

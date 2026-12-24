@@ -30,6 +30,9 @@ import type { TinsnipsStore } from './store'
 import type { ChapterService } from './chapters/service'
 import { releasedResults } from './config'
 import { cardVoiceState } from './voice'
+import { getConfigRoot } from '../configRoot'
+import { cardReady, releasedNote } from './ready'
+import { loadTinsnipsConfigSync, liveActionAllowed } from './config'
 
 /** Clips help to read a card. Without them the card stays open. */
 function readClips<T>(cardKey: string, read: () => T): T | undefined {
@@ -181,14 +184,53 @@ export async function buildQueueAnswer(input: {
   copies?: Map<string, QueueCopy>
   previous?: Map<string, QueueCopy>
   packets?: Map<string, ReviewPacket>
+  root?: string
+  liveActionCards?: string[] | null
 }): Promise<TinsnipsQueueAnswer> {
-  const released = input.source.kind === 'live' ? input.released ?? releasedResults() : undefined
+  const root = input.root ?? getConfigRoot()
+  const released = input.source.kind === 'live' ? input.released ?? releasedResults(root) : undefined
   const now = input.now ?? (() => new Date().toISOString())
   const listed = await input.source.listReviewCards().catch(() => ({
     targets: [], complete: false, expected: null, reason: 'Queue search failed',
   }))
   input.onListed?.(listed.targets.length)
   const cards = await runWithConcurrency(listed.targets, 6, async (target): Promise<TinsnipsQueueCard> => {
+    const live = input.source.kind === 'live'
+    const saved = input.store.latestVerdict(target.key, target.id, released)
+    const ready = cardReady(target.key, saved, released, live)
+    const allowed = input.source.kind === 'isolated' || (input.liveActionCards == null
+      ? input.liveActions
+      : input.liveActions && input.liveActionCards.includes(target.key))
+    if (!ready) {
+      return {
+        card_key: target.key,
+        card_title: target.title,
+        contract_version: null,
+        target_id: target.id,
+        verdict_at: saved?.logged_at ?? null,
+        area: '',
+        poster_url: null,
+        card_url: null,
+        review_cycle_id: null,
+        packet_version: null,
+        build_revision: null,
+        bucket: 'gathering',
+        eligible: false,
+        destination: null,
+        remaining_question: null,
+        owner_question: null,
+        question_incomplete: false,
+        hold: null,
+        skip_path: null,
+        media_status: 'missing',
+        record_kind: input.source.kind,
+        record_label: input.source.label,
+        verdict_currency: saved ? 'stale' : 'missing',
+        verdict_stale_reason: null,
+        read_status: 'found',
+        live_action_allowed: allowed,
+      }
+    }
     let packet: ReviewPacket | null = null
     let readStatus: TinsnipsQueueCard['read_status'] = 'found'
     let hold: TinsnipsHold | null = null
@@ -257,6 +299,7 @@ export async function buildQueueAnswer(input: {
       verdict_currency: ranked.verdict_currency,
       verdict_stale_reason: staleReason(packet, verdict),
       read_status: readStatus,
+      live_action_allowed: allowed,
     }
   })
 
@@ -279,8 +322,10 @@ export async function buildQueueAnswer(input: {
       recommended: cards.filter(card => card.bucket === 'recommended').length,
       gathering: cards.filter(card => card.bucket === 'gathering').length,
     },
-    live_actions_enabled: input.liveActions,
-    live_actions_notice: input.liveActions ? null : LIVE_ACTIONS_OFF_MESSAGE,
+    live_actions_enabled: input.source.kind === 'isolated' ? input.liveActions
+      : input.liveActions && Boolean(input.liveActionCards?.length),
+    live_actions_notice: (input.source.kind === 'isolated' ? input.liveActions
+      : input.liveActions && Boolean(input.liveActionCards?.length)) ? null : LIVE_ACTIONS_OFF_MESSAGE,
     cards,
   }
   return tinsnipsQueueAnswerSchema.parse(answer)
@@ -295,13 +340,17 @@ export async function buildCardAnswer(input: {
   snapshotId: string
   /** Clips made from the live card. Without it the stored sample chapters are used. */
   clips?: ChapterService
+  root?: string
 }): Promise<TinsnipsCardAnswer> {
-  const released = input.source.kind === 'live' ? input.released ?? releasedResults() : undefined
+  const released = input.source.kind === 'live' ? input.released ?? releasedResults(input.root ?? getConfigRoot()) : undefined
   const target = await resolveCardTarget(input.source, input.cardKey)
   if (!target) throw new TinsnipsNotFoundError(`Card ${input.cardKey} is not in the current queue`)
   const raw = await input.source.readPacket(target)
-  const verdict = input.store.latestVerdict(target.key, target.id, released)
-  const hidden = released && !verdict
+  const live = input.source.kind === 'live'
+  const saved = input.store.latestVerdict(target.key, target.id, released)
+  const note = releasedNote(target.key, saved, released, live)
+  const verdict = live && !note ? null : saved
+  const hidden = live && !note
   const packet: ReviewPacket = hidden ? { ...raw, recommendation: { ...raw.recommendation, action: 'gathering',
     eligible: false, destination: null, remaining_question: null, intent: 'Still gathering evidence.', blockers: [] } }
     : reviewedPacket(raw, verdict, input.store.requests(target.key, raw.review_cycle_id))
@@ -365,6 +414,7 @@ export async function buildCardAnswer(input: {
     destination: approvalDestination(ranked.destination),
     hold,
     decision: ranked.decision,
+    owner_note: note,
     approval_text: ranked.approvalText,
     approval_blocker: hidden ? null : ranked.blocker,
     worker_findings: raw.findings.filter(item => item.basis === 'reported'),
@@ -386,7 +436,8 @@ export async function buildCardAnswer(input: {
     review_run: run?.packet_version === packet.packet_version ? run : idleRun(target.key, packet.packet_version),
     evidence_requests: packet.evidence_requests,
     skip_path: hidden ? null : skip?.path ?? null,
-    live_actions_enabled: input.liveActions,
+    live_actions_enabled: input.liveActions && (input.source.kind === 'isolated'
+      || liveActionAllowed(loadTinsnipsConfigSync(input.root ?? getConfigRoot()), target.key)),
     voice_available: voice.voice_available,
     voice_notice: voice.voice_notice,
   })

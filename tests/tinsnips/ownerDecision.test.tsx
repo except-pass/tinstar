@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
 import { ownerDecision, QUESTION_INCOMPLETE } from '../../src/shared/ownerDecision'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
@@ -16,6 +16,7 @@ function show(question: string, extra: object = {}, change: Partial<(typeof TINS
   render(<DetailView card={card} gathering={false} sample actionsEnabled position={1} total={1} changedMeanwhile={false} stagedApproval={false}
     restore={null} busy={false} actionError={null} receiptMessage={null} refreshing={false} remainingApprovals={0} onClose={none} onSkip={none}
     onApprove={none} onStageApproval={none} onRefreshEvidence={none} onLeaveForEvidence={none} onRestoreUsed={none} onApproveRest={none} />)
+  fireEvent.click(screen.getByText('more'))
   return screen.queryByRole('heading', { name: 'Your decision' })?.parentElement ?? null
 }
 

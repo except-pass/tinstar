@@ -302,7 +302,7 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
     fireEvent.click(screen.getByText('Review later'))
     await screen.findByText('Lost answer')
-    fireEvent.click(screen.getByText('Request changes'))
+    fireEvent.click(screen.getByText('Send back'))
     fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Fix the button' } })
     fireEvent.click(screen.getByText('Save and continue'))
     await waitFor(() => expect(client.skipCalls).toHaveLength(2))

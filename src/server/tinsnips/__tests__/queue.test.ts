@@ -164,9 +164,17 @@ describe('TinSnips queue and card source', () => {
 
 it('reuses unchanged card copies across searches while refreshing edited cards', async () => {
   const { SnapshotKeeper } = await import('../snapshot')
+  const root = await mkdtemp(join(tmpdir(), 'tinsnips-copies-'))
+  roots.push(root)
+  process.env.TINSTAR_CONFIG_HOME = root
   const store = new TinsnipsStore(':memory:')
   stores.push(store)
-  const packets = TINSNIPS_API_FIXTURE_V1.cards.slice(0, 2).map(row => row.packet)
+  const cards = TINSNIPS_API_FIXTURE_V1.cards.slice(0, 2)
+  const packets = cards.map(row => row.packet)
+  for (const card of cards) if (card.verdict) store.saveVerdict(card.packet.card_key, card.verdict)
+  await writeFile(join(root, 'released.json'), JSON.stringify(Object.fromEntries(
+    cards.filter(card => card.verdict).map(card => [card.packet.card_key, card.verdict!.logged_at]),
+  )))
   const source = new MemoryCardSource('live', packets)
   const listed = await source.listReviewCards()
   const targets = listed.targets.map(target => ({ ...target, lastEdited: 'first' }))
@@ -174,7 +182,7 @@ it('reuses unchanged card copies across searches while refreshing edited cards',
   const reads: string[] = []
   const read = source.readPacket.bind(source)
   source.readPacket = target => { reads.push(target.key); return read(target) }
-  const keeper = new SnapshotKeeper(store, () => false)
+  const keeper = new SnapshotKeeper(store, () => false, undefined, root)
   await keeper.queue(source)
   targets[1]!.lastEdited = 'edited'
   await keeper.queue(source, { fresh: true })
@@ -222,7 +230,13 @@ it('reports a malformed server answer with only the key and field path', async (
 })
 
 it('returns the count before six concurrent reads finish and shares them with GET', async () => {
-  const { base, source } = await startApi()
+  const { base, source, liveStore, root } = await startApi()
+  for (const card of TINSNIPS_API_FIXTURE_V1.cards) {
+    if (card.verdict) liveStore.saveVerdict(card.packet.card_key, card.verdict)
+  }
+  await writeFile(join(root, 'released.json'), JSON.stringify(Object.fromEntries(
+    TINSNIPS_API_FIXTURE_V1.cards.filter(card => card.verdict).map(card => [card.packet.card_key, card.verdict!.logged_at]),
+  )))
   const read = source.readPacket.bind(source)
   const list = vi.spyOn(source, 'listReviewCards')
   let release!: () => void
@@ -244,7 +258,10 @@ it('returns the count before six concurrent reads finish and shares them with GE
 
 it('keeps picture bytes out of the queue, sizes a private poster once and checks access on every read', async () => {
   const { default: sharp } = await import('sharp')
-  const { source, base } = await startApi()
+  const { source, base, liveStore, root } = await startApi()
+  const ready = TINSNIPS_API_FIXTURE_V1.cards.find(item => item.packet.card_key === 'DEMO-202')!
+  liveStore.saveVerdict('DEMO-202', ready.verdict!)
+  await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': ready.verdict!.logged_at }))
   const picture = await sharp({ create: { width: 800, height: 400, channels: 3, background: 'blue' } }).png().toBuffer()
   const read = source.readPacket.bind(source)
   source.readPacket = async target => {
@@ -279,9 +296,10 @@ it('keeps picture bytes out of the queue, sizes a private poster once and checks
 })
 
 it('resumes only current saved reviews and remembers versions with no clip to produce', async () => {
-  const { api, liveStore, source } = await startApi()
+  const { api, liveStore, source, root } = await startApi()
   const card = TINSNIPS_API_FIXTURE_V1.cards.find(item => item.packet.card_key === 'DEMO-202')!
   liveStore.saveVerdict(card.packet.card_key, card.verdict!)
+  await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': card.verdict!.logged_at }))
   liveStore.saveVerdict('DEMO-201', { ...card.verdict!, packet_version: 'old' })
   source.listMedia = async () => []
   const make = vi.spyOn(api.clips.service, 'make')
@@ -336,10 +354,12 @@ it('shows only the released live result even across cached queue reads', async (
   await writeFile(join(root, 'released.json'), '{}')
   expect(await row()).toMatchObject(hidden)
   await writeFile(join(root, 'released.json'), JSON.stringify({ [packet.card_key]: verdict!.logged_at }))
-  expect(await row()).toMatchObject({ bucket: 'needs_input', owner_question: verdict!.recommendation.remaining_question })
+  const released = tinsnipsQueueOkSchema.parse(await (await fetch(base + '/api/tinsnips/queue?wait=1', { headers: ownerHeaders })).json()).data.cards[0]
+  expect(released).toMatchObject({ bucket: 'needs_input', owner_question: verdict!.recommendation.remaining_question })
   liveStore.saveVerdict(packet.card_key, { ...verdict!, logged_at: '2026-12-23T12:00:00Z' })
   vi.spyOn(source, 'readHold').mockResolvedValue({ kind: 'decision', text: 'Which lamp?' })
-  expect(await row()).toMatchObject(hidden)
+  const stale = tinsnipsQueueOkSchema.parse(await (await fetch(base + '/api/tinsnips/queue?wait=1', { headers: ownerHeaders })).json()).data.cards[0]
+  expect(stale).toMatchObject(hidden)
   const card = await (await fetch(base + '/api/tinsnips/card/' + packet.card_key, { headers: ownerHeaders })).json()
   expect(card.data).toMatchObject({ bucket: 'gathering', verdict: null, decision: null, hold: null, chapters: [] })
 })

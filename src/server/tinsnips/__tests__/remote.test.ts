@@ -57,7 +57,8 @@ it('reads remote contract and media, handles ignored Range, and keeps an edited 
       short_reason: 'More proof needed.', exact_consequence: 'Stays open.', findings: packet.findings,
       proof_links: [], falsifying_tests: [], effort_saved_estimate: 'None',
       exception_record: { needed: false, key_question: null, proposed_next_action: null },
-      logged_at: at, model: 'sample', sandbox: 'read-only' }
+      logged_at: at, model: 'sample', sandbox: 'read-only',
+      owner_note: { asked_for: 'Keep the timer visible.', got: 'The timer disappears.', not_perfect: null, question: 'Accept this?', more: 'More proof needed.' } }
     await writeFile(join(root, 'results.jsonl'), JSON.stringify({ ...verdict, verdict, build_revision: packet.build.revision }))
     const reads = vi.spyOn(source, 'readPacket')
     const lists = vi.spyOn(source, 'listReviewCards')

@@ -41,7 +41,7 @@ async function setup(reviewer?: Reviewer) {
       headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1', 'Content-Type': 'application/json' } })
     return response.json()
   }
-  const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated')).data
+  const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated&wait=1')).data
   const select = async () => tinsnipsSelectionOkSchema.parse(await call('selection',
     { ...fixture.requests.selection, snapshot_id: queue.snapshot_id })).data
   return { select, call, source, packets, store }
@@ -71,7 +71,7 @@ it('refuses to approve a card whose question names nothing, also when the questi
   const answer = tinsnipsOperationOkSchema.parse(await call('approve', { ...fixture.requests.approve, selection_id: selection.selection_id })).data
   expect(answer.items[0]).toMatchObject({ card_key: 'DEMO-202', result: 'skipped', reason: QUESTION_INCOMPLETE })
   expect(source.writes).toEqual(['DEMO-203'])
-  const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated')).data
+  const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated&wait=1')).data
   expect(queue.cards.find(item => item.card_key === 'DEMO-202')).toMatchObject({ destination: null, question_incomplete: true, remaining_question: QUESTION_INCOMPLETE })
   expect(await call('selection', { ...fixture.requests.selection, operation_id: 'op-incomplete', snapshot_id: queue.snapshot_id }))
     .toMatchObject({ error: { message: QUESTION_INCOMPLETE } })

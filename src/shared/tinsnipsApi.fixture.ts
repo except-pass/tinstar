@@ -397,6 +397,8 @@ function cardAnswer(packetValue: ReviewPacket, extras: Partial<TinsnipsCardAnswe
     live_actions_enabled: false,
     voice_available: extras.voice_available ?? true,
     voice_notice: extras.voice_notice ?? null,
+    owner_note: extras.verdict && typeof extras.verdict === 'object' && 'owner_note' in extras.verdict
+      ? extras.verdict.owner_note : undefined,
   }
 }
 
@@ -591,6 +593,13 @@ function verdictFor(packetValue: ReviewPacket, packetVersion = packetValue.packe
     recommendation: packetValue.recommendation,
     logged_at: CHECKED,
     model_draft: { needs_release: packetValue.recommendation.destination === 'Waiting for Prod Release' },
+    owner_note: {
+      asked_for: 'Keep the sample checkout easy to finish.',
+      got: 'The sample screen shows the requested change.',
+      not_perfect: packetValue.card_key === 'DEMO-201' ? 'The footer still sits a little low.' : null,
+      question: packetValue.recommendation.remaining_question ?? 'Accept this?',
+      more: 'Inspector recorded the sample proof for this card.',
+    },
   }
 }
 
