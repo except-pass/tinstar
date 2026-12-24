@@ -71,6 +71,8 @@ export function QueueView({
   const showGathering = filter === 'all' && prepared.length > 0
   const readyCount = needs.length + rec.length
   const age = ageLabel(answer.ageMs)
+  // Finished cards that could not be read yet. The server goes on trying.
+  const later = (answer.topicUnread ?? []).length
   const inTopics = (answer.topics ?? []).length > 0
   const emptyText = term ? inTopics ? 'No matching single card. Search does not look inside the topics.' : 'No matching cards.'
     : (answer.takenOut ?? []).length || (inTopics && readyCount > 0) ? null
@@ -129,9 +131,6 @@ export function QueueView({
       {answer.topicsReading ? (
         <p className="notice" role="status">Reading the finished cards: {answer.topicsReading.done} of {answer.topicsReading.total}</p>
       ) : null}
-      {(answer.topicUnread ?? []).map(card => (
-        <p className="notice" key={card.id} role="status">{card.id} could not be read. It stays off the finished lists.</p>
-      ))}
       {(answer.topics ?? []).length > 0 ? (
         <section className="topic-list" aria-label="Finished cards">
           {(answer.topics ?? []).map(topic => (
@@ -148,6 +147,7 @@ export function QueueView({
           ))}
         </section>
       ) : null}
+      {later ? <p className="notice" role="status">{later === 1 ? '1 card follows later.' : `${later} cards follow later.`}</p> : null}
       {(answer.takenOut ?? []).length > 0 ? (
         <section className="taken-out" aria-label="Taken out of a topic">
           <h2>Taken out of a topic</h2>

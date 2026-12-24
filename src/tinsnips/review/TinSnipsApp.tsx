@@ -102,6 +102,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   // After an approval the next card comes by itself, with its Approve button in the same place.
   const movedOn = useRef(false)
   const approveTap = useTapGuard()
+  /** For the cards behind a list that Take out has just closed. */
+  const behindListTap = useTapGuard()
   useEffect(() => {
     if (!detailReady || !movedOn.current) return
     movedOn.current = false
@@ -881,6 +883,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             runId: topicRuns.find(run => run.topic === group.name && runActive(run))?.id })
         }}
         onOpenCard={(card) => {
+          if (!behindListTap.counts()) return
           if (liveQueue.takenOut?.some(item => item.id === card.id) || card.group === 'gathering') return openFlow([card])
           const items = card.group === 'needs_input'
             ? needsInput(liveQueue.cards)
@@ -904,9 +907,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               }}>
                 Queue
               </button>
-              <span className="progress">
+              {flow.length > 1 ? <span className="progress">
                 {pos + 1} of {flow.length}
-              </span>
+              </span> : null}
             </div>
           </nav>
           <section className="wrap body">
@@ -1112,6 +1115,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               setTopicTicks(({ [group.name]: _done, ...others }) => others)
               const cards = group.cards.filter(card => ticks[card.id] !== false)
               if (cards.length) return setTopic({ ...topic, group: { ...group, cards } })
+              behindListTap.changed()
               closeTopic()
               leaveOverlay()
             }}

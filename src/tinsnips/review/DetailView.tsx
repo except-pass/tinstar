@@ -462,7 +462,7 @@ export function DetailView({
         {card.ownerNote ? (
           <div className="owner-note">
             {card.ownerNote.askedFor ? <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div> : null}
-            <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div>
+            {card.ownerNote.got ? <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div> : null}
             {card.ownerNote.notPerfect ? <div><strong>Still open</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
             {card.ownerNote.question ? <p className="owner-question">{card.ownerNote.question}</p> : null}
           </div>

@@ -61,7 +61,8 @@ export function withTakenOut(answer: QueueAnswer, taken: TakenOut): QueueAnswer 
 export function takenOutDetail(card: CardDetail, { line, destination }: TopicCard): CardDetail {
   return {
     ...card, title: line, gathering: false, stale: false, destination, batchEligible: false, approvalText: null, approvalBlocker: null,
-    ownerNote: { askedFor: card.askedFor === 'Not recorded' ? '' : card.askedFor, got: line, notPerfect: null, question: '', more: '' },
+    // The line is the title already.
+    ownerNote: { askedFor: card.askedFor === 'Not recorded' ? '' : card.askedFor, got: '', notPerfect: null, question: '', more: '' },
     criteria: card.criteria.map(item => ({ ...item, independentResult: '', statusLabel: '', gap: null,
       ...(item.sourceState === 'available' ? {} : { sourceState: 'available' as const, sourceUrl: null, sourceUnavailableReason: null }) })),
   }
