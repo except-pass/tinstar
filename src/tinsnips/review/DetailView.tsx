@@ -140,6 +140,8 @@ export function DetailView({
   const localTime = Math.max(0, timeS - (activeChapter ? chapterTime(activeChapter) : 0))
 
   const pictures = card.pictures.filter(item => sameOriginMediaUrl(item.src))
+  const extraMediaBehindMore = preparedClip && (pictures.length > 0 || recordings.length > 1)
+  const leadPictures = extraMediaBehindMore ? [] : pictures
   const clipLabel = activeChapter?.narrated ? 'Narrated clip' : 'Clip'
   const noClip = activeChapter?.fallbackText
   const chapterNotes = card.chapterNotes.filter(note => note !== subtitle && note !== card.media.sourceNote &&
@@ -149,7 +151,7 @@ export function DetailView({
     : playback === 'clip' && clipSrc ? clipLabel
     : recordings.length > 1 ? 'Recording'
     : pictures.length > 1 && card.media.kind === 'image' ? 'Picture' : card.media.label
-  const shot = still ?? pictures[picture] ?? pictures[0]
+  const shot = still ?? leadPictures[picture] ?? leadPictures[0]
   const shotSrc = sameOriginMediaUrl(shot?.src ?? null)
   const hasVisual = mediaSrc || shotSrc || formatBlocks.some(block =>
     block.format !== 'measurement' && block.format !== 'sequence')
@@ -329,7 +331,7 @@ export function DetailView({
             {card.voiceNotice && card.media.kind === 'video' && mediaSrc ? <p className="source-state">{card.voiceNotice}</p> : null}
             {card.media.kind === 'video' && mediaSrc ? (
               <>
-                {recordings.length > 1 && (
+                {!extraMediaBehindMore && recordings.length > 1 && (
                   <div className="choices numbered">
                     {recordings.map((item, i) => (
                       <button key={item.src} type="button" aria-pressed={i === recordingIndex}
@@ -409,17 +411,17 @@ export function DetailView({
             ) : null}
             {shot && shotSrc && card.media.sourceState === 'available' ? (
               <>
-                {still ? null : pictures.length > 6 ? (
+                {still ? null : leadPictures.length > 6 ? (
                   <div className="chapters picture-nav">
                     <button type="button" disabled={picture === 0} onClick={() => setPicture(picture - 1)}>Previous</button>
-                    <span aria-live="polite">Picture {picture + 1} of {pictures.length}</span>
-                    <button type="button" disabled={picture === pictures.length - 1} onClick={() => setPicture(picture + 1)}>Next</button>
+                    <span aria-live="polite">Picture {picture + 1} of {leadPictures.length}</span>
+                    <button type="button" disabled={picture === leadPictures.length - 1} onClick={() => setPicture(picture + 1)}>Next</button>
                   </div>
-                ) : pictures.length > 1 && <div className="choices numbered">
-                  {pictures.map((item, i) => (
+                ) : leadPictures.length > 1 && <div className="choices numbered">
+                  {leadPictures.map((item, i) => (
                     <button key={item.src} type="button" aria-pressed={i === picture}
                       className={i === picture ? 'active' : ''} onClick={() => setPicture(i)}>
-                      {pictures.length > 2 ? `${i + 1} of ${pictures.length}` : item.label}
+                      {leadPictures.length > 2 ? `${i + 1} of ${leadPictures.length}` : item.label}
                     </button>
                   ))}
                 </div>}
@@ -446,7 +448,7 @@ export function DetailView({
           <div className="owner-note">
             <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div>
             <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div>
-            {card.ownerNote.notPerfect ? <div><strong>Not perfect</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
+            {card.ownerNote.notPerfect ? <div><strong>Still open</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
             <div className="question"><strong>{card.ownerNote.question}</strong></div>
           </div>
         ) : gathering ? <p className="notice">This card is still being prepared.</p> : null}
@@ -632,6 +634,63 @@ export function DetailView({
           </div>
         </details>
         {card.ownerNote?.more ? <p>{prose(card.ownerNote.more)}</p> : null}
+        {extraMediaBehindMore ? (
+          <div className="extra-media">
+            {recordings.length > 1 ? (
+              <div className="choices numbered">
+                {recordings.map((item, i) => (
+                  <button key={item.src} type="button" aria-pressed={i === recordingIndex}
+                    className={i === recordingIndex ? 'active' : ''} onClick={() => {
+                      const chapter = card.chapters.find(entry => entry.originalSrc === item.src)
+                      jump(chapter?.originalStartS ?? 0, chapter?.id ?? '', 'original', false)
+                      if (!chapter) setRecording(item.src)
+                    }}>
+                    {recordings.length > 2 ? `${i + 1} of ${recordings.length}` : item.label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            {pictures.length > 0 && card.media.sourceState === 'available' ? (
+              <>
+                {pictures.length > 6 ? (
+                  <div className="chapters picture-nav">
+                    <button type="button" disabled={picture === 0} onClick={() => setPicture(picture - 1)}>Previous</button>
+                    <span aria-live="polite">Picture {picture + 1} of {pictures.length}</span>
+                    <button type="button" disabled={picture === pictures.length - 1} onClick={() => setPicture(picture + 1)}>Next</button>
+                  </div>
+                ) : pictures.length > 1 ? <div className="choices numbered">
+                  {pictures.map((item, i) => (
+                    <button key={item.src} type="button" aria-pressed={i === picture}
+                      className={i === picture ? 'active' : ''} onClick={() => setPicture(i)}>
+                      {pictures.length > 2 ? `${i + 1} of ${pictures.length}` : item.label}
+                    </button>
+                  ))}
+                </div> : null}
+                {pictures[picture] ?? pictures[0] ? (
+                  <>
+                    <div className="viewer">
+                      <button className="shot" type="button" aria-label="Enlarge evidence" onClick={() => {
+                        const item = pictures[picture] ?? pictures[0]!
+                        const src = sameOriginMediaUrl(item.src)
+                        if (src) setEnlarge({ src, label: item.label })
+                      }}>
+                        <img alt={(pictures[picture] ?? pictures[0])!.label} src={sameOriginMediaUrl((pictures[picture] ?? pictures[0])!.src) ?? undefined} />
+                      </button>
+                    </div>
+                    <div className="ehead">
+                      <span>{(pictures[picture] ?? pictures[0])!.label}</span>
+                      <button type="button" className="mint" onClick={() => {
+                        const item = pictures[picture] ?? pictures[0]!
+                        const src = sameOriginMediaUrl(item.src)
+                        if (src) setEnlarge({ src, label: item.label })
+                      }}>Enlarge</button>
+                    </div>
+                  </>
+                ) : null}
+              </>
+            ) : null}
+          </div>
+        ) : null}
         </details>
           </div>
         </div>

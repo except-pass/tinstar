@@ -82,6 +82,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const restored = useRef(false)
   const returning = useRef<ReturnType<typeof loadReturnState>>(null)
   const onRestoreUsed = useCallback(() => setRestore(null), [])
+  const detailCache = useRef(new Map<string, CardDetail>())
+  const prefetched = useRef(false)
 
   const applyQueue = (next: QueueAnswer, quiet: boolean) => {
     setQueue(previous => {
@@ -114,8 +116,13 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     })
   }
 
+  const rememberCard = (card: CardDetail) => {
+    detailCache.current.set(card.id, card)
+  }
+
   const reloadCard = async (cardId: string) => {
     const answer = await client.loadCard(cardId)
+    rememberCard(answer.card)
     if (currentRef.current?.id === cardId) setDetail(answer.card)
     return answer.card
   }
@@ -143,6 +150,25 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       setQueueError(errorMessage(err, 'The review queue could not be read.'))
     })
   }, [client])
+
+  useEffect(() => {
+    detailCache.current = new Map()
+    prefetched.current = false
+  }, [client])
+
+  useEffect(() => {
+    if (!queue || prefetched.current) return
+    const ready = [...needsInput(queue.cards), ...recommended(queue.cards)]
+      .filter((card, index, all) => all.findIndex(item => item.id === card.id) === index)
+      .slice(0, 5)
+    if (ready.length === 0) return
+    prefetched.current = true
+    for (const card of ready) {
+      void client.loadCard(card.id).then((answer) => {
+        rememberCard(answer.card)
+      }).catch(() => {})
+    }
+  }, [client, queue])
 
   useEffect(() => {
     if (!queue || restored.current) return
@@ -233,6 +259,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           if (saved.revision === revision(answer.card)) setRestore(saved)
           else setChangedMeanwhile(true)
         }
+        rememberCard(answer.card)
         setDetail((previous) => {
           if (previous && previous.id === answer.card.id && revision(previous) !== revision(answer.card)) {
             setChangedMeanwhile(true)
@@ -266,8 +293,21 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     }
     const cardId = current.id
     let cancelled = false
+    const cached = detailCache.current.get(cardId)
+    if (cached) {
+      const saved = returning.current
+      returning.current = null
+      if (saved?.cardId === cardId) {
+        if (saved.revision === revision(cached)) setRestore(saved)
+        else setChangedMeanwhile(true)
+      }
+      const queued = currentRef.current
+      if (queued && versionsDiffer(queued, cached)) setChangedMeanwhile(true)
+      setDetail(cached)
+    }
     void client.loadCard(cardId).then(async (answer) => {
       if (cancelled) return
+      rememberCard(answer.card)
       const saved = returning.current
       returning.current = null
       if (saved?.cardId === cardId) {
@@ -285,7 +325,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       }
       setDetail(answer.card)
     }).catch((err: unknown) => {
-      if (!cancelled) setCardError(errorMessage(err, 'Could not load this card.'))
+      if (!cancelled && !detailCache.current.get(cardId)) setCardError(errorMessage(err, 'Could not load this card.'))
     })
     return () => {
       cancelled = true

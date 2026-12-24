@@ -35,13 +35,14 @@ it('offers a non-writing way past an unreadable card', async () => {
   const card = queue.cards.find(item => item.group === 'needs_input')!
   card.cardUrl = '/browse/DEMO-201'
   vi.spyOn(client, 'loadQueue').mockResolvedValue(queue)
-  vi.spyOn(client, 'loadCard').mockRejectedValueOnce(new Error('Source unavailable'))
+  vi.spyOn(client, 'loadCard').mockRejectedValue(new Error('Source unavailable'))
   const skip = vi.spyOn(client, 'skip')
   render(<TinSnipsApp client={client} />)
   fireEvent.click(await screen.findByText('Review'))
   expect(await screen.findByRole('alert')).toHaveTextContent('Source unavailable')
   expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent(card.title)
   expect(screen.getByRole('link', { name: 'Open in Jira' })).toHaveAttribute('href', card.cardUrl)
+  vi.mocked(client.loadCard).mockRestore()
   fireEvent.click(screen.getByText('Next card'))
   await screen.findByRole('button', { name: 'Skip' })
   expect(skip).not.toHaveBeenCalled()
@@ -90,7 +91,7 @@ it('shows the initial count and preserves full source history without an empty a
   expect(screen.getByText(description)).toBeVisible()
 })
 
-it('shows only supplied same-origin posters in live rows without fetching detail records', async () => {
+it('shows only supplied same-origin posters in live rows without opening a card', async () => {
   const client = new SampleTinSnipsClient()
   const queue = await client.loadQueue()
   queue.sample = false
@@ -109,7 +110,8 @@ it('shows only supplied same-origin posters in live rows without fetching detail
   fireEvent.error(supplied!)
   for (const image of view.container.querySelectorAll('.thumb img')) fireEvent.error(image)
   expect(view.container.querySelector('.thumb')).toBeNull()
-  expect(read).not.toHaveBeenCalled()
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(read.mock.calls.every(([id]) => queue.cards.some(card => card.id === id && card.group !== 'gathering'))).toBe(true)
 })
 
 it('keeps one project label and omits missing context and narration on a picture', async () => {

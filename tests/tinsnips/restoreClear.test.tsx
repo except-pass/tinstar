@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SampleTinSnipsClient } from './sampleClient'
 import { clearReturnState, loadReturnState, saveReturnState } from '../../src/tinsnips/review/returnState'
@@ -21,7 +21,8 @@ describe('TinSnips playback restore', () => {
     answer.card.revision = 'replacement'
     vi.spyOn(client, 'loadCard').mockResolvedValue(answer)
     render(<TinSnipsApp client={client} />)
-    expect(await screen.findByText(/Take a fresh look/)).toBeVisible()
+    const notice = await screen.findByText(/Take a fresh look/)
+    await waitFor(() => expect(notice).toBeVisible())
     expect(screen.getByRole('dialog').querySelector('video')!.currentTime).toBe(0)
   })
 
