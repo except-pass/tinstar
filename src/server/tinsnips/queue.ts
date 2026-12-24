@@ -365,12 +365,12 @@ export async function buildQueueAnswer(input: {
       readStatus = 'failed'
       readReason = 'This card could not be read.'
     }
-    const previousRow = failed && input.previousInputs?.get(target.key) === inputs
+    const shownRow = () => input.previousInputs?.get(target.key) === inputs
       ? input.previousAnswer?.cards.find(card => card.card_key === target.key && card.read_status === 'found') : undefined
+    const previousRow = failed ? shownRow() : undefined
     if (!topicCopy && (!failed || previousRow)) input.inputs?.set(target.key, inputs)
     // Opening the card may have renamed its result since.
     if (previousRow) return { ...previousRow, result_version: resultVersion(saved, input.open?.[target.key]) }
-    if (packet) input.packets?.set(target.key, packet)
     const latest = input.store.latestVerdict(target.key, target.id, released)
     const match = () => matchSavedInput(input.source, input.store, target, packet!, latest)
     // Only a result with another version can need the source here.
@@ -383,11 +383,17 @@ export async function buildQueueAnswer(input: {
       && (item.build_revision === 'unreported' || revision === 'unreported' || item.build_revision === revision))
     const prepared = live ? preparedClip(target.key, verdict?.logged_at, root) : null
     const clipMedia = !picture && !prepared && packet && verdict && input.clips && input.source.listMedia
-      ? await withSourceRead(target.key, () => input.source.listMedia!(target, packet!)).catch(() => []) : []
+      ? await withSourceRead(target.key, () => input.source.listMedia!(target, packet!)).catch(() => null) : []
+    if (!clipMedia) {
+      const row = shownRow()
+      if (row) return { ...row, result_version: resultVersion(verdict, input.open?.[target.key]) }
+      input.inputs?.delete(target.key)
+    }
+    if (packet) input.packets?.set(target.key, packet)
     const poster = picture
       ? `/api/tinsnips/media/${encodeURIComponent(target.key)}/${encodeURIComponent(picture.source.id)}?poster=1`
       : packet && verdict && readClips(target.key, () =>
-        input.clips?.chapters(target.key, packet!.packet_version, clipMedia, clipResult(packet!, verdict)))
+        input.clips?.chapters(target.key, packet!.packet_version, clipMedia ?? [], clipResult(packet!, verdict)))
         ?.find(item => item.current && item.poster_url)?.poster_url
     if (packet) packet = reviewedPacket(packet, verdict, input.store.requests(target.key, packet.review_cycle_id))
     const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null, release: input.open?.[target.key] })
@@ -544,9 +550,10 @@ export async function buildCardAnswer(input: {
   })
   const skip = input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
   const skipped = Boolean(skip)
-  const media = input.source.listMedia
-    ? await input.source.listMedia(target, packet)
+  const listedMedia = input.source.listMedia
+    ? await input.source.listMedia(target, packet).catch(() => null)
     : packetMediaFallback(packet)
+  const media = listedMedia ?? []
   const run = input.store.reviewRun(target.key)
   const clips = readClips(target.key, () => {
     if (hidden) return { chapters: [], notes: [], unavailable_reason: undefined }
@@ -632,7 +639,7 @@ export async function buildCardAnswer(input: {
     prepared_title: prepared?.title ?? null,
     read_at: new Date().toISOString(),
   })
-  return { answer, complete: readComplete(raw, holdNow, facts, input.source) }
+  return { answer, complete: listedMedia !== null && readComplete(raw, holdNow, facts, input.source) }
 }
 
 export type { ReviewerVerdictRef }

@@ -40,7 +40,7 @@ export function BatchDialog({
   const n = cards.length
   const done = cards.filter((card) => card.destination === 'Done').length
   const waiting = cards.filter((card) => card.destination === 'Waiting for Prod Release').length
-  const titles = new Map(cards.map((card) => [card.id, card.title]))
+  const titles = new Map(cards.map((card) => [card.id, card.preparedTitle ?? card.title]))
 
   useEffect(() => {
     confirmTap.changed()
@@ -120,7 +120,7 @@ export function BatchDialog({
             {cards.map((card) => (
               <div className="batch-row" key={card.id}>
                 <span>
-                  <small className="card-key">{card.id}</small> {card.title}
+                  <small className="card-key">{card.id}</small> {card.preparedTitle ?? card.title}
                 </span>
                 <button type="button" onClick={() => onRemove(card.id)} disabled={busy}>
                   Remove

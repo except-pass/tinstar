@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, within } from '@testing-library/react'
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 
@@ -66,5 +66,21 @@ describe('TinSnips detail screen', () => {
     expect(screen.queryByText('Keep sample export jobs idempotent')).toBeNull()
     fireEvent.click(screen.getByText('more'))
     expect(screen.getByText('Keep sample export jobs idempotent')).toBeVisible()
+  })
+
+  it('says in local time when the card was last read', async () => {
+    vi.stubEnv('TZ', 'Asia/Kolkata')
+    try {
+      const client = new SampleTinSnipsClient()
+      const answer = await client.loadCard('DEMO-202')
+      answer.card.readAt = '2026-12-24T09:20:00.000Z'
+      client.loadCard = async () => answer
+      render(<TinSnipsApp client={client} />)
+      fireEvent.click(await screen.findByRole('heading', { level: 3, name: answer.card.title }))
+      fireEvent.click(await screen.findByText('more'))
+      expect(screen.getByText('Last read 24 Dec, 14:50')).toBeVisible()
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 })

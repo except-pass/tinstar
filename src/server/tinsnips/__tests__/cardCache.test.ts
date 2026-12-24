@@ -2,14 +2,15 @@ import { createServer, type Server } from 'node:http'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
 import { tinsnipsCardOkSchema, tinsnipsOperationOkSchema, tinsnipsQueueOkSchema, tinsnipsSelectionOkSchema } from '../../../shared/tinsnipsApi'
 import { seedOriginAllowlist } from '../../api/originAllowlist'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
 import { openFirst, withSourceRead } from '../queue'
-import type { CardSource } from '../source'
+import { SnapshotKeeper } from '../snapshot'
+import { JiraCardSource, RemoteTinStarSource, type CardSource } from '../source'
 import { TinsnipsStore } from '../store'
 import type { Whois } from '../writeGate'
 
@@ -461,4 +462,69 @@ it('moves every waiting read of an opened card to the front', async () => {
   openFirst('D')
   await Promise.all(reads)
   expect(order).toEqual(['A', 'B', 'D', 'D', 'C'])
+})
+
+const recording = { media_id: '7', card_key: 'DEMO-202', filename: 'sample.mp4', mime_type: 'video/mp4', size_bytes: 10, duration_s: null,
+  access: 'available' as const, access_reason: null, current: true, media_url: '/api/tinsnips/media/DEMO-202/7' }
+
+it('keeps the recording of a kept card when the next read gets a refused attachment list', async () => {
+  const { source, call } = await startLive()
+  source.listMedia = async () => [recording]
+  const first = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live&wait=1')).data
+  source.listMedia = async () => { throw new Error('Sample refusal') }
+  await call('card/DEMO-202?scope=live&wait=1')
+  expect(tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live')).data).toMatchObject({ read_at: first.read_at, media: [{ media_id: '7' }] })
+})
+
+it('opens a card without its attachments on a first refused list, and reads it again at the next opening', async () => {
+  const { source, call } = await startLive()
+  source.listMedia = async () => { throw new Error('Sample refusal') }
+  expect(tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live&wait=1')).data.media).toEqual([])
+  source.listMedia = async () => [recording]
+  expect(tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live')).data.media).toHaveLength(1)
+})
+
+it('keeps the picture of a row when the attachment list is refused, and says that the list is incomplete', async () => {
+  const { source, live, root } = await startLive()
+  const clips = { chapters: (_card: string, _version: string, media: unknown[]) => media.map(() => ({ current: true, poster_url: '/sample-poster' })) }
+  const keeper = new SnapshotKeeper(live, () => false, clips as never, root)
+  const read = async () => (await keeper.queue(source, { wait: true })).answer
+  const shown = { cards: [{ poster_url: '/sample-poster', read_status: 'found' }], coverage: { complete: true } }
+  source.listMedia = async () => [recording]
+  expect(await read()).toMatchObject(shown)
+  source.listMedia = async () => { throw new Error('Sample refusal') }
+  for (let round = 0; round < 2; round++) expect(await read()).toMatchObject({ ...shown, coverage: { complete: false } })
+  source.listMedia = async () => [recording]
+  expect(await read()).toMatchObject(shown)
+})
+
+it('reports a refused attachment list from both live sources, and still has an empty one for playing', async () => {
+  const { root } = await startLive()
+  const tokenFile = join(root, 'token')
+  await writeFile(tokenFile, 'demo-token')
+  vi.stubGlobal('fetch', async () => new Response('', { status: 503 }))
+  try {
+    const target = { id: 'DEMO-202', key: 'DEMO-202', title: 'Sample' }
+    for (const source of [new JiraCardSource({ listAttachments: async () => { throw new Error('Sample refusal') } } as never, async () => ({ targets: [], expected: 0, complete: true, reason: null })),
+      new RemoteTinStarSource({ address: 'https://demo.invalid', tokenFile, callerName: 'sample' })]) {
+      await expect(source.listMedia(target)).rejects.toThrow()
+      expect(await source.playbackMedia(target)).toEqual([])
+    }
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('reads a card ahead again when only its packet version changed', async () => {
+  const { source, cards, call } = await startLive()
+  const first = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live&wait=1')).data
+  await call('queue?scope=live&wait=1')
+  await new Promise(resolve => setTimeout(resolve, 50))
+  source.reads = 0
+  source.readPacket = async target => { source.reads++; return { ...await cards.readPacket(target), packet_version: 'version-later' } }
+  await call('queue?scope=live&wait=1')
+  await viWait(() => source.reads === 2)
+  await new Promise(resolve => setTimeout(resolve, 50))
+  const again = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live')).data
+  expect(again).toMatchObject({ packet: { packet_version: 'version-later' }, text_version: first.text_version, comment_marks: first.comment_marks })
 })

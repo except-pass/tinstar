@@ -388,7 +388,7 @@ export function DetailView({
                   </div>
                 ) : null}
                 {preparedClip && card.stale && <p role="alert">This card changed after the clip was made. Decisions are disabled.</p>}
-                <div className={preparedClip ? 'viewer clip prepared-clip' : 'viewer clip'}>
+                <div className="viewer clip">
                   {paused && (
                     <button className="play-clip" type="button" aria-label="Play clip with sound" onClick={() => {
                       const video = videoRef.current
@@ -725,7 +725,7 @@ export function DetailView({
             ) : null}
           </div>
         ) : null}
-        {card.readAt ? <p>Last read {card.readAt}</p> : null}
+        {card.readAt ? <p>Last read {new Date(card.readAt).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</p> : null}
         </> : null}
         </details>
           </div>

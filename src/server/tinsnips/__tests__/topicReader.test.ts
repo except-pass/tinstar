@@ -417,3 +417,17 @@ it('removes an old stored list a day after a newer one took its place, but not o
   const now = await take()
   expect([old, started, finished, last, now].map(id => Boolean(store.snapshot(id)))).toEqual([false, true, false, true, true])
 })
+
+it('still says that the list is incomplete after one more finished card arrives', async () => {
+  const { keys, listing, waiting, releaseAll, shown, finished } = await board(3)
+  await shown()
+  waiting.splice(0, 2).forEach(go => go())
+  await tick()
+  listing.answer = () => { throw new Error('Sample fault') }
+  const gap = { coverage: { complete: false, reason: 'Queue search failed' } }
+  expect(await shown(true)).toMatchObject({ cards: keys.slice(0, 2), answer: gap })
+  releaseAll()
+  const end = await finished()
+  expect(end).toMatchObject({ cards: keys, answer: gap })
+  expect(end.answer.cards).toHaveLength(3)
+})

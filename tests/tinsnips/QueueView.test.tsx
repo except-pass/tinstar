@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { SampleTinSnipsClient } from './sampleClient'
+import { afterDoubleTap } from './taps'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 
 describe('TinSnips queue screen', () => {
@@ -85,4 +86,31 @@ it('hides empty-row buttons, shows one live-off notice, and says when nothing is
   expect(screen.queryByRole('button', { name: 'Spot-check' })).toBeNull()
   expect(screen.queryByText('Live actions are switched off.')).toBeNull()
   expect(screen.getByText(/ready for you, .* being prepared/)).toBeInTheDocument()
+})
+
+it('names a card by its prepared title in the skipped list and in the approval, and finds it by both titles', async () => {
+  const client = new SampleTinSnipsClient()
+  const queue = await client.loadQueue()
+  queue.cards = queue.cards.map(card => card.id === 'DEMO-202' ? { ...card, preparedTitle: 'Short export title' }
+    : card.id === 'DEMO-201' ? { ...card, group: 'skipped', preparedTitle: 'Short footer title' } : card)
+  client.loadQueue = async () => queue
+  render(<TinSnipsApp client={client} />)
+  expect(await screen.findByRole('heading', { name: 'Short footer title' })).toBeVisible()
+  expect(screen.queryByText('Confirm sample cart footer spacing')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Search cards' }))
+  const search = screen.getByLabelText('Search by title or card ID')
+  for (const value of ['short footer', 'cart footer spacing']) {
+    fireEvent.change(search, { target: { value } })
+    expect(screen.getByRole('heading', { name: 'Short footer title' })).toBeVisible()
+    expect(screen.queryByRole('heading', { name: 'Short export title' })).toBeNull()
+  }
+  fireEvent.change(search, { target: { value: '' } })
+  fireEvent.click(screen.getByRole('button', { name: /Approve 2/ }))
+  const dialog = within(screen.getByRole('dialog', { name: 'Approve 2 cards?' }))
+  expect(dialog.getByText('Short export title')).toBeInTheDocument()
+  expect(dialog.queryByText('Keep sample export jobs idempotent')).toBeNull()
+  afterDoubleTap()
+  fireEvent.click(dialog.getByRole('button', { name: /Approve 2/ }))
+  expect(await screen.findByText('Approval receipts')).toBeInTheDocument()
+  expect(within(screen.getByRole('dialog', { name: /accepted/ })).getByText('Short export title')).toBeInTheDocument()
 })

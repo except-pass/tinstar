@@ -187,9 +187,11 @@ export class SnapshotKeeper {
     // A read that a decision has overtaken must not bring back an older choice of cards.
     if (latest()) this.topicReader.ensure(source, [...listed.targets, ...carried].filter(wanted), topics)
     // A list without any card says nothing about the cards. The list that is shown stays, unless something changed since.
-    if (!listed.complete && !listed.targets.length && previous && this.current(previous, source))
-      return { ...previous, answer: { ...previous.answer,
-        coverage: { ...previous.answer.coverage, complete: false, reason: listed.reason ?? 'Queue coverage is incomplete' } } }
+    if (!listed.complete && !listed.targets.length && previous && this.current(previous, source)) {
+      const gap = { complete: false, reason: listed.reason ?? 'Queue coverage is incomplete' }
+      return { ...previous, answer: { ...previous.answer, coverage: { ...previous.answer.coverage, ...gap } },
+        built: previous.built && { ...previous.built, listed: { ...previous.built.listed, ...gap } } }
+    }
     return this.build(source, { listed, carried, rows: new Map(), liveActions, liveActionCards, released, topics }, { previous })
   }
 
@@ -304,6 +306,7 @@ export class CardKeeper {
       if (stopped()) return
       const kept = this.memory.get(card.card_key)
       if (kept ? kept.inputs === this.inputs(card.card_key, files)
+        && (card.packet_version == null || kept.answer.packet.packet_version === card.packet_version)
         && (card.text_version == null || kept.answer.text_version === card.text_version)
         && (card.comment_marks == null || sameComments(kept.answer.comment_marks, card.comment_marks))
         : onlyInTopic(this.source, card.card_key, files?.topics ?? {}, files?.results)) return
