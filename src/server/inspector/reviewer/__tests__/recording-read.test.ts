@@ -406,8 +406,9 @@ process.stdout.write(JSON.stringify([{ start: 0.4, end: 1.1, text: "ready on the
           throw new Error('pictures are not part of this case')
         },
         downloadToFile: async (_cardId, _attachmentId, _maxBytes, destPath) => {
-          writeFileSync(destPath, 'still-not-checked-without-ffmpeg')
-          return 32
+          const header = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x00, 0x00, 0x00, 0x00])
+          writeFileSync(destPath, header)
+          return header.byteLength
         },
       },
       recordingRead: { ...recordingRead(dir), ffmpegBinary: join(dir, 'missing-ffmpeg') },

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { createWriteStream, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { createWriteStream, mkdirSync, mkdtempSync, openSync, readSync, closeSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, extname, join } from 'node:path'
 import { promisify } from 'node:util'
@@ -1240,6 +1240,19 @@ function isCandidateTextAttachment(att: AttachmentMeta): boolean {
 function isCandidateVideoAttachment(att: AttachmentMeta): boolean {
   const mime = (att.mime_type ?? '').toLowerCase().split(';')[0]!.trim()
   return VIDEO_EXTENSIONS.test(att.filename.trim()) || mime.startsWith('video/')
+}
+
+function recordingFileLooksPlayable(path: string): boolean {
+  const fd = openSync(path, 'r')
+  try {
+    const header = Buffer.alloc(16)
+    const n = readSync(fd, header, 0, 16, 0)
+    if (n >= 8 && header.subarray(4, 8).toString('ascii') === 'ftyp') return true
+    if (n >= 4 && header[0] === 0x1a && header[1] === 0x45 && header[2] === 0xdf && header[3] === 0xa3) return true
+    return false
+  } finally {
+    closeSync(fd)
+  }
 }
 
 function isNamedPicture(att: AttachmentMeta, corpusLower: string): boolean {
@@ -2511,6 +2524,10 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           }
           openedRecordingCount++
           totalRecordingBytes += downloadedBytes
+          if (!recordingFileLooksPlayable(recordingPath)) {
+            markRecordingUnopened(att, 'recording is not a readable mp4, webm, or mov file')
+            continue
+          }
           const stillDir = join(mediaDir, `rec-${att.id}-stills`)
           const stills = await extractRecordingStills({
             recordingPath,
