@@ -254,6 +254,16 @@ describe('TinSnips action honesty', () => {
     expect(within(batch).getByRole('button', { name: /Approve 2/ })).toBeDisabled()
   })
 
+  it('shows why this device may not decide in place of the buttons', async () => {
+    const notice = "Decisions are only possible from the owner's own phone or computer. This one is demo-computer."
+    const queue = liveQueue({ liveActionsEnabled: false, liveActionsNotice: notice })
+    render(<TinSnipsApp client={new FakeClient(queue, detailsFromQueue(queue))} />)
+    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    expect(await screen.findByText(notice)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Skip' })).not.toBeInTheDocument()
+  })
+
   it('uses the eligible recommended list for the count, the button and the dialog', async () => {
     const cards = SAMPLE_QUEUE.cards.map((card) =>
       card.id === 'DEMO-203' ? { ...card, batchEligible: false } : { ...card },

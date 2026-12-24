@@ -12,6 +12,8 @@ import { IsolatedSource } from './isolated'
 import { SnapshotKeeper } from './snapshot'
 import { TinsnipsStore } from './store'
 import { loadTinsnipsConfig, releasedResults } from './config'
+import type { TestIdentity } from './config'
+import { WriteGate, type Whois } from './writeGate'
 import { join } from 'node:path'
 import { getConfigRoot } from '../configRoot'
 import { readBody } from '../api/readBody'
@@ -28,6 +30,7 @@ export class TinsnipsApi {
   private readonly actions: Actions
   readonly clips: LiveClips
   private readonly posters: Posters
+  private readonly refuseWrite: (req: IncomingMessage) => Promise<string | null>
 
   constructor(
     private readonly liveSource: CardSource,
@@ -36,19 +39,22 @@ export class TinsnipsApi {
     private readonly root?: string,
     isolatedStore = new TinsnipsStore(join(root ?? getConfigRoot(), 'tinsnips', 'isolated.sqlite')),
     reviewer?: Reviewer,
+    options: { test?: TestIdentity; whois?: Whois } = {},
   ) {
     if (liveSource.kind !== 'live' || isolatedSource.kind !== 'isolated' || isolatedStore === store)
       throw new Error('Isolated review data must have its own source and store')
     this.posters = new Posters(store)
+    const gate = new WriteGate(options.whois)
+    this.refuseWrite = async req => options.test ? null : gate.refusal(req, (await loadTinsnipsConfig(root)).noWriteHosts)
     this.clips = new LiveClips(liveSource, store, root ?? getConfigRoot())
     this.snapshots = {
       live: new SnapshotKeeper(store, async () => Boolean(liveSource.jiraTarget) && (await loadTinsnipsConfig(this.root)).liveActions, this.clips.service, root),
       isolated: new SnapshotKeeper(isolatedStore, () => Boolean(isolatedSource.jiraTarget)),
     }
     this.actions = new Actions({
-      live: { source: liveSource, store, target: liveSource.jiraTarget, invalidate: keys => this.snapshots.live.invalidate('live', keys),
+      live: { source: liveSource, store, test: options.test, refuseWrite: this.refuseWrite, target: liveSource.jiraTarget, invalidate: keys => this.snapshots.live.invalidate('live', keys),
         verdictSaved: key => void this.clips.request(key) },
-      isolated: { source: isolatedSource, store: isolatedStore, target: isolatedSource instanceof IsolatedSource ? isolatedSource.jiraTarget : undefined, invalidate: keys => this.snapshots.isolated.invalidate('isolated', keys) },
+      isolated: { source: isolatedSource, store: isolatedStore, refuseWrite: async () => null, target: isolatedSource instanceof IsolatedSource ? isolatedSource.jiraTarget : undefined, invalidate: keys => this.snapshots.isolated.invalidate('isolated', keys) },
     }, root, reviewer)
   }
 
@@ -122,8 +128,10 @@ export class TinsnipsApi {
           res.end()
           return true
         }
+        const refused = query.scope === 'live' && snapshot.answer.live_actions_enabled ? await this.refuseWrite(req) : null
         return ok(res, {
           ...snapshot.answer,
+          ...(refused ? { live_actions_enabled: false, live_actions_notice: refused } : {}),
           cards,
           counts: {
             recommended: cards.filter(card => card.bucket === 'recommended').length,
@@ -204,6 +212,7 @@ export class TinsnipsApi {
           released: scope === 'live' ? releasedResults(this.root) : undefined,
           clips: scope === 'live' ? this.clips.service : undefined,
         })
+        if (scope === 'live' && card.live_actions_enabled && await this.refuseWrite(req)) card.live_actions_enabled = false
         if (req.method === 'HEAD') {
           res.writeHead(200, { ...headers, 'Content-Type': 'application/json' })
           res.end()

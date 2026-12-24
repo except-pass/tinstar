@@ -185,7 +185,11 @@ export function detectScopeMarkers(comments: RawWorkComment[], description: stri
   }
 }
 
+/** Written by the test copy of the review page. It says nothing about what the owner wants. */
+const isTestIdentityNote = (body: string) => /^[^(\r\n]+ via Tin Star \(tinsnips-test:/i.test(body.trim())
+
 function isOwnerAuthoredComment(body: string): boolean {
+  if (isTestIdentityNote(body)) return false
   const receipt = body.match(OWNER_RECEIPT_RE)
   if (receipt && classifyOwnerSource(receipt[2]!, body) === 'owner-chatgpt') return true
   return /^Owner(?:\s+words)?:/im.test(body)
@@ -726,7 +730,7 @@ export function extractRelayedOwnerAnswers(
 
   for (const comment of orderedComments) {
     const body = comment.body?.trim()
-    if (!body) continue
+    if (!body || isTestIdentityNote(body)) continue
 
     const receipt = OWNER_RECEIPT_RE.exec(body)
     if (receipt && classifyOwnerSource(receipt[2]!, body) === 'owner-chatgpt') {
@@ -1507,7 +1511,7 @@ export function reconstructReviewEpisodes(
   for (const comment of comments) {
     const body = comment.body ?? ''
     const match = body.match(OWNER_RECEIPT_RE)
-    if (!match) continue
+    if (!match || isTestIdentityNote(body)) continue
     const rawAction = match[1] as 'Accept Review' | 'Accept Final' | 'Reject Review'
     const actor = match[2]!.trim()
     const fields = fieldLines(match[3])

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
+import { LIVE_ACTIONS_OFF_MESSAGE } from '../../shared/tinsnipsApi'
 import { BatchDialog } from './BatchDialog'
 import { SelectionChanged, type ApproveIntent, type TinSnipsClient } from './client'
 import { DetailView, type PlaybackSnapshot } from './DetailView'
@@ -465,6 +466,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           sample={liveQueue.sample}
           gathering={current?.group === 'gathering' || detail.gathering}
           actionsEnabled={actionsEnabled}
+          actionsNotice={liveQueue.liveActionsNotice === LIVE_ACTIONS_OFF_MESSAGE ? null : liveQueue.liveActionsNotice}
           position={pos + 1}
           total={flow.length}
           changedMeanwhile={changedMeanwhile}

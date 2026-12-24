@@ -307,6 +307,8 @@ export type JiraRemoval = { projectPrefix: string } | { cardId: string }
  * adapter only calls issue APIs and has no dispatch or Jira admin capability. */
 // A caller label or JSON argument cannot supply this in-process authorization.
 export const tinsnipsOwnerGrant = Symbol('tinsnips-owner')
+/** Lets the test copy move its own listed cards, and only while their title starts with TEST CARD. */
+export const tinsnipsTestGrant = Symbol('tinsnips-test')
 
 export class JiraWork extends JiraClient {
   private readonly receipts: CreationReceipts
@@ -1119,6 +1121,12 @@ export class JiraWork extends JiraClient {
         return { outcome: 'available', card, comments: page.comments.map(({ updated_at: _updated, ...comment }) => comment), more_comments: page.total > page.comments.length }
       } catch (error) { if (accessDenied(error)) throw error; return { outcome: 'available', card, warnings: ['Jira comments could not be read'] } }
     } catch (error) { return { outcome: 'unavailable', message: this.message(error) } }
+  }
+
+  async readCardByKey(key: string) {
+    const target = await this.resolveLinkTarget(key)
+    if (target.key !== key || target.projectId !== this.config.projectId) throw new JiraWorkInputError('Jira key does not identify a card of this project')
+    return this.view(await this.read(target.id))
   }
 
   async readTswCard(key: string) {
@@ -2585,12 +2593,17 @@ export class JiraWork extends JiraClient {
     return move.entryId
   }
 
-  transition(input: JiraTransition, actor: string, beforeWrite?: BeforeWrite, deferAudit = false, handoffPreflight?: () => Promise<unknown>, preferredTransition?: { id?: string; name?: string }, options: { suppressWaitChangeHook?: boolean; blockSource?: string; ownerGrant?: typeof tinsnipsOwnerGrant } = {}) {
+  transition(input: JiraTransition, actor: string, beforeWrite?: BeforeWrite, deferAudit = false, handoffPreflight?: () => Promise<unknown>, preferredTransition?: { id?: string; name?: string }, options: { suppressWaitChangeHook?: boolean; blockSource?: string; ownerGrant?: typeof tinsnipsOwnerGrant; testGrant?: { grant: typeof tinsnipsTestGrant; cards: readonly string[] } } = {}) {
+    const testCards = options.testGrant?.grant === tinsnipsTestGrant ? options.testGrant.cards : undefined
+    if (Boolean(testCards) !== actor.startsWith('tinsnips-test:')) {
+      return Promise.resolve({ outcome: 'not-saved' as const, code: 'invalid-work' as const, operation_id: input.operation_id,
+        card_id: input.card_id, message: 'The test identity works only in the test copy.' })
+    }
     // MCP review acceptance requires the owner-chatgpt caller name and the owner connection’s
     // credential proof. Without valid proof, MCP treats owner-chatgpt calls as unlabelled.
     // Other caller labels remain self-declared.
     if ((input.verb === 'Accept Review' || input.verb === 'Accept Final') && !isOwnerReviewActor(actor)
-      && !(options.ownerGrant === tinsnipsOwnerGrant && actor.startsWith('tinsnips-owner:'))) {
+      && !(options.ownerGrant === tinsnipsOwnerGrant && actor.startsWith('tinsnips-owner:')) && !testCards) {
       return Promise.resolve(ownerOnlyAcceptRefusal(input.operation_id, input.card_id))
     }
     if (input.verb === 'Block' && (input.listener || input.manual_exception) && !options.suppressWaitChangeHook) {
@@ -2686,6 +2699,12 @@ export class JiraWork extends JiraClient {
         // The status coordinator verifies the candidate again immediately before Start.
         const followOn = input.verb === 'Start' && current.followOn ? this.publicFollowOn(current.followOn) : undefined
         await beforeWrite(this.view(current, prerequisite, followOn), current.decisions, attempt.staged && waitMatches(current))
+      }
+      if (testCards) {
+        const latest = await this.read(id)
+        if (!testCards.includes(latest.key) || !latest.name.startsWith('TEST CARD')) {
+          throw new JiraWorkInputError('The test copy may change only its listed cards named TEST CARD.')
+        }
       }
       if (wait && !waitMatches(current)) {
         if (attempt.dispatched || (attempt.staged && writePolicy !== 'block')) throw new JiraWorkInputError('The staged wait no longer matches Jira. Check the blocker and next check-in before starting a new operation.')

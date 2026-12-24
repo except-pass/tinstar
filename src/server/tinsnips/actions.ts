@@ -8,9 +8,11 @@ import {
   type TinsnipsSelectionAnswer, type TinsnipsSkipRequest,
 } from '../../shared/tinsnipsApi'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
-import { tinsnipsOwnerGrant, type JiraWork } from '../reconciliation/jiraWork'
+import type { JiraWork } from '../reconciliation/jiraWork'
 import type { JiraTransition } from '../reconciliation/jiraWorkRules'
-import { releasedResults, loadTinsnipsConfig, TINSNIPS_OWNER_PATH } from './config'
+import { releasedResults, loadTinsnipsConfig } from './config'
+import type { TestIdentity } from './config'
+import { testActor, writeAs } from './testIdentity'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed } from './identity'
 import { approvalDestination } from './hold'
 import { cardHold, rankCard, resolveCardTarget, reviewedPacket, staleReason } from './queue'
@@ -26,6 +28,10 @@ export interface Scope {
   source: CardSource
   store: TinsnipsStore
   target?: JiraWork
+  /** The sentence for a device that may not decide, or null. Asked again before every change. */
+  refuseWrite(req: IncomingMessage): Promise<string | null>
+  /** Set only in the test copy. Changes are then written as this identity. */
+  test?: TestIdentity
   invalidate(keys: string[]): void
   /** Starts new clips in the background. Never awaited by a review. */
   verdictSaved?(cardKey: string): void
@@ -70,6 +76,8 @@ export class Actions {
     await this.authorizeOwner(req, login)
     if (scope.source.kind === 'live' && (!(await loadTinsnipsConfig(this.root)).liveActions || !scope.target))
       throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
+    const refused = await scope.refuseWrite(req)
+    if (refused) throw new Refused(refused)
   }
 
   async read(id: string, login: string, req: IncomingMessage) {
@@ -150,7 +158,8 @@ export class Actions {
   }
 
   private async execute(kind: Operation['kind'], input: { operation_id: string }, login: string, req: IncomingMessage) {
-    const answer = operation(input.operation_id, kind, login)
+    const { test } = this.scopes.live
+    const answer = operation(input.operation_id, kind, test ? testActor(test) : login)
     const entry: RecordEntry = { request: input, answer, login, writes: {} }
     if (kind === 'review') {
       const request = tinsnipsReviewRequestSchema.parse(input)
@@ -208,7 +217,7 @@ export class Actions {
     answer.selection_id = selection.selection_id
     answer.items = selection.items.map(item => ({ card_key: item.card_key, card_title: String(item.card_title), question: item.question, approval_text: item.approval_text,
       result: 'uncertain', reason: 'Submission has not finished.', receipt: null, destination: item.destination, read_back_at: null }))
-    answer.approval = { operation_id: request.operation_id, selection_id: selection.selection_id, approved_by: login,
+    answer.approval = { operation_id: request.operation_id, selection_id: selection.selection_id, approved_by: answer.approved_by!,
       recommended_by: 'Inspector', approved_at: now(), items: selection.items.map((item, index) => ({ ...answer.items[index]!, ...item })) }
     this.save(scope, entry)
     for (const [index, frozen] of selection.items.entries()) {
@@ -220,7 +229,7 @@ export class Actions {
       try {
         await check()
         await this.move(scope, entry, item, { card_id: String(frozen.target_id), operation_id: randomUUID(),
-          verb: frozen.verb, evidence: `Owner confirmed ${frozen.packet_version} for ${frozen.destination}.` }, check)
+          verb: frozen.verb, evidence: `${writeAs(scope.test, login).who} confirmed ${frozen.packet_version} for ${frozen.destination}.` }, check)
       } catch (error) {
         item.result = 'skipped'
         item.reason = refusal(error)
@@ -282,14 +291,14 @@ export class Actions {
     entry.answer.live_write = scope.source.kind === 'live'
     this.save(scope, entry)
     let stale: string | null = null
-    const actor = `${TINSNIPS_OWNER_PATH}:${entry.login}`
+    const { actor, options } = writeAs(scope.test, entry.login)
     try {
       const result = returned ? { outcome: 'saved', message: reasonMissing } : await scope.target.transition(write, actor, async current => {
         try {
           if (current.key !== item.card_key || current.status !== 'Ready for Review') throw new Conflict(changed)
           await check()
         } catch (error) { stale = refusal(error); throw error }
-      }, false, undefined, undefined, { ownerGrant: tinsnipsOwnerGrant })
+      }, false, undefined, undefined, options)
       if (result.outcome === 'saved') {
         item.read_back_at = now()
         // The move can succeed while its comment is lost. The worker then has no reason to act on.
@@ -303,7 +312,7 @@ export class Actions {
       } else if (result.outcome === 'not-saved') {
         // A skipped approval leaves the card alone. A refused return is a failure: the owner asked for it.
         item.result = stale && write.verb !== 'Reject Review' ? 'skipped' : 'failed'
-        item.reason = stale ?? 'The review workflow refused this change.'
+        item.reason = stale ?? (scope.test && 'message' in result && result.message || 'The review workflow refused this change.')
       }
     } catch { /* Keep the durable uncertain receipt for read-back. */ }
   }

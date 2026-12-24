@@ -13,10 +13,19 @@ const remoteSourceSchema = z.object({
   callerName: z.string().trim().min(1).max(128),
 })
 
+// The name is written into Jira notes, so it cannot contain the signs that end the actor's name there.
+const testIdentitySchema = z.object({
+  name: z.string().trim().regex(/^[\w .-]{1,64}$/),
+  cards: z.array(z.string().regex(/^[A-Z][A-Z0-9_]*-[1-9]\d*$/)).min(1),
+})
+export type TestIdentity = z.infer<typeof testIdentitySchema>
+
 export const tinsnipsConfigSchema = z.object({
   liveActions: z.boolean().default(false),
   source: z.enum(['jira', 'remote', 'isolated']).default('jira'),
   remote: remoteSourceSchema.optional().catch(undefined),
+  no_write_hosts: z.array(z.string()).catch([]),
+  test_identity: testIdentitySchema.optional().catch(undefined),
 }).passthrough()
 export type TinsnipsConfig = z.infer<typeof tinsnipsConfigSchema>
 
@@ -25,6 +34,10 @@ export interface LoadedTinsnipsConfig {
   source: TinsnipsConfig['source']
   remote: z.infer<typeof remoteSourceSchema> | null
   ownerLogins: string[]
+  /** Computers that may read, but never decide. */
+  noWriteHosts: string[]
+  /** Only the test copy (pilot.ts) uses it. */
+  testIdentity: TestIdentity | null
 }
 
 function parseLoadedConfig(raw: Record<string, unknown>): LoadedTinsnipsConfig {
@@ -40,6 +53,8 @@ function parseLoadedConfig(raw: Record<string, unknown>): LoadedTinsnipsConfig {
     source: parsed.source,
     remote: parsed.remote ?? null,
     ownerLogins,
+    noWriteHosts: parsed.no_write_hosts,
+    testIdentity: parsed.test_identity ?? null,
   }
 }
 

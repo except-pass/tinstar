@@ -1,5 +1,5 @@
 import { createServer } from 'node:http'
-import { existsSync, createReadStream } from 'node:fs'
+import { existsSync, createReadStream, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
@@ -13,14 +13,17 @@ import { loadTinsnipsConfig } from './config'
 import { TinsnipsStore, tinsnipsStorePath } from './store'
 import { configuredSource, RemoteTinStarSource } from './source'
 import { importVerdicts } from './import'
+import { openTestCopy, testPage } from './testCopy'
 
-export async function startPilot(page: string, port: number, results?: string, root = getConfigRoot()) {
+export async function startPilot(page: string, port: number, results?: string, root = getConfigRoot(), fetcher?: typeof fetch) {
   if (!existsSync(join(page, 'tinsnips.html'))) throw new Error('Point --page at the built folder containing tinsnips.html.')
   const config = await loadTinsnipsConfig(root)
   if (!config.ownerLogins.length) throw new Error('Configure ask.ownerLogins before starting the private pilot.')
+  const copy = openTestCopy(config, root, fetcher)
   const live = new TinsnipsStore(tinsnipsStorePath(root))
   const isolated = new TinsnipsStore(join(root, 'tinsnips', 'isolated.sqlite'))
-  const source = configuredSource(config)
+  const source = copy?.source ?? configuredSource(config)
+  const savedReviews = Boolean(copy) || source instanceof RemoteTinStarSource
   let ready: Promise<TinsnipsApi>
   const server = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store')
@@ -42,6 +45,10 @@ export async function startPilot(page: string, port: number, results?: string, r
         return
       }
       res.writeHead(200, { 'Content-Type': file.mime, 'X-Content-Type-Options': 'nosniff' })
+      if (copy && url.pathname === '/tinsnips.html') {
+        res.end(testPage(readFileSync(file.filePath, 'utf8')))
+        return
+      }
       createReadStream(file.filePath).on('error', () => res.destroy()).pipe(res)
     } catch { if (res.headersSent) res.destroy(); else res.writeHead(500).end('The private page could not be opened.') }
   })
@@ -55,10 +62,10 @@ export async function startPilot(page: string, port: number, results?: string, r
   })
   // Serve the page immediately. Only API requests need the local records to be ready.
   ready = (async () => {
-    if (results && source instanceof RemoteTinStarSource) console.info('Saved reviews', await importVerdicts(results, live))
+    if (results && savedReviews) console.info('Saved reviews', await importVerdicts(results, live))
     const sample = createSamples(root, isolated)
-    const api = new TinsnipsApi(source, sample, live, root, isolated)
-    if (source instanceof RemoteTinStarSource && live.db.prepare('SELECT 1 FROM verdicts LIMIT 1').get()) {
+    const api = new TinsnipsApi(source, sample, live, root, isolated, undefined, { test: copy?.identity })
+    if (savedReviews && live.db.prepare('SELECT 1 FROM verdicts LIMIT 1').get()) {
       void api.resumeClips().catch(() => console.error('Could not resume saved review clips.'))
     }
     return api

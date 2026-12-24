@@ -21,6 +21,8 @@ interface DetailViewProps {
   gathering: boolean
   sample: boolean
   actionsEnabled: boolean
+  /** Why this device may not decide. Shown in place of the buttons. */
+  actionsNotice?: string | null
   position: number
   total: number
   changedMeanwhile: boolean
@@ -59,6 +61,7 @@ export function DetailView({
   gathering,
   sample,
   actionsEnabled: enabled,
+  actionsNotice = null,
   position,
   total,
   changedMeanwhile,
@@ -614,10 +617,10 @@ export function DetailView({
             ) : (
               card.approvalBlocker ?? (card.finding.questionIncomplete ? 'Approve is off until Inspector asks again.' : 'No destination recorded.')
             )}
-            {!enabled && <> <span>Read only. Live actions are off.</span></>}
+            {!enabled && !actionsNotice && <> <span>Read only. Live actions are off.</span></>}
             {stagedApproval ? ' · Approval staged. Tap Approve to confirm.' : ''}
           </div>
-          <div className="rc">
+          {actionsNotice ? <p className="notice" role="status">{actionsNotice}</p> : <div className="rc">
             {remainingApprovals > 0 ? (
               <button className="approveRest" type="button" onClick={onApproveRest} disabled={busy || !actionsEnabled}>
                 Approve all {remainingApprovals}
@@ -630,7 +633,7 @@ export function DetailView({
               <Icon id="yes" size={18} />
               Approve
             </button>
-          </div>
+          </div>}
         </div>
       </footer>
       {enlarge ? (
