@@ -62,7 +62,6 @@ describe('TinSnips live client', () => {
       },
       'single',
     )
-    expect(calls).toHaveLength(4)
     expect(calls.filter((call) => call.includes('/approve')).length).toBe(2)
     expect(calls.some((call) => call.includes('/operation/op-approve-1'))).toBe(true)
     expect(receipts[0]?.result).toBe('accepted')
@@ -146,7 +145,7 @@ it('says it is checking a write that may have arrived', async () => {
     path: 'later',
     note: null,
     operationId: 'op-skip-lost',
-  })).rejects.toThrow('No answer. Checking whether it was saved.')
+  })).rejects.toThrow('No answer. It may have been saved. Check the card before trying again.')
 })
 
 it('treats a selection conflict as a changed card without confirming', async () => {

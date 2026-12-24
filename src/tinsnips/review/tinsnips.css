@@ -116,8 +116,10 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 .reading .story{margin:0 0 21px}
 .reading .demo{grid-template-columns:minmax(0,1.44fr) minmax(0,1fr);align-items:start;gap:24px;margin-bottom:23px}
 .reading figure{margin:0;min-width:0}
-.reading .viewer{background:#080a0f;border-radius:13px;overflow:hidden;position:relative;border:1px solid #323a46;aspect-ratio:16/9}
-.reading video{display:block;width:100%;height:100%;max-height:50dvh;object-fit:contain;background:black;margin-inline:auto}
+.reading .viewer{background:#080a0f;border-radius:13px;overflow:hidden;position:relative;border:1px solid #323a46}
+.reading .viewer.clip{aspect-ratio:16/9}
+.reading .viewer.clip video{height:100%}
+.reading video{display:block;width:100%;height:auto;max-height:50dvh;object-fit:contain;background:black;margin-inline:auto}
 .reading .chapters{gap:5px;margin-top:9px}
 .reading .chapters button{font-size:.82rem;color:var(--dim);font-weight:550;flex:1;padding:6px 4px;min-height:36px;gap:6px}
 .reading .chapters button.active,.reading .choices button.active{background:#233830;color:var(--mint)}
@@ -247,6 +249,7 @@ dialog.topic .topic-foot{position:sticky;bottom:0;padding:14px 22px calc(14px + 
 .topic-tick{display:flex;align-items:flex-start;gap:12px;cursor:pointer}
 .topic-row input{width:20px;height:20px;margin-top:3px;flex:none}
 .topic-line{display:block;font-size:1rem;line-height:1.4;color:var(--ink);font-weight:500}
+.topic-destination{display:block;margin-left:0;color:var(--dim);font-size:.88rem}
 .topic-card-link{margin-left:32px}
 .topic-row a{font-size:.86rem}
 @media(max-width:620px){

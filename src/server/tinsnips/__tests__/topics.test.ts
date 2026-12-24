@@ -111,6 +111,17 @@ it('leaves an unticked card on the list', async () => {
   expect((await queue()).topics?.flatMap(group => group.cards.map(card => card.card_key))).toEqual(['DEMO-242'])
 })
 
+it('refuses only the changed card when the confirm tap finds a newer comment', async () => {
+  const { call, queue, source, packets } = await isolatedTopics()
+  const answer = await queue()
+  packets[1]!.comment_marks = [{ id: '9', at: '2026-12-24T00:00:00Z', hash: 'later' }]
+  const selection = tinsnipsSelectionOkSchema.parse(await call('selection', selectionBody(answer, [...keys], 'sel-before'))).data
+  const approved = tinsnipsOperationOkSchema.parse(await call('approve', { operation_id: 'apr-before', selection_id: selection.selection_id, confirmed: true })).data
+  expect(approved.items.map(item => item.result)).toEqual(['accepted', 'skipped', 'accepted'])
+  expect(approved.items[1]?.reason).toMatch(/changed|list/)
+  expect(source.writes).toEqual(['DEMO-241', 'DEMO-243'])
+})
+
 it('leaves a card whose comment arrived after the list was shown', async () => {
   const { call, queue, source, packets } = await isolatedTopics()
   const answer = await queue()
@@ -280,6 +291,48 @@ it('names a topic card that could not be read', async () => {
   const listed = await queue('192.0.2.10')
   expect(listed.topics ?? []).toEqual([])
   expect(listed.topic_unread).toEqual([{ card_key: 'DEMO-241', title: 'Sample finished card 1' }])
+})
+
+it('keeps one topic fill while the page polls, and wait does not hold the list', async () => {
+  const { root, cards, call } = await liveApi()
+  const packet = structuredClone(fixture.cards[1]!.packet)
+  packet.card_key = 'DEMO-241'
+  packet.card_title = 'Sample finished card 1'
+  packet.comment_marks = []
+  packet.packet_version = 'version-DEMO-241'
+  packet.review_cycle_id = 'review-DEMO-241'
+  cards.replace([packet])
+  await writeFile(join(root, 'released.json'), '{}')
+  await writeFile(join(root, 'topics.json'), JSON.stringify({
+    'DEMO-241': { topic: 'Checkout', line: 'The sample result is complete.', destination: 'Done', text_version: packet.card_title, comment_marks: [] },
+  }))
+  let reads = 0
+  const read = cards.readPacket.bind(cards)
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  cards.readPacket = async target => {
+    reads += 1
+    if (target.key === 'DEMO-241') await pending
+    return read(target)
+  }
+  try {
+    const first = tinsnipsQueueOkSchema.parse(await call('192.0.2.10', 'queue?scope=live')).data
+    expect(first.topics_reading).toEqual({ done: 0, total: 1 })
+    const polled = tinsnipsQueueOkSchema.parse(await call('192.0.2.10', 'queue?scope=live')).data
+    expect(polled.snapshot_id).toBe(first.snapshot_id)
+    expect(polled.topics_reading).toEqual({ done: 0, total: 1 })
+    const started = Date.now()
+    const waited = tinsnipsQueueOkSchema.parse(await call('192.0.2.10', 'queue?scope=live&wait=1')).data
+    expect(Date.now() - started).toBeLessThan(1000)
+    expect(waited.topics_reading).toEqual({ done: 0, total: 1 })
+    expect(reads).toBe(1)
+    release()
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const listed = tinsnipsQueueOkSchema.parse(await call('192.0.2.10', 'queue?scope=live&wait=1')).data
+      if (!listed.topics_reading) break
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+  } finally { release() }
 })
 
 it('writes nothing when this device may not decide', async () => {

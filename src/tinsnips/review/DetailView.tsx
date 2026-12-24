@@ -364,7 +364,8 @@ export function DetailView({
                     ))}
                   </div>
                 ) : null}
-                <div className={preparedClip ? 'viewer prepared-clip' : 'viewer'}>
+                {preparedClip && card.stale && <p role="alert">This card changed after the clip was made. Decisions are disabled.</p>}
+                <div className="viewer clip">
                   {paused && (
                     <button className="play-clip" type="button" aria-label="Play clip with sound" onClick={() => {
                       const video = videoRef.current
@@ -375,7 +376,6 @@ export function DetailView({
                       <Icon id="play" size={28} />
                     </button>
                   )}
-                  {preparedClip && card.stale && <p role="alert">This card changed after the clip was made. Decisions are disabled.</p>}
                   <video
                     onError={event => {
                       if (mediaSrc === clipSrc && originalSrc && originalSrc !== clipSrc) switchFile('original')

@@ -182,6 +182,8 @@ export async function buildQueueAnswer(input: {
   /** Live topic cards without a kept copy are left unread so the list is not delayed. */
   deferTopicReads?: boolean
   pendingTopics?: CardListResult['targets']
+  filled?: Map<string, QueueCopy>
+  unreadTopics?: Array<{ card_key: string; title: string }>
 }): Promise<TinsnipsQueueAnswer> {
   const root = input.root ?? getConfigRoot()
   const released = input.source.kind === 'live' ? input.released ?? releasedResults(root) : undefined
@@ -203,11 +205,17 @@ export async function buildQueueAnswer(input: {
     const releasedResult = Boolean(live && released?.[target.key])
     const topicOnly = live && Boolean(topicEntry) && !releasedResult && !ready
     const previousCopy = input.previous?.get(target.id)
+    const filledCopy = input.filled?.get(target.id)
+    const haveFilled = filledCopy?.packet.card_key === target.key
     const keptCopy = Boolean(listed.complete && previousCopy?.packet.card_key === target.key && (
       (target.lastEdited && previousCopy.lastEdited === target.lastEdited) || (topicOnly && !target.lastEdited)
     ))
-    if (!ready && (!topicOnly || (input.deferTopicReads && !keptCopy))) {
-      if (topicOnly && input.deferTopicReads && !keptCopy) input.pendingTopics?.push(target)
+    const previouslyUnread = Boolean(input.unreadTopics?.some(card => card.card_key === target.key))
+    if (!ready && (!topicOnly || previouslyUnread || (input.deferTopicReads && !keptCopy && !haveFilled))) {
+      if (topicOnly && !previouslyUnread && input.deferTopicReads && !keptCopy && !haveFilled) {
+        const hidden = live && target.title.startsWith('TEST CARD') && !input.liveActionCards?.includes(target.key)
+        if (!hidden) input.pendingTopics?.push(target)
+      }
       return {
         card_key: target.key,
         card_title: target.title,
@@ -245,7 +253,11 @@ export async function buildQueueAnswer(input: {
     let facts: CardFacts | null = null
     const previous = input.previous?.get(target.id)
     try {
-      if (listed.complete && target.lastEdited && previous?.lastEdited === target.lastEdited && previous.packet.card_key === target.key) {
+      if (haveFilled && filledCopy) {
+        packet = filledCopy.packet
+        facts = filledCopy.facts
+        hold = filledCopy.hold
+      } else if (listed.complete && target.lastEdited && previous?.lastEdited === target.lastEdited && previous.packet.card_key === target.key) {
         packet = previous.packet
         facts = previous.facts
         hold = previous.hold
@@ -347,6 +359,8 @@ export async function buildQueueAnswer(input: {
       gathering: visible.filter(card => !card.topic && card.bucket === 'gathering').length,
     },
     topics: topicAnswer(topicFile, visible),
+    ...(input.unreadTopics?.length ? { topic_unread: input.unreadTopics.filter(card =>
+      listed.targets.some(target => target.key === card.card_key)) } : {}),
     live_actions_enabled: input.source.kind === 'isolated' ? input.liveActions
       : input.liveActions && Boolean(input.liveActionCards?.length),
     live_actions_notice: (input.source.kind === 'isolated' ? input.liveActions

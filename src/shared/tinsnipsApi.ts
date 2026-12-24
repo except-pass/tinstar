@@ -456,9 +456,6 @@ export const tinsnipsSelectionRequestSchema = z.object({
   if (selection.purpose === 'single' && selection.items.length !== 1) {
     ctx.addIssue({ code: 'custom', path: ['items'], message: 'A single selection names exactly one card and the version the owner saw' })
   }
-  if (selection.purpose === 'topic' && selection.items.length > 15) {
-    ctx.addIssue({ code: 'custom', path: ['items'], message: 'A topic selection names at most 15 cards' })
-  }
 })
 export type TinsnipsSelectionRequest = z.infer<typeof tinsnipsSelectionRequestSchema>
 

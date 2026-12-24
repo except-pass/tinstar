@@ -48,7 +48,14 @@ export async function liveApi(options: { tinsnips?: object; whois?: Whois; test?
   const base = 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/api/tinsnips/'
   const call = async (from: string | null, route: string, body?: unknown) => (await fetch(base + route, { method: body ? 'POST' : 'GET', body: JSON.stringify(body),
     headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1', ...(from === null ? {} : { 'X-Forwarded-For': from }) } })).json()
-  const queue = async (from: string | null) => tinsnipsQueueOkSchema.parse(await call(from, 'queue?scope=live&wait=1')).data
+  const queue = async (from: string | null) => {
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const listed = tinsnipsQueueOkSchema.parse(await call(from, 'queue?scope=live&wait=1')).data
+      if (!listed.topics_reading) return listed
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+    return tinsnipsQueueOkSchema.parse(await call(from, 'queue?scope=live&wait=1')).data
+  }
   const select = async (from: string | null, key: string) => {
     const { snapshot_id, cards: rows } = await queue(from)
     const row = rows.find(item => item.card_key === key)!
