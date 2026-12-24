@@ -21,6 +21,7 @@ export const INSPECTOR_VERDICT_SCHEMA = 'tinstar.inspector-verdict.v1' as const
 export const INSPECTOR_PLAYBOOK_SCHEMA = 'tinstar.inspector-playbook.v1' as const
 
 export interface RawWorkComment {
+  criterion_ids?: string[]
   id: string
   body?: string
   created_at: string
@@ -38,6 +39,7 @@ export interface RawStatusChange {
 }
 
 export interface RawCardLink {
+  criterion_ids?: string[]
   id?: string
   type_id?: string
   type?: string
@@ -330,6 +332,15 @@ export type ExceptionRecord = z.infer<typeof exceptionRecordSchema>
 
 export const inspectorVerdictSchema = z.object({
   schema: z.literal(INSPECTOR_VERDICT_SCHEMA),
+  // Earlier saved verdicts predate the judged plan and per-card accounting.
+  plan: z.array(planCriterionSchema).optional(),
+  problem: z.string().trim().min(1).max(200).optional(),
+  problem_quote: z.string().trim().min(1).max(12000).optional(),
+  asked_for: z.string().trim().min(1).max(200).optional(),
+  asked_for_quote: z.string().trim().min(1).max(12000).optional(),
+  judging_passes: z.union([z.literal(1), z.literal(2)]).optional(),
+  model_calls: z.number().int().positive().optional(),
+  elapsed_seconds: z.number().nonnegative().optional(),
   card_key: z.string().trim().min(1).max(128),
   review_cycle_id: z.string().trim().min(1).max(128),
   recommendation: reviewRecommendationSchema,
@@ -535,7 +546,9 @@ export interface BlindReplayReport {
   cases: BlindReplayCaseResult[]
 }
 
-export interface QueueAuditCardLine {
+export interface QueueAuditCardLine extends Pick<InspectorVerdict,
+  'plan' | 'model_calls' | 'elapsed_seconds' | 'judging_passes' | 'problem' | 'problem_quote' | 'asked_for' | 'asked_for_quote'
+> {
   card_key: string
   card_title: string
   source_url: string

@@ -119,6 +119,7 @@ export interface LoggedRecommendationEntry {
   card_key: string
   review_cycle_id: string
   build_revision: string
+  requirements_hash?: string
   proposed_verb: InspectorVerdict['proposed_verb']
   proposed_next_status: string
   batch_eligible: boolean
@@ -135,6 +136,7 @@ export async function logRecommendationBeforeOwnerAction(
   verdict: InspectorVerdict,
   buildRevision: string,
   ownerActedAt: string | null = null,
+  requirementsHash?: string,
 ): Promise<LoggedRecommendationEntry> {
   if (ownerActedAt && Date.parse(verdict.logged_at) > Date.parse(ownerActedAt)) {
     throw new Error(`Recommendation for ${verdict.card_key} was logged after owner action (${verdict.logged_at} > ${ownerActedAt})`)
@@ -144,6 +146,7 @@ export async function logRecommendationBeforeOwnerAction(
     card_key: verdict.card_key,
     review_cycle_id: verdict.review_cycle_id,
     build_revision: buildRevision,
+    requirements_hash: requirementsHash,
     proposed_verb: verdict.proposed_verb,
     proposed_next_status: verdict.proposed_next_status,
     batch_eligible: verdict.recommendation.eligible,
@@ -301,6 +304,12 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       }))
 
     cards.push({
+      plan: verdict.plan,
+      ...(verdict.problem && { problem: verdict.problem, problem_quote: verdict.problem_quote }),
+      ...(verdict.asked_for && { asked_for: verdict.asked_for, asked_for_quote: verdict.asked_for_quote }),
+      judging_passes: verdict.judging_passes,
+      model_calls: verdict.model_calls,
+      elapsed_seconds: verdict.elapsed_seconds,
       card_key: verdict.card_key,
       card_title: meta?.card_title ?? verdict.card_key,
       source_url: meta?.source_url ?? verdict.proof_links[0]?.url ?? '',
@@ -462,12 +471,13 @@ export function formatPrivateReportMarkdown(report: QueueAuditReport): string {
           ? ` [CONFLICT CANCELLED: ${cancellingConflict.comment_id}]`
           : ` [CONFLICT HOLD: ${cancellingConflict.comment_id}]`)
       : ''
+    const cost = card.model_calls === undefined ? '' : ` | calls=${card.model_calls} judgments=${card.judging_passes} elapsed=${card.elapsed_seconds}s`
     const shortTag = card.awaiting_short ? ' [awaiting short]' : ''
     const bgTag = card.background_context?.length
       ? ` [read as background, not judged: ${card.background_context.map(b => b.criterion_id).join(', ')}]`
       : ''
     lines.push(
-      `- ${card.card_key} | ${card.proposed_verb} -> ${card.proposed_next_status ?? 'none'} | batch=${card.batch_eligible ? 'yes' : 'no'} | saved=${card.effort_saved_estimate} | ${card.short_reason}${conflictTag}${shortTag}${bgTag} | ${link}`,
+      `- ${card.card_key} | ${card.proposed_verb} -> ${card.proposed_next_status ?? 'none'} | batch=${card.batch_eligible ? 'yes' : 'no'} | saved=${card.effort_saved_estimate}${cost} | ${card.short_reason}${conflictTag}${shortTag}${bgTag} | ${link}`,
     )
   }
 
