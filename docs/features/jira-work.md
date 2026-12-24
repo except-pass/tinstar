@@ -162,6 +162,17 @@ A local process can supply that header just as the private network proxy can.
 The line excludes file content, filenames, tokens, authorization headers, and
 source error text. Log write failures never alter the HTTP response.
 
+### Read all Jira comments
+
+`get_work` returns the newest 50 comments. Use
+`GET /api/reconciliation/comments` with the canonical Jira `card_id` for the
+full history. Sign-in rules match the attachments address. The response holds
+`comments` (same text as `get_work`), `total`, `complete` and `reason`. If
+`complete` is false, some comments may be missing and `reason` says why.
+Each signed-in request writes one
+`[INFO] [reconciliation.comments] comments_read` line with the same fields as
+an attachment read, without `attachment`.
+
 ### Start work in Jira
 
 Use `start_work` on a card of a configured work issue type. Supply the

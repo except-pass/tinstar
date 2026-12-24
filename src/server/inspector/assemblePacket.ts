@@ -179,7 +179,15 @@ function extractUrls(text: string): string[] {
 
 const NEGATED_PASS = /\b(?:not|never|no|\w+n['’]t|0|zero)\s+(?:(?:a|yet|(?:all\s+)?\d+)\s+)?(?:(?:tests?|checks?)\s+)?(?:pass(?:ed)?|ok|verified correct)\b/gi
 
+// In the table row "| AC-05: failed restore, reserved | run.log | v2 |" the number belongs to a requirement
+// name and "failed" describes the next word. "failed on Safari" or a "failed" that stands alone is a result.
+const TEST_CASE_CELL = /\|[\s*_]*[a-z][\w-]*-\d+\s*:\s+failed\s+(?:restore|rollback|login|sign-in|command|write|read|request|connection|update|upload|download)(?=\s*(?:,|\||$))/gi
+
 function hasFailure(line: string): boolean {
+  if (line.startsWith('|')) {
+    const rest = line.replace(TEST_CASE_CELL, '|')
+    if (!/[|,]\s*fail(?:ed)?(?:\s|\||$)/i.test(rest)) line = rest
+  }
   const results = line.replace(/\b(?:0|zero|no)\s+(?:(?:tests?|checks?)\s+)?fail(?:ed)?\b/gi, '')
   if (/(?:^|[:–—-])\s*not ok\b|\bnot ok\s+\d+\b/i.test(results)) return true
   if (!/\bFAIL(?:ED)?\b/.test(results)) {

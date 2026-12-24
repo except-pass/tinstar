@@ -896,7 +896,7 @@ export async function reviewSinglePacket(
     let pictureSelectionSummary: string | null = context.pictureSelectionSummary ?? null
     let attemptUnopenedLinkedCards: string[] = []
 
-    if ((initialUnproven.length > 0 || openEvidenceRequest) && options.independentCheck) {
+    if ((initialUnproven.length > 0 || openEvidenceRequest || context.cardId) && options.independentCheck) {
       const attempt = await options.independentCheck({
         packet,
         cardId: context.cardId,
