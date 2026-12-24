@@ -659,13 +659,14 @@ export class ReconciliationSources {
       }
       for (const { observation } of this.config.jiraWork?.projectId === tswProjectId ? fleet : []) {
         const rows = observation.data?.backlog ?? []
+        const orphans = new Set(observation.data?.main_inventory.orphan_in_flight ?? [])
         const standalone = new Set(rows)
         for (const task of observation.data?.tasks ?? []) {
           const backlog = rows.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
           if (backlog) standalone.delete(backlog)
           collect(dispatchForTask(task, backlog))
         }
-        for (const row of standalone) collect(dispatchForTask(row))
+        for (const row of standalone) if (typeof row.id === 'string' && orphans.has(row.id)) collect(dispatchForTask(row))
       }
       return [...keys]
     })

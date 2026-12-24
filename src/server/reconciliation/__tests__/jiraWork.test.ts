@@ -2723,6 +2723,64 @@ it('resolves a standalone backlog wait alongside a different live dispatch in se
   }))
 })
 
+it('looks up only current-task and named in-flight cards on a board read', async () => {
+  const f = await tswFixture()
+  const live = await f.create('live')
+  const orphan = await f.create('orphan')
+  for (const issue of f.issues.values()) {
+    issue.fields.status = { name: 'In Progress' }
+    issue.fields[config.fields.owner] = { value: 'Firstmate' }
+  }
+  const queued = Array.from({ length: 50 }, (_, i) => ({ id: `queued-${i}`, state: 'queued', body_lines: [`card: TSW-${91000 + i}`] }))
+  const finished = Array.from({ length: 50 }, (_, i) => ({ id: `finished-${i}`, state: 'done', body_lines: [`card: TSW-${92000 + i}`] }))
+  await writeFile(join(f.root, 'snapshot.json'), JSON.stringify({
+    schema: 'fm-fleet-snapshot.v1', fm_home: '/fixture/fm-unrelated-basename', generated: new Date().toISOString(),
+    main_inventory: { valid: false, reason: 'in-flight backlog item has no child metadata', orphan_in_flight: ['orphan-task'] },
+    tasks: [tswTask(live.card.key)],
+    backlog: { present: true, records: [
+      { id: 'task-' + live.card.key, state: 'in_flight', body_lines: [`card: ${live.card.key}`] },
+      { id: 'orphan-task', state: 'in_flight', body_lines: [`card: ${orphan.card.key}`] },
+      ...queued, ...finished,
+    ] },
+  }))
+  const before = f.requests.length
+  await f.call('search_work', { refresh: true })
+  const lookedUp = [...new Set(f.requests.slice(before)
+    .filter(request => request.method === 'GET' && /^issue\/TSW-/.test(request.path))
+    .map(request => request.path.slice('issue/'.length)))]
+  expect(lookedUp.sort()).toEqual([live.card.key, orphan.card.key].sort())
+})
+
+it('reuses dispatch-target lookups until a refresh or a tool write', async () => {
+  const f = await tswFixture()
+  const live = await f.create('cached')
+  const issue = [...f.issues.values()].find(row => row.key === live.card.key)!
+  issue.fields.status = { name: 'In Progress' }
+  issue.fields[config.fields.owner] = { value: 'Firstmate' }
+  await f.publish([tswTask(live.card.key)])
+  const keys = () => f.requests.filter(request => request.method === 'GET' && request.path === `issue/${live.card.key}`).length
+  await f.call('search_work', { refresh: true })
+  const afterFirst = keys()
+  expect(afterFirst).toBeGreaterThan(0)
+  const first = await f.call('search_work', {})
+  expect(keys()).toBe(afterFirst)
+  expect(first.records).toContainEqual(expect.objectContaining({
+    card: expect.objectContaining({ id: live.card.id, source: expect.objectContaining({ properties: expect.objectContaining({ Status: expect.objectContaining({ value: 'In Progress' }) }) }) }),
+  }))
+  await f.call('search_work', { refresh: true })
+  expect(keys()).toBeGreaterThan(afterFirst)
+  const afterRefresh = keys()
+  expect(await f.call('transition_work', {
+    card_id: live.card.id, operation_id: 'cache-requeue-card', verb: 'Stop and Requeue',
+    disposition: 'The fixture worker stopped.', evidence: 'The cached card is ready to queue again.',
+  })).toMatchObject({ outcome: 'saved', card: { status: 'Queued' } })
+  const afterWrite = await f.call('search_work', {})
+  expect(afterWrite.records).toContainEqual(expect.objectContaining({
+    card: expect.objectContaining({ id: live.card.id, source: expect.objectContaining({ properties: expect.objectContaining({ Status: expect.objectContaining({ value: 'Queued' }) }) }) }),
+  }))
+  expect(keys()).toBeGreaterThanOrEqual(afterRefresh)
+})
+
 it('links a running worker from a remote backlog record and leaves undeclared work unlinked', async () => {
   const f = await fixture(tswProjectId)
   const key = 'TSW-70001', id = '987654321', home = '/fixture/remote-crew'

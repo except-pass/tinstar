@@ -323,6 +323,7 @@ export class JiraWork extends JiraClient {
   }
   private readonly issueEvictions = new Map<string, { revision: number; readmitted: boolean }>()
   private readonly scoped = new Map<string, { scope: WorkScope; observation: CachedObservation<WorkData> }>()
+  private readonly tswTargets = new Map<string, { keys: ReadonlySet<string>; observation: CachedObservation<WorkData> }>()
   private reviewHistoryCursor?: string
   private ownerDecisionHistoryOffset = 0
   readonly ownerRequests = new CachedObservation(() => this.readOwnerRequests(), 20_000, 60_000,
@@ -564,6 +565,7 @@ export class JiraWork extends JiraClient {
     this.observation.discard()
     this.ownerRequests.discard()
     for (const { observation } of this.scoped.values()) observation.discard()
+    for (const { observation } of this.tswTargets.values()) observation.discard()
     this.onAccessDenied?.()
     this.onObservationChanged?.({ projectPrefix: this.qualified('') })
   }
@@ -710,6 +712,7 @@ export class JiraWork extends JiraClient {
     const remove = (data: WorkData) => ({ ...data, cards: data.cards.filter(card => card.id !== cardId) })
     this.observation.updateData(remove)
     for (const { observation } of this.scoped.values()) observation.updateData(remove)
+    for (const { observation } of this.tswTargets.values()) observation.updateData(remove)
     this.ownerRequests.updateData(issues => issues.filter(issue => issue.id !== cardId))
     this.onIssueEvicted?.()
     this.onObservationChanged?.({ cardId })
@@ -1400,35 +1403,44 @@ export class JiraWork extends JiraClient {
     throw new Error('Incomplete Jira wait history')
   }
 
-  readTswTargets(keys: readonly string[]) {
-    return new CachedObservation<WorkData>(async () => {
-      const signal = AbortSignal.timeout(20_000)
-      const issues: Issue[] = []
-      let complete = true
-      for (let offset = 0; offset < keys.length; offset += 4) {
-        signal.throwIfAborted()
-        const batch = await Promise.all(keys.slice(offset, offset + 4).map(async key => {
-          try { return await this.readTswIssue(key, signal, true) }
+  readTswTargets(keys: readonly string[], force = false) {
+    const unique = [...new Set(keys)].sort()
+    const cacheKey = unique.join('\0')
+    let entry = this.tswTargets.get(cacheKey)
+    if (!entry) {
+      if (this.tswTargets.size >= 8) this.tswTargets.delete(this.tswTargets.keys().next().value!)
+      const frozen = unique
+      entry = { keys: new Set(frozen), observation: new CachedObservation<WorkData>(async () => {
+        const signal = AbortSignal.timeout(20_000)
+        const issues: Issue[] = []
+        let complete = true
+        for (let offset = 0; offset < frozen.length; offset += 4) {
+          signal.throwIfAborted()
+          const batch = await Promise.all(frozen.slice(offset, offset + 4).map(async key => {
+            try { return await this.readTswIssue(key, signal, true) }
+            catch (error) {
+              if (accessDenied(error)) throw error
+              if (!(error instanceof JiraWriteError && error.status === 404)) complete = false
+              return null
+            }
+          }))
+          issues.push(...batch.filter(issue => issue !== null))
+        }
+        const cards: WorkCard[] = []
+        await this.withDecisionHistoryBudget(issues, 0, async (issue, budget) => {
+          try { cards.push(await this.projectCard(issue, budget)) }
           catch (error) {
             if (accessDenied(error)) throw error
-            if (!(error instanceof JiraWriteError && error.status === 404)) complete = false
-            return null
+            complete = false
           }
-        }))
-        issues.push(...batch.filter(issue => issue !== null))
-      }
-      const cards: WorkCard[] = []
-      await this.withDecisionHistoryBudget(issues, 0, async (issue, budget) => {
-        try { cards.push(await this.projectCard(issue, budget)) }
-        catch (error) {
-          if (accessDenied(error)) throw error
-          complete = false
-        }
-      })
-      return { observedAt: new Date().toISOString(), coverage: complete ? 'complete' : 'partial',
-        data: { dataSourceId: `jira:${this.site}:${this.config.projectId}`, schema: {}, cards, hasMore: !complete,
-          truncatedRelations: [], missingSchemaProperties: [], scope: 'Declared TSW targets' } }
-    }, 60_000, 120_000, 'Jira dispatch target read failed').get()
+        })
+        return { observedAt: new Date().toISOString(), coverage: complete ? 'complete' : 'partial',
+          data: { dataSourceId: `jira:${this.site}:${this.config.projectId}`, schema: {}, cards, hasMore: !complete,
+            truncatedRelations: [], missingSchemaProperties: [], scope: 'Declared TSW targets' } }
+      }, 60_000, 120_000, 'Jira dispatch target read failed') }
+      this.tswTargets.set(cacheKey, entry)
+    }
+    return entry.observation.get(force)
   }
 
   private async readTswIssue(key: string, signal?: AbortSignal, boardOnly = false) {
@@ -2805,6 +2817,10 @@ export class JiraWork extends JiraClient {
     update(this.observation, card)
     for (const { scope, observation } of this.scoped.values()) {
       update(observation, scopeMatches(card, scope) ? card : undefined)
+    }
+    const displayKey = card.source?.displayKey
+    for (const { keys, observation } of this.tswTargets.values()) {
+      if (displayKey && keys.has(displayKey)) update(observation, card)
     }
     this.onObservationChanged?.()
   }

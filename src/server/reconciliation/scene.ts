@@ -177,7 +177,8 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   const byCard = new Map(cards.map(card => [card.id, card]))
   const tswCards = new Map(cards.flatMap(card => {
     const displayKey = tswCardKey(card.source)
-    return displayKey && (!exactKeys || exactKeys.get(card.id) === displayKey) ? [[displayKey, card] as const] : []
+    // Board cards that were not in the exact dispatch read still resolve queued waits by display key.
+    return displayKey && (!exactKeys || !exactKeys.has(card.id) || exactKeys.get(card.id) === displayKey) ? [[displayKey, card] as const] : []
   }))
   const linkRecords = new Map(cards.map(card => [card.id, declaredLinks(card.source)]))
   // Blank is unknown for coverage, like a missing property. It is the normal
@@ -207,13 +208,19 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   const explicitReferencesByWorker = new Map<string, Set<string>>()
   const orphanTasks = new Set(fleet.flatMap(home =>
     (home.observation.data?.main_inventory.orphan_in_flight ?? []).map(id => key(home.source.home, id))))
-  const backlog = fleet.flatMap(home => (home.observation.data?.backlog ?? []).map(row => {
-    const dispatch = row.dispatchProvenance
-    const card = dispatch?.status === 'card' ? byCard.get(dispatch.cardId) ?? tswCards.get(dispatch.cardId) : undefined
-    const source = card ? { ...row, cardReferences: [...row.cardReferences,
-      { pageId: card.id, basis: 'explicit' as const, source: 'backlog.body_lines' }] } : row
-    return { id: key(home.source.home, row.id), home: home.source.home, source, observation: metadata(home.observation) }
-  }))
+  const backlog = fleet.flatMap(home => {
+    const orphans = new Set(home.observation.data?.main_inventory.orphan_in_flight ?? [])
+    return (home.observation.data?.backlog ?? []).map(row => {
+      const named = typeof row.id === 'string' && orphans.has(row.id)
+      // In-flight, queued and held dispatch still account for accountability and waits; those rows are not looked up.
+      const current = row.state === 'in_flight' || row.state === 'queued' || !!row.hold_reason || !!row.blocked_by || !!row.hold_until
+      const dispatch = named || current ? row.dispatchProvenance : undefined
+      const card = dispatch?.status === 'card' ? byCard.get(dispatch.cardId) ?? tswCards.get(dispatch.cardId) : undefined
+      const source = card ? { ...row, cardReferences: [...row.cardReferences,
+        { pageId: card.id, basis: 'explicit' as const, source: 'backlog.body_lines' }] } : row
+      return { id: key(home.source.home, row.id), home: home.source.home, source, observation: metadata(home.observation) }
+    })
+  })
   for (const entry of backlog) {
     if (!orphanTasks.has(entry.id)) continue
     for (const ref of entry.source.cardReferences) {

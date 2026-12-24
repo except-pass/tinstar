@@ -463,6 +463,20 @@ class CardGapTests(unittest.TestCase):
         self.run_at(1)
         self.assertIn("card_gap:gap", self.state["incidents"])
 
+    def test_remembered_orphan_claim_is_uncertain_not_a_gap(self):
+        execution = '["/srv/home-a","orphan-task","attempt-1"]'
+        self.card["links"] = [{
+            "executionId": execution, "state": "last-known", "verification": "unverified",
+            "identity": {"fm_home": "/srv/home-a", "task_id": "orphan-task", "spawn_gen": "attempt-1"},
+        }]
+        self.coverage["homes"][0]["orphanIds"] = ["orphan-task"]
+        result = self.run_at(0)
+        self.assertNotIn("card_gap:gap", self.state["incidents"])
+        self.assertIn("card_reconciliation:coverage_gap_unknown", [f["key"] for f in result["findings"]])
+        self.card["links"][0]["state"] = "historical"
+        self.run_at(1)
+        self.assertIn("card_gap:gap", self.state["incidents"])
+
     def test_remote_running_then_finished(self):
         self.settings["remote_jobs_command"] = ["jobs"]
         self.jobs = [{"id": "job", "card_keys": ["Example"], "running": True}]
