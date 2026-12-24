@@ -80,6 +80,7 @@ export const ownerNoteReaderSchema = z.object({
   asked_for: z.string(),
   asked_of_owner: z.string(),
   on_yes: z.string(),
+  owner_is_asked: z.boolean(),
 }).strict()
 export type OwnerNoteReaderDraft = z.infer<typeof ownerNoteReaderSchema>
 
@@ -289,6 +290,13 @@ function cardNamesBlocker(card: OwnerNoteCardInput, judgment: OwnerNoteJudgmentI
   return /\bblocker\b/i.test(`${card.cardText}\n${judgmentCorpus(judgment)}`)
 }
 
+const VAGUE_NOT_PERFECT_RE =
+  /^(?:some|several|a few|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+(?:checks?|tests?|items?)\s+still\s+need(?:s)?\s+proof\.?$/i
+
+export function vagueNotPerfect(text: string): boolean {
+  return VAGUE_NOT_PERFECT_RE.test(text.replace(/\s+/g, ' ').trim())
+}
+
 export function ownerNoteCheckErrors(
   note: Pick<OwnerNote, 'asked_for' | 'got' | 'not_perfect' | 'question' | 'more' | 'blocker' | 'owner_decision' | 'unanswered_owner_question' | 'odd_numbers' | 'team_question'>,
   card: OwnerNoteCardInput,
@@ -306,6 +314,7 @@ export function ownerNoteCheckErrors(
       team_question: note.team_question ?? null,
       ask_in_one_sentence: 'x',
       reader_failed: false,
+      reader_answer: null,
       comments_cut: 0,
     }),
     note.more ?? '',
@@ -337,6 +346,9 @@ export function ownerNoteCheckErrors(
   }
   if (cardNamesBlocker(card, judgment) && !/\bblocker\b/i.test(`${note.more ?? ''} ${note.blocker ?? ''}`)) {
     errors.push('the card or judgment names a blocker, so more must say what it is')
+  }
+  if (note.not_perfect && vagueNotPerfect(note.not_perfect)) {
+    errors.push('not_perfect must name the concrete thing, not only that checks still need proof')
   }
   const sendBack = Boolean(note.unanswered_owner_question || note.odd_numbers || note.team_question)
   if (sendBack && note.question) {
@@ -420,7 +432,7 @@ export function applyOwnerNoteAction(
   note: OwnerNote,
 ): InspectorVerdict {
   if (note.reader_failed) {
-    return { ...verdict, owner_note_reader_failed: true }
+    return { ...verdict, owner_note: note, owner_note_reader_failed: true }
   }
   const withNote = { ...verdict, owner_note: note, owner_note_reader_failed: false }
   const unfinished = Boolean(note.unanswered_owner_question || note.odd_numbers || note.team_question)
@@ -483,7 +495,7 @@ export function buildOwnerNotePrompt(
     'Write a short note a busy reader can hear after a clip. Use this fixed shape.',
     'asked_for: one spoken sentence of what was asked, in everyday words, not the card title.',
     'got: one or two spoken sentences of what one now sees or can do.',
-    'not_perfect: one sentence only if a remaining gap matters for a yes; otherwise null.',
+    'not_perfect: one sentence only if a remaining gap matters for a yes; otherwise null. Name the concrete thing. Never write only "Some checks still need proof" or "Three checks still need proof".',
     'question: for a finished proven card, exactly "Accept this?". For a real choice about options, money, or risk, the owner_decision question. For a card that goes back to the team, null.',
     'more: only for after a tap. What was tested with the numbers, what was not tested, on_yes and on_no, and a blocker. At most 120 words.',
     'All shown fields except more together: at most 40 words. Labels are not counted. Write so asked_for, got, and the question sound natural when spoken.',
@@ -527,21 +539,17 @@ export function ownerShownFields(note: OwnerNote): Record<string, unknown> {
 export function buildOwnerNoteReaderPrompt(note: OwnerNote | string): string {
   return [
     'You are a fresh reader. You see only the note below, not the card.',
-    'Answer three things: what was asked for, what is asked of the owner or "nothing", and what happens on yes or "nothing".',
+    'Answer what was asked for. Set owner_is_asked true only when the note asks the owner something. If a question exists, say what happens on yes. If nothing is asked of the owner, owner_is_asked is false; a longer sentence is fine.',
     'Output valid JSON matching the schema only.',
     wrapUntrustedCardData('note', typeof note === 'string' ? note : ownerShownFields(note), 'owner-note-reader'),
   ].join('\n')
 }
 
 function readerAgrees(note: OwnerNote, reader: OwnerNoteReaderDraft): boolean {
-  const what = reader.asked_for.trim()
-  const asked = reader.asked_of_owner.trim()
-  const onYes = reader.on_yes.trim()
-  if (!what || !asked || !onYes) return false
-  if (!note.question) {
-    return asked.toLowerCase() === 'nothing' && onYes.toLowerCase() === 'nothing'
-  }
-  return asked.toLowerCase() !== 'nothing' && onYes.toLowerCase() !== 'nothing'
+  if (!reader.asked_for.trim()) return false
+  if (reader.owner_is_asked !== Boolean(note.question)) return false
+  if (note.question && !reader.on_yes.trim()) return false
+  return true
 }
 
 function parseUsageFromCodexJson(stdout: string): OwnerNoteUsage | undefined {
@@ -659,6 +667,7 @@ function draftToNote(draft: OwnerNoteDraft, commentsCut: number, readerFailed: b
     team_question: draft.team_question?.trim() || null,
     ask_in_one_sentence: draft.ask_in_one_sentence.trim() || 'nothing',
     reader_failed: readerFailed,
+    reader_answer: null,
     comments_cut: commentsCut,
   })
 }
@@ -714,11 +723,11 @@ export async function writeOwnerNote(
   const readUntilClear = async (note: OwnerNote, rewrite: (feedback: string) => Promise<OwnerNote>) => {
     let current = note
     let reader = await runReader(current)
-    if (readerAgrees(current, reader)) return current
+    if (readerAgrees(current, reader)) return { ...current, reader_answer: reader }
     current = await rewrite([reader.asked_for, reader.asked_of_owner, reader.on_yes].filter(Boolean).join(' '))
     reader = await runReader(current)
-    if (!readerAgrees(current, reader)) return { ...current, reader_failed: true }
-    return current
+    if (!readerAgrees(current, reader)) return { ...current, reader_failed: true, reader_answer: reader }
+    return { ...current, reader_answer: reader }
   }
 
   let written = await runNote()
@@ -750,7 +759,7 @@ export async function writeOwnerNote(
     throw new Error('Owner note must never turn a result into accept')
   }
   return {
-    note: note.reader_failed ? null : note,
+    note,
     verdict: updated,
     calls,
     seconds: Math.round((performance.now() - started) / 10) / 100,

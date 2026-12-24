@@ -225,6 +225,7 @@ function sampleNote(overrides: Partial<OwnerNote> = {}): OwnerNote {
     team_question: sendBackDraft().team_question,
     ask_in_one_sentence: 'nothing',
     reader_failed: false,
+    reader_answer: null,
     comments_cut: 0,
     ...overrides,
   }
@@ -238,8 +239,14 @@ const matchingReader: OwnerNoteReaderInvoker = async ({ prompt }) => {
           asked_for: 'The nightly export should finish in a few minutes.',
           asked_of_owner: ACCEPT_THIS_QUESTION,
           on_yes: 'The card is done.',
+          owner_is_asked: true,
         }
-      : { asked_for: 'The work on the card.', asked_of_owner: 'nothing', on_yes: 'nothing' },
+      : {
+          asked_for: 'The work on the card.',
+          asked_of_owner: 'Nothing is asked of the owner; the team still has the card.',
+          on_yes: 'Approval would leave the gaps open.',
+          owner_is_asked: false,
+        },
     usage: { input_tokens: 4, output_tokens: 6 },
   }
 }
@@ -502,6 +509,18 @@ describe('owner note', () => {
       ...base,
       more: Array.from({ length: 121 }, () => 'word').join(' '),
     }, card, judgment).some(e => e.includes('more'))).toBe(true)
+    expect(ownerNoteCheckErrors({
+      ...base,
+      not_perfect: 'Some checks still need proof.',
+    }, card, judgment).some(e => e.includes('not_perfect'))).toBe(true)
+    expect(ownerNoteCheckErrors({
+      ...base,
+      not_perfect: 'Three checks still need proof.',
+    }, card, judgment).some(e => e.includes('not_perfect'))).toBe(true)
+    expect(ownerNoteCheckErrors({
+      ...base,
+      not_perfect: 'The 24 sizes took 3 hours.',
+    }, card, judgment).some(e => e.includes('not_perfect'))).toBe(false)
     const blockerCardInput = buildOwnerNoteCardInput(blockerCard)
     expect(ownerNoteCheckErrors(base, blockerCardInput, judgment).some(e => e.includes('blocker'))).toBe(true)
   })
@@ -515,7 +534,7 @@ describe('owner note', () => {
     const prompts: string[] = []
     const invokeReader: OwnerNoteReaderInvoker = async ({ prompt }) => {
       prompts.push(prompt)
-      return { draft: { asked_for: '', asked_of_owner: 'The owner should accept the card.', on_yes: 'Done.' } }
+      return { draft: { asked_for: '', asked_of_owner: 'The owner should accept the card.', on_yes: 'Done.', owner_is_asked: true } }
     }
     const verdict = makeVerdict()
     const result = await writeOwnerNote(verdict, oddCard, { invokeNote, invokeReader })
@@ -524,12 +543,33 @@ describe('owner note', () => {
     expect(prompts[0]).toBe(buildOwnerNoteReaderPrompt(sampleNote({ reader_failed: true })))
     expect(prompts[0]).toMatch(/asked_for/)
     expect(prompts[0]).not.toMatch(/ask_in_one_sentence/)
-    expect(result.note).toBeNull()
-    expect(result.verdict.owner_note).toBeUndefined()
+    expect(result.note?.reader_failed).toBe(true)
+    expect(result.note?.team_question).toMatch(/3 hours/)
+    expect(result.note?.agent_notes).toMatch(/timing gap/)
+    expect(result.note?.reader_answer?.asked_of_owner).toMatch(/accept the card/)
+    expect(result.verdict.owner_note?.reader_failed).toBe(true)
+    expect(result.verdict.owner_note?.team_question).toBe(result.note?.team_question)
     expect(result.verdict.owner_note_reader_failed).toBe(true)
     expect(result.verdict.short_reason).toBe(verdict.short_reason)
     expect(result.verdict.recommendation.action).toBe('accept')
     expect(ownerFacingRecommendationText(result.verdict)).toBe(verdict.short_reason)
+    expect(ownerFacingNoteText(result.note!)).not.toMatch(/accept the card/)
+  })
+
+  it('keeps a send-back note when the reader says nothing is asked in a longer sentence', async () => {
+    const invokeNote: OwnerNoteInvoker = async () => ({ draft: sendBackDraft() })
+    const invokeReader: OwnerNoteReaderInvoker = async () => ({
+      draft: {
+        asked_for: 'Picking a battery size should stay quick.',
+        asked_of_owner: 'Nothing is asked of the owner.',
+        on_yes: 'Approval would leave the gaps open.',
+        owner_is_asked: false,
+      },
+    })
+    const result = await writeOwnerNote(makeVerdict(), oddCard, { invokeNote, invokeReader })
+    expect(result.note?.reader_failed).toBe(false)
+    expect(result.verdict.recommendation.action).toBe('return')
+    expect(result.note?.question).toBeNull()
   })
 
   it('reads the rewritten note again after a failed code check', async () => {

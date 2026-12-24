@@ -366,6 +366,12 @@ export const ownerNoteSchema = z.object({
   team_question: z.string().trim().min(1).max(500).nullable().default(null),
   ask_in_one_sentence: z.string().trim().min(1).max(500),
   reader_failed: z.boolean().default(false),
+  reader_answer: z.object({
+    asked_for: z.string(),
+    asked_of_owner: z.string(),
+    on_yes: z.string(),
+    owner_is_asked: z.boolean(),
+  }).nullable().default(null),
   comments_cut: z.number().int().nonnegative().default(0),
 })
 export type OwnerNote = z.infer<typeof ownerNoteSchema>
