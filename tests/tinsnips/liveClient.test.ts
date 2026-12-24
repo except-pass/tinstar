@@ -266,3 +266,59 @@ it('says that nothing was changed only when the action was never sent', async ()
   line.online = false
   await expect(client.skip(input)).rejects.toThrow('It may have been saved.')
 })
+
+it.each([
+  [403, 'Owner access changed.'],
+  [400, 'The request is not valid'],
+])('ends the wait when the server answers %i, and says that the change may have arrived', async (status, message) => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ ok: false, error: { message } }, { status })))
+  await expect(new LiveTinSnipsClient('isolated').followOperation('op-refused', () => {}))
+    .rejects.toThrow(`${message} It may have been saved. Check the card before trying again.`)
+})
+
+it('looks again after a temporary server error', async () => {
+  vi.useFakeTimers()
+  try {
+    let looks = 0
+    vi.stubGlobal('fetch', vi.fn(async () => ++looks < 3
+      ? Response.json({ ok: false, error: { message: 'Busy' } }, { status: 503 })
+      : Response.json({ ok: true, data: TINSNIPS_API_FIXTURE_V1.operation })))
+    const lost: boolean[] = []
+    const found = new LiveTinSnipsClient('isolated').followOperation('op-busy', progress => lost.push(progress.lost))
+    await vi.advanceTimersByTimeAsync(2_100)
+    expect(await found).not.toBeNull()
+    expect(lost).toEqual([true, true])
+  } finally { vi.useRealTimers() }
+})
+
+describe('a lost answer to "Show it again"', () => {
+  const restore = (change: Record<string, unknown> | null, rest: Record<string, unknown> = {}) => {
+    const queue = structuredClone(TINSNIPS_API_FIXTURE_V1.queue)
+    const card = queue.cards[0]!
+    if (change) Object.assign(card, change)
+    else queue.cards = queue.cards.slice(1)
+    const counted = (bucket: string) => queue.cards.filter(item => item.bucket === bucket).length
+    queue.counts = { needs_input: counted('needs_input'), recommended: counted('recommended'), gathering: counted('gathering') }
+    Object.assign(queue, { scope: 'isolated' }, rest)
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/restore-skip')) throw new TypeError('Failed to fetch')
+      return Response.json({ ok: true, data: queue })
+    }))
+    return new LiveTinSnipsClient('isolated').restoreSkip(card.card_key, 'skip-1')
+  }
+  const key = TINSNIPS_API_FIXTURE_V1.queue.cards[0]!.card_key
+
+  it('counts as done when the card was read and has no skip mark', async () => {
+    await expect(restore({ packet_version: 'v' })).resolves.toBeUndefined()
+  })
+
+  it.each([
+    ['still has the mark', { packet_version: 'v', skip_id: 'skip-1' }, {}],
+    ['is not read yet', { packet_version: null }, {}],
+    ['could not be read', { packet_version: 'v' }, { topic_unread: [{ card_key: key, title: 'Sample' }] }],
+    ['is being read again', { packet_version: 'v', topic: 'Checkout' }, { topics: [{ name: 'Checkout', cards: [], reading: { left: 1, total: 1 } }] }],
+    ['is not on the list', null, {}],
+  ])('is not known when the card %s', async (_name, change, rest) => {
+    await expect(restore(change, rest)).rejects.toThrow('It may have been saved.')
+  })
+})

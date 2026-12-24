@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Icon } from './icons'
 import { ContextAnchor } from './links'
+import { useTapGuard } from './tapGuard'
 import type { ApproveProgress } from './client'
 import type { CardReceipt, TopicGroup } from './types'
 
@@ -11,6 +12,8 @@ interface TopicDialogProps {
   /** Set while these cards are being accepted. */
   progress: ApproveProgress | null
   actionsEnabled: boolean
+  /** The ticked cards that may not be accepted here. */
+  blocked: string[]
   /** Set while cards of this topic are still to be read. It cannot be accepted before that. */
   reading: TopicGroup['reading']
   liveActionsNotice: string | null
@@ -50,6 +53,7 @@ export function TopicDialog({
   receipts,
   progress,
   actionsEnabled,
+  blocked,
   reading,
   liveActionsNotice,
   error,
@@ -60,6 +64,7 @@ export function TopicDialog({
 }: TopicDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const [confirming, setConfirming] = useState(false)
+  const confirmTap = useTapGuard()
   const chosen = topic.cards.filter(card => ticked[card.id] !== false)
   const n = chosen.length
   const confirmLabel = `Accept ${n} ${n === 1 ? 'card' : 'cards'}`
@@ -146,12 +151,14 @@ export function TopicDialog({
             <p>{progress ? progressSentence(progress) : reading ? `${readingSentence(reading)}.` : n === 0 ? 'No card is ticked.' : (confirming ? 'Only these cards will be accepted.' : `${n} ${n === 1 ? 'card' : 'cards'} selected.`)}</p>
             {progress ? <p className="notice">You can close this list. The cards are accepted in the meantime.</p> : reading || n === 0 ? null : !actionsEnabled ? (
               <p className="notice">{liveActionsNotice ?? 'Live actions are switched off.'}</p>
+            ) : blocked.length ? (
+              <p className="notice">{blocked.join(', ')} may not be accepted here. Take {blocked.length === 1 ? 'this card' : 'these cards'} out of the list.</p>
             ) : confirming ? (
-              <button className="btn green" type="button" onClick={onConfirm}>
+              <button className="btn green" type="button" onClick={() => { if (confirmTap.counts()) onConfirm() }}>
                 {confirmLabel}
               </button>
             ) : (
-              <button className="btn green" type="button" onClick={() => setConfirming(true)}>
+              <button className="btn green" type="button" onClick={() => { confirmTap.changed(); setConfirming(true) }}>
                 {acceptLabel}
               </button>
             )}

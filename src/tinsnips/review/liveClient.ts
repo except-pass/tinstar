@@ -11,7 +11,7 @@ import {
 } from '../../shared/tinsnipsApi'
 import { mapCardAnswer, mapQueueAnswer } from './mapAnswer'
 import type { ApproveIntent, ApproveItem, ApproveProgress, SkipInput, TinSnipsClient } from './client'
-import { MAY_HAVE_ARRIVED, NEVER_ARRIVED, NOT_READ, neverArrived } from './operationId'
+import { MAY_HAVE_ARRIVED, NEVER_ARRIVED, NOT_READ, neverArrived, refusedAnswer } from './operationId'
 import type { ActionResult, CardAnswer, CardReceipt, QueueAnswer } from './types'
 
 const UI_HEADERS = { 'X-Tinstar-UI': '1' }
@@ -244,7 +244,10 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       try {
         const queue = await this.loadQueue()
         const card = queue.cards.find(item => item.id === cardId)
-        if (!card || card.skipId !== skipId) return
+        // Without the skip mark it was shown again, but only if the card behind this row was really read.
+        const read = card?.packetVersion && !queue.topicUnread?.some(item => item.id === cardId)
+          && !queue.topics.some(group => group.name === card.topic && group.reading)
+        if (read && card.skipId !== skipId) return
       } catch {}
       throw new Error(MAY_HAVE_ARRIVED)
     }
@@ -351,9 +354,19 @@ export class LiveTinSnipsClient implements TinSnipsClient {
   }
 
   private async readOperationAnswer(id: string): Promise<TinsnipsOperationAnswer | null | 'lost'> {
+    let response: Response
     try {
-      const response = await apiFetch(`${TINSNIPS_API_BASE}/operation/${encodeURIComponent(id)}`, { headers: UI_HEADERS })
-      if (response.status === 404) return null
+      response = await apiFetch(`${TINSNIPS_API_BASE}/operation/${encodeURIComponent(id)}`, { headers: UI_HEADERS })
+    } catch {
+      return 'lost'
+    }
+    if (response.status === 404) return null
+    // A refusal stays one, however often the page asks.
+    if (response.status === 400 || response.status === 403) {
+      const body = await response.json().catch(() => null) as { error?: { message?: string } } | null
+      throw new Error(refusedAnswer(body?.error?.message ?? 'The server refused to answer.'))
+    }
+    try {
       return (await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))).data
     } catch {
       return 'lost'

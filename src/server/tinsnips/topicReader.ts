@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { TinsnipsHold } from '../../shared/tinsnipsApi'
 import type { CardSource, CardListResult } from './source'
 import { textVersion } from './savedInput'
-import { sameComments, type TopicEntry } from './topics'
+import { hasAllComments, sameComments, type TopicEntry } from './topics'
 import { cardHold, reusable, type QueueCopy } from './queue'
 
 type Target = CardListResult['targets'][number]
@@ -165,7 +165,7 @@ export class TopicReader {
     try {
       const packet = await source!.readPacket(target)
       const hold: TinsnipsHold | null = cardHold(packet, await source!.readHold?.(target))
-      if (packet.read_failed !== true && hold?.kind !== 'unreadable') {
+      if (packet.read_failed !== true && hasAllComments(packet) && hold?.kind !== 'unreadable') {
         const facts = await source!.readFacts?.(target).catch(() => null) ?? null
         copy = { lastEdited: target.lastEdited ?? '', packet, facts, hold }
         lasting = reusable(packet, hold, facts, Boolean(source!.readFacts))
