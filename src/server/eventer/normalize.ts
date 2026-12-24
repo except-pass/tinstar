@@ -438,12 +438,14 @@ function scalarFieldsFrom(raw: Record<string, unknown>): Record<string, boolean 
   const change = raw.change as Record<string, unknown> | undefined
   if (change && typeof change === 'object') {
     if (typeof change.field === 'string') addScalar('changed_field', change.field)
-    if (change.after !== null && typeof change.after === 'object' && !Array.isArray(change.after)) {
-      for (const [k, v] of Object.entries(change.after as Record<string, unknown>)) {
-        addScalar(k, v)
+    if (raw.event_type !== 'ticket.comment.created') {
+      if (change.after !== null && typeof change.after === 'object' && !Array.isArray(change.after)) {
+        for (const [k, v] of Object.entries(change.after as Record<string, unknown>)) {
+          addScalar(k, v)
+        }
+      } else if (typeof change.field === 'string') {
+        addScalar(change.field, change.after)
       }
-    } else if (typeof change.field === 'string') {
-      addScalar(change.field, change.after)
     }
   }
   const ref = (raw.evidence as Record<string, unknown> | undefined)?.source_reference as Record<string, unknown> | undefined
