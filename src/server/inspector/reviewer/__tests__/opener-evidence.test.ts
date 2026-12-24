@@ -3610,10 +3610,13 @@ describe('Point 22: 24-picture / 40 MB budget, named priority, summary line, and
     expect(pictureSummaryEntries).toHaveLength(1)
     expect(pictureSummaryEntries[0]?.reason).toContain('Opened 24 of 30 pictures')
     expect(seenPrompt).toContain('Opened 24 of 30 pictures')
-    // Video files get one plain line and are not downloaded as pictures
+    // Unreadable recordings are named as not opened; pictures still fill the 24-picture budget
     expect(verdict.unavailable_sources.some(u =>
-      u.reason === '2 recordings attached, this Inspector cannot watch recordings')).toBe(true)
-    expect(seenPrompt).toContain('2 recordings attached, this Inspector cannot watch recordings')
+      /Recording session\.mp4 was not opened/.test(u.reason))).toBe(true)
+    expect(verdict.unavailable_sources.some(u =>
+      /Recording trace\.mov was not opened/.test(u.reason))).toBe(true)
+    expect(seenPrompt).toContain('These pictures come from attached recordings, in time order.')
+    expect(seenPrompt).not.toContain('this Inspector cannot watch recordings')
 
     // 40 MB total byte limit stops adding 5 MB pictures after 8 pictures (40 MB), emitting one summary line
     const bigPics = Array.from({ length: 10 }, (_, idx) => ({

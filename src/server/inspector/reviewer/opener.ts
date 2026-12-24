@@ -1,10 +1,23 @@
 import { execFile } from 'node:child_process'
-import { writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { createWriteStream, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, extname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { criterionMatcher, evidenceItemSchema, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
 import { redactSourceText } from '../../../shared/searchDocuments'
 import { cardProjects, normalizeCommentsChronological, reconstructReviewEpisodes } from './history'
+import {
+  buildRecordingJudgeNotes,
+  extractRecordingStills,
+  recordingOpenFailureReason,
+  recordingPictureLabel,
+  formatRecordingTime,
+  recordingSpeechEvidenceId,
+  recordingStillEvidenceId,
+  transcribeRecordingSpeech,
+  type RecordingReadOptions,
+  type SpeechLine,
+} from './recordingStills'
 import type { IndependentCheckHandler } from './runner'
 import type {
   OpenedImageAttachment,
@@ -30,6 +43,7 @@ const WANTS_CARD_RE =
   /\b(?:(?:linked|related|parent|child|follow[- ]?up|follow[- ]?on|separate|other|another|referenced|blocking|blocked|prerequisite|named|mentioned)\s+(?:jira\s+)?(?:cards?|tickets?|issues?)|jira\s+(?:cards?|tickets?)|(?:open|read|inspect|fetch)\s+(?:the\s+)?tickets?)\b/i
 const WANTS_RUN_RE = /\b(?:actions?\s+runs?|workflow\s+runs?|github\s+(?:actions?\s+)?runs?|ci\s+runs?)\b/i
 const WANTS_PICTURE_RE = /\b(?:pictures?|images?|screenshots?|photos?)\b/i
+const WANTS_RECORDING_RE = /\b(?:recordings?|videos?|clips?)\b/i
 const WANTS_TEXT_FILE_RE = /\b(?:attachments?|files?|logs?|txt|csv|json|markdown|readings?|outputs?)\b/i
 
 const MAX_PRS_PER_CARD = 3
@@ -44,6 +58,10 @@ const MAX_LINKED_CARDS = 6
 const MAX_PICTURES_PER_CARD = 24
 export const MAX_PICTURE_BYTES = 5 * 1024 * 1024
 export const MAX_TOTAL_PICTURE_BYTES = 40 * 1024 * 1024
+export const MAX_RECORDING_BYTES = 25 * 1024 * 1024
+export const MAX_TOTAL_RECORDING_BYTES = 60 * 1024 * 1024
+export const MAX_RECORDINGS_PER_CARD = 5
+const MAX_RECORDING_STILLS_PER_FILE = 12
 const MAX_TEXT_FILES_PER_CARD = 6
 export const MAX_TEXT_ATTACHMENT_BYTES = 200 * 1024
 export const MAX_TEXT_ATTACHMENT_CHARS = 12_000
@@ -301,6 +319,7 @@ export interface AttachmentMeta {
 export interface AttachmentReader {
   list(cardId: string): Promise<AttachmentMeta[]>
   download(cardId: string, attachmentId: string, maxBytes: number): Promise<Uint8Array>
+  downloadToFile?(cardId: string, attachmentId: string, maxBytes: number, destPath: string): Promise<number>
 }
 
 export type PullReader = (repo: string, prNumber: string) => Promise<PullReadbackResult>
@@ -363,6 +382,44 @@ export function createHttpAttachmentReader(serverUrl: string, bearerToken?: stri
         throw new Error(`Attachment exceeds ${maxBytes} byte limit (${buf.byteLength} bytes)`)
       }
       return buf
+    },
+    async downloadToFile(cardId: string, attachmentId: string, maxBytes: number, destPath: string): Promise<number> {
+      const url = `${baseUrl}/api/reconciliation/attachments?card_id=${encodeURIComponent(cardId)}&attachment_id=${encodeURIComponent(attachmentId)}&max_bytes=${maxBytes}`
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(ATTACHMENT_READ_TIMEOUT_MS) })
+      if (!res.ok) {
+        throw new Error(`Attachment download failed with HTTP ${res.status}`)
+      }
+      if (!res.body) {
+        throw new Error('Attachment download returned an empty body')
+      }
+      mkdirSync(dirname(destPath), { recursive: true })
+      const out = createWriteStream(destPath, { mode: 0o600 })
+      const reader = res.body.getReader()
+      let written = 0
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          written += value.byteLength
+          if (written > maxBytes) {
+            throw new Error(`Attachment exceeds ${maxBytes} byte limit (${written} bytes)`)
+          }
+          if (!out.write(value)) {
+            await new Promise<void>((resolve, reject) => {
+              out.once('drain', resolve)
+              out.once('error', reject)
+            })
+          }
+        }
+        await new Promise<void>((resolve, reject) => {
+          out.end(() => resolve())
+          out.once('error', reject)
+        })
+      } catch (error) {
+        out.destroy()
+        throw error
+      }
+      return written
     },
   }
 }
@@ -1217,6 +1274,7 @@ export interface EvidenceOpenerDeps {
   serverUrl?: string | null
   serverToken?: string | null
   attachmentReader?: AttachmentReader
+  recordingRead?: RecordingReadOptions
 }
 
 /**
@@ -1232,6 +1290,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
   const serverUrl = deps.serverUrl?.trim() || null
   const attachmentReader = deps.attachmentReader
     ?? (serverUrl ? createHttpAttachmentReader(serverUrl, deps.serverToken) : null)
+  const recordingRead = deps.recordingRead ?? {}
 
   return async ({
     packet,
@@ -1251,6 +1310,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     const wantsRun = WANTS_RUN_RE.test(requestText)
     const wantsCard = WANTS_CARD_RE.test(requestText)
     const wantsPicture = WANTS_PICTURE_RE.test(requestText)
+    const wantsRecording = WANTS_RECORDING_RE.test(requestText)
     const wantsTextFile = WANTS_TEXT_FILE_RE.test(requestText)
     const linkedEvidence = /\blinked evidence\b/i.test(requestText)
 
@@ -1279,11 +1339,12 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     }
     let videoRecordingCount = 0
     let pictureSelectionSummary: string | null = null
+    let recordingNotes: string | null = null
 
     // List attachments once (if configured) and open up to MAX_TEXT_FILES_PER_CARD text files first
     // so links inside worker-supplied text files to PRs, commits, or runs are followed like comments.
     const shouldListAttachments = Boolean(attachmentReader && cardId)
-      && (!openEvidenceRequest || wantsPicture || wantsTextFile || linkedEvidence)
+      && (!openEvidenceRequest || wantsPicture || wantsRecording || wantsTextFile || linkedEvidence)
     let sortedAttachments: AttachmentMeta[] | null = null
     if (shouldListAttachments && attachmentReader && cardId) {
       try {
@@ -1467,6 +1528,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       && !runs.length
       && !keys.length
       && !(wantsPicture && attachmentReader && cardId)
+      && !(wantsRecording && attachmentReader && cardId)
       && !(wantsTextFile && attachmentReader && cardId)
     if (noTarget && missingCriterionIds.length) {
       prs.push(...collectOrderedPullUrls(pullOrigins))
@@ -2231,20 +2293,13 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       }
     }
 
-    // 4. Open up to MAX_PICTURES_PER_CARD (24) PNG/JPEG/WebP attachments up to MAX_TOTAL_PICTURE_BYTES (40 MB)
-    // Prioritizing pictures named in newest submission or a criterion, then newest first; note videos cleanly.
+    // 4. Open named still pictures first, then recordings, then remaining stills.
+    // Recordings share the 24-picture / 40 MB card budget. Named stills keep their place.
     const shouldFetchPictures = Boolean(sortedAttachments && cardId)
-      && (!openEvidenceRequest || wantsPicture || linkedEvidence)
+      && (!openEvidenceRequest || wantsPicture || wantsRecording || linkedEvidence)
     if (shouldFetchPictures && sortedAttachments && attachmentReader && cardId) {
       const videoAttachments = sortedAttachments.filter(isCandidateVideoAttachment)
-      if (videoAttachments.length > 0) {
-        videoRecordingCount = videoAttachments.length
-        unavailableSources.push({
-          source: `attachments:${packet.card_key}:recordings`,
-          reason: `${videoRecordingCount} recordings attached, this Inspector cannot watch recordings`,
-          blocked_action: 'read-only picture attachment inspection',
-        })
-      }
+      videoRecordingCount = videoAttachments.length
 
       const rawPictureCandidates = sortedAttachments.filter(
         att => !isCandidateVideoAttachment(att) && isCandidatePictureAttachment(att),
@@ -2258,21 +2313,38 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         ...packet.plan.map(p => `${p.outcome.expect} ${p.proof_required} ${p.setup.data} ${p.setup.steps.join(' ')}`),
       ].join('\n').toLowerCase()
 
-      const pictureCandidates = [
-        ...rawPictureCandidates.filter(att => isNamedPicture(att, namedPictureCorpus)),
-        ...rawPictureCandidates.filter(att => !isNamedPicture(att, namedPictureCorpus)),
+      const namedPictures = rawPictureCandidates.filter(att => isNamedPicture(att, namedPictureCorpus))
+      const unnamedPictures = rawPictureCandidates.filter(att => !isNamedPicture(att, namedPictureCorpus))
+      const pictureCandidates = [...namedPictures, ...unnamedPictures]
+      const recordingCandidates = [
+        ...videoAttachments.filter(att => isNamedPicture(att, namedPictureCorpus)),
+        ...videoAttachments.filter(att => !isNamedPicture(att, namedPictureCorpus)),
       ]
 
       let totalOpenedPictureBytes = 0
       let skippedLimitCount = 0
       let hitCountCap = false
       let hitTotalByteCap = false
+      const openedRecordingPictures: Array<{ filename: string; timeS: number }> = []
+      const recordingSpeechNotes: Array<{ filename: string; lines: SpeechLine[]; notice: string | null }> = []
+      const unopenedRecordings: Array<{ filename: string; reason: string }> = []
+      const mediaDir = tempDir ?? mkdtempSync(join(tmpdir(), 'tinstar-inspector-rec-'))
+      if (tempDir) mkdirSync(tempDir, { recursive: true })
 
-      for (const att of pictureCandidates) {
+      const markRecordingUnopened = (att: AttachmentMeta, reason: string) => {
+        unopenedRecordings.push({ filename: att.filename, reason })
+        unavailableSources.push({
+          source: `attachment:${att.id}:${att.filename}`,
+          reason: `Recording ${att.filename} was not opened: ${reason}`,
+          blocked_action: 'read-only recording inspection',
+        })
+      }
+
+      const openStillPicture = async (att: AttachmentMeta): Promise<void> => {
         if (openedImages.length >= MAX_PICTURES_PER_CARD) {
           skippedLimitCount++
           hitCountCap = true
-          continue
+          return
         }
         if (typeof att.size === 'number' && att.size > MAX_PICTURE_BYTES) {
           unavailableSources.push({
@@ -2280,12 +2352,12 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
             reason: `Picture exceeds 5 MB limit (${att.size} bytes > ${MAX_PICTURE_BYTES} bytes)`,
             blocked_action: 'read-only picture attachment inspection',
           })
-          continue
+          return
         }
         if (typeof att.size === 'number' && totalOpenedPictureBytes + att.size > MAX_TOTAL_PICTURE_BYTES) {
           skippedLimitCount++
           hitTotalByteCap = true
-          continue
+          return
         }
         try {
           const bytes = await attachmentReader.download(cardId, att.id, MAX_PICTURE_BYTES)
@@ -2297,12 +2369,12 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
                 : `Picture exceeds 5 MB limit (${bytes.byteLength} bytes > ${MAX_PICTURE_BYTES} bytes)`,
               blocked_action: 'read-only picture attachment inspection',
             })
-            continue
+            return
           }
           if (totalOpenedPictureBytes + bytes.byteLength > MAX_TOTAL_PICTURE_BYTES) {
             skippedLimitCount++
             hitTotalByteCap = true
-            continue
+            return
           }
           const format = detectImageFormat(bytes)
           if (!format) {
@@ -2311,15 +2383,13 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
               reason: 'Attachment content is not a valid PNG, JPEG, or WebP picture',
               blocked_action: 'read-only picture attachment inspection',
             })
-            continue
+            return
           }
           totalOpenedPictureBytes += bytes.byteLength
           const pictureNumber = openedImages.length + 1
           const fileName = `pic-${String(pictureNumber).padStart(2, '0')}.${format.ext}`
-          const savedPath = tempDir ? join(tempDir, fileName) : ''
-          if (tempDir) {
-            writeFileSync(savedPath, bytes, { mode: 0o600 })
-          }
+          const savedPath = join(mediaDir, fileName)
+          writeFileSync(savedPath, bytes, { mode: 0o600 })
           const evidenceId = `opened-image-${att.id}`
           const baseAttachmentUrl = serverUrl
             ? `${serverUrl.replace(/\/+$/, '')}/api/reconciliation/attachments?card_id=${encodeURIComponent(cardId)}&attachment_id=${encodeURIComponent(att.id)}`
@@ -2373,12 +2443,183 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         }
       }
 
-      if (pictureCandidates.length > 0 && (skippedLimitCount > 0 || openedImages.length < pictureCandidates.length)) {
+      for (const att of namedPictures) {
+        await openStillPicture(att)
+      }
+
+      let openedRecordingCount = 0
+      let totalRecordingBytes = 0
+      for (const att of recordingCandidates) {
+        if (openedRecordingCount >= MAX_RECORDINGS_PER_CARD) {
+          markRecordingUnopened(att, `exceeded ${MAX_RECORDINGS_PER_CARD} recordings per card`)
+          continue
+        }
+        if (typeof att.size === 'number' && att.size > MAX_RECORDING_BYTES) {
+          markRecordingUnopened(att, `exceeds 25 MB limit (${att.size} bytes > ${MAX_RECORDING_BYTES} bytes)`)
+          continue
+        }
+        if (typeof att.size === 'number' && totalRecordingBytes + att.size > MAX_TOTAL_RECORDING_BYTES) {
+          markRecordingUnopened(att, `exceeds 60 MB recording download limit for this card`)
+          continue
+        }
+        const remainingPictureSlots = MAX_PICTURES_PER_CARD - openedImages.length
+        if (remainingPictureSlots <= 0) {
+          markRecordingUnopened(att, `max ${MAX_PICTURES_PER_CARD} pictures`)
+          continue
+        }
+        try {
+          const ext = extname(att.filename).toLowerCase() || '.mp4'
+          const recordingPath = join(mediaDir, `rec-${att.id}${ext}`)
+          let downloadedBytes = 0
+          if (attachmentReader.downloadToFile) {
+            downloadedBytes = await attachmentReader.downloadToFile(cardId, att.id, MAX_RECORDING_BYTES, recordingPath)
+          } else {
+            const bytes = await attachmentReader.download(cardId, att.id, MAX_RECORDING_BYTES)
+            downloadedBytes = bytes.byteLength
+            writeFileSync(recordingPath, bytes, { mode: 0o600 })
+          }
+          if (downloadedBytes === 0 || downloadedBytes > MAX_RECORDING_BYTES) {
+            markRecordingUnopened(
+              att,
+              downloadedBytes === 0
+                ? 'recording attachment is empty'
+                : `exceeds 25 MB limit (${downloadedBytes} bytes > ${MAX_RECORDING_BYTES} bytes)`,
+            )
+            continue
+          }
+          if (totalRecordingBytes + downloadedBytes > MAX_TOTAL_RECORDING_BYTES) {
+            markRecordingUnopened(att, 'exceeds 60 MB recording download limit for this card')
+            continue
+          }
+          openedRecordingCount++
+          totalRecordingBytes += downloadedBytes
+          const stillDir = join(mediaDir, `rec-${att.id}-stills`)
+          const stills = await extractRecordingStills({
+            recordingPath,
+            outputDir: stillDir,
+            maxPictures: Math.min(MAX_RECORDING_STILLS_PER_FILE, remainingPictureSlots),
+            ...recordingRead,
+          })
+          const baseAttachmentUrl = serverUrl
+            ? `${serverUrl.replace(/\/+$/, '')}/api/reconciliation/attachments?card_id=${encodeURIComponent(cardId)}&attachment_id=${encodeURIComponent(att.id)}`
+            : null
+          let keptFromRecording = 0
+          for (const still of stills) {
+            if (openedImages.length >= MAX_PICTURES_PER_CARD) {
+              hitCountCap = true
+              break
+            }
+            if (still.bytes > MAX_PICTURE_BYTES) continue
+            if (totalOpenedPictureBytes + still.bytes > MAX_TOTAL_PICTURE_BYTES) {
+              hitTotalByteCap = true
+              break
+            }
+            totalOpenedPictureBytes += still.bytes
+            const pictureNumber = openedImages.length + 1
+            const evidenceId = recordingStillEvidenceId(att.id, still.timeS)
+            const label = recordingPictureLabel(att.filename, still.timeS)
+            openedImages.push({
+              attachmentId: att.id,
+              number: pictureNumber,
+              filename: label,
+              createdAt: att.created_at ?? null,
+              mimeType: still.mimeType,
+              bytes: still.bytes,
+              path: still.path,
+              evidenceId,
+            })
+            openedRecordingPictures.push({ filename: att.filename, timeS: still.timeS })
+            keptFromRecording++
+            newEvidence.push(evidenceItemSchema.parse({
+              evidence_id: evidenceId,
+              ...evidenceScope(attachmentScope(att)),
+              source: {
+                kind: 'recording_still_readback',
+                id: `attachment:${att.id}`,
+                url: baseAttachmentUrl,
+              },
+              captured_at: normalizeIsoTimestamp(att.created_at),
+              environment: 'jira-attachment-read-only',
+              role: 'inspector-attachment-reader',
+              build_revision: packet.build.revision,
+              reported_by: 'inspector:attachment',
+              access: { status: 'available', reason: null },
+              media: [
+                {
+                  kind: 'recording_still',
+                  url: baseAttachmentUrl,
+                  caption: clip(
+                    `Picture #${pictureNumber}: ${label} (date: ${att.created_at ?? 'unknown'}, type: ${still.mimeType}, size: ${still.bytes} bytes)`,
+                    MAX_CAPTION_CHARS,
+                  ),
+                },
+              ],
+              opened_scope: 'recording_still_readback',
+              attachment_id: att.id,
+              attachment_filename: att.filename,
+              attachment_created_at: att.created_at ?? null,
+              picture_number: pictureNumber,
+              recording_time_s: still.timeS,
+              recording_time_label: label,
+            }))
+          }
+          if (keptFromRecording === 0) {
+            markRecordingUnopened(att, 'no recording pictures fit the remaining picture budget')
+            continue
+          }
+          const speech = await transcribeRecordingSpeech({
+            recordingPath,
+            ...recordingRead,
+          })
+          recordingSpeechNotes.push({ filename: att.filename, lines: speech.lines, notice: speech.notice })
+          for (const line of speech.lines) {
+            const evidenceId = recordingSpeechEvidenceId(att.id, line.start)
+            newEvidence.push(evidenceItemSchema.parse({
+              evidence_id: evidenceId,
+              ...evidenceScope(attachmentScope(att, line.text)),
+              source: {
+                kind: 'recording_speech_readback',
+                id: `attachment:${att.id}`,
+                url: baseAttachmentUrl,
+              },
+              captured_at: normalizeIsoTimestamp(att.created_at),
+              environment: 'jira-attachment-read-only',
+              role: 'inspector-attachment-reader',
+              build_revision: packet.build.revision,
+              reported_by: 'inspector:attachment',
+              access: { status: 'available', reason: null },
+              media: [
+                {
+                  kind: 'recording_speech',
+                  url: baseAttachmentUrl,
+                  caption: clip(
+                    `recording ${att.filename}, at ${formatRecordingTime(line.start)}: ${line.text} (written down by a program, small mistakes possible)`,
+                    MAX_CAPTION_CHARS,
+                  ),
+                },
+              ],
+              opened_scope: 'recording_speech_readback',
+              attachment_id: att.id,
+              attachment_filename: att.filename,
+              recording_time_s: line.start,
+            }))
+          }
+        } catch (error) {
+          markRecordingUnopened(att, recordingOpenFailureReason(error))
+        }
+      }
+
+      for (const att of unnamedPictures) {
+        await openStillPicture(att)
+      }
+
+      if (pictureCandidates.length > 0 && (skippedLimitCount > 0 || openedImages.filter(img => !img.filename.startsWith('recording ')).length < pictureCandidates.length)) {
+        const openedStillCount = openedImages.filter(img => !img.filename.startsWith('recording ')).length
         const capReasons = [
           hitCountCap ? `max ${MAX_PICTURES_PER_CARD} pictures` : null,
           hitTotalByteCap ? `max ${MAX_TOTAL_PICTURE_BYTES / (1024 * 1024)} MB total` : null,
         ].filter(Boolean).join(', ')
-        pictureSelectionSummary = `Opened ${openedImages.length} of ${pictureCandidates.length} pictures${capReasons ? ` (${capReasons})` : ''}`
+        pictureSelectionSummary = `Opened ${openedStillCount} of ${pictureCandidates.length} pictures${capReasons ? ` (${capReasons})` : ''}`
         if (skippedLimitCount > 0) {
           unavailableSources.push({
             source: `attachments:${packet.card_key}:pictures`,
@@ -2387,18 +2628,28 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           })
         }
       }
+
+      if (videoRecordingCount > 0) {
+        recordingNotes = buildRecordingJudgeNotes({
+          pictures: openedRecordingPictures,
+          speech: recordingSpeechNotes,
+          unopened: unopenedRecordings,
+        })
+      }
     }
 
     const unopenedLinkedCards = allNamedKeys.filter(key => key !== packet.card_key && !openedCardKeys.has(key))
 
     if (openEvidenceRequest) {
       const pictureRequirementMet = !wantsPicture
-        || (openedImages.length > 0 && !unavailableSources.some(s =>
-          s.blocked_action === 'read-only picture attachment inspection' && s.source !== `attachments:${packet.card_key}:recordings`))
+        || (openedImages.some(img => !img.filename.startsWith('recording ')) && !unavailableSources.some(s =>
+          s.blocked_action === 'read-only picture attachment inspection'))
+      const recordingRequirementMet = !wantsRecording
+        || openedImages.some(img => img.filename.startsWith('recording '))
       const textFileRequirementMet = !wantsTextFile
         || (openedTextFiles.length > 0 && !unavailableSources.some(s => s.blocked_action === 'read-only text attachment inspection'))
       const openedIds = new Set(newEvidence.filter(item => item.opened_scope !== 'pr_metadata_only').map(item => item.evidence_id))
-      const answered = !noTarget && !missingTarget && pictureRequirementMet && textFileRequirementMet
+      const answered = !noTarget && !missingTarget && pictureRequirementMet && recordingRequirementMet && textFileRequirementMet
         && openedIds.size > 0
         && prs.every(pr => openedIds.has(`opened-pr-${pr.repo}-${pr.number}`))
         && runs.every(run => openedIds.has(`opened-run-${run.repo}-${run.runId}`))
@@ -2412,6 +2663,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         openedTextFiles,
         videoRecordingCount,
         pictureSelectionSummary,
+        recordingNotes,
         unopenedLinkedCards,
         resolvedEvidenceRequest: {
           request_id: openEvidenceRequest.request_id,
@@ -2431,6 +2683,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       openedTextFiles,
       videoRecordingCount,
       pictureSelectionSummary,
+      recordingNotes,
       unopenedLinkedCards,
     }
   }

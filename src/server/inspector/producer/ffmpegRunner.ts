@@ -52,6 +52,11 @@ export function resolveFfmpegBinary(): string {
   return 'ffmpeg'
 }
 
+export function ffmpegBinaryAvailable(binary = resolveFfmpegBinary()): boolean {
+  if (binary.includes('/') || binary.includes('\\')) return existsSync(binary)
+  return commandExists(binary)
+}
+
 function commandExists(cmd: string): boolean {
   try {
     execFileSync('which', [cmd], { stdio: 'ignore', timeout: 2000 })
@@ -120,24 +125,33 @@ export interface MemoryLimitedExecutorConfig {
   lockFilePath?: string
   lockMode?: LockMode
   lockWaitTimeoutMs?: number
+  captureStdout?: boolean
+  maxLogBytes?: number
 }
 
+export type MemoryLimitedCommandExecutor = (
+  binary: string,
+  args: string[],
+  options?: { timeoutMs?: number },
+) => Promise<FfmpegExecResult>
+
 /**
- * Builds an ffmpeg executor guarded by an OS kernel lock (`flock -E 75`) and
- * a real 2 GB memory limit (`prlimit` or `systemd-run`). The lock lives as long
- * as the job process itself, is freed by the kernel on exit, and the lock file
- * is never deleted.
+ * Runs one machine-locked, memory-limited child process. Shared by ffmpeg clip
+ * jobs and Inspector recording reads so the lock, 2 GB cap, and timeout stay
+ * in one place.
  */
-export function createMemoryLimitedFfmpegExecutor(
+export function createMemoryLimitedCommandExecutor(
   config: MemoryLimitedExecutorConfig = {},
-): FfmpegExecutor {
+): MemoryLimitedCommandExecutor {
   const detectLimiter = config.detectLimiter ?? defaultDetectMemoryLimiter
   const detectFlock = config.detectFlock ?? defaultDetectFlock
   const lockPath = config.lockFilePath ?? DEFAULT_MACHINE_LOCK_PATH
   const lockMode = config.lockMode ?? 'wait'
   const waitMs = config.lockWaitTimeoutMs ?? DEFAULT_LOCK_WAIT_TIMEOUT_MS
+  const captureStdout = config.captureStdout === true
+  const maxLogBytes = config.maxLogBytes ?? 64 * 1024
 
-  return (args, execOptions) => {
+  return (binary, args, execOptions) => {
     if (!detectFlock()) {
       return Promise.reject(
         new ClipResourceLimitError('No OS flock utility available; refusing to cut.'),
@@ -151,8 +165,7 @@ export function createMemoryLimitedFfmpegExecutor(
     }
 
     mkdirSync(dirname(lockPath), { recursive: true })
-    const ffmpegBin = resolveFfmpegBinary()
-    const wrapped = wrapper(ffmpegBin, args)
+    const wrapped = wrapper(binary, args)
     const waitSeconds = Math.max(0.1, Number((waitMs / 1000).toFixed(2)))
     const flockArgs = [
       '-E',
@@ -167,15 +180,21 @@ export function createMemoryLimitedFfmpegExecutor(
     return new Promise((resolve) => {
       const child = spawn('flock', flockArgs, {
         detached: true,
-        stdio: ['ignore', 'ignore', 'pipe'],
+        stdio: ['ignore', captureStdout ? 'pipe' : 'ignore', 'pipe'],
       })
 
       let stderr = ''
+      let stdout = ''
       let timedOut = false
       let settled = false
 
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (stdout.length < maxLogBytes) {
+          stdout += chunk.toString('utf8')
+        }
+      })
       child.stderr?.on('data', (chunk: Buffer) => {
-        if (stderr.length < 64 * 1024) {
+        if (stderr.length < maxLogBytes) {
           stderr += chunk.toString('utf8')
         }
       })
@@ -206,6 +225,7 @@ export function createMemoryLimitedFfmpegExecutor(
         resolve({
           exitCode: 1,
           stderr: `${stderr}\n${err.message}`.trim(),
+          stdout,
           timedOut,
         })
       })
@@ -218,12 +238,26 @@ export function createMemoryLimitedFfmpegExecutor(
         resolve({
           exitCode: timedOut ? 124 : (code ?? 1),
           stderr,
+          stdout,
           timedOut,
           busy,
         })
       })
     })
   }
+}
+
+/**
+ * Builds an ffmpeg executor guarded by an OS kernel lock (`flock -E 75`) and
+ * a real 2 GB memory limit (`prlimit` or `systemd-run`). The lock lives as long
+ * as the job process itself, is freed by the kernel on exit, and the lock file
+ * is never deleted.
+ */
+export function createMemoryLimitedFfmpegExecutor(
+  config: MemoryLimitedExecutorConfig = {},
+): FfmpegExecutor {
+  const run = createMemoryLimitedCommandExecutor(config)
+  return (args, execOptions) => run(resolveFfmpegBinary(), args, execOptions)
 }
 
 export const defaultFfmpegExecutor: FfmpegExecutor = createMemoryLimitedFfmpegExecutor()

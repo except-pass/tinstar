@@ -266,6 +266,7 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
   const textFiles = context.attachedTextFiles ?? []
   const videoRecordingCount = context.videoRecordingCount ?? 0
   const pictureSelectionSummary = context.pictureSelectionSummary ?? null
+  const recordingNotes = context.recordingNotes ?? null
   const unopenedLinkedCards = context.unopenedLinkedCards ?? []
   const recordedOwnerDecisions = extractRecordedOwnerDecisions(
     context.recentComments ?? [],
@@ -342,9 +343,11 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
       ? ['', `Free-text description notice: The description has ${freeTextOverflow.total} sentences, exceeding the ${freeTextOverflow.cap}-sentence cap; acceptance is blocked until the remaining text or a structured contract is reviewed.`]
       : []),
     ...(pictureSelectionSummary ? ['', `Picture attachment summary: ${pictureSelectionSummary}`] : []),
-    ...(videoRecordingCount > 0
-      ? ['', `${videoRecordingCount} recordings attached, this Inspector cannot watch recordings`]
-      : []),
+    ...(recordingNotes
+      ? ['', recordingNotes]
+      : videoRecordingCount > 0
+        ? ['', `${videoRecordingCount} recordings attached`]
+        : []),
     ...(images.length
       ? [
           '',
@@ -465,6 +468,7 @@ export interface IndependentCheckAttemptResult {
   openedTextFiles?: OpenedTextAttachment[]
   videoRecordingCount?: number
   pictureSelectionSummary?: string | null
+  recordingNotes?: string | null
   unopenedLinkedCards?: string[]
   resolvedEvidenceRequest?: {
     request_id: string
@@ -893,6 +897,7 @@ export async function reviewSinglePacket(
     let attachedTextFiles: OpenedTextAttachment[] = context.attachedTextFiles ?? []
     let videoRecordingCount = context.videoRecordingCount ?? 0
     let pictureSelectionSummary: string | null = context.pictureSelectionSummary ?? null
+    let recordingNotes: string | null = context.recordingNotes ?? null
     let attemptUnopenedLinkedCards: string[] = []
 
     if ((initialUnproven.length > 0 || openEvidenceRequest) && options.independentCheck) {
@@ -935,6 +940,9 @@ export async function reviewSinglePacket(
         }
         if (attempt.pictureSelectionSummary) {
           pictureSelectionSummary = attempt.pictureSelectionSummary
+        }
+        if (attempt.recordingNotes) {
+          recordingNotes = attempt.recordingNotes
         }
         if (attempt.unopenedLinkedCards?.length) {
           attemptUnopenedLinkedCards = attempt.unopenedLinkedCards
@@ -1013,7 +1021,7 @@ export async function reviewSinglePacket(
     const judge = async () => {
       const prompt = buildReviewerPrompt({
         ...context, packet, sourceAvailability, attachedImages, attachedTextFiles,
-        videoRecordingCount, pictureSelectionSummary, unopenedLinkedCards,
+        videoRecordingCount, pictureSelectionSummary, recordingNotes, unopenedLinkedCards,
       })
       modelCalls++
       judgingPasses++

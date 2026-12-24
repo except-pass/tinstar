@@ -455,6 +455,7 @@ export interface ReviewerPacketContext {
   attachedTextFiles?: OpenedTextAttachment[]
   videoRecordingCount?: number
   pictureSelectionSummary?: string | null
+  recordingNotes?: string | null
   unopenedLinkedCards?: string[]
   submitterAuthorId?: string | null
   flagged?: boolean

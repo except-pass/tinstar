@@ -152,6 +152,7 @@ export interface ProduceClipResult {
 export interface FfmpegExecResult {
   exitCode: number
   stderr: string
+  stdout?: string
   timedOut?: boolean
   busy?: boolean
 }

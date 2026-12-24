@@ -1,0 +1,456 @@
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import {
+  ClipJobBusyError,
+  ClipResourceLimitError,
+  DEFAULT_CLIP_JOB_TIMEOUT_MS,
+  MAX_CLIP_THREADS,
+  createMemoryLimitedCommandExecutor,
+  ffmpegBinaryAvailable,
+  resolveFfmpegBinary,
+  type ClipJobRunOptions,
+  type FfmpegExecutor,
+  type MemoryLimitedCommandExecutor,
+} from '../producer/ffmpegRunner'
+
+export const MAX_RECORDING_STILLS = 12
+export const MAX_RECORDING_WIDTH = 1280
+export const RECORDING_GAP_FILL_S = 8
+export const SPEECH_JOB_TIMEOUT_MS = 90_000
+export const INSPECTOR_SPEECH_COMMAND_ENV = 'INSPECTOR_SPEECH_COMMAND'
+
+const SCENE_THRESHOLD = 0.3
+const NEAR_IDENTICAL_SSIM = 0.98
+const TIME_EPSILON_S = 0.05
+
+export interface RecordingStill {
+  timeS: number
+  path: string
+  bytes: number
+  mimeType: 'image/jpeg'
+  width: number
+  height: number
+}
+
+export interface SpeechLine {
+  start: number
+  end: number
+  text: string
+}
+
+export interface RecordingReadOptions extends ClipJobRunOptions {
+  ffmpegBinary?: string
+  commandExec?: MemoryLimitedCommandExecutor
+  speechCommand?: string | null
+}
+
+export class RecordingOpenError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'RecordingOpenError'
+  }
+}
+
+export function formatRecordingTime(timeS: number): string {
+  const total = Math.max(0, Math.floor(timeS + 1e-6))
+  const minutes = Math.floor(total / 60)
+  const seconds = total % 60
+  return `${minutes}:${String(seconds).padStart(2, '0')}`
+}
+
+export function recordingStillEvidenceId(attachmentId: string, timeS: number): string {
+  return `opened-rec-${attachmentId}-t${Math.max(0, Math.round(timeS * 1000))}`
+}
+
+export function recordingSpeechEvidenceId(attachmentId: string, startS: number): string {
+  return `opened-rec-${attachmentId}-s${Math.max(0, Math.round(startS * 1000))}`
+}
+
+export function recordingPictureLabel(filename: string, timeS: number): string {
+  return `recording ${filename}, at ${formatRecordingTime(timeS)}`
+}
+
+function jpegSize(bytes: Buffer): { width: number; height: number } | null {
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null
+  let offset = 2
+  while (offset + 8 < bytes.length) {
+    if (bytes[offset] !== 0xff) {
+      offset++
+      continue
+    }
+    const marker = bytes[offset + 1]!
+    if (marker === 0xd8 || marker === 0xd9) {
+      offset += 2
+      continue
+    }
+    const size = (bytes[offset + 2]! << 8) | bytes[offset + 3]!
+    if (size < 2) return null
+    if (marker >= 0xc0 && marker <= 0xc3) {
+      return {
+        height: (bytes[offset + 5]! << 8) | bytes[offset + 6]!,
+        width: (bytes[offset + 7]! << 8) | bytes[offset + 8]!,
+      }
+    }
+    offset += 2 + size
+  }
+  return null
+}
+
+function parseDurationS(stderr: string): number | null {
+  const match = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(stderr)
+  if (!match) return null
+  const hours = Number(match[1])
+  const minutes = Number(match[2])
+  const seconds = Number(match[3])
+  const total = hours * 3600 + minutes * 60 + seconds
+  return Number.isFinite(total) && total > 0 ? total : null
+}
+
+function parseSceneTimes(stderr: string): number[] {
+  const times: number[] = []
+  const re = /pts_time:(\d+(?:\.\d+)?)/g
+  let match: RegExpExecArray | null
+  while ((match = re.exec(stderr))) {
+    const timeS = Number(match[1])
+    if (Number.isFinite(timeS) && timeS >= 0) times.push(timeS)
+  }
+  return times
+}
+
+function parseSsim(text: string): number | null {
+  const match = /All:(\d+(?:\.\d+)?)/.exec(text)
+  if (!match) return null
+  const value = Number(match[1])
+  return Number.isFinite(value) ? value : null
+}
+
+function uniqueSortedTimes(times: number[], durationS: number): number[] {
+  const lastS = Math.max(0, durationS - TIME_EPSILON_S)
+  const cleaned = times
+    .map(timeS => Math.min(lastS, Math.max(0, timeS)))
+    .filter(timeS => Number.isFinite(timeS))
+    .sort((a, b) => a - b)
+  const unique: number[] = []
+  for (const timeS of cleaned) {
+    if (unique.length === 0 || timeS - unique[unique.length - 1]! > TIME_EPSILON_S) {
+      unique.push(timeS)
+    }
+  }
+  return unique
+}
+
+export function chooseRecordingTimes(params: {
+  durationS: number
+  sceneTimes: number[]
+  maxPictures: number
+}): number[] {
+  const durationS = Math.max(TIME_EPSILON_S, params.durationS)
+  const lastS = Math.max(0, durationS - TIME_EPSILON_S)
+  const firstS = 0
+  const sceneTimes = uniqueSortedTimes(params.sceneTimes, durationS)
+    .filter(timeS => timeS > TIME_EPSILON_S && timeS < lastS - TIME_EPSILON_S)
+
+  const selected = uniqueSortedTimes([firstS, lastS, ...sceneTimes], durationS)
+  const filled = [...selected]
+  for (let i = 0; i < filled.length - 1; i++) {
+    const start = filled[i]!
+    const end = filled[i + 1]!
+    let cursor = start
+    while (end - cursor > RECORDING_GAP_FILL_S + TIME_EPSILON_S) {
+      cursor += RECORDING_GAP_FILL_S
+      if (end - cursor > TIME_EPSILON_S) filled.push(cursor)
+    }
+  }
+
+  const ordered = uniqueSortedTimes(filled, durationS)
+  const cap = Math.max(1, Math.min(MAX_RECORDING_STILLS, params.maxPictures))
+  if (ordered.length <= cap) return ordered
+
+  const keep = new Set<number>([ordered[0]!, ordered[ordered.length - 1]!])
+  for (const timeS of sceneTimes) {
+    if (keep.size >= cap) break
+    const nearest = ordered.find(candidate => Math.abs(candidate - timeS) <= TIME_EPSILON_S)
+    if (nearest !== undefined) keep.add(nearest)
+  }
+  for (const timeS of ordered) {
+    if (keep.size >= cap) break
+    keep.add(timeS)
+  }
+  return [...keep].sort((a, b) => a - b)
+}
+
+function jobFailureReason(kind: string, result: { busy?: boolean; timedOut?: boolean; exitCode: number; stderr: string }): string {
+  if (result.busy) return 'busy lock: another media job is already running on this machine'
+  if (result.timedOut) return `${kind} timed out`
+  const detail = result.stderr.trim().split('\n').filter(Boolean).slice(-2).join(' ')
+  return detail ? `${kind} failed: ${detail.slice(0, 240)}` : `${kind} failed`
+}
+
+async function runFfmpeg(
+  exec: FfmpegExecutor,
+  args: string[],
+  timeoutMs = DEFAULT_CLIP_JOB_TIMEOUT_MS,
+  allowNonZero = false,
+): Promise<{ stderr: string; stdout: string; exitCode: number }> {
+  const result = await exec(args, { timeoutMs })
+  if (result.busy || result.exitCode === 75) {
+    throw new ClipJobBusyError('busy: another media job is currently running on this machine.')
+  }
+  if (result.timedOut) {
+    throw new RecordingOpenError('ffmpeg timed out')
+  }
+  if (result.exitCode !== 0 && !allowNonZero) {
+    throw new RecordingOpenError(jobFailureReason('ffmpeg', result))
+  }
+  return { stderr: result.stderr, stdout: result.stdout ?? '', exitCode: result.exitCode }
+}
+
+function resolveExec(options: RecordingReadOptions): FfmpegExecutor {
+  if (options.ffmpegExec) return options.ffmpegExec
+  const binary = options.ffmpegBinary ?? resolveFfmpegBinary()
+  const run = createMemoryLimitedCommandExecutor({
+    detectLimiter: options.detectMemoryLimiter,
+    detectFlock: options.detectFlock,
+    lockFilePath: options.lockFilePath,
+    lockMode: options.lockMode,
+    lockWaitTimeoutMs: options.lockWaitTimeoutMs,
+    maxLogBytes: 256 * 1024,
+  })
+  return (args, execOptions) => run(binary, args, execOptions)
+}
+
+export async function extractRecordingStills(
+  params: {
+    recordingPath: string
+    outputDir: string
+    maxPictures?: number
+  } & RecordingReadOptions,
+): Promise<RecordingStill[]> {
+  const binary = params.ffmpegBinary ?? resolveFfmpegBinary()
+  if (!params.ffmpegExec && !ffmpegBinaryAvailable(binary)) {
+    throw new RecordingOpenError('ffmpeg is not available')
+  }
+  if (!existsSync(params.recordingPath) || statSync(params.recordingPath).size === 0) {
+    throw new RecordingOpenError('recording file is missing or empty')
+  }
+
+  mkdirSync(params.outputDir, { recursive: true })
+  const exec = resolveExec(params)
+  const maxPictures = Math.max(1, Math.min(MAX_RECORDING_STILLS, params.maxPictures ?? MAX_RECORDING_STILLS))
+
+  let probe
+  try {
+    probe = await runFfmpeg(exec, [
+      '-hide_banner',
+      '-threads', String(MAX_CLIP_THREADS),
+      '-i', params.recordingPath,
+    ], DEFAULT_CLIP_JOB_TIMEOUT_MS, true)
+  } catch (error) {
+    if (error instanceof ClipJobBusyError || error instanceof ClipResourceLimitError) throw error
+    throw new RecordingOpenError(
+      error instanceof Error ? error.message : 'recording could not be read',
+    )
+  }
+
+  const durationS = parseDurationS(probe.stderr)
+  if (durationS === null) {
+    throw new RecordingOpenError('recording has no readable video duration')
+  }
+
+  let sceneTimes: number[] = []
+  try {
+    const scene = await runFfmpeg(exec, [
+      '-hide_banner',
+      '-threads', String(MAX_CLIP_THREADS),
+      '-i', params.recordingPath,
+      '-an',
+      '-vf', `select='gt(scene,${SCENE_THRESHOLD})',showinfo`,
+      '-vsync', 'vfr',
+      '-f', 'null',
+      '-',
+    ])
+    sceneTimes = parseSceneTimes(scene.stderr)
+  } catch (error) {
+    if (error instanceof ClipJobBusyError || error instanceof ClipResourceLimitError) throw error
+    sceneTimes = []
+  }
+
+  const times = chooseRecordingTimes({ durationS, sceneTimes, maxPictures })
+  const extracted: RecordingStill[] = []
+  for (const [index, timeS] of times.entries()) {
+    const outputPath = join(params.outputDir, `still-${String(index + 1).padStart(2, '0')}.jpg`)
+    await runFfmpeg(exec, [
+      '-hide_banner',
+      '-threads', String(MAX_CLIP_THREADS),
+      '-ss', timeS.toFixed(3),
+      '-i', params.recordingPath,
+      '-threads', String(MAX_CLIP_THREADS),
+      '-frames:v', '1',
+      '-vf', `scale='min(${MAX_RECORDING_WIDTH},iw)':-2`,
+      '-q:v', '2',
+      '-y', outputPath,
+    ])
+    if (!existsSync(outputPath) || statSync(outputPath).size === 0) {
+      throw new RecordingOpenError(`no picture extracted at ${formatRecordingTime(timeS)}`)
+    }
+    const bytes = readFileSync(outputPath)
+    const size = jpegSize(bytes)
+    extracted.push({
+      timeS,
+      path: outputPath,
+      bytes: bytes.byteLength,
+      mimeType: 'image/jpeg',
+      width: size?.width ?? 0,
+      height: size?.height ?? 0,
+    })
+  }
+
+  if (extracted.length === 0) {
+    throw new RecordingOpenError('recording produced no pictures')
+  }
+
+  const kept: RecordingStill[] = [extracted[0]!]
+  for (let i = 1; i < extracted.length; i++) {
+    const previous = kept[kept.length - 1]!
+    const current = extracted[i]!
+    let identical = false
+    try {
+      const compared = await runFfmpeg(exec, [
+        '-hide_banner',
+        '-i', previous.path,
+        '-i', current.path,
+        '-lavfi', 'ssim',
+        '-f', 'null',
+        '-',
+      ])
+      const score = parseSsim(`${compared.stderr}\n${compared.stdout}`)
+      identical = score !== null && score >= NEAR_IDENTICAL_SSIM
+    } catch (error) {
+      if (error instanceof ClipJobBusyError || error instanceof ClipResourceLimitError) throw error
+      identical = previous.bytes === current.bytes
+    }
+    const isLast = i === extracted.length - 1
+    if (!identical || isLast) kept.push(current)
+  }
+  return kept
+}
+
+function parseSpeechJson(raw: string): SpeechLine[] | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return []
+  try {
+    const parsed = JSON.parse(trimmed) as unknown
+    if (!Array.isArray(parsed)) return null
+    const lines: SpeechLine[] = []
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') return null
+      const start = Number((item as { start?: unknown }).start)
+      const end = Number((item as { end?: unknown }).end)
+      const text = (item as { text?: unknown }).text
+      if (!Number.isFinite(start) || !Number.isFinite(end) || typeof text !== 'string') return null
+      const clean = text.trim()
+      if (!clean) continue
+      lines.push({ start, end, text: clean })
+    }
+    return lines
+  } catch {
+    return null
+  }
+}
+
+function splitSpeechCommand(command: string): { binary: string; args: string[] } {
+  const parts = command.trim().split(/\s+/).filter(Boolean)
+  return { binary: parts[0] ?? '', args: parts.slice(1) }
+}
+
+export async function transcribeRecordingSpeech(
+  params: {
+    recordingPath: string
+  } & RecordingReadOptions,
+): Promise<{ lines: SpeechLine[]; notice: string | null }> {
+  const configured = params.speechCommand === undefined
+    ? (process.env[INSPECTOR_SPEECH_COMMAND_ENV] ?? '')
+    : (params.speechCommand ?? '')
+  if (!configured.trim()) {
+    return { lines: [], notice: 'the words were not written down' }
+  }
+
+  const { binary, args } = splitSpeechCommand(configured)
+  if (!binary) {
+    return { lines: [], notice: 'the words were not written down' }
+  }
+
+  const run = params.commandExec ?? createMemoryLimitedCommandExecutor({
+    detectLimiter: params.detectMemoryLimiter,
+    detectFlock: params.detectFlock,
+    lockFilePath: params.lockFilePath,
+    lockMode: params.lockMode,
+    lockWaitTimeoutMs: params.lockWaitTimeoutMs,
+    captureStdout: true,
+    maxLogBytes: 1024 * 1024,
+  })
+
+  try {
+    const result = await run(binary, [...args, params.recordingPath], { timeoutMs: SPEECH_JOB_TIMEOUT_MS })
+    if (result.busy || result.timedOut || result.exitCode !== 0) {
+      return { lines: [], notice: 'the words were not written down' }
+    }
+    const lines = parseSpeechJson(result.stdout ?? '')
+    if (!lines || lines.length === 0) {
+      return { lines: [], notice: 'the words were not written down' }
+    }
+    return { lines, notice: null }
+  } catch {
+    return { lines: [], notice: 'the words were not written down' }
+  }
+}
+
+export function recordingOpenFailureReason(error: unknown): string {
+  if (error instanceof ClipJobBusyError) {
+    return 'busy lock: another media job is already running on this machine'
+  }
+  if (error instanceof ClipResourceLimitError) {
+    return error.message
+  }
+  if (error instanceof RecordingOpenError) return error.message
+  return error instanceof Error ? error.message : 'recording could not be opened'
+}
+
+export function buildRecordingJudgeNotes(params: {
+  pictures: Array<{ filename: string; timeS: number }>
+  speech: Array<{ filename: string; lines: SpeechLine[]; notice: string | null }>
+  unopened: Array<{ filename: string; reason: string }>
+}): string {
+  const lines = [
+    'These pictures come from attached recordings, in time order.',
+    'Each picture is named recording <file name>, at m:ss.',
+    'Text on the screen counts as seen, including a spoken conversation that the page shows as text.',
+    'Spoken words, when present, were written down by a program; small mistakes are possible. Tone and quality of the sound were not judged.',
+    'Movement between two pictures was not seen.',
+    'If the question is about sound or smooth movement, say exactly what a person has to listen for or watch, and at which second, instead of asking for a transcript.',
+    'An opened recording picture proves only what it directly shows at that second. Name the recording and the second as proof.',
+  ]
+  if (params.pictures.length > 0) {
+    lines.push('Opened recording pictures:')
+    for (const picture of params.pictures) {
+      lines.push(`- ${recordingPictureLabel(picture.filename, picture.timeS)}`)
+    }
+  }
+  if (params.speech.length === 0) {
+    lines.push('the words were not written down')
+  }
+  for (const item of params.speech) {
+    if (item.notice) {
+      lines.push(`Recording ${item.filename}: ${item.notice}.`)
+      continue
+    }
+    lines.push(`Recording ${item.filename} spoken words (written down by a program, small mistakes possible):`)
+    for (const line of item.lines) {
+      lines.push(`- ${formatRecordingTime(line.start)}-${formatRecordingTime(line.end)}: ${line.text}`)
+    }
+  }
+  for (const item of params.unopened) {
+    lines.push(`Recording ${item.filename} was not opened: ${item.reason}`)
+  }
+  return lines.join('\n')
+}
