@@ -328,6 +328,7 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       proposed_next_status: verdict.proposed_next_status,
       batch_eligible: verdict.recommendation.eligible,
       short_reason: verdict.short_reason,
+      ...(verdict.owner_note ? { owner_note: verdict.owner_note } : {}),
       exact_consequence: verdict.exact_consequence,
       proof_links: verdict.proof_links,
       effort_saved_estimate: verdict.effort_saved_estimate,

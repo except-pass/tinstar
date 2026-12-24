@@ -252,6 +252,7 @@ export interface PullReadbackResult {
   lastCommit?: string | null
   mergedBy?: string | null
   diffUnreadReason?: string | null
+  viewUnreadReason?: string | null
   changedFilesPartial?: boolean
   changedFileCount?: number | null
 }
@@ -432,10 +433,6 @@ export const defaultPullReader: PullReader = async (repo, prNumber) => {
     execFileAsync('gh', ['pr', 'view', prNumber, '--repo', repo, '--json', 'mergeCommit,mergedAt,headRefOid,mergedBy,files,changedFiles'], { timeout: GITHUB_READ_TIMEOUT_MS }),
   ])
 
-  if (viewRes.status !== 'fulfilled') {
-    throw viewRes.reason instanceof Error ? viewRes.reason : new Error(String(viewRes.reason))
-  }
-
   let mergeCommit: string | null = null
   let mergedAt: string | null = null
   let lastCommit: string | null = null
@@ -492,9 +489,17 @@ export const defaultPullReader: PullReader = async (repo, prNumber) => {
     : changedFilesPartial || changedFiles.some(path => !paths.has(path)) ? 'Part of the pull request change could not be read'
     : null
   const checksText = checksRes.status === 'fulfilled' ? clip(checksRes.value.stdout, MAX_CHECKS_CHARS) : null
+  const viewUnreadReason = viewRes.status === 'fulfilled'
+    ? null
+    : (viewRes.reason instanceof Error ? viewRes.reason.message : String(viewRes.reason))
+  if (viewUnreadReason && !diffText && changedFiles.length === 0) {
+    throw viewRes.status === 'rejected' && viewRes.reason instanceof Error
+      ? viewRes.reason
+      : new Error(viewUnreadReason)
+  }
 
   return {
-    viewText: clip(viewRes.value.stdout, MAX_PR_VIEW_CHARS),
+    viewText: viewRes.status === 'fulfilled' ? clip(viewRes.value.stdout, MAX_PR_VIEW_CHARS) : '',
     checksText,
     diffText,
     changedFiles,
@@ -503,6 +508,7 @@ export const defaultPullReader: PullReader = async (repo, prNumber) => {
     lastCommit,
     mergedBy,
     diffUnreadReason,
+    viewUnreadReason,
     changedFilesPartial,
     changedFileCount: listedFileCount,
   }
@@ -1583,8 +1589,20 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         const openedScope = hasDiffAndChecks ? 'pr_full_readback' : 'pr_metadata_only'
         const boundedViewText = clip(readback.viewText, MAX_PR_VIEW_CHARS)
         const media: EvidenceItem['media'] = [
-          ...chunkCaptionMedia('pr_view', pr.url, boundedViewText),
+          ...(boundedViewText ? chunkCaptionMedia('pr_view', pr.url, boundedViewText) : []),
         ]
+        if (readback.viewUnreadReason) {
+          unavailableSources.push({
+            source: `github:${pr.repo}#${pr.number}:overview`,
+            reason: clip(readback.viewUnreadReason, 1000) || 'Could not read the pull request overview',
+            blocked_action: 'read-only PR overview',
+          })
+          media.push(...chunkCaptionMedia(
+            'pr_view_unread',
+            pr.url,
+            `The pull request overview could not be read: ${readback.viewUnreadReason}`,
+          ))
+        }
         if (mergeCommit || mergedAt || lastCommit || mergedBy) {
           const mergeMetaParts = [
             `Merge commit: ${mergeCommit ?? 'none'}`,

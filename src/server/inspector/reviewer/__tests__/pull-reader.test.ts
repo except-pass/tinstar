@@ -96,6 +96,7 @@ function installFakeGithub(options: {
   files?: Array<{ path: string }>
   changedFiles?: number
   diffFails?: boolean
+  viewFails?: boolean
   paginatedPaths?: string[]
 }): { dir: string; restore: () => void } {
   const dir = mkdtempSync(join(tmpdir(), 'inspector-gh-'))
@@ -133,6 +134,10 @@ if (args.startsWith('pr diff')) {
   const axi = `#!/usr/bin/env node
 const args = process.argv.slice(2).join(' ')
 if (args.startsWith('pr view')) {
+  if (${options.viewFails ? 'true' : 'false'}) {
+    process.stderr.write('overview read failed\\n')
+    process.exit(1)
+  }
   process.stdout.write('pull_request:\\n  number: 42\\n  title: "Sample change"\\n  body: "Complete body"\\n')
   process.exit(0)
 }
@@ -313,5 +318,29 @@ describe('Inspector pull request reader', () => {
     expect(captions).toMatch(/partial/i)
     expect(captions).toContain('100 of 137')
     expect(captions).not.toMatch(/no files changed/i)
+  })
+
+  it('keeps the change and file list when the separate overview read fails', async () => {
+    restores.push(installFakeGithub({ viewFails: true }).restore)
+    const readback = await defaultPullReader('demo/app', '42')
+    expect(readback.diffText?.startsWith('diff --git ')).toBe(true)
+    expect(readback.changedFiles).toEqual([...FILES])
+    expect(readback.viewText).toBe('')
+    expect(readback.viewUnreadReason).toMatch(/overview read failed|Command failed|exit/i)
+
+    const opener = createReadOnlyEvidenceOpener({ pullReader: defaultPullReader })
+    const opened = await opener({
+      packet: makePacket(),
+      missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: null,
+      sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+      cardDescription: 'https://github.com/demo/app/pull/42',
+    })
+    const evidence = opened?.newEvidence.find(item => item.evidence_id === 'opened-pr-demo/app-42')
+    expect(evidence?.changed_files).toEqual([...FILES])
+    const captions = (evidence?.media ?? []).map(item => item.caption).join('\n')
+    expect(captions).toContain('src/alpha.ts')
+    expect(captions).toMatch(/overview could not be read/i)
+    expect((opened?.unavailableSources ?? []).some(item => item.source.endsWith(':overview'))).toBe(true)
   })
 })

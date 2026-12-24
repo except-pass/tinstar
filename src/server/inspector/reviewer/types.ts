@@ -331,10 +331,57 @@ export const exceptionRecordSchema = z.object({
 })
 export type ExceptionRecord = z.infer<typeof exceptionRecordSchema>
 
+export const unansweredOwnerQuestionSchema = z.object({
+  exact_words: z.string().trim().min(1).max(2000),
+  stands_in: z.string().trim().min(1).max(256),
+})
+export type UnansweredOwnerQuestion = z.infer<typeof unansweredOwnerQuestionSchema>
+
+export const oddNumbersSchema = z.object({
+  numbers_quoted: z.string().trim().min(1).max(500),
+  why_they_do_not_fit: z.string().trim().min(1).max(1000),
+  question_to_the_team: z.string().trim().min(1).max(500),
+})
+export type OddNumbers = z.infer<typeof oddNumbersSchema>
+
+export const ownerDecisionSchema = z.object({
+  question: z.string().trim().min(1).max(500),
+  on_yes: z.string().trim().min(1).max(300),
+  on_no: z.string().trim().min(1).max(300),
+  recommendation: z.string().trim().min(1).max(300),
+})
+export type OwnerDecision = z.infer<typeof ownerDecisionSchema>
+
+export const ownerNoteSchema = z.object({
+  asked_for: z.string().trim().min(1).max(500),
+  got: z.string().trim().min(1).max(500),
+  not_perfect: z.string().trim().min(1).max(500).nullable().default(null),
+  question: z.string().trim().min(1).max(500).nullable(),
+  more: z.string().trim().min(1).max(2000).nullable().default(null),
+  blocker: z.string().trim().min(1).max(600).nullable().default(null),
+  owner_decision: ownerDecisionSchema.nullable().default(null),
+  agent_notes: z.string().max(4000).default(''),
+  unanswered_owner_question: unansweredOwnerQuestionSchema.nullable().default(null),
+  odd_numbers: oddNumbersSchema.nullable().default(null),
+  team_question: z.string().trim().min(1).max(500).nullable().default(null),
+  ask_in_one_sentence: z.string().trim().min(1).max(500),
+  reader_failed: z.boolean().default(false),
+  reader_answer: z.object({
+    asked_for: z.string(),
+    asked_of_owner: z.string(),
+    on_yes: z.string(),
+    owner_is_asked: z.boolean(),
+  }).nullable().default(null),
+  comments_cut: z.number().int().nonnegative().default(0),
+})
+export type OwnerNote = z.infer<typeof ownerNoteSchema>
+
 export const inspectorVerdictSchema = z.object({
   schema: z.literal(INSPECTOR_VERDICT_SCHEMA),
   // Earlier saved verdicts predate the judged plan and per-card accounting.
   plan: z.array(planCriterionSchema).optional(),
+  owner_note: ownerNoteSchema.optional(),
+  owner_note_reader_failed: z.boolean().optional(),
   problem: z.string().trim().min(1).max(200).optional(),
   problem_quote: z.string().trim().min(1).max(12000).optional(),
   asked_for: z.string().trim().min(1).max(200).optional(),
@@ -560,6 +607,7 @@ export interface QueueAuditCardLine extends Pick<InspectorVerdict,
   proposed_next_status: string | null
   batch_eligible: boolean
   short_reason: string
+  owner_note?: OwnerNote
   exact_consequence: string
   proof_links: ProofLink[]
   effort_saved_estimate: string

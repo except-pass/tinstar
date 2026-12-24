@@ -300,7 +300,8 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
     '11. Each finding has follow_up_card and follow_up_status: if a fault, gap, or open point for that criterion was moved, split, or tracked in another card, set follow_up_card to that card key and set follow_up_status to what the opened follow-up card shows about this fault ("unfixed", "reported_fixed", or "unclear"; use "unclear" if the follow-up card was not opened or could not be read); otherwise set both to null. If all failures are tracked on cards opened in this run and still "unfixed", keep the failures and propose gathering to wait for those cards. Return any separate untracked failure. If a follow-up shows "reported_fixed", "unclear", or was not opened, ask for independent proof of the fix or to open the card instead (proposed_action="gathering", question_for="worker").',
     '12. Ask ONLY for proof that could actually change your proposal: never request nice-to-have checks, older history, extra records that would not alter the decision, or the original/raw copy of an artifact, PR, CI run, linked card, or picture whose result is already confirmed in opened Inspector evidence. Keep open_question and key_question to at most one question in one plain sentence of at most 25 words, with no criterion or comment numbers; put details in per-criterion notes, and when several things are missing ask for the most decisive one and add "and N more, see the notes". Do not treat background facts as failed criteria. If a later comment by the same worker only corrects or narrows what was tested, verify whether the opened independent proof still covers the full criteria; if you reject or hold because of a comment, name the comment and what in it matters in the notes.',
     '13. For the owner, extract problem (what was wrong for the user) and asked_for (what was requested). For each, select one plain sentence of at most 200 characters verbatim from the card title, description or recorded owner words, and give its exact supporting quote containing that sentence. Use null when the card does not say it. Never use reviewer instructions, worker comments, or proof as sources.',
-    '14. Output valid JSON matching the schema only.',
+    '14. Look for unanswered questions the owner asked on this card or in earlier comments. Look for numbers that do not fit each other.',
+    '15. Output valid JSON matching the schema only.',
     '',
     'Playbook lessons (trusted, owner-confirmed):',
     JSON.stringify(lessons, null, 2),
@@ -1833,9 +1834,10 @@ export async function reviewSinglePacket(
     && !hasDefect
   )
   const commentsIncomplete = commentsHistoryIncomplete(context)
+  const hasNonContextCriterion = packet.plan.some(c => !contextCriterionIds.has(c.criterion_id))
   const canAccept = !proofReview && packet.plan.length > 0 && unmetIds.length === 0 && !freeTextOverflow
     && omittedCriteriaCaught.size === 0 && !hasDefect && !needsOwner && !hasOpenOrBlockedRequest && !effectiveModelDoubt
-    && !commentsIncomplete
+    && !commentsIncomplete && hasNonContextCriterion
 
   let action: InspectorVerdict['recommendation']['action']
   let proposedVerb: ProposedVerb
