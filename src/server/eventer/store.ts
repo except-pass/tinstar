@@ -393,6 +393,11 @@ export class EventerStore {
       CREATE TABLE IF NOT EXISTS eventer_publish_types (
         event_type TEXT PRIMARY KEY, definition TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS eventer_seen_types (
+        name TEXT PRIMARY KEY,
+        last_seen_at TEXT NOT NULL,
+        last_seen_ms INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS eventer_observers (
         observer_id TEXT PRIMARY KEY, record TEXT NOT NULL
       );
@@ -615,6 +620,42 @@ export class EventerStore {
       this.db.exec("UPDATE eventer_gaps SET owner = 'accounting' WHERE gap_id LIKE 'gap:source:%' OR gap_id LIKE 'gap:journal-mismatch:%'")
       this.db.exec("UPDATE eventer_gaps SET owner = 'system' WHERE gap_id = 'gap:stream:evicted-before'")
     }
+    this.fillSeenTypesFromHistory()
+  }
+
+  private fillSeenTypesFromHistory(): void {
+    const count = this.db.prepare('SELECT COUNT(*) AS n FROM eventer_seen_types').get() as { n: number }
+    if (count.n > 0) return
+    const rows = this.db.prepare('SELECT recorded_at, recorded_at_ms, entry_json FROM eventer_history').all() as Array<{
+      recorded_at: string
+      recorded_at_ms: number
+      entry_json: string
+    }>
+    for (const row of rows) {
+      const entry = JSON.parse(row.entry_json) as EventerHistoryEntry
+      const name = entry.event?.kind === 'fact' ? entry.event.event_type
+        : entry.event?.kind === 'state' ? entry.event.topic
+          : null
+      if (name) this.noteSeenType(name, row.recorded_at, row.recorded_at_ms)
+    }
+  }
+
+  private noteSeenType(name: string, lastSeenAt: string, lastSeenMs: number): void {
+    this.db.prepare(`
+      INSERT INTO eventer_seen_types (name, last_seen_at, last_seen_ms) VALUES (?, ?, ?)
+      ON CONFLICT(name) DO UPDATE SET
+        last_seen_at = CASE WHEN excluded.last_seen_ms >= eventer_seen_types.last_seen_ms THEN excluded.last_seen_at ELSE eventer_seen_types.last_seen_at END,
+        last_seen_ms = MAX(eventer_seen_types.last_seen_ms, excluded.last_seen_ms)
+    `).run(name, lastSeenAt, lastSeenMs)
+  }
+
+  lastSeenAt(name: string): string | null {
+    try {
+      const row = this.db.prepare('SELECT last_seen_at FROM eventer_seen_types WHERE name = ?').get(name) as { last_seen_at: string } | undefined
+      return row?.last_seen_at ?? null
+    } catch {
+      return null
+    }
   }
 
   close(): void {
@@ -689,27 +730,6 @@ export class EventerStore {
   publisherTypes(): PublisherType[] {
     return this.db.prepare('SELECT definition FROM eventer_publish_types').all()
       .map(row => JSON.parse(String(row.definition)) as PublisherType)
-  }
-
-  seenFactType(eventType: string): boolean {
-    return Boolean(this.db.prepare(`
-      SELECT 1 FROM eventer_history
-      WHERE json_extract(entry_json, '$.event.kind') = 'fact'
-        AND json_extract(entry_json, '$.event.event_type') = ?
-      LIMIT 1
-    `).get(eventType))
-  }
-
-  seenStateTopic(topic: string): boolean {
-    return Boolean(
-      this.db.prepare('SELECT 1 FROM eventer_states WHERE topic = ? LIMIT 1').get(topic) ||
-      this.db.prepare(`
-        SELECT 1 FROM eventer_history
-        WHERE json_extract(entry_json, '$.event.kind') = 'state'
-          AND json_extract(entry_json, '$.event.topic') = ?
-        LIMIT 1
-      `).get(topic),
-    )
   }
 
   registerPublisher(type: PublisherType): void {
@@ -855,6 +875,8 @@ export class EventerStore {
       INSERT INTO eventer_history (sequence, cursor, recorded_at, recorded_at_ms, kind, event_id, entry_json)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(seq, cursor, entry.recorded_at, nowMs, entry.kind, entry.event?.event_id ?? null, JSON.stringify(entry))
+    if (entry.event?.kind === 'fact') this.noteSeenType(entry.event.event_type, entry.recorded_at, nowMs)
+    if (entry.event?.kind === 'state') this.noteSeenType(entry.event.topic, entry.recorded_at, nowMs)
 
     const delta: EventerDelta = {
       schema: EVENTER_CONTRACT_SCHEMA,
@@ -2639,6 +2661,7 @@ export class EventerStore {
 
       const hasMatch = deliveries.length > 0 || outcomes.some(o => o.result === 'matched')
       if (isUnchangedRepeat && !hasMatch) {
+        this.noteSeenType(state.topic, nowIso, nowMs)
         if (extraChanges.length > 0) {
           emitDelta = this.appendDelta(extraChanges, nowIso, nowMs)
         }

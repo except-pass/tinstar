@@ -59,10 +59,10 @@ function createArgs(operation_id: string, event_type: string) {
 }
 
 describe('Eventer listener type warning and comment notices', () => {
-  it('warns for an unknown named type and stays quiet for catalog and published types', async () => {
+  it('warns until a named type has arrived or is a published type', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'eventer-type-warning-'))
     dirs.push(dir)
-    const service = makeService(dir)
+    let service = makeService(dir)
     try {
       const unknown = await service.subscriptionsTool(createArgs('op-unknown', 'ticket.note.invented'), caller)
       expect(unknown).toMatchObject({
@@ -71,9 +71,38 @@ describe('Eventer listener type warning and comment notices', () => {
         warning: 'No event of this type has reached the Eventer yet, so this wake-up may never fire: ticket.note.invented',
       })
 
-      const catalog = await service.subscriptionsTool(createArgs('op-catalog', 'ticket.comment.created'), caller)
-      expect(catalog).toMatchObject({ ok: true, status: 'armed' })
-      expect(catalog).not.toHaveProperty('warning')
+      const catalog = await service.subscriptionsTool(createArgs('op-catalog', 'ticket.created'), caller)
+      expect(catalog).toMatchObject({
+        ok: true,
+        status: 'armed',
+        warning: 'No event of this type has reached the Eventer yet, so this wake-up may never fire: ticket.created',
+      })
+
+      const discoveredBefore = service.eventsTool({ action: 'discover', family: 'jira' })
+      expect(discoveredBefore).toMatchObject({
+        ok: true,
+        families: [{ event_types: expect.arrayContaining(['ticket.created', 'ticket.comment.created']) }],
+      })
+      expect((discoveredBefore as { families: Array<{ last_seen_at: Record<string, string | null> }> }).families[0]!.last_seen_at['ticket.created']).toBeNull()
+
+      service.store.ingestFact({
+        kind: 'fact', event_id: 'created-1', source_id: 'jira:example', environment: 'prod', family: 'jira',
+        event_type: 'ticket.created', subject: { type: 'ticket', id: 'jira:ticket:test:1' },
+        observed_at: iso(T0), occurred_at: iso(T0), timing_honesty: 'source_occurred',
+        summary: 'ticket.created', evidence_pointer: null, fields: { issue_id: '1' },
+      }, T0)
+
+      const afterArrival = await service.subscriptionsTool(createArgs('op-arrived', 'ticket.created'), caller)
+      expect(afterArrival).toMatchObject({ ok: true, status: 'armed' })
+      expect(afterArrival).not.toHaveProperty('warning')
+      expect(service.store.lastSeenAt('ticket.created')).toBe(iso(T0))
+
+      service.stop()
+      service = makeService(dir)
+      expect(service.store.lastSeenAt('ticket.created')).toBe(iso(T0))
+      const afterRestart = await service.subscriptionsTool(createArgs('op-restart', 'ticket.created'), caller)
+      expect(afterRestart).toMatchObject({ ok: true, status: 'armed' })
+      expect(afterRestart).not.toHaveProperty('warning')
 
       service.store.registerPublisher({
         name: 'mate.alpha.example',
@@ -142,8 +171,11 @@ describe('Eventer listener type warning and comment notices', () => {
         lifetime: { kind: 'once' },
         watch_action: { kind: 'wake_me', message: 'Resume' },
       }, caller)
-      expect(created).toMatchObject({ ok: true, status: 'armed' })
-      expect(created).not.toHaveProperty('warning')
+      expect(created).toMatchObject({
+        ok: true,
+        status: 'armed',
+        warning: 'No event of this type has reached the Eventer yet, so this wake-up may never fire: ticket.comment.created',
+      })
 
       const normalized = normalizeIncomingEvent(factTopic(frames[0]), frames[0], iso(T0))
       expect(normalized?.kind).toBe('fact')

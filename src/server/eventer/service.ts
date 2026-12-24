@@ -114,8 +114,6 @@ const builtinFamilyCatalog = [
   },
 ] as const
 
-const catalogEventTypes = new Set<string>(builtinFamilyCatalog.flatMap(family => [...family.event_types]))
-
 function namedWakeTypes(condition: EventerCondition): string[] {
   if (condition.type === 'next_occurrence' || condition.type === 'missing_expected_event' || condition.type === 'count') {
     return condition.event_type ? [condition.event_type] : []
@@ -1062,11 +1060,15 @@ export class EventerService {
       }
       const families = builtinFamilyCatalog
         .filter(f => !input.family || f.family === input.family)
-        .map(f => ({
-          family: f.family,
-          event_types: [...new Set([...f.event_types, ...(observedTypesByFamily.get(f.family) ?? [])])],
-          fields: [...new Set([...f.fields, ...(observedFieldsByFamily.get(f.family) ?? [])])],
-        }))
+        .map(f => {
+          const event_types = [...new Set([...f.event_types, ...(observedTypesByFamily.get(f.family) ?? [])])]
+          return {
+            family: f.family,
+            event_types,
+            last_seen_at: Object.fromEntries(event_types.map(type => [type, this.store.lastSeenAt(type)])),
+            fields: [...new Set([...f.fields, ...(observedFieldsByFamily.get(f.family) ?? [])])],
+          }
+        })
       const sources = input.family
         ? snapshot.coverage.sources.filter((s: EventerSourceHealth) => s.family === input.family)
         : snapshot.coverage.sources
@@ -1436,9 +1438,8 @@ export class EventerService {
   private unseenWakeWarning(condition: EventerCondition): string | undefined {
     const published = this.store.publisherTypes()
     for (const name of namedWakeTypes(condition)) {
-      if (catalogEventTypes.has(name)) continue
       if (published.some(type => type.event_type === name || name.startsWith(`${type.event_type}:`))) continue
-      if (condition.type === 'current_state' ? this.store.seenStateTopic(name) : this.store.seenFactType(name)) continue
+      if (this.store.lastSeenAt(name)) continue
       return `No event of this type has reached the Eventer yet, so this wake-up may never fire: ${name}`
     }
     return undefined
