@@ -893,6 +893,106 @@ describe('Inspector assembler', () => {
     expect(packet.findings.filter(f => f.criterion_id !== 'AC-02').map(f => f.state)).toEqual(['fail', 'fail'])
   })
 
+  it('keeps a later worker failure after an older waiver and an unclear independent pass', () => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [
+        { id: '1', created_at: old, body: 'Waiver: AC-01 — skipped on the sample build\nWaiver: AC-02 — skipped on the sample build', build_revision: 'rev-2' },
+        { id: '2', created_at: recent, body: '[independent check] ## AC-01 and AC-02\nPASS', build_revision: 'rev-2', kind: 'independent_check' },
+        { id: '3', created_at: '2026-12-22T13:30:00Z', body: 'AC-01: FAIL timeout\nAC-02: FAIL timeout', build_revision: 'rev-2', kind: 'worker_report' },
+      ] },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.findings.map(f => f.state)).toEqual(['fail', 'fail'])
+  })
+
+  it('does not revive an earlier independent failure after a worker pass and an unclear pass', () => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [
+        { id: '1', created_at: old, body: '[independent check] AC-01: FAIL\nAC-02: FAIL', build_revision: 'rev-2', kind: 'independent_check' },
+        { id: '2', created_at: recent, body: 'AC-01: PASS\nAC-02: PASS', build_revision: 'rev-2', kind: 'worker_report' },
+        { id: '3', created_at: '2026-12-22T13:30:00Z', body: '[independent check] ## AC-01 and AC-02\nPASS', build_revision: 'rev-2', kind: 'independent_check' },
+      ] },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.findings.map(f => f.state)).toEqual(['unknown', 'unknown'])
+  })
+
+  it('reads a table pass for the named requirement and leaves a pending row unknown', () => {
+    const text = '| AC-01 | PASS |\n| AC-02 | pending |'
+    for (const packet of [logPacket(text), commentPacket(text)]) {
+      expect(packet.findings.map(f => f.state)).toEqual(['pass', 'unknown'])
+    }
+  })
+
+  it.each([
+    ['[independent check] AC-01, AC-02 PASS', ['pass', 'pass']],
+    ['## AC-01\nFAIL: crash\n## AC-02\nPASS', ['fail', 'pass']],
+    ['## AC-01\nPASS\n## AC-02\n2 failed', ['pass', 'fail']],
+    ['## AC-01\nPASS\n## AC-02\nAC-02: 3 tests failed', ['pass', 'fail']],
+    ['## AC-01\nPASS\n## AC-02\nPASS\n## Summary\n2 failed', ['fail', 'fail']],
+    ['2 failed\n## AC-01\nPASS\n## AC-02\nPASS', ['fail', 'fail']],
+  ] as const)('confirms listed, section, and total results in %s', (text, expected) => {
+    for (const packet of [logPacket(text), commentPacket(text)]) {
+      expect(packet.findings.map(f => f.state)).toEqual([...expected])
+    }
+  })
+
+  it('changes a finished pass to unknown only when every deciding pass is unconfirmed', () => {
+    const bodies = {
+      waiver: 'Waiver: AC-01 — skipped on the sample build\nWaiver: AC-02 — skipped on the sample build',
+      blocker: 'Blocked: waiting on the sample fixture',
+      fail: 'AC-01: FAIL timeout\nAC-02: FAIL timeout',
+      clear: 'AC-01: PASS\nAC-02: PASS',
+      unclear: '## AC-01 and AC-02\nPASS',
+    }
+    const kinds = [
+      { kind: 'waiver' as const, body: bodies.waiver },
+      { kind: 'blocker' as const, body: bodies.blocker },
+      { kind: 'worker_report' as const, body: bodies.fail },
+      { kind: 'independent_check' as const, body: bodies.fail },
+      { kind: 'worker_report' as const, body: bodies.clear },
+      { kind: 'independent_check' as const, body: bodies.clear },
+      { kind: 'worker_report' as const, body: bodies.unclear },
+      { kind: 'independent_check' as const, body: bodies.unclear },
+    ]
+    let seed = 17
+    const next = () => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff
+      return seed
+    }
+    for (let n = 0; n < 36; n++) {
+      const items = Array.from({ length: 2 + (next() % 4) }, (_, i) => {
+        const pick = kinds[next() % kinds.length]!
+        return {
+          id: String(i + 1),
+          created_at: new Date(Date.parse(old) + i * 60_000).toISOString(),
+          body: pick.body,
+          kind: pick.kind,
+          build_revision: 'rev-2',
+        }
+      })
+      const assemble = (comments: typeof items) => assembleReviewPacket({
+        card, contract: { verification_plan: basePlan },
+        comments: { complete: true, items: comments },
+        attachments: { status: 'available', items: [] },
+      })
+      const marked = assemble(items)
+      const unmarked = assemble(items.map(item => (
+        item.body === bodies.clear || item.body === bodies.unclear
+          ? { ...item, outcome: 'pass' as const, criterion_ids: ['AC-01', 'AC-02'] }
+          : item
+      )))
+      for (const [i, finding] of marked.findings.entries()) {
+        const base = unmarked.findings[i]!
+        if (finding.state === base.state) continue
+        expect(base.state).toBe('pass')
+        expect(finding.state).toBe('unknown')
+      }
+    }
+  })
+
   it('narrows a group heading to each named section', () => {
     const plan = { ...basePlan, criteria: ['load', 'edit', 'sort', 'undo', 'save'].map(criterion_id =>
       ({ ...basePlan.criteria[0]!, criterion_id })) }

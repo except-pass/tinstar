@@ -253,6 +253,19 @@ function confirmsPass(fullText: string, id: string, matchIds: ReturnType<typeof 
     }
     return { ids: [] as string[], label: false, at: -1 }
   }
+  const plainListIds = (line: string) => {
+    if (/^\s*#/.test(line) || leadIds(line).length) return [] as string[]
+    const ids = matchIds(line)
+    if (ids.length < 2) return [] as string[]
+    let rest = line
+    for (const [i, found] of ids.entries()) {
+      const at = rest.indexOf(found)
+      if (at < 0) return [] as string[]
+      if (i > 0 && !/^\s*(?:,|&|and)\s*$/i.test(rest.slice(0, at))) return [] as string[]
+      rest = rest.slice(at + found.length)
+    }
+    return ids
+  }
   let inSummary = false
   for (const [index, line] of lines.entries()) {
     if (/^\s*(#+)\s/.test(line) || /^\s*Summary:\s*$/i.test(line)) {
@@ -261,23 +274,36 @@ function confirmsPass(fullText: string, id: string, matchIds: ReturnType<typeof 
     if (!hasFailure(line)) continue
     const named = matchIds(line)
     const started = leadIds(line)
+    const near = nearest(index)
     const failId = /^(?:FAIL|FAILED)(?:\s*[:\-–—]\s*|\s+)(\S+)/i.exec(line.replace(/\*\*/g, '').replace(/^\s*#+\s*/, '')
       .replace(/^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?/, '').trim())
+    const totalUnclear = failureTotal(line) && (inSummary || near.at < 0)
     const clear = started.length > 0
       || (failId != null && named.length === 1 && named[0] === matchIds(failId[1]!)[0])
-      || (named.length === 0 && !inSummary && nearest(index).ids.length === 1)
-      || (named.length === 1 && !failureTotal(line))
+      || (named.length === 0 && !inSummary && near.ids.length > 0)
+      || (named.length === 1 && !totalUnclear)
     if (!clear) return false
   }
   return lines.some((line, index) => {
     if (textVerdict(line) !== 'pass') return false
     const named = matchIds(line)
     if (named.length === 1 && named[0] === id) return true
-    if (leadIds(line).includes(id)) return true
+    if (leadIds(line).includes(id) || plainListIds(line).includes(id)) return true
     if (leadIds(line).length) return false
     const near = nearest(index)
     return near.ids.length === 1 && near.ids[0] === id
   })
+}
+
+function unconfirmedPassIds(
+  text: string,
+  ids: string[],
+  multi: boolean,
+  matchIds: ReturnType<typeof criterionMatcher>,
+): string[] | undefined {
+  if (!multi) return undefined
+  const marked = ids.filter(cid => !confirmsPass(text, cid, matchIds))
+  return marked.length ? marked : undefined
 }
 
 function criterionParts(text: string, criterionIds: string[], matchIds: ReturnType<typeof criterionMatcher>, explicit: boolean) {
@@ -582,6 +608,7 @@ interface ParsedSignal {
   note: string
   waiver?: FindingWaiver
   accessReason: string | null
+  unconfirmedPassIds?: string[]
 }
 
 function isGap(signal: ParsedSignal): signal is ParsedSignal & { outcome: 'missing' | 'inaccessible' | 'not_generated' } {
@@ -765,8 +792,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
       } else if (missingAttachment) {
         outcome = 'missing'
       } else if ((!attachedMatch || attachment?.access === 'available') && bodyVerdict === 'pass') {
-        outcome = candidates.length > 1 && part.criterionIds.some(cid => !confirmsPass(comment.body, cid, extractCriterionIds))
-          ? 'info' : 'pass'
+        outcome = 'pass'
       }
 
       const note = outcome === 'missing' && missingAttachment
@@ -783,6 +809,9 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
         note: outcome === 'fail' ? failureNote(outsideWaiverBody, note) : note,
         waiver,
         accessReason,
+        unconfirmedPassIds: outcome === 'pass' && comment.outcome !== 'pass'
+          ? unconfirmedPassIds(comment.body, part.criterionIds, candidates.length > 1, extractCriterionIds)
+          : undefined,
       })
     }
   }
@@ -838,10 +867,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
         ? `Attachment ${att.filename} (${att.size} bytes) available.`
         : `Attachment ${att.filename} inaccessible: ${att.access_reason ?? 'unavailable'}.`
       for (const part of parts) {
-        const verdict = isAvailable ? att.outcome ?? textVerdict(part.text) : 'inaccessible'
-        const outcome = verdict === 'pass' && !att.outcome && candidates.length > 1
-          && part.criterionIds.some(cid => !confirmsPass(text, cid, extractCriterionIds))
-          ? 'info' : verdict
+        const outcome = isAvailable ? att.outcome ?? textVerdict(part.text) : 'inaccessible'
         signals.push({
           hasProof: isAvailable,
           evidenceId,
@@ -853,6 +879,9 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
           buildRevision: attBuild,
           note: outcome === 'fail' ? failureNote(part.text, note) : note,
           accessReason: isAvailable ? null : (att.access_reason ?? 'Attachment inaccessible'),
+          unconfirmedPassIds: outcome === 'pass' && !att.outcome
+            ? unconfirmedPassIds(text, part.criterionIds, candidates.length > 1, extractCriterionIds)
+            : undefined,
         })
       }
     }
@@ -984,8 +1013,35 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
       }
     }
 
-    if (latestCheck?.outcome === 'pass') {
+    const decidedPass = (
+      finding: ReviewFinding,
+      deciding: ParsedSignal,
+      allowed: ParsedSignal[],
+      reported: boolean,
+    ): ReviewFinding => {
+      const marked = (signal: ParsedSignal) => signal.unconfirmedPassIds?.includes(cid) === true
+      if (!marked(deciding)) return finding
+      const clear = [...allowed].reverse().find(signal => !marked(signal))
+      if (clear) {
+        return {
+          criterion_id: cid,
+          state: 'pass',
+          basis: clear.basis,
+          verifier: clear.verifier,
+          checked_at: clear.capturedAt,
+          evidence_ids: [clear.evidenceId],
+          note: reported ? `Worker reported pass (not yet independently verified): ${clear.note}` : clear.note,
+        }
+      }
       return {
+        ...finding,
+        state: 'unknown',
+        note: 'The text does not say clearly which requirement passed.',
+      }
+    }
+
+    if (latestCheck?.outcome === 'pass') {
+      return decidedPass({
         criterion_id: cid,
         state: 'pass',
         basis: 'independent',
@@ -993,12 +1049,13 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
         checked_at: latestCheck.capturedAt,
         evidence_ids: [latestCheck.evidenceId],
         note: latestCheck.note,
-      }
+      }, latestCheck, currentAvailable.filter(signal => signal.basis === 'independent'
+        && signal.outcome === 'pass' && signal.buildRevision !== 'unreported' && build.revision !== 'unidentified'), false)
     }
 
     const reportedPass = [...currentAvailable].reverse().find(s => s.basis === 'reported' && s.outcome === 'pass' && s.buildRevision !== 'unreported')
     if (reportedPass) {
-      return {
+      return decidedPass({
         criterion_id: cid,
         state: 'pass',
         basis: 'reported',
@@ -1006,7 +1063,8 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
         checked_at: reportedPass.capturedAt,
         evidence_ids: [reportedPass.evidenceId],
         note: `Worker reported pass (not yet independently verified): ${reportedPass.note}`,
-      }
+      }, reportedPass, currentAvailable.filter(signal => signal.basis === 'reported'
+        && signal.outcome === 'pass' && signal.buildRevision !== 'unreported'), true)
     }
 
     if (currentAvailable.length > 0) {
