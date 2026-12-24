@@ -168,10 +168,23 @@ export class Actions {
     } finally { this.running.delete(id) }
   }
 
-  private save(scope: Scope, entry: RecordEntry) {
+  /** Stores the record and forgets the copies of the cards that changed. Without `changed` that is every card in it. */
+  private save(scope: Scope, entry: RecordEntry, changed?: string[]) {
     const answer = entry.answer
     scope.store.saveOperation(answer.operation_id, entry)
-    if (answer.kind !== 'selection') scope.invalidate(answer.review ? [answer.review.review_run.card_key] : answer.items.map(item => item.card_key))
+    if (answer.kind !== 'selection') scope.invalidate(changed ?? (answer.review ? [answer.review.review_run.card_key] : answer.items.map(item => item.card_key)))
+  }
+
+  private readonly turns = new Map<Scope, Promise<unknown>>()
+
+  /**
+   * One move at a time. The board's write lock gives up after five seconds and a move takes longer,
+   * so a second acceptance would lose cards to it. It waits here instead, card by card.
+   */
+  private inTurn<T>(scope: Scope, run: () => Promise<T>): Promise<T> {
+    const next = (this.turns.get(scope) ?? Promise.resolve()).then(run)
+    this.turns.set(scope, next.catch(() => {}))
+    return next
   }
 
   private topicFile(scope: Scope) {
@@ -199,10 +212,14 @@ export class Actions {
         packet: raw, readStatus: 'found', hold, skipped: Boolean(skip), ownerQuestion: rank.decision?.question ?? null,
         released: Boolean(live && released?.[target.key]), entry,
       })) throw new Conflict(topicChanged)
+    return raw
   }
 
   private async checkApproval(scope: Scope, frozen: Selection['items'][number], purpose: Selection['purpose']) {
-    if (purpose === 'topic') return this.checkTopicApproval(scope, frozen)
+    if (purpose === 'topic') {
+      await this.checkTopicApproval(scope, frozen)
+      return
+    }
     const target = await resolveCardTarget(scope.source, frozen.card_key)
     if (!target || target.id !== frozen.target_id) throw new Conflict(changed)
     const raw = await scope.source.readPacket(target)
@@ -258,11 +275,22 @@ export class Actions {
       const snapshot = tinsnipsQueueAnswerSchema.safeParse(scope.store.snapshot(request.snapshot_id))
       if (!snapshot.success || snapshot.data.scope !== request.scope) throw new Conflict('Reload the queue before selecting cards.')
       const items = []
+      const refused: NonNullable<TinsnipsSelectionAnswer['refused']> = []
       if (request.purpose === 'topic') {
         for (const ref of request.items) {
           const listed = snapshot.data.topics?.flatMap(group => group.cards).find(card => card.card_key === ref.card_key)
           const row = snapshot.data.cards.find(card => card.card_key === ref.card_key)
-          if (!listed || !row || !row.topic) throw new Conflict(topicMissing)
+          // One card that is gone or changed is named in the result. The others go on.
+          if (!listed || !row || !row.topic) {
+            refused.push({ card_key: ref.card_key, card_title: row?.card_title ?? ref.card_key, reason: topicMissing })
+            continue
+          }
+          if (ref.packet_version !== row.packet_version || (ref.text_version !== undefined && ref.text_version !== listed.text_version)
+            || (ref.result_version !== undefined && ref.result_version !== row.result_version)
+            || (ref.comment_marks && !sameComments(listed.comment_marks, ref.comment_marks))) {
+            refused.push({ card_key: ref.card_key, card_title: row.card_title, reason: topicChanged })
+            continue
+          }
           const destination = listed.destination
           items.push({ comment_marks: listed.comment_marks ?? row.comment_marks, text_version: listed.text_version ?? row.text_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at ?? null,
             approval_text: null, open_text: null, question: row.owner_question ?? null, review_cycle_id: row.review_cycle_id, packet_version: row.packet_version, contract_version: row.contract_version,
@@ -287,6 +315,7 @@ export class Actions {
       }
       const selection = tinsnipsSelectionAnswerSchema.parse({
         selection_id: randomUUID(), snapshot_id: request.snapshot_id, scope: request.scope, owner: login,
+        ...(refused.length ? { refused } : {}),
         purpose: request.purpose, filter: request.filter, items, destinations: items.map(({ card_key, verb, destination }) => ({ card_key, verb, destination })),
       })
       if (request.purpose !== 'topic') for (const frozen of selection.items) await this.checkApproval(scope, frozen, request.purpose)
@@ -317,7 +346,10 @@ export class Actions {
     if (fromTopic) answer.recommended_by = null
     answer.approval = { operation_id: request.operation_id, selection_id: selection.selection_id, approved_by: answer.approved_by!,
       recommended_by: fromTopic ? 'review page' : 'Inspector', approved_at: now(), items: selection.items.map((item, index) => ({ ...answer.items[index]!, ...item })) }
-    this.save(scope, entry)
+    // Refused when the owner chose them. They come after the others, so that the places above still match.
+    for (const card of selection.refused ?? []) answer.items.push({ ...card, question: null, approval_text: null,
+      result: 'skipped', receipt: null, destination: null, read_back_at: null })
+    this.save(scope, entry, selection.refused?.map(card => card.card_key) ?? [])
     for (const [index, frozen] of selection.items.entries()) {
       const item = answer.items[index]!
       const check = async () => {
@@ -341,7 +373,7 @@ export class Actions {
         item.result = 'skipped'
         item.reason = refusal(error)
       }
-      this.save(scope, entry)
+      this.save(scope, entry, [frozen.card_key])
     }
     return tinsnipsOperationAnswerSchema.parse(answer)
   }
@@ -356,12 +388,19 @@ export class Actions {
     const { answer } = entry
     const target = await resolveCardTarget(scope.source, request.card_key)
     if (!target) throw new Conflict(changed)
+    const live = scope.source.kind === 'live'
+    const entryNow = this.topicFile(scope)[request.card_key]
+    const topicEntry = live && releasedResults(this.root)[request.card_key] ? undefined : entryNow
+    if (request.path === 'more_evidence' && topicEntry) throw new Conflict('This card is on a finished list.')
     const check = async () => {
-      const packet = await scope.source.readPacket(target)
+      // A finished card has no Inspector result. The rules of its acceptance also apply when it is sent back.
+      const fromTopic = request.path === 'request_changes' && topicEntry
+      const packet = fromTopic ? await this.checkTopicApproval(scope, { ...request, ...topicEntry, target_id: target.id,
+        text_version: request.text_version, comment_marks: request.comment_marks } as unknown as Selection['items'][number])
+        : await scope.source.readPacket(target)
       if (packet.packet_version !== request.packet_version || packet.review_cycle_id !== request.review_cycle_id
         || packet.card_key !== request.card_key || (request.text_version !== undefined && textVersion(packet) !== request.text_version)) throw new Conflict(changed)
-      if (request.path !== 'later') {
-        const live = scope.source.kind === 'live'
+      if (request.path !== 'later' && !fromTopic) {
         const release = live ? readReleases(this.root) : undefined
         const verdict = scope.store.latestVerdict(target.key, target.id, release?.results)
         if (packet.read_failed || !verdict || !cardReady(target.key, verdict, release?.results, live)
@@ -416,7 +455,7 @@ export class Actions {
     item.result = 'uncertain'
     if (!returned) item.reason = 'Waiting for confirmation from the review workflow.'
     entry.answer.live_write = scope.source.kind === 'live'
-    this.save(scope, entry)
+    this.save(scope, entry, [])
     let stale: string | null = null
     const beforeAudit = async (current: { key: string; name: string; status: string }) => {
       if (current.key !== item.card_key || current.status !== item.destination || (scope.test && !current.name.startsWith('TEST CARD'))
@@ -427,19 +466,19 @@ export class Actions {
     const test = scope.test && loadTinsnipsConfigSync(this.root).testIdentity
     const { actor, options } = writeAs(scope.test && { name: scope.test.name, cards: test?.cards ?? [] }, entry.login)
     try {
-      const result = returned ? { outcome: 'saved', message: reasonMissing } : await scope.target.transition(write, actor, async current => {
+      const result = returned ? { outcome: 'saved', message: reasonMissing } : await this.inTurn(scope, async () => scope.target!.transition(write, actor, async current => {
         try {
           if (current.key !== item.card_key || current.status !== 'Ready for Review') throw new Conflict(changed)
           await check()
         } catch (error) { stale = refusal(error); throw error }
-      }, false, undefined, undefined, { ...options, beforeAudit })
+      }, false, undefined, undefined, { ...options, beforeAudit }))
       if (result.outcome === 'saved') {
         item.read_back_at = now()
         // The move can succeed while its comment is lost. The worker then has no reason to act on.
         if (write.verb === 'Reject Review' && 'message' in result && result.message) {
           item.reason = reasonMissing
           if ('code' in result && result.code === 'confirmed') return
-          if ((await scope.target.repairTransitionAudit(write, actor, beforeAudit)).outcome !== 'saved') return
+          if ((await this.inTurn(scope, () => scope.target!.repairTransitionAudit(write, actor, beforeAudit))).outcome !== 'saved') return
         }
         item.result = write.verb === 'Reject Review' ? 'skipped' : 'accepted'
         item.reason = typeof item.approval_text === 'string' ? item.approval_text : write.reason ?? null

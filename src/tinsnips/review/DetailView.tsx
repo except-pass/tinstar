@@ -19,6 +19,7 @@ export interface PlaybackSnapshot {
 interface DetailViewProps {
   card: CardDetail
   gathering: boolean
+  fromTopic?: boolean
   sample: boolean
   actionsEnabled: boolean
   /** Why this device may not decide. Shown in place of the buttons. */
@@ -59,6 +60,7 @@ function runLabel(card: CardDetail, busy: boolean): string | null {
 export function DetailView({
   card,
   gathering,
+  fromTopic = false,
   sample,
   actionsEnabled: enabled,
   actionsNotice = null,
@@ -460,7 +462,7 @@ export function DetailView({
             {card.ownerNote.notPerfect ? <div><strong>Still open</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
             <p className="owner-question">{card.ownerNote.question}</p>
           </div>
-        ) : gathering ? <p className="notice">This card is still being prepared.</p> : null}
+        ) : gathering && !fromTopic ? <p className="notice">This card is still being prepared.</p> : null}
         <details open={moreOpen} onToggle={event => setMoreOpen((event.target as HTMLDetailsElement).open)}>
           <summary>more</summary>
         <div className="crumb">
@@ -489,8 +491,8 @@ export function DetailView({
         )}
         <div className="demo">
           <aside className="finding">
-            {runLabel(card, refreshing) && <p className="source-state">{runLabel(card, refreshing)}</p>}
-            {card.finding.form === 'recommend' ? (
+            {!fromTopic && runLabel(card, refreshing) && <p className="source-state">{runLabel(card, refreshing)}</p>}
+            {fromTopic ? null : card.finding.form === 'recommend' ? (
               <>
                 <h3>
                   Inspector <span className={card.finding.tone}>· {card.finding.recommendation}</span>
@@ -511,7 +513,7 @@ export function DetailView({
                 </div>
               </>
             )}
-            {card.finding.remainingQuestion ? (
+            {!fromTopic && card.finding.remainingQuestion ? (
               <div className="question">
                 <h3 className="gold">Your decision</h3>
                 <p>{prose(card.finding.remainingQuestion)}</p>
@@ -528,14 +530,14 @@ export function DetailView({
                 ))}
               </div>
             ) : null}
-            {card.finding.toFix && (
+            {!fromTopic && card.finding.toFix && (
               <div className="review-note">
                 <h3>What has to be fixed</h3>
                 <p>{prose(card.finding.toFix)}</p>
               </div>
             )}
-            {card.finding.questionIncomplete && <p className="subtitle">{QUESTION_INCOMPLETE}</p>}
-            {card.finding.requestNote ? <p className="subtitle">Evidence requested · {prose(card.finding.requestNote)}</p> : null}
+            {!fromTopic && card.finding.questionIncomplete && <p className="subtitle">{QUESTION_INCOMPLETE}</p>}
+            {!fromTopic && card.finding.requestNote ? <p className="subtitle">Evidence requested · {prose(card.finding.requestNote)}</p> : null}
             {card.finding.nextStep && <FindingText onLeave={leaveForEvidence} text={card.finding.nextStep} />}
             {card.finding.testGap ? (
               <div className="testnote">
@@ -551,7 +553,7 @@ export function DetailView({
           <summary>
             Checks and evidence <small>{card.criteria.length} {card.criteria.length === 1 ? 'check' : 'checks'}</small>
           </summary>
-          {!gathering && <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={!enabled || busy || refreshing || card.reviewRun.state === 'running'}>
+          {!gathering && !fromTopic && <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={!enabled || busy || refreshing || card.reviewRun.state === 'running'}>
             Refresh evidence
           </button>}
           {!hasVisual && !sourceNotice && formats}
@@ -707,10 +709,10 @@ export function DetailView({
       <footer>
         <div className="wrap">
           <div className="transit">
-            {gathering ? 'This card is still being prepared.' : !actionsEnabled ? (actionsNotice ? null : 'Live actions are switched off.') : card.destination ? (
+            {gathering && !fromTopic ? 'This card is still being prepared.' : !actionsEnabled ? (actionsNotice ? null : 'Live actions are switched off.') : card.destination ? (
               card.approvalText ?? <>Approval moves this card to <b>{card.destination}</b></>
             ) : (
-              card.approvalBlocker ?? (card.finding.questionIncomplete ? 'Approve is off until Inspector asks again.' : 'No destination recorded.')
+              fromTopic ? 'No destination recorded.' : card.approvalBlocker ?? (card.finding.questionIncomplete ? 'Approve is off until Inspector asks again.' : 'No destination recorded.')
             )}
             {stagedApproval ? ' · Approval staged. Tap Approve to confirm.' : ''}
           </div>

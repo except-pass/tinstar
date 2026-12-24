@@ -65,6 +65,7 @@ export interface QueueAnswer {
   }
   cards: QueueCard[]
   topics: TopicGroup[]
+  takenOut?: QueueCard[]
 }
 
 export interface ContextLink {
