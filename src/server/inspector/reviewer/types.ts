@@ -331,8 +331,6 @@ export const exceptionRecordSchema = z.object({
 export type ExceptionRecord = z.infer<typeof exceptionRecordSchema>
 
 export const inspectorVerdictSchema = z.object({
-  problem: z.string().trim().min(1).optional(),
-  asked_for: z.string().trim().min(1).optional(),
   schema: z.literal(INSPECTOR_VERDICT_SCHEMA),
   // Earlier saved verdicts predate the judged plan and per-card accounting.
   plan: z.array(planCriterionSchema).optional(),
