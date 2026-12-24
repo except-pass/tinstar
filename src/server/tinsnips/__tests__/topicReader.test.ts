@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
@@ -6,6 +6,7 @@ import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.
 import { SnapshotKeeper } from '../snapshot'
 import { MemoryCardSource, type CardListResult } from '../source'
 import { TinsnipsStore } from '../store'
+import { TopicReader } from '../topicReader'
 
 const tick = (ms = 5) => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -24,8 +25,18 @@ async function board(count: number, options: { hold?: boolean; edited?: string |
   const packets = keys.map(key => Object.assign(structuredClone(fixture.cards[1]!.packet), { card_key: key, card_title: `Sample ${key}`,
     review_cycle_id: `review-${key}`, packet_version: `version-${key}`, comment_marks: [] }))
   for (const packet of packets) packet.recommendation.remaining_question = null
-  const topics = (names = keys, line = 'The sample result is complete.') => writeFile(join(root, 'topics.json'), JSON.stringify(
-    Object.fromEntries(names.map(key => [key, { topic: 'Checkout', line, destination: 'Done', text_version: `Sample ${key}`, comment_marks: [] }]))))
+  // In one step: a background refresh must not see half a file.
+  const save = async (entries: unknown) => {
+    await writeFile(join(root, 'topics.new'), JSON.stringify(entries))
+    await rename(join(root, 'topics.new'), join(root, 'topics.json'))
+  }
+  const topics = (names = keys, line = 'The sample result is complete.') => save(
+    Object.fromEntries(names.map(key => [key, { topic: 'Checkout', line, destination: 'Done', text_version: `Sample ${key}`, comment_marks: [] }])))
+  const topicsFile = async (change: (entries: Record<string, { comment_marks: unknown[] }>) => void) => {
+    const entries = JSON.parse(await readFile(join(root, 'topics.json'), 'utf8'))
+    change(entries)
+    await save(entries)
+  }
   await topics()
   await writeFile(join(root, 'released.json'), '{}')
   await writeFile(join(root, 'config.json'), '{}')
@@ -69,7 +80,7 @@ async function board(count: number, options: { hold?: boolean; edited?: string |
     throw new Error('The reading did not end')
   }
   const holdAgain = () => { gate.hold = true }
-  return { source, keys, targets, listing, topics, reads, most, waiting, releaseAll, holdAgain, newKeeper, keeper, shown, finished }
+  return { packets, source, keys, targets, listing, topics, topicsFile, reads, most, waiting, releaseAll, holdAgain, newKeeper, keeper, shown, finished }
 }
 
 const sorted = (keys: string[]) => [...keys].sort()
@@ -254,4 +265,65 @@ it('leaves out a test card that is not allowed without naming it', async () => {
   expect(end.cards).toEqual([keys[1]])
   expect(end.unread).toBeUndefined()
   expect(reads).toEqual([keys[1]])
+})
+
+const newMark = { id: '9', at: '2026-12-24T00:00:00Z', hash: 'later' }
+
+it('shows a card by itself that was first read with its old comments', async () => {
+  const { packets, keys, reads, topicsFile, shown, finished } = await board(2, { hold: false })
+  await topicsFile(entries => { entries[keys[0]!]!.comment_marks = [newMark] })
+  await shown()
+  expect((await finished()).cards).toEqual([keys[1]])
+  Object.assign(packets[0]!, { comment_marks: [newMark] })
+  await shown(true)
+  expect(reads).toEqual(keys)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(Date.now() + 30_000)
+  // Nothing on the page says that the card is read again.
+  const during = await shown()
+  expect(during).toMatchObject({ reading: undefined, unread: undefined, cards: [keys[1]] })
+  await tick(20)
+  expect(await shown()).toMatchObject({ reading: undefined, cards: keys })
+  expect(reads).toEqual([...keys, keys[0]])
+})
+
+it('looks ten times every 30 seconds, then every five minutes, and never delays another card', async () => {
+  vi.useFakeTimers()
+  onTestFinished(() => { vi.useRealTimers() })
+  const packet = (key: string) => Object.assign(structuredClone(fixture.cards[1]!.packet), { card_key: key, card_title: key, comment_marks: [] as typeof newMark[] })
+  const names = ['DEMO-301', 'DEMO-302', 'DEMO-303', 'DEMO-304']
+  const source = new MemoryCardSource('live', names.map(packet))
+  const reads: string[] = []
+  let release: (() => void) | undefined
+  let hold = false
+  const read = source.readPacket.bind(source)
+  source.readPacket = async target => {
+    reads.push(target.key)
+    if (hold) await new Promise<void>(resolve => { release = resolve })
+    return read(target)
+  }
+  const entry = (key: string) => ({ topic: 'Checkout', line: 'Ready.', destination: 'Done' as const, text_version: key, comment_marks: [] as typeof newMark[] })
+  const topics = { ...Object.fromEntries(names.map(key => [key, entry(key)])), 'DEMO-301': { ...entry('DEMO-301'), comment_marks: [newMark] } }
+  const target = (key: string) => ({ id: key, key, title: key, lastEdited: 'first' })
+  const reader = new TopicReader()
+  reader.ensure(source, [target('DEMO-301')], topics)
+  // Nobody asks for a queue in this time.
+  await vi.advanceTimersByTimeAsync(10 * 60_000)
+  expect(reads).toHaveLength(11)
+  hold = true
+  reader.ensure(source)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(reads).toHaveLength(12)
+  expect(reader.progress()).toBeUndefined()
+  const quiet = release!
+  hold = false
+  reader.ensure(source, names.map(target))
+  expect(reader.progress()).toEqual({ done: 1, total: 4 })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(reads.slice(12)).toEqual(names.slice(1))
+  expect(reader.progress()).toBeUndefined()
+  quiet()
+  await vi.advanceTimersByTimeAsync(4 * 60_000)
+  reader.ensure(source)
+  expect(reads).toHaveLength(15)
 })

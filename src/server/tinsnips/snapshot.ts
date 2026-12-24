@@ -170,7 +170,7 @@ export class SnapshotKeeper {
     const carried = listed.complete ? [] : this.topicReader.targets().filter(target =>
       wanted(target) && !listed.targets.some(item => item.key === target.key))
     // A read that a decision has overtaken must not bring back an older choice of cards.
-    if (latest()) this.topicReader.ensure(source, [...listed.targets.filter(wanted), ...carried])
+    if (latest()) this.topicReader.ensure(source, [...listed.targets.filter(wanted), ...carried], topics)
     return this.build(source, { listed, carried, rows: new Map(), liveActions, liveActionCards, released, topics }, { previous })
   }
 
