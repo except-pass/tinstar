@@ -180,6 +180,21 @@ it('shows one plain card introduction and chapter notes without placeholders or 
   expect(dialog.querySelector('video')).toBeNull()
 })
 
+it('does not say where a clip was recorded, and keeps the media label', async () => {
+  const client = new SampleTinSnipsClient()
+  const raw = structuredClone(TINSNIPS_API_FIXTURE_V1.cards.find(item => item.packet.card_key === 'DEMO-202')!)
+  raw.packet.evidence[0]!.environment = 'production'
+  raw.presentation!.context.site_or_env = 'production'
+  vi.spyOn(client, 'loadCard').mockResolvedValue(mapCardAnswer(raw))
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByRole('heading', { level: 3, name: raw.packet.card_title }))
+  const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
+  expect(dialog.querySelector('#visual .ehead')?.textContent).toBe('Narrated clip')
+  fireEvent.click(within(dialog).getByText('more'))
+  expect(within(dialog).getByText('Implementation and sources')).toBeVisible()
+  expect(dialog).not.toHaveTextContent(/production/i)
+})
+
 it.each([
   ['missing_media', 'No recording or picture on this card.'],
   ['access_denied', 'The recording is private.'],
