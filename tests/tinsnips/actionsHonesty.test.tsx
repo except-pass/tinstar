@@ -469,7 +469,7 @@ it('confirms the displayed batch when a refresh replaces a result with the same 
   expect(await screen.findByText('The selection changed. Review the cards again.')).toBeInTheDocument()
   expect(approve).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({
     id: card.id, resultVersion: 'original-result',
-  })]), 'original', expect.anything(), 'batch')
+  })]), 'original', expect.anything(), 'batch', expect.any(Function))
 })
 
 it('keeps skipped cards last and restores exactly the displayed skip', async () => {

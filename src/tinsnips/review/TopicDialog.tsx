@@ -11,8 +11,8 @@ interface TopicDialogProps {
   /** Set while these cards are being accepted. */
   progress: ApproveProgress | null
   actionsEnabled: boolean
-  /** A card of this topic has no version yet, so it cannot be accepted. */
-  reading: boolean
+  /** Set while cards of this topic are still to be read. It cannot be accepted before that. */
+  reading: TopicGroup['reading']
   liveActionsNotice: string | null
   error: string | null
   onToggle: (id: string) => void
@@ -20,6 +20,8 @@ interface TopicDialogProps {
   onConfirm: () => void
   onCloseReceipts: () => void
 }
+
+export const readingSentence = ({ left, total }: NonNullable<TopicGroup['reading']>) => `Still reading ${left} of ${total}`
 
 export const progressSentence = ({ done, total, lost }: ApproveProgress) =>
   lost ? 'No connection. Still checking what was done.' : `${done} of ${total} done.`
@@ -60,7 +62,8 @@ export function TopicDialog({
   const [confirming, setConfirming] = useState(false)
   const chosen = topic.cards.filter(card => ticked[card.id] !== false)
   const n = chosen.length
-  const acceptLabel = n === topic.cards.length ? `Accept all ${n}` : `Accept ${n}`
+  const confirmLabel = `Accept ${n} ${n === 1 ? 'card' : 'cards'}`
+  const acceptLabel = n > 1 && n === topic.cards.length ? `Accept all ${n} cards` : confirmLabel
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -140,12 +143,12 @@ export function TopicDialog({
           <button className="btn green" type="button" onClick={onCloseReceipts}>Close</button>
         ) : (
           <>
-            <p>{progress ? progressSentence(progress) : n === 0 ? 'No card is ticked.' : (reading ? 'These cards are still being read.' : confirming ? 'Only these cards will be accepted.' : `${n} ${n === 1 ? 'card' : 'cards'} selected.`)}</p>
+            <p>{progress ? progressSentence(progress) : reading ? `${readingSentence(reading)}.` : n === 0 ? 'No card is ticked.' : (confirming ? 'Only these cards will be accepted.' : `${n} ${n === 1 ? 'card' : 'cards'} selected.`)}</p>
             {progress ? <p className="notice">You can close this list. The cards are accepted in the meantime.</p> : reading || n === 0 ? null : !actionsEnabled ? (
               <p className="notice">{liveActionsNotice ?? 'Live actions are switched off.'}</p>
             ) : confirming ? (
               <button className="btn green" type="button" onClick={onConfirm}>
-                Accept {n}
+                {confirmLabel}
               </button>
             ) : (
               <button className="btn green" type="button" onClick={() => setConfirming(true)}>

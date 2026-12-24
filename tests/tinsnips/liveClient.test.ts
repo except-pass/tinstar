@@ -159,7 +159,7 @@ it('treats a selection conflict as a changed card without confirming', async () 
 })
 
 /** A server that accepts one card every eight seconds. `offline` cuts the connection in between. */
-function slowServer(count: number, lost: { answer: boolean; from?: number; to?: number; known?: boolean }) {
+function slowServer(count: number, lost: { answer: boolean; from?: number; to?: number; known?: boolean; restartAt?: number; msPerCard?: number }) {
   const keys = Array.from({ length: count }, (_, index) => `DEMO-${301 + index}`)
   const posts: string[] = []
   let begun = 0
@@ -173,7 +173,7 @@ function slowServer(count: number, lost: { answer: boolean; from?: number; to?: 
     if (url.includes('/selection')) return Response.json({ ok: true, data: { ...TINSNIPS_API_FIXTURE_V1.selection, scope: 'isolated', snapshot_id: 'snap',
       items: keys.map(key => ({ ...TINSNIPS_API_FIXTURE_V1.selection.items[0], card_key: key, packet_version: 'v', verdict_at: null, question: null, destination: 'Done' })),
       destinations: keys.map(key => ({ card_key: key, verb: 'Accept Final', destination: 'Done' })) } })
-    if (url.includes('/approve')) {
+    if (url.includes('/approve') || url.includes('/skip')) {
       posts.push(String(init?.body))
       begun = Date.now()
       if (lost.answer) throw new TypeError('Failed to fetch')
@@ -181,7 +181,9 @@ function slowServer(count: number, lost: { answer: boolean; from?: number; to?: 
     }
     if (at >= (lost.from ?? Infinity) && at < (lost.to ?? Infinity)) throw new TypeError('Failed to fetch')
     if (lost.known === false) return Response.json({ ok: false, error: { message: 'Operation not found' } }, { status: 404 })
-    return Response.json({ ok: true, data: operation(Math.min(count, Math.floor((Date.now() - begun) / 8000))) })
+    const restarted = at >= (lost.restartAt ?? Infinity)
+    const done = Math.min(count, Math.floor(((restarted ? started + lost.restartAt! : Date.now()) - begun) / (lost.msPerCard ?? 8000)))
+    return Response.json({ ok: true, data: { ...operation(done), ...(restarted || done === count ? {} : { working: true }) } })
   }))
   const items = keys.map(id => ({ id, destination: 'Done', packetVersion: 'v', verdictAt: null, ownerQuestion: null }))
   return { items, posts, intent: { selectionOperationId: 'op-long-select-' + Math.random(), approveOperationId: 'op-long' } }
@@ -208,13 +210,38 @@ describe('a long acceptance', () => {
     expect(seen.some(item => item.lost)).toBe('from' in lost)
   })
 
-  it('stops after a minute without a change, and never sends again without knowing', async () => {
+  it.each([
+    ['the server needs five minutes for one card', { answer: true, msPerCard: 300_000 }, 610_000],
+    ['the phone had no connection for ten minutes', { answer: true, from: 2_000, to: 600_000 }, 605_000],
+  ])('keeps following when %s', async (_name, lost, after) => {
     vi.useFakeTimers()
-    const { items, posts, intent } = slowServer(2, { answer: true, from: 0 })
+    const { items, posts, intent } = slowServer(2, lost)
     const result = new LiveTinSnipsClient('isolated').approve(items, 'snap', intent, 'topic', () => {})
-    const failed = expect(result).rejects.toThrow('No answer. It may have been saved.')
-    await vi.advanceTimersByTimeAsync(62_000)
-    await failed
+    await vi.advanceTimersByTimeAsync(after)
+    expect((await result).map(item => item.result)).toEqual(['accepted', 'accepted'])
+    expect(posts).toHaveLength(1)
+  })
+
+  it('ends and names the open cards when the server does not work on it any more', async () => {
+    vi.useFakeTimers()
+    const items = slowServer(3, { answer: true, restartAt: 9_000 })
+    const result = new LiveTinSnipsClient('isolated').approve(items.items, 'snap', items.intent, 'topic', () => {})
+    await vi.advanceTimersByTimeAsync(12_000)
+    expect((await result).map(item => item.result)).toEqual(['accepted', 'uncertain', 'uncertain'])
+    expect(items.posts).toHaveLength(1)
+  })
+
+  it('follows a skip and a stored acceptance in the same way', async () => {
+    vi.useFakeTimers()
+    const { posts } = slowServer(1, { answer: true, from: 0, to: 120_000, msPerCard: 1 })
+    const lost: boolean[] = []
+    const skip = new LiveTinSnipsClient('isolated').skip({ cardId: 'DEMO-301', reviewCycleId: 'rc', packetVersion: 'v', path: 'later', note: null, operationId: 'op-long' },
+      progress => lost.push(progress.lost))
+    const follow = new LiveTinSnipsClient('isolated').followOperation('op-long', () => {})
+    await vi.advanceTimersByTimeAsync(122_000)
+    expect((await skip).id).toBe('DEMO-301')
+    expect((await follow)!.map(item => item.result)).toEqual(['accepted'])
+    expect(lost.length).toBeGreaterThan(100)
     expect(posts).toHaveLength(1)
   })
 

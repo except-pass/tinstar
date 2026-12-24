@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { BrandMark, Icon } from './icons'
 import { needsInput, recommended, visibleCards } from './queue'
 import { CardThumb } from './thumb'
-import { progressSentence, ResultLines } from './TopicDialog'
+import { progressSentence, readingSentence, ResultLines } from './TopicDialog'
 import type { TopicRun } from './topicRuns'
 import type { QueueAnswer, QueueCard, QueueFilter, TopicGroup } from './types'
 
@@ -132,9 +132,12 @@ export function QueueView({
             <div className="line" key={topic.name}>
               <div className="count">
                 <span className="num mint">{topic.cards.length}</span>
-                {topic.name}
+                <span>
+                  {topic.name}
+                  {topic.reading ? <small className="topic-reading" role="status">{readingSentence(topic.reading)}</small> : null}
+                </span>
               </div>
-              <button className="btn" type="button" onClick={() => onLookTopic?.(topic)}>Look</button>
+              {topic.cards.length ? <button className="btn" type="button" onClick={() => onLookTopic?.(topic)}>Look</button> : null}
             </div>
           ))}
         </section>

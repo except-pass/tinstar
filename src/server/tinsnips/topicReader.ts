@@ -10,7 +10,7 @@ type Target = CardListResult['targets'][number]
 const AT_ONCE = 3
 const RETRY_MS = 30_000
 const MAX_AGE_MS = 5 * 60_000
-/** How often a copy that does not match its topic is read again every 30 seconds. Then it ages like the others. */
+/** How often a card that failed or does not match its topic is read again every 30 seconds. Then every five minutes. */
 const QUIET_TRIES = 10
 
 interface Card {
@@ -27,14 +27,19 @@ interface Card {
   failedAt?: number
   /** What the topic file says about the card. */
   entry?: TopicEntry
-  /** The next read, or the one under way, only looks whether the card matches its topic by now. The page does not show it. */
+  /** The next read, or the one under way, only looks whether the card is well by now. The page does not show it. */
   quiet: boolean
   tries: number
+  /** The version of the reader in which the copy last changed. */
+  changed: number
 }
 
 /** The board can give the new edit time while the card itself still comes with its old comments. */
 const differs = ({ copy, entry }: Card) => Boolean(copy && entry
   && (textVersion(copy.packet) !== entry.text_version || !sameComments(copy.packet.comment_marks, entry.comment_marks)))
+
+const failed = (card: Card) => card.failedAt !== undefined
+const wait = (card: Card) => card.tries < QUIET_TRIES ? RETRY_MS : MAX_AGE_MS
 
 /**
  * Reads the finished cards that only topics.json puts on the page. It lives beside the lists: a new list
@@ -44,8 +49,8 @@ export class TopicReader {
   private cards = new Map<string, Card>()
   /** Keys with a read under way. A key stays here until its read ends, even when the card is no longer wanted. */
   private readonly reading = new Set<string>()
-  /** The key of the quiet read under way. It has its own place, so it never delays another card. */
-  private quietKey?: string
+  /** The keys of the quiet reads under way. They have their own place, so they never delay another card. */
+  private readonly quiet = new Set<string>()
   private timer?: ReturnType<typeof setTimeout>
   private topics: Record<string, TopicEntry> = {}
   private source?: CardSource
@@ -62,23 +67,19 @@ export class TopicReader {
     const cards = new Map<string, Card>()
     for (const target of targets) {
       const known = this.cards.get(target.key)
-      const card = known?.target.id === target.id ? known : { target, due: true, readAt: 0, lasting: false, quiet: false, tries: 0 }
+      const card = known?.target.id === target.id ? known : { target, due: true, readAt: 0, lasting: false, quiet: false, tries: 0, changed: 0 }
       card.target = target
       const entry = topics[target.key]
       if (!isDeepStrictEqual(card.entry, entry)) card.tries = 0
       card.entry = entry
       if (card.copy) {
-        const age = now - card.readAt
         if (target.lastEdited && card.asked !== target.lastEdited) Object.assign(card, { due: true, quiet: false, tries: 0 })
-        else if (differs(card)) {
-          if (!this.reading.has(target.key) && age >= (card.tries < QUIET_TRIES ? RETRY_MS : MAX_AGE_MS)) Object.assign(card, { due: true, quiet: true })
-        } else if (idle && (!target.lastEdited || !card.lasting) && age >= MAX_AGE_MS) card.due = true
-      } else if (card.failedAt !== undefined && !this.reading.has(target.key) && now - card.failedAt >= RETRY_MS) card.due = true
+        else if (!differs(card) && idle && (!target.lastEdited || !card.lasting) && now - card.readAt >= MAX_AGE_MS) card.due = true
+      }
       cards.set(target.key, card)
     }
     this.cards = cards
-    this.pump()
-    this.wake()
+    this.retry()
   }
 
   targets(): Target[] {
@@ -97,8 +98,22 @@ export class TopicReader {
     return open ? { done: this.cards.size - open, total: this.cards.size } : undefined
   }
 
+  /** The topics with cards that are still to be read, or that came after the list of version `since` was built. */
+  topicsReading(since: number) {
+    const topics = new Map<string, { left: number; total: number }>()
+    for (const [key, card] of this.cards) {
+      if (!card.entry || failed(card)) continue
+      const topic = topics.get(card.entry.topic) ?? { left: 0, total: 0 }
+      topics.set(card.entry.topic, topic)
+      topic.total += 1
+      if (card.changed > since || (!card.quiet && (card.due || this.reading.has(key)))) topic.left += 1
+    }
+    for (const [name, { left }] of topics) if (!left) topics.delete(name)
+    return topics
+  }
+
   unread() {
-    return [...this.cards.values()].filter(card => card.failedAt !== undefined)
+    return [...this.cards.values()].filter(failed)
       .map(({ target }) => ({ card_key: target.key, title: target.title }))
   }
 
@@ -108,20 +123,31 @@ export class TopicReader {
   }
 
   private pump() {
-    for (const [key, card] of this.cards) {
-      if (!card.due || this.reading.has(key)) continue
-      if (card.quiet ? this.quietKey === undefined : this.reading.size - (this.quietKey === undefined ? 0 : 1) < AT_ONCE) void this.read(key, card)
+    const start = (quiet: boolean, free: () => boolean) => {
+      for (const [key, card] of this.cards)
+        if (card.due && card.quiet === quiet && !this.reading.has(key) && free()) void this.read(key, card)
     }
+    start(false, () => this.reading.size - this.quiet.size < AT_ONCE)
+    start(true, () => !this.quiet.size || this.reading.size < AT_ONCE)
   }
 
-  /** Looks again by itself while a copy does not match its topic. Ends after the last try. */
-  private wake() {
-    if (this.timer || ![...this.cards.values()].some(card => card.tries < QUIET_TRIES && differs(card))) return
-    this.timer = setTimeout(() => {
-      this.timer = undefined
-      if (this.source) this.ensure(this.source)
-    }, RETRY_MS)
-    this.timer.unref?.()
+  /** Reads the cards again that failed or do not match their topic, and comes back by itself for the next one. */
+  private retry() {
+    const now = Date.now()
+    let next = Infinity
+    for (const [key, card] of this.cards) {
+      if (card.due || this.reading.has(key) || !(failed(card) || differs(card))) continue
+      const left = card.readAt + wait(card) - now
+      if (left <= 0) Object.assign(card, { due: true, quiet: true })
+      // After its tries a card that only does not match waits for the next request.
+      else if (failed(card) || card.tries < QUIET_TRIES) next = Math.min(next, left)
+    }
+    clearTimeout(this.timer)
+    if (next < Infinity) {
+      this.timer = setTimeout(() => this.retry(), next)
+      this.timer.unref?.()
+    }
+    this.pump()
   }
 
   private async read(key: string, card: Card) {
@@ -129,7 +155,7 @@ export class TopicReader {
     const { target, quiet } = card
     this.reading.add(key)
     if (quiet) {
-      this.quietKey = key
+      this.quiet.add(key)
       card.tries += 1
     }
     card.due = false
@@ -146,7 +172,7 @@ export class TopicReader {
       }
     } catch { /* The card is named as unread. */ }
     this.reading.delete(key)
-    if (quiet) this.quietKey = undefined
+    this.quiet.delete(key)
     // Not the same entry: the card was decided or left the list while it was read.
     if (this.cards.get(key) === card) {
       card.readAt = Date.now()
@@ -156,11 +182,10 @@ export class TopicReader {
         card.copy = copy
         card.lasting = lasting
         card.failedAt = copy ? undefined : card.readAt
-        if (quiet ? !differs(card) : copy || before) this.version += 1
+        if (quiet ? !differs(card) : copy || before) card.changed = ++this.version
       }
       if (!card.due) card.quiet = false
     }
-    this.pump()
-    this.wake()
+    this.retry()
   }
 }

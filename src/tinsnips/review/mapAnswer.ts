@@ -112,7 +112,7 @@ export function mapQueueAnswer(answer: TinsnipsQueueAnswer): QueueAnswer {
       gathering: answer.counts.gathering,
     },
     cards,
-    topics: (answer.topics ?? []).map(group => ({ name: group.name, cards: group.cards.map(mapTopicCard) })),
+    topics: (answer.topics ?? []).map(group => ({ name: group.name, cards: group.cards.map(mapTopicCard), reading: group.reading })),
   }
 }
 

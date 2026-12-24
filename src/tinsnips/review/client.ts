@@ -41,7 +41,7 @@ export interface TinSnipsClient {
   loadQueue(onCount?: (count: number) => void, wait?: boolean): Promise<QueueAnswer>
   loadCard(cardId: string): Promise<CardAnswer>
   refreshEvidence(cardId: string, operationId: string): Promise<CardAnswer>
-  skip(input: SkipInput): Promise<CardReceipt>
+  skip(input: SkipInput, onProgress?: (progress: ApproveProgress) => void): Promise<CardReceipt>
   restoreSkip(cardId: string, skipId: string): Promise<void>
   approve(
     items: ApproveItem[],

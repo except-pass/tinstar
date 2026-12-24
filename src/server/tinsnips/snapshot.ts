@@ -189,6 +189,7 @@ export class SnapshotKeeper {
       // The board was not listed again, so the list keeps its age.
       now: held && (() => held.answer.taken_at),
     })
+    answer.topics = this.readingTopics(answer.topics, topicVersion)
     return { valid: true, answer, packets, copies, topicsFile: JSON.stringify(input.topics), built: { ...input, rows }, topicVersion }
   }
 
@@ -206,6 +207,15 @@ export class SnapshotKeeper {
     return next
   }
 
+  /** Says per topic how many cards are still to be read. A topic is also named before its first card is there. */
+  private readingTopics(topics: TinsnipsQueueAnswer['topics'], version: number) {
+    const reading = this.topicReader.topicsReading(version)
+    const listed = (topics ?? []).map(group => ({ ...group, reading: reading.get(group.name) }))
+    const names = new Set(listed.map(group => group.name))
+    return [...listed, ...[...reading].filter(([name]) => !names.has(name)).map(([name, left]) => ({ name, cards: [], reading: left }))]
+      .filter(group => group.cards.length || group.reading)
+  }
+
   /** Adds how far the reading is at this moment. */
   private withReading(snapshot: CachedSnapshot): CachedSnapshot {
     const { topics_reading: _reading, topic_unread: _unread, ...answer } = snapshot.answer
@@ -215,6 +225,8 @@ export class SnapshotKeeper {
     const reading = this.topicReader.progress()
       ?? (snapshot.built && snapshot.topicVersion !== this.topicReader.version ? { done: total, total } : undefined)
     return { ...snapshot, answer: { ...answer,
+      // A list restored after a restart keeps the numbers it was saved with.
+      ...(snapshot.topicVersion === undefined ? {} : { topics: this.readingTopics(answer.topics, snapshot.topicVersion) }),
       ...(reading ? { refreshing: true, topics_reading: reading } : {}),
       ...(unread.length ? { topic_unread: unread } : {}) } }
   }
