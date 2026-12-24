@@ -118,9 +118,9 @@ it('asks for new clips only when a verdict was saved', async () => {
   const verdictSaved = vi.fn()
   const scope = { source: source(), store, refuseWrite: async () => null, invalidate: () => {}, verdictSaved }
   const answer = () => ({ review_run: { card_key: 'DEMO-1', state: 'running', kind: 'review', message: null, started_at: null, finished_at: null, packet_version: 'pkt-1' } }) as unknown as TinsnipsReviewAnswer
-  await new Reviews(async () => { throw new Error('unavailable') }, root).run(scope, target, packet, answer(), null, () => {})
+  await new Reviews(async () => { throw new Error('unavailable') }, root).run(scope, target, packet, answer(), null, () => {}, async () => {})
   expect(verdictSaved).not.toHaveBeenCalled()
-  await new Reviews(async () => verdict(null), root).run(scope, target, packet, answer(), null, () => {})
+  await new Reviews(async () => verdict(null), root).run(scope, target, packet, answer(), null, () => {}, async () => {})
   expect(verdictSaved).toHaveBeenCalledWith('DEMO-1')
 })
 
