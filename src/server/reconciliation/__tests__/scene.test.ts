@@ -96,6 +96,15 @@ it('resolves standalone dispatch keys for missing workers, backlog waits and con
     data.backlog = [{ ...row, ...plan }]
     expect(findings(source, 'legitimate-wait-planned').map(f => [f.cardIds, f.workerWaitOnly])).toEqual([[[native.id], undefined]])
   }
+  data.backlog = [{ ...row, state: 'done' }]
+  data.tasks = [task(row.id, null, { dispatchProvenance: row.dispatchProvenance })]
+  source.jiraDispatch = observation({ ...source.intentions.data!, cards: [] })
+  const boardOnly = reconcileScene(source, now)
+  expect(boardOnly.backlog[0]?.source.cardReferences.map(ref => ref.pageId)).toEqual([native.id])
+  expect(boardOnly.claims.some(claim => claim.cardId === native.id)).toBe(false)
+  source.jiraDispatch = observation({ ...source.intentions.data!, cards: [native] })
+  expect(reconcileScene(source, now).claims).toContainEqual(expect.objectContaining({ cardId: native.id, verification: 'confirmed' }))
+  data.tasks = []
   data.backlog = [{ ...row, state: 'queued', cardReferences: expectedBacklog(b).cardReferences }]
   expect(findings(source, 'unverified-conflicting').flatMap(f => f.cardIds).sort()).toEqual([b, native.id].sort())
   expect(findings(source, 'legitimate-wait-planned')).toHaveLength(0)

@@ -103,6 +103,16 @@ export function formatRelevantEvidence({ label, url }: ProofLink): string {
   return `${label.slice(0, 498 - url.length)}: ${url}`
 }
 
+export function ownerNextAction(verdict: InspectorVerdict): string | null {
+  const { action, unmet_criterion_ids } = verdict.recommendation
+  const step = verdict.exception_record.proposed_next_action
+  if (action === 'accept' || !step || !/(?:^|[.!?]\s+|\n)\s*(?:accept|approve)\b/i.test(step)) return step
+  const unmet = verdict.findings.filter(f => unmet_criterion_ids.includes(f.criterion_id))
+  return unmet.length
+    ? `${verdict.proposed_verb} — ${unmet.map(f => f.criterion_id).join(', ')}`.slice(0, 1000)
+    : verdict.proposed_verb
+}
+
 function formatExceptionQuestion(verdict: InspectorVerdict): string | null {
   const { key_question, comparison } = verdict.exception_record
   if (!key_question || !comparison) return key_question
@@ -323,7 +333,7 @@ export function buildQueueAuditReport(input: BuildQueueAuditInput): QueueAuditRe
       effort_saved_estimate: verdict.effort_saved_estimate,
       awaiting_short: verdict.exception_record.needed,
       exception_question: formatExceptionQuestion(verdict),
-      proposed_next_action: verdict.exception_record.proposed_next_action,
+      proposed_next_action: ownerNextAction(verdict),
       conflicting_comments: verdict.conflicting_comments,
       unavailable_sources: verdict.unavailable_sources,
       ...(backgroundContext.length > 0 ? { background_context: backgroundContext } : {}),
