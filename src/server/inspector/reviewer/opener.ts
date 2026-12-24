@@ -50,7 +50,29 @@ const WANTS_RUN_RE = /\b(?:actions?\s+runs?|workflow\s+runs?|github\s+(?:actions
 const WANTS_PICTURE_RE = /\b(?:pictures?|images?|screenshots?|photos?)\b/i
 const WANTS_RECORDING_RE = /\b(?:recordings?|videos?|clips?)\b/i
 const WANTS_TEXT_FILE_RE = /\b(?:attachments?|files?|logs?|txt|csv|json|markdown|readings?|outputs?)\b/i
-const REQUESTED_RECORDING_NAME_RE = /\b[\w.-]+\.(?:mp4|webm|mov)\b/gi
+const RECORDING_NAME_STOP = new Set([
+  'open', 'the', 'a', 'an', 'this', 'that', 'recording', 'recordings', 'video', 'videos',
+  'clip', 'clips', 'attachment', 'attachments', 'file', 'files', 'named', 'called', 'please',
+])
+
+export function requestedRecordingFilenames(text: string): string[] {
+  const names: string[] = []
+  const re = /\.(?:mp4|webm|mov)\b/gi
+  let match: RegExpExecArray | null
+  while ((match = re.exec(text))) {
+    const tokens = text.slice(0, match.index).split(/[\s"'`()]+/).filter(Boolean)
+    const kept: string[] = []
+    for (let i = tokens.length - 1; i >= 0; i--) {
+      const token = tokens[i]!
+      if (RECORDING_NAME_STOP.has(token.toLowerCase())) break
+      kept.unshift(token)
+    }
+    const stem = kept.join(' ').trim()
+    if (!stem) continue
+    names.push(`${stem}${text.slice(match.index, match.index + match[0].length)}`)
+  }
+  return [...new Set(names)]
+}
 
 const MAX_PRS_PER_CARD = 3
 const MAX_RUNS_PER_CARD = 8
@@ -1333,10 +1355,13 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     const wantsRun = WANTS_RUN_RE.test(requestText)
     const wantsCard = WANTS_CARD_RE.test(requestText)
     const wantsPicture = WANTS_PICTURE_RE.test(requestText)
-    const wantsRecording = WANTS_RECORDING_RE.test(requestText)
-    const requestedRecordingNames = [...requestText.matchAll(REQUESTED_RECORDING_NAME_RE)].map(match => match[0]!)
+    const requestedRecordingNames = requestedRecordingFilenames(requestText)
+    const wantsRecording = WANTS_RECORDING_RE.test(requestText) || requestedRecordingNames.length > 0
     const textRequestCorpus = wantsRecording
-      ? requestText.replace(WANTS_RECORDING_RE, ' ').replace(REQUESTED_RECORDING_NAME_RE, ' ').replace(/\battachments?\b/gi, ' ')
+      ? requestedRecordingNames.reduce(
+        (corpus, name) => corpus.replaceAll(name, ' '),
+        requestText.replace(WANTS_RECORDING_RE, ' ').replace(/\battachments?\b/gi, ' '),
+      )
       : requestText
     const wantsTextFile = WANTS_TEXT_FILE_RE.test(textRequestCorpus)
     const linkedEvidence = /\blinked evidence\b/i.test(requestText)

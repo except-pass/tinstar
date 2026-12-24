@@ -1,13 +1,12 @@
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { runInspectorCli } from '../cli'
 import * as runner from '../runner'
-import { reconstructReviewEpisodes } from '../history'
+import { QuotaRefusalError } from '../runner'
 import {
   ACCEPT_THIS_QUESTION,
-  applyOwnerNoteAction,
   buildOwnerNoteCardInput,
   buildOwnerNoteReaderPrompt,
   cutCommentText,
@@ -19,7 +18,6 @@ import {
   type OwnerNoteInvoker,
   type OwnerNoteReaderInvoker,
 } from '../ownerNote'
-import { buildPacketFromEpisode } from '../replay'
 import { inspectorVerdictSchema, type InspectorVerdict, type OwnerNote, type RawWorkCardRecord } from '../types'
 
 function makeVerdict(overrides: Partial<InspectorVerdict> = {}): InspectorVerdict {
@@ -163,7 +161,7 @@ function unansweredDraft(): OwnerNoteDraft {
   return {
     asked_for: 'The nightly export should finish quickly.',
     got: 'The nightly export still runs.',
-    not_perfect: 'Nobody answered why it is still slow.',
+    not_perfect: 'Nobody answered why the nightly export is still slow.',
     question: null,
     more: null,
     blocker: null,
@@ -255,25 +253,28 @@ const matchingReader: OwnerNoteReaderInvoker = async ({ prompt }) => {
 }
 
 describe('owner note', () => {
-  it('sends back a card whose 24 runs take 3 hours after one run took 70 seconds', async () => {
+  it('describes odd numbers without changing the judged action', async () => {
     const invokeNote: OwnerNoteInvoker = async () => ({
       draft: sendBackDraft(),
       usage: { input_tokens: 11, output_tokens: 9 },
     })
-    const result = await writeOwnerNote(makeVerdict(), oddCard, { invokeNote, invokeReader: matchingReader })
-    expect(result.verdict.recommendation.action).toBe('return')
-    expect(result.verdict.proposed_verb).toBe('Reject Review')
+    const verdict = makeVerdict()
+    const result = await writeOwnerNote(verdict, oddCard, { invokeNote, invokeReader: matchingReader })
+    expect(result.verdict.recommendation.action).toBe('accept')
+    expect(result.verdict.proposed_verb).toBe('Accept Final')
+    expect(result.verdict.recommendation.eligible).toBe(true)
     expect(result.note?.odd_numbers?.numbers_quoted).toContain('70')
     expect(result.note?.question).toBeNull()
     expect(result.note?.owner_decision).toBeNull()
     expect(result.note?.team_question).toMatch(/3 hours/)
-    expect(result.verdict.recommendation.remaining_question).toBe(result.note?.team_question)
+    expect(result.verdict.recommendation.remaining_question).toBe(verdict.recommendation.remaining_question)
     expect(ownerFacingNoteText(result.note!)).toMatch(/You asked for:/)
     expect(ownerFacingNoteText(result.note!)).toMatch(/You got:/)
     expect(ownerFacingNoteText(result.note!)).not.toMatch(/\?/)
     expect(ownerFacingNoteText(result.note!)).not.toMatch(/packet|criterion|revision|scope|disposition|verdict/i)
     expect(result.calls).toBe(2)
     expect(result.tokens).toBe(30)
+    expect(result.verdict.model_calls).toBe(2)
   })
 
   it('keeps the owner question off the owner text and returns the card to the team', async () => {
@@ -421,18 +422,25 @@ describe('owner note', () => {
   })
 
   it('asks Accept this? on a proven card even when the model wrote a work-order question', async () => {
-    const invokeNote: OwnerNoteInvoker = async () => ({
-      draft: {
-        ...finishedDraft(),
-        question: 'Open the follow-up card and verify the proof?',
-        owner_decision: {
-          question: 'Open the follow-up card and verify the proof?',
-          on_yes: 'The team opens the card.',
-          on_no: 'The card stays open.',
-          recommendation: 'Do not ask the owner to open cards.',
-        },
-      },
-    })
+    let writes = 0
+    const invokeNote: OwnerNoteInvoker = async () => {
+      writes++
+      if (writes === 1) {
+        return {
+          draft: {
+            ...finishedDraft(),
+            question: 'Open the follow-up card and verify the proof?',
+            owner_decision: {
+              question: 'Open the follow-up card and verify the proof?',
+              on_yes: 'The team opens the card.',
+              on_no: 'The card stays open.',
+              recommendation: 'Do not ask the owner to open cards.',
+            },
+          },
+        }
+      }
+      return { draft: finishedDraft() }
+    }
     const result = await writeOwnerNote(makeVerdict({
       card_key: 'DEMO-75',
       short_reason: 'The proof run finished in 4 minutes.',
@@ -558,8 +566,61 @@ describe('owner note', () => {
     }, card, judgment).some(e => e.includes('not_perfect'))).toBe(true)
     expect(ownerNoteCheckErrors({
       ...base,
-      not_perfect: 'The 24 sizes took 3 hours.',
+      not_perfect: 'The 24 size search finished.',
     }, card, judgment).some(e => e.includes('not_perfect'))).toBe(false)
+    expect(ownerNoteCheckErrors({
+      ...base,
+      got: 'The batch has 250 units.',
+    }, {
+      ...card,
+      cardText: `${card.cardText}\nThe batch has 1,250 units and a delta of -5.`,
+    }, judgment).some(e => e.includes('250'))).toBe(true)
+    expect(ownerNoteCheckErrors({
+      ...base,
+      got: 'The delta is 5.',
+    }, {
+      ...card,
+      cardText: `${card.cardText}\nThe batch has 1,250 units and a delta of -5.`,
+    }, judgment).some(e => e.includes('5'))).toBe(true)
+    expect(ownerNoteCheckErrors({
+      ...base,
+      not_perfect: 'The export colour is wrong.',
+    }, card, {
+      ...judgment,
+      action: 'gathering',
+      short_reason: 'Need the timing log.',
+      open_question: 'Need the timing log?',
+      findings: [{
+        criterion_id: 'AC-01',
+        state: 'unknown',
+        basis: 'reported',
+        verifier: null,
+        checked_at: null,
+        evidence_ids: [],
+        remaining_gap: 'The export timing log is missing',
+        note: 'The export timing log is missing.',
+      }],
+    }).some(e => e.includes('actual outstanding issue'))).toBe(true)
+    expect(ownerNoteCheckErrors({
+      ...base,
+      not_perfect: 'No PDF.',
+      question: null,
+      team_question: 'Please add the PDF.',
+    }, card, {
+      ...judgment,
+      action: 'gathering',
+      short_reason: 'No PDF',
+      findings: [{
+        criterion_id: 'AC-01',
+        state: 'unknown',
+        basis: 'reported',
+        verifier: null,
+        checked_at: null,
+        evidence_ids: [],
+        remaining_gap: 'No PDF',
+        note: 'No PDF',
+      }],
+    }).some(e => e.includes('actual outstanding issue'))).toBe(false)
     expect(ownerNoteCheckErrors({
       ...base,
       not_perfect: null,
@@ -630,7 +691,7 @@ describe('owner note', () => {
     })
     const result = await writeOwnerNote(makeVerdict(), oddCard, { invokeNote, invokeReader })
     expect(result.note?.reader_failed).toBe(false)
-    expect(result.verdict.recommendation.action).toBe('return')
+    expect(result.verdict.recommendation.action).toBe('accept')
     expect(result.note?.question).toBeNull()
   })
 
@@ -654,23 +715,8 @@ describe('owner note', () => {
     expect(result.note?.got).toMatch(/70 seconds/)
   })
 
-  it('never turns a return or gathering result into accept', () => {
-    const note = sampleNote({ odd_numbers: null, team_question: null, question: ACCEPT_THIS_QUESTION })
-    const returned = applyOwnerNoteAction(makeVerdict({
-      recommendation: {
-        action: 'return',
-        destination: 'Queued',
-        eligible: false,
-        blockers: ['Gap'],
-        remaining_question: null,
-        intent: 'Return the card.',
-        unmet_criterion_ids: [],
-      },
-      proposed_verb: 'Reject Review',
-      proposed_next_status: 'Queued',
-    }), note)
-    expect(returned.recommendation.action).toBe('return')
-    const gathering = applyOwnerNoteAction(makeVerdict({
+  it('never changes the judged action, destination, eligibility, question, or status', async () => {
+    const gathering = makeVerdict({
       recommendation: {
         action: 'gathering',
         destination: null,
@@ -682,73 +728,52 @@ describe('owner note', () => {
       },
       proposed_verb: 'Gather Evidence',
       proposed_next_status: 'Ready for Review (Open)',
-    }), {
-      ...note,
-      question: null,
-      odd_numbers: {
-        numbers_quoted: '70 24 3',
-        why_they_do_not_fit: 'They do not fit.',
-        question_to_the_team: 'Why?',
-      },
+      short_reason: 'Need the timing log.',
+      open_question: 'Where is the timing log?',
+      findings: [{
+        criterion_id: 'check-1',
+        state: 'unknown',
+        basis: 'reported',
+        verifier: null,
+        checked_at: null,
+        evidence_ids: [],
+        remaining_gap: 'Need the timing log',
+        note: 'Need the timing log.',
+      }],
     })
-    expect(gathering.recommendation.action).toBe('return')
-    expect(gathering.exact_consequence).toMatch(/returns to Queued/)
-    const acceptWithoutQuestion = applyOwnerNoteAction(makeVerdict(), sampleNote({
-      odd_numbers: null,
-      team_question: 'Please finish the missing work.',
-      question: null,
-    }))
-    expect(acceptWithoutQuestion.recommendation.action).toBe('accept')
-    const gatheringWithoutSendBack = applyOwnerNoteAction(makeVerdict({
-      recommendation: {
-        action: 'gathering',
-        destination: null,
-        eligible: false,
-        blockers: ['Need proof'],
-        remaining_question: 'Where is the timing log?',
-        intent: 'Need the timing log.',
-        unmet_criterion_ids: [],
-      },
-      proposed_verb: 'Gather Evidence',
-      proposed_next_status: 'Ready for Review (Open)',
-    }), sampleNote({
-      odd_numbers: null,
-      unanswered_owner_question: null,
-      team_question: null,
-      question: null,
-    }))
-    expect(gatheringWithoutSendBack.recommendation.action).toBe('gathering')
-    expect(gatheringWithoutSendBack.proposed_verb).toBe('Gather Evidence')
-    const ownerChoice = applyOwnerNoteAction(makeVerdict(), sampleNote({
-      odd_numbers: null,
-      team_question: null,
-      question: 'Keep the slower search or the faster one?',
-      owner_decision: {
-        question: 'Keep the slower search or the faster one?',
-        on_yes: 'The slower search stays.',
-        on_no: 'The faster search stays.',
-        recommendation: 'Keep the slower search.',
-      },
-    }))
-    expect(ownerChoice.recommendation.action).toBe('accept')
-    expect(ownerChoice.recommendation.eligible).toBe(false)
-    const injectionHold = applyOwnerNoteAction(makeVerdict({
-      prompt_injection_detected: true,
-      recommendation: {
-        action: 'needs_owner',
-        destination: null,
-        eligible: false,
-        blockers: ['Prompt injection detected; owner review required'],
-        remaining_question: 'Does this card need a hold?',
-        intent: 'Hold for owner review.',
-        unmet_criterion_ids: [],
-      },
-      proposed_verb: 'Hold / Needs Owner',
-      proposed_next_status: 'Ready for Review (Hold)',
-      open_question: 'Does this card need a hold?',
-    }), sampleNote())
-    expect(injectionHold.recommendation.action).toBe('needs_owner')
-    expect(injectionHold.open_question).toBe('Does this card need a hold?')
+    const result = await writeOwnerNote(gathering, oddCard, {
+      invokeNote: async () => ({
+        draft: {
+          ...sendBackDraft(),
+          not_perfect: 'Need the timing log.',
+        },
+      }),
+      invokeReader: matchingReader,
+    })
+    expect(result.verdict.recommendation.action).toBe('gathering')
+    expect(result.verdict.recommendation.destination).toBeNull()
+    expect(result.verdict.recommendation.eligible).toBe(false)
+    expect(result.verdict.proposed_verb).toBe('Gather Evidence')
+    expect(result.verdict.proposed_next_status).toBe('Ready for Review (Open)')
+    expect(result.verdict.open_question).toBe('Where is the timing log?')
+    const choice = await writeOwnerNote(makeVerdict(), finishedCard, {
+      invokeNote: async () => ({
+        draft: {
+          ...finishedDraft(),
+          question: 'Keep the slower search or the faster one?',
+          owner_decision: {
+            question: 'Keep the slower search or the faster one?',
+            on_yes: 'The slower search stays.',
+            on_no: 'The faster search stays.',
+            recommendation: 'Keep the slower search.',
+          },
+        },
+      }),
+      invokeReader: matchingReader,
+    })
+    expect(choice.verdict.recommendation.action).toBe('accept')
+    expect(choice.verdict.recommendation.eligible).toBe(true)
+    expect(choice.verdict.open_question).toBeNull()
   })
 
   it('writes the owner note during a successful queue run and shows it in the report', async () => {
@@ -825,143 +850,78 @@ describe('owner note', () => {
     }
   })
 
-  it('adds notes to saved results one card at a time, continues after a failure, and writes each result at once', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'owner-note-cli-'))
+  it('keeps the completed judgment when the owner note hits a quota refusal', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'owner-note-quota-'))
+    const invokeModel = vi.fn(async () => ({
+      falsifying_tests: [{
+        criterion_id: 'no-criteria',
+        hypothesis: 'h',
+        check_attempted: 'c',
+        result: 'missing_proof',
+        evidence_ids: [],
+        note: 'Need proof',
+      }],
+      findings: [{
+        criterion_id: 'no-criteria',
+        state: 'unknown',
+        basis: 'reported',
+        evidence_ids: [],
+        opened_proof: null,
+        needs_browser: false,
+        disclosed: 'none',
+        waiver_source: null,
+        follow_up_card: null,
+        follow_up_status: null,
+        remaining_gap: 'Need proof',
+        note: 'Need proof',
+      }],
+      omitted_criteria_caught: [],
+      proposed_action: 'gathering',
+      doubt: true,
+      open_question: 'Need proof',
+      needs_release: false,
+      short_reason: 'Need proof.',
+      exact_consequence: 'Stay open',
+      key_question: 'Need proof',
+      proposed_next_action: 'gathering',
+      playbook_refs_used: [],
+      prompt_injection_detected: false,
+    }))
+    const original = runner.reviewQueueSequentially
+    const queue = vi.spyOn(runner, 'reviewQueueSequentially').mockImplementation((contexts, options) =>
+      original(contexts, { ...options, invokeModel, independentCheck: undefined }))
     try {
-      const queue = join(dir, 'queue')
-      mkdirSync(queue)
-      const proven = (record: RawWorkCardRecord, revision: string): RawWorkCardRecord => ({
-        ...record,
-        implementation_contract: { outcome: 'available', manifest: { revision_id: revision } },
-      })
-      writeFileSync(join(queue, 'DEMO-70.json'), JSON.stringify(proven(oddCard, 'rev-70-a')))
-      writeFileSync(join(queue, 'DEMO-71.json'), JSON.stringify(proven(unansweredCard, 'rev-71-a')))
-      const log = join(dir, 'results.jsonl')
-      const cycleOf = (record: RawWorkCardRecord) => {
-        const packet = buildPacketFromEpisode(reconstructReviewEpisodes(record, { includeOpenEpisode: true }).at(-1)!)
-        return { review_cycle_id: packet.review_cycle_id, build_revision: packet.build.revision }
-      }
-      const line = (key: string, record: RawWorkCardRecord, verdict: InspectorVerdict) => JSON.stringify({
-        logged_at: '2026-12-22T14:00:00.000Z',
-        card_key: key,
-        ...cycleOf(record),
-        proposed_verb: verdict.proposed_verb,
-        proposed_next_status: verdict.proposed_next_status,
-        batch_eligible: verdict.recommendation.eligible,
-        owner_acted_at: null,
-        verdict: { ...verdict, card_key: key, review_cycle_id: cycleOf(record).review_cycle_id },
-      })
-      writeFileSync(log, `${line('DEMO-70', proven(oddCard, 'rev-70-a'), makeVerdict())}\n${line('DEMO-71', proven(unansweredCard, 'rev-71-a'), makeVerdict({ card_key: 'DEMO-71' }))}\n`)
-      const out = join(dir, 'noted.jsonl')
-      let printed = ''
+      writeFileSync(join(dir, 'DEMO-70.json'), JSON.stringify({
+        ...oddCard,
+        card: { ...oddCard.card, status: 'Ready for Review' },
+      }))
+      writeFileSync(join(dir, 'DEMO-75.json'), JSON.stringify({
+        ...finishedCard,
+        card: { ...finishedCard.card, status: 'Ready for Review' },
+      }))
+      let stdout = ''
       await runInspectorCli(
-        ['note', '--log', log, '--queue', queue, '--cards', 'DEMO-70,DEMO-71', '--out', out],
-        text => { printed += text },
+        ['--mode', 'queue', '--cards', dir, '--out', join(dir, 'report.md'), '--log', join(dir, 'log.jsonl')],
+        text => { stdout += text },
         {
-          invokeNote: async ({ prompt }) => {
-            if (prompt.includes('"card_key": "DEMO-70"')) {
-              throw new Error('note failed for DEMO-70')
-            }
-            return { draft: unansweredDraft(), usage: { input_tokens: 3, output_tokens: 5 } }
+          invokeNote: async () => {
+            throw new QuotaRefusalError('429 quota exceeded')
           },
           invokeReader: matchingReader,
         },
       )
-      expect(printed).toMatch(/DEMO-70 failed/)
-      expect(printed).toMatch(/DEMO-71 calls=\d+ seconds=[\d.]+ tokens=\d+/)
-      const saved = readFileSync(out, 'utf8').trim().split('\n').map(row => JSON.parse(row) as { card_key: string; verdict: InspectorVerdict })
-      expect(saved).toHaveLength(2)
-      expect(saved[0]?.verdict.short_reason).toBe('The 24 size search finished.')
-      expect(saved[1]?.verdict.owner_note?.team_question).toBe('Why is the nightly export still slow?')
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  it('refuses to overwrite the input log and ignores a saved judgment from another cycle', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'owner-note-match-'))
-    try {
-      const queue = join(dir, 'queue')
-      mkdirSync(queue)
-      const provenCard = {
-        ...oddCard,
-        implementation_contract: { outcome: 'available' as const, manifest: { revision_id: 'rev-70-a' } },
+      const audit = JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8')) as {
+        cards: Array<{ card_key: string; short_reason: string; proposed_verb: string }>
       }
-      writeFileSync(join(queue, 'DEMO-70.json'), JSON.stringify(provenCard))
-      const packet = buildPacketFromEpisode(reconstructReviewEpisodes(provenCard, { includeOpenEpisode: true }).at(-1)!)
-      const log = join(dir, 'results.jsonl')
-      writeFileSync(log, `${JSON.stringify({
-        logged_at: '2026-12-22T14:00:00.000Z',
-        card_key: 'DEMO-70',
-        review_cycle_id: 'old-cycle',
-        build_revision: packet.build.revision,
-        proposed_verb: 'Accept Final',
-        proposed_next_status: 'Done',
-        batch_eligible: true,
-        owner_acted_at: null,
-        verdict: makeVerdict({ review_cycle_id: 'old-cycle' }),
-      })}\n`)
-      const original = readFileSync(log, 'utf8')
-      await expect(runInspectorCli(
-        ['note', '--log', log, '--queue', queue, '--cards', 'DEMO-70', '--out', log],
-        () => {},
-      )).rejects.toThrow(/must not be the same file/)
-      expect(readFileSync(log, 'utf8')).toBe(original)
-      const symlinkOut = join(dir, 'log-link.jsonl')
-      symlinkSync(log, symlinkOut)
-      await expect(runInspectorCli(
-        ['note', '--log', log, '--queue', queue, '--cards', 'DEMO-70', '--out', symlinkOut],
-        () => {},
-      )).rejects.toThrow(/must not be the same file/)
-      expect(readFileSync(log, 'utf8')).toBe(original)
-      const hardOut = join(dir, 'log-hard.jsonl')
-      linkSync(log, hardOut)
-      await expect(runInspectorCli(
-        ['note', '--log', log, '--queue', queue, '--cards', 'DEMO-70', '--out', hardOut],
-        () => {},
-      )).rejects.toThrow(/must not be the same file/)
-      expect(readFileSync(log, 'utf8')).toBe(original)
-      const out = join(dir, 'noted.jsonl')
-      let printed = ''
-      await runInspectorCli(
-        ['note', '--log', log, '--queue', queue, '--cards', 'DEMO-70', '--out', out],
-        text => { printed += text },
-        { invokeNote: async () => ({ draft: sendBackDraft() }), invokeReader: matchingReader },
-      )
-      expect(printed).toMatch(/DEMO-70 failed: No saved result for DEMO-70 matching this review cycle and build/)
+      expect(audit.cards.find(card => card.card_key === 'DEMO-70')?.proposed_verb).not.toBe('Not Reviewed')
+      expect(audit.cards.find(card => card.card_key === 'DEMO-70')?.short_reason).toBeTruthy()
+      expect(audit.cards.find(card => card.card_key === 'DEMO-75')?.proposed_verb).toBe('Not Reviewed')
+      expect(stdout).toMatch(/DEMO-70/)
+      const logged = readFileSync(join(dir, 'log.jsonl'), 'utf8').trim().split('\n').filter(Boolean)
+        .map(line => JSON.parse(line) as { card_key: string })
+      expect(logged.map(entry => entry.card_key)).toEqual(['DEMO-70'])
     } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  it('refuses a saved judgment when the card build cannot be proven', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'owner-note-unproven-'))
-    try {
-      const queue = join(dir, 'queue')
-      mkdirSync(queue)
-      writeFileSync(join(queue, 'DEMO-70.json'), JSON.stringify(oddCard))
-      const packet = buildPacketFromEpisode(reconstructReviewEpisodes(oddCard, { includeOpenEpisode: true }).at(-1)!)
-      const log = join(dir, 'results.jsonl')
-      writeFileSync(log, `${JSON.stringify({
-        logged_at: '2026-12-22T14:00:00.000Z',
-        card_key: 'DEMO-70',
-        review_cycle_id: packet.review_cycle_id,
-        build_revision: packet.build.revision,
-        proposed_verb: 'Accept Final',
-        proposed_next_status: 'Done',
-        batch_eligible: true,
-        owner_acted_at: null,
-        verdict: makeVerdict({ review_cycle_id: packet.review_cycle_id }),
-      })}\n`)
-      const out = join(dir, 'noted.jsonl')
-      let printed = ''
-      await runInspectorCli(
-        ['note', '--log', log, '--queue', queue, '--cards', 'DEMO-70', '--out', out],
-        text => { printed += text },
-        { invokeNote: async () => ({ draft: sendBackDraft() }), invokeReader: matchingReader },
-      )
-      expect(printed).toMatch(/DEMO-70 failed: Cannot prove review cycle and build for DEMO-70/)
-    } finally {
+      queue.mockRestore()
       rmSync(dir, { recursive: true, force: true })
     }
   })
@@ -1045,9 +1005,15 @@ describe('owner note', () => {
         evidence_requests: [],
       }
       writeFileSync(join(dir, 'packet.json'), JSON.stringify(packet))
+      const resumeComments = [
+        { id: '1', created_at: '2026-12-18T10:00:00Z', author_id: 'shared-account', body: 'Owner words: Why is the nightly export still slow?' },
+        { id: '2', created_at: '2026-12-19T10:00:00Z', author_id: 'owner-chatgpt', body: 'Reject Review via Tin Star (owner-chatgpt)\nReason: return the card' },
+        { id: '3', created_at: '2026-12-20T10:00:00Z', author_id: 'shared-account', body: 'Submit for Review via Tin Star (worker)' },
+      ]
       writeFileSync(join(dir, 'DEMO-71.json'), JSON.stringify({
         ...unansweredCard,
         card: { ...unansweredCard.card, status: 'Ready for Review', description: 'Make the nightly export finish quickly.' },
+        comments: resumeComments,
         implementation_contract: { outcome: 'available', manifest: { revision_id: 'rev-71-a' } },
       }))
       const args = ['--mode', 'queue', '--cards', dir, '--packets', dir, '--resume', '--log', join(dir, 'log.jsonl'), '--out', join(dir, 'report.md')]
@@ -1066,8 +1032,9 @@ describe('owner note', () => {
         card: { ...unansweredCard.card, status: 'Ready for Review', description: 'Make the nightly export finish quickly.' },
         implementation_contract: { outcome: 'available', manifest: { revision_id: 'rev-71-a' } },
         comments: [
-          ...unansweredCard.comments,
-          { id: '3', created_at: '2026-12-22T10:00:00Z', author_id: 'shared-account', body: 'The nightly export is slow because the disk is full.' },
+          { ...resumeComments[0]!, body: 'Owner words: Why is the nightly export still delayed?' },
+          resumeComments[1]!,
+          resumeComments[2]!,
         ],
       }))
       await runInspectorCli(args, () => {}, {

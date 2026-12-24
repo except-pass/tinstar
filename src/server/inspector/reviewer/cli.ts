@@ -41,7 +41,7 @@ import type {
   ReviewEpisode,
   UnavailableSourceNotice,
 } from './types'
-import { runOwnerNoteCli, writeOwnerNote, type WriteOwnerNoteOptions } from './ownerNote'
+import { buildOwnerNoteCardInput, writeOwnerNote, type WriteOwnerNoteOptions } from './ownerNote'
 
 const execFileAsync = promisify(execFile)
 const MAX_CONTRACT_PAGES = 200
@@ -249,10 +249,6 @@ export async function runInspectorCli(
   stdout: (text: string) => void = text => process.stdout.write(text),
   noteOptions: WriteOwnerNoteOptions = {},
 ): Promise<void> {
-  if (args[0] === 'note') {
-    await runOwnerNoteCli(args.slice(1), stdout, noteOptions)
-    return
-  }
   const { values } = parseArgs({
     args,
     options: {
@@ -278,7 +274,6 @@ export async function runInspectorCli(
     stdout(
       [
         'Usage: tsx src/server/inspector/reviewer/cli.ts --mode <replay|queue> --cards <dir> [--packets <dir>] [--mcp-tool <path>] [--server <url>] [--only KEY1,KEY2] [--resume] [--out <file>] [--log <jsonl>] [--model gpt-6.3-astra] [--timeout-ms 300000]',
-        '       tsx src/server/inspector/reviewer/cli.ts note --log <results.jsonl> --queue <mate-list or packets> --cards <keys> --out <file>',
         'Read-only dry-run Inspector runner. Always invokes a fresh headless model per card; never writes to Jira.',
       ].join('\n') + '\n',
     )
@@ -394,12 +389,10 @@ export async function runInspectorCli(
           model: values.model,
           timeoutMs: Number.isFinite(noteTimeoutMs) && noteTimeoutMs > 0 ? noteTimeoutMs : DEFAULT_REVIEWER_TIMEOUT_MS,
         })
-        return {
-          ...noted.verdict,
-          judging_passes: verdict.judging_passes,
-          model_calls: (verdict.model_calls ?? 0) + noted.calls,
-          elapsed_seconds: Math.round(((verdict.elapsed_seconds ?? 0) + noted.seconds) * 1000) / 1000,
+        if (!noted.note) {
+          process.stderr.write(`Owner note for ${verdict.card_key} was not written\n`)
         }
+        return noted.verdict
       } catch (error) {
         if (error instanceof QuotaRefusalError) throw error
         process.stderr.write(`Owner note for ${verdict.card_key} was not written: ${error instanceof Error ? error.message : String(error)}\n`)
@@ -419,7 +412,10 @@ export async function runInspectorCli(
           blocked_action: 'read-only picture attachment inspection',
         }]
       : []
-    for (const record of records) {
+    let resumeQuotaReason: string | null = null
+    let resumeQuotaFrom = records.length
+    for (let recordIndex = 0; recordIndex < records.length; recordIndex++) {
+      const record = records[recordIndex]!
       const key = inferCardKey(record)
       const title = record.card.name?.trim() || key
       const url = record.card.url ?? ''
@@ -473,6 +469,7 @@ export async function runInspectorCli(
       const packet = supplied ?? buildPacketFromEpisode(openEp)
       const { submittedAt, priorComments, buildRevision, contractText, contractIncomplete, verificationPlan } = openEp.asOfInput
       const { revision } = packet.build
+      const noteInput = buildOwnerNoteCardInput(record, { contractText })
       const requirementsHash = (supplied || (buildRevision?.trim() && submittedAt))
         && !/^(?:unknown|unidentified|asof-\d{4}-\d{2}-\d{2})$/i.test(revision)
         && !contractIncomplete && !record.more_comments
@@ -481,6 +478,7 @@ export async function runInspectorCli(
             packet.card_title, title, record.card.description, packet.plan, packet.design_context, verificationPlan, contractText,
             extractRecordedOwnerDecisions(priorComments), record.card.owner, priorComments,
             buildRevision, submittedAt,
+            noteInput.comments, noteInput.contractOrDecisionQuestions, record.comments ?? [],
           ])).digest('hex')
         : undefined
       inputsByKey.set(key, { revision, requirementsHash })
@@ -490,9 +488,20 @@ export async function runInspectorCli(
         && existing.verdict?.review_cycle_id === packet.review_cycle_id && existing.verdict.card_key === key
         && existing.verdict.recommendation.action !== 'accept'
         && !packet.owner_choice && !packet.evidence_requests.some(request => request.state !== 'answered')) {
-        resumedVerdicts.push(await attachOwnerNote(applyConflictingComments(
+        const resumed = applyConflictingComments(
           existing.verdict, priorComments, latestAvailableProofTime(packet, submittedAt), record.card.flagged,
-        )))
+        )
+        try {
+          resumedVerdicts.push(await attachOwnerNote(resumed))
+        } catch (error) {
+          if (error instanceof QuotaRefusalError) {
+            resumedVerdicts.push(resumed)
+            resumeQuotaReason = error.message
+            resumeQuotaFrom = recordIndex + 1
+            break
+          }
+          throw error
+        }
         continue
       }
 
@@ -552,16 +561,39 @@ export async function runInspectorCli(
       return md
     }
 
-    const seq = await reviewQueueSequentially(contexts, {
+    const seq = resumeQuotaReason
+      ? {
+          verdicts: [],
+          failedCards: [],
+          stoppedOnQuota: true,
+          quotaReason: resumeQuotaReason,
+          notReviewed: [
+            ...contexts.map(context => context.packet.card_key),
+            ...records.slice(resumeQuotaFrom).map(record => inferCardKey(record)),
+          ],
+        }
+      : await reviewQueueSequentially(contexts, {
       ...runnerOptions,
       onCardComplete: async verdict => {
-        const noted = await attachOwnerNote(verdict)
-        incrementalVerdicts.push(noted)
-        if (values.log) {
-          const inputs = inputsByKey.get(noted.card_key)!
-          await logRecommendationBeforeOwnerAction(values.log, noted, inputs.revision, null, inputs.requirementsHash)
+        try {
+          const noted = await attachOwnerNote(verdict)
+          incrementalVerdicts.push(noted)
+          if (values.log) {
+            const inputs = inputsByKey.get(noted.card_key)!
+            await logRecommendationBeforeOwnerAction(values.log, noted, inputs.revision, null, inputs.requirementsHash)
+          }
+          await flushReport()
+        } catch (error) {
+          if (error instanceof QuotaRefusalError) {
+            incrementalVerdicts.push(verdict)
+            if (values.log) {
+              const inputs = inputsByKey.get(verdict.card_key)!
+              await logRecommendationBeforeOwnerAction(values.log, verdict, inputs.revision, null, inputs.requirementsHash)
+            }
+            await flushReport()
+          }
+          throw error
         }
-        await flushReport()
       },
       onCardFailed: async failed => {
         incrementalFailed.push({

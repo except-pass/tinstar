@@ -609,6 +609,23 @@ async function invokeStructuredModel({
 export const spawnCodexHeadlessReviewer: HeadlessModelInvoker = async request =>
   modelVerdictDraftSchema.parse(await invokeStructuredModel(request))
 
+const RECORDING_OPENED_SCOPES = new Set([
+  'recording_still_readback',
+  'recording_speech_readback',
+  'recording_pause_readback',
+])
+
+function isRecordingReadback(item: { opened_scope?: string; source?: { kind?: string } }): boolean {
+  return RECORDING_OPENED_SCOPES.has(item.opened_scope ?? '') || RECORDING_OPENED_SCOPES.has(item.source?.kind ?? '')
+}
+
+function withoutPriorRecordingReadbacks(packet: ReviewPacket): ReviewPacket {
+  return {
+    ...packet,
+    evidence: packet.evidence.filter(item => !isRecordingReadback(item as EvidenceItem & { opened_scope?: string })),
+  }
+}
+
 function collectProofLinks(packet: ReviewPacket): ProofLink[] {
   const links: ProofLink[] = []
   const seen = new Set<string>()
@@ -629,24 +646,21 @@ function collectProofLinks(packet: ReviewPacket): ProofLink[] {
 
 export function latestAvailableProofTime(packet: ReviewPacket, submittedAt?: string | null): string | null {
   const times = packet.evidence
-    .filter(e => e.access.status === 'available' && !isEvidenceStaleForBuild(e, packet.build.revision))
+    .filter(e => e.access.status === 'available'
+      && !isEvidenceStaleForBuild(e, packet.build.revision)
+      && !isRecordingReadback(e as EvidenceItem & { opened_scope?: string }))
     .map(e => e.captured_at)
   if (submittedAt) times.push(submittedAt)
   return times.sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null
 }
 
-const RECORDING_OPENED_SCOPES = new Set([
-  'recording_still_readback',
-  'recording_speech_readback',
-  'recording_pause_readback',
-])
-
 function recordingEvidenceOpenedThisRun(
-  item: { opened_scope?: string } | undefined,
+  item: { opened_scope?: string; source?: { kind?: string } } | undefined,
   evidenceId: string,
   openedThisRun: ReadonlySet<string>,
 ): boolean {
-  return !RECORDING_OPENED_SCOPES.has(item?.opened_scope ?? '') || openedThisRun.has(evidenceId)
+  const recording = /^opened-rec-/.test(evidenceId) || isRecordingReadback(item ?? {})
+  return !recording || openedThisRun.has(evidenceId)
 }
 
 function openedInspectorEvidenceIds(
@@ -878,7 +892,7 @@ export async function reviewSinglePacket(
   const runTempDir = mkdtempSync(join(tmpdir(), 'tinstar-inspector-run-'))
   try {
     const overflow = context.packet.plan[0]?.free_text_overflow
-    let packet = { ...context.packet, plan: withFreeTextOverflow(context.packet.plan.flatMap(cleanCardCriterion), overflow) }
+    let packet = withoutPriorRecordingReadbacks({ ...context.packet, plan: withFreeTextOverflow(context.packet.plan.flatMap(cleanCardCriterion), overflow) })
     const request = { model, env, timeoutMs: options.timeoutMs ?? DEFAULT_REVIEWER_TIMEOUT_MS }
     const recordedOwnerDecisions = extractRecordedOwnerDecisions(context.recentComments ?? [], context.cardUrl)
     const sources = { description: context.cardDescription ?? '', decisions: recordedOwnerDecisions }
@@ -2217,7 +2231,20 @@ export async function reviewQueueSequentially(
     try {
       const verdict = await reviewSinglePacket(context, options)
       verdicts.push(verdict)
-      await options.onCardComplete?.(verdict)
+      try {
+        await options.onCardComplete?.(verdict)
+      } catch (error) {
+        if (error instanceof QuotaRefusalError) {
+          return {
+            verdicts,
+            failedCards,
+            stoppedOnQuota: true,
+            quotaReason: error.message,
+            notReviewed: contexts.slice(i + 1).map(c => c.packet.card_key),
+          }
+        }
+        throw error
+      }
     } catch (error) {
       if (error instanceof QuotaRefusalError) {
         return {

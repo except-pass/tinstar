@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createServer } from 'node:http'
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -289,23 +289,41 @@ describe('Inspector recording stills', () => {
   it('keeps a picture when SSIM comparison fails', async () => {
     const dir = makeTempDir()
     const recordingPath = join(dir, 'clip.mp4')
-    writeColorRecording(recordingPath, [
-      { color: 'red', seconds: 2 },
-      { color: 'blue', seconds: 2 },
-    ])
-    const binary = resolveFfmpegBinary()
-    const run = createMemoryLimitedCommandExecutor({ lockFilePath: join(dir, 'media-ssim.lock') })
+    writeFileSync(recordingPath, 'placeholder')
+    const frames = [
+      Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xd9]), Buffer.alloc(64, 1)]),
+      Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xd9]), Buffer.alloc(64, 2)]),
+      Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xd9]), Buffer.alloc(64, 3)]),
+    ]
+    let frameIndex = 0
     const stills = await extractRecordingStills({
       recordingPath,
       outputDir: join(dir, 'stills-ssim'),
-      ffmpegExec: async (args, opts) => {
+      ffmpegExec: async args => {
         if (args.includes('ssim')) {
           return { exitCode: 1, stderr: 'ssim failed', stdout: '', busy: false, timedOut: false }
         }
-        return run(binary, args, opts)
+        if (args.some(arg => arg.includes('showinfo'))) {
+          return { exitCode: 0, stderr: 'pts_time:2.0', stdout: '', busy: false, timedOut: false }
+        }
+        if (args.includes('-frames:v')) {
+          const outputPath = args.at(-1)!
+          writeFileSync(outputPath, frames[Math.min(frameIndex, frames.length - 1)]!)
+          frameIndex++
+          return { exitCode: 0, stderr: '', stdout: '', busy: false, timedOut: false }
+        }
+        return {
+          exitCode: 1,
+          stderr: 'Duration: 00:00:06.00, start: 0.000000, bitrate: 100 kb/s\n  Stream #0:0: Video: h264',
+          stdout: '',
+          busy: false,
+          timedOut: false,
+        }
       },
     })
-    expect(stills.length).toBeGreaterThan(1)
+    expect(frames[0]!.byteLength).toBe(frames[1]!.byteLength)
+    expect(stills.some(still => still.bytes === frames[1]!.byteLength && readFileSync(still.path).equals(frames[1]!))).toBe(true)
+    expect(stills.length).toBeGreaterThan(2)
   })
 
   it('reads a webm recording as well as mp4', async () => {
@@ -695,7 +713,7 @@ describe('Inspector recording pauses as proof', () => {
           return {
             exitCode: 0,
             stdout: '',
-            stderr: 'Input #0, mov,mp4\n  comment: silence_end: 4 | silence_duration: 2\n  Duration: 00:00:03.00, start: 0.000000, bitrate: 100 kb/s\n  Stream #0:1: Audio: aac\n',
+            stderr: 'Input #0, mov,mp4\n  comment: silencedetect silence_end: 4 | silence_duration: 2\n  Duration: 00:00:03.00, start: 0.000000, bitrate: 100 kb/s\n  Stream #0:1: Audio: aac\n',
             busy: false,
             timedOut: false,
           }
@@ -710,7 +728,7 @@ describe('Inspector recording pauses as proof', () => {
       },
     })
     expect(metadataOnly.pauses).toEqual([])
-    expect(metadataOnly.line).toBe('Measured pauses in the sound: none of 0.5 s or longer')
+    expect(metadataOnly.line).toMatch(/not measured/)
 
     const incomplete = await measureRecordingPauses({
       recordingPath: clipPath,
@@ -1170,6 +1188,65 @@ describe('Inspector needs_browser with opened recording proof', () => {
     expect(verdict.findings[0]?.note).toMatch(/pass stopped|remaining_gap/i)
   })
 
+  it('reopens a criterion whose only proof is a prior recording readback', async () => {
+    const stillId = recordingStillEvidenceId('90', 1)
+    let opened = false
+    const verdict = await reviewSinglePacket(
+      {
+        packet: makePacket({
+          card_key: 'DEMO-658',
+          evidence: [{
+            evidence_id: stillId,
+            criterion_ids: ['AC-01'],
+            source: { kind: 'recording_still_readback', id: 'attachment:90', url: 'https://demo.example.com/rec' },
+            captured_at: '2026-12-21T12:00:00Z',
+            environment: 'jira-attachment-read-only',
+            role: 'inspector-attachment-reader',
+            build_revision: 'rev-100-a',
+            reported_by: 'inspector:attachment',
+            access: { status: 'available', reason: null },
+            media: [],
+            opened_scope: 'recording_still_readback',
+          }],
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'pass',
+            basis: 'independent',
+            verifier: 'inspector:gpt-6.3-astra',
+            checked_at: '2026-12-21T12:00:00Z',
+            evidence_ids: [stillId],
+            note: 'Prior recording still',
+          }],
+        }),
+      },
+      {
+        independentCheck: async () => {
+          opened = true
+          return { newEvidence: [], unavailableSources: [] }
+        },
+        invokeModel: async () => completePassDraft(stillId, {
+          findings: [{
+            criterion_id: 'AC-01',
+            state: 'pass',
+            basis: 'independent',
+            evidence_ids: [stillId],
+            opened_proof: 'opened evidence',
+            needs_browser: false,
+            disclosed: 'none',
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            note: 'Opened evidence shows the behaviour',
+          }],
+        }),
+      },
+    )
+    expect(opened).toBe(true)
+    expect(verdict.findings[0]?.state).not.toBe('pass')
+    expect(verdict.proof_links.map(link => link.url)).not.toContain('https://demo.example.com/rec')
+  })
+
   it('does not accept a pass from packet recording proof that was not opened in this run', async () => {
     const stillId = recordingStillEvidenceId('90', 1)
     const speechId = recordingSpeechEvidenceId('90', 0.2)
@@ -1358,6 +1435,52 @@ describe('recording request resolution and pause proof', () => {
       tempDir: dir,
     })
     expect(missingNamed?.resolvedEvidenceRequest?.state).toBe('blocked')
+
+    const bareName = await createReadOnlyEvidenceOpener({
+      attachmentReader: {
+        list: async () => [{ id: '90', filename: 'session.mp4', mime_type: 'video/mp4', size: clipBytes, created_at: '2026-12-22T10:00:00Z' }],
+        download: async () => VALID_PNG,
+        downloadToFile: async (_cardId, _attachmentId, _maxBytes, destPath) => {
+          copyFileSync(clipPath, destPath)
+          return clipBytes
+        },
+      },
+      recordingRead: { ...recordingRead(dir), speechCommand: speechPath },
+    })({
+      packet: makePacket({
+        card_key: 'DEMO-656',
+        evidence_requests: [{ ...request, text: 'Open session.mp4' }],
+      }),
+      cardId: 'jira:demo:1:656',
+      missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: { ...request, text: 'Open session.mp4' },
+      sourceAvailability,
+      tempDir: dir,
+    })
+    expect(bareName?.resolvedEvidenceRequest?.state).toBe('answered')
+
+    const spacedName = await createReadOnlyEvidenceOpener({
+      attachmentReader: {
+        list: async () => [{ id: '90', filename: 'session.mp4', mime_type: 'video/mp4', size: clipBytes, created_at: '2026-12-22T10:00:00Z' }],
+        download: async () => VALID_PNG,
+        downloadToFile: async (_cardId, _attachmentId, _maxBytes, destPath) => {
+          copyFileSync(clipPath, destPath)
+          return clipBytes
+        },
+      },
+      recordingRead: { ...recordingRead(dir), speechCommand: speechPath },
+    })({
+      packet: makePacket({
+        card_key: 'DEMO-657',
+        evidence_requests: [{ ...request, text: 'Open demo session.mp4' }],
+      }),
+      cardId: 'jira:demo:1:657',
+      missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: { ...request, text: 'Open demo session.mp4' },
+      sourceAvailability,
+      tempDir: dir,
+    })
+    expect(spacedName?.resolvedEvidenceRequest?.state).toBe('blocked')
 
     const namedAttachment = await createReadOnlyEvidenceOpener({
       attachmentReader: {

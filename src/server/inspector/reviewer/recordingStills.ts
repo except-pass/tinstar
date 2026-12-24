@@ -452,11 +452,11 @@ export async function transcribeRecordingSpeech(
   }
 }
 
-function parseSilencePauses(stderr: string): { pauses: MeasuredPause[]; incomplete: boolean } {
+function parseSilencePauses(stderr: string): { pauses: MeasuredPause[]; incomplete: boolean; completed: boolean } {
   const pauses: MeasuredPause[] = []
   let pendingStart: number | null = null
   for (const line of stderr.split('\n')) {
-    if (!/silencedetect/i.test(line)) continue
+    if (!/\[silencedetect\b/i.test(line)) continue
     const startMatch = /silence_start:\s*(-?\d+(?:\.\d+)?)/.exec(line)
     if (startMatch) {
       pendingStart = Number(startMatch[1])
@@ -466,14 +466,18 @@ function parseSilencePauses(stderr: string): { pauses: MeasuredPause[]; incomple
     if (endMatch) {
       const end = Number(endMatch[1])
       const durationS = Number(endMatch[2])
-      const start = pendingStart ?? Math.max(0, end - durationS)
+      if (pendingStart === null) {
+        return { pauses, incomplete: true, completed: false }
+      }
+      const start = pendingStart
       if (Number.isFinite(start) && Number.isFinite(end) && durationS >= SILENCE_MIN_S) {
         pauses.push({ start: Math.max(0, start), end, durationS })
       }
       pendingStart = null
     }
   }
-  return { pauses, incomplete: pendingStart !== null }
+  const completed = /time=\d{2}:\d{2}:\d{2}(?:\.\d+)?/.test(stderr)
+  return { pauses, incomplete: pendingStart !== null || !completed, completed }
 }
 
 export function formatMeasuredPausesLine(pauses: MeasuredPause[], failureReason?: string | null): string {
@@ -517,7 +521,7 @@ export async function measureRecordingPauses(
       '-',
     ])
     const parsed = parseSilencePauses(detected.stderr)
-    if (!detected.stderr.trim() || parsed.incomplete || detected.stderr.length >= 256 * 1024) {
+    if (!detected.stderr.trim() || parsed.incomplete || !parsed.completed || detected.stderr.length >= 256 * 1024) {
       return { pauses: [], line: formatMeasuredPausesLine([], 'pause measurement log is incomplete') }
     }
     return { pauses: parsed.pauses, line: formatMeasuredPausesLine(parsed.pauses) }
