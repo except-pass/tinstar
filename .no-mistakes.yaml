@@ -1,2 +1,0 @@
-# Set the agents that this repository's change checks use.
-agent: [cursor, codex]
