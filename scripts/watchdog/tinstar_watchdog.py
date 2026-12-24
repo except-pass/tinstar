@@ -1364,6 +1364,17 @@ def _execution_identity(worker_id: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _orphan_claim(links: list, home_by_id: dict) -> bool:
+    for link in links:
+        if link.get("state") == "historical":
+            continue
+        identity = link.get("identity") or {}
+        home, task = identity.get("fm_home"), identity.get("task_id")
+        if home and task and task in (home_by_id.get(home, {}).get("orphanIds") or ()):
+            return True
+    return False
+
+
 def _is_home_entry_covered(home_entry: dict, now: float, max_age: float | None) -> bool:
     return _is_observation_fresh_and_complete(home_entry.get("observation"), now=now, max_age=max_age)
 
@@ -1583,6 +1594,7 @@ def check_card_worker_reconciliation(
                            and all(w.get("activity") != "executing" and _worker_status(w) in _STOPPED for w in linked))
                 uncertain = (
                     bool(external) or (rec.get("card") or {}).get("orphanInFlight")
+                    or _orphan_claim(links, home_by_id)
                     or "unverified-conflicting" in kinds or ("unknown-stale-source" in kinds and not stopped)
                     or card_id in uncertain_refs or card_key in uncertain_refs
                     or any(w.get("activity") == "unknown" and _worker_status(w) not in _STOPPED for w in linked)

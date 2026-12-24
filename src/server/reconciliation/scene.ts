@@ -177,7 +177,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
   const byCard = new Map(cards.map(card => [card.id, card]))
   const tswCards = new Map(cards.flatMap(card => {
     const displayKey = tswCardKey(card.source)
-    return displayKey && (!exactKeys || exactKeys.get(card.id) === displayKey) ? [[displayKey, card] as const] : []
+    return displayKey ? [[displayKey, card] as const] : []
   }))
   const linkRecords = new Map(cards.map(card => [card.id, declaredLinks(card.source)]))
   // Blank is unknown for coverage, like a missing property. It is the normal
@@ -244,7 +244,8 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       const taskBacklog = observation.data?.backlog?.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
       const dispatch = dispatchForTask(task, taskBacklog)
       dispatchByExecution.set(id, dispatch)
-      const jiraCard = dispatch.status === 'card' ? tswCards.get(dispatch.cardId) : undefined
+      const target = dispatch.status === 'card' ? tswCards.get(dispatch.cardId) : undefined
+      const jiraCard = target && (!exactKeys || exactKeys.get(target.id) === tswCardKey(target.source)) ? target : undefined
       if (jiraCard && task.identity.task_id && task.identity.spawn_gen) {
         const existing = declaredFor(home.source.home, task.identity.task_id).find(declaration =>
           declaration.card.id === jiraCard.id && declaration.link.first_observed_spawn_gen === task.identity.spawn_gen)

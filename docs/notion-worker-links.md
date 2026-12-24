@@ -198,9 +198,13 @@ The report reads configured fleet snapshots and the configured work sources in
 parallel. A native Jira card's First Mate Tasks declaration can enter
 `already confirmed` when fresh, complete Jira and home observations match the
 exact operational worker identity. In native
-[TSW Jira work mode](features/jira-work.md#private-server-configuration), the
-report also looks up fleet dispatch targets by exact key after reading the
-fleet snapshots. A verified dispatch match can also enter `already confirmed`.
+[TSW Jira work mode](features/jira-work.md#private-server-configuration),
+each board or report read looks up dispatch keys for current tasks after
+reading the fleet snapshots. A standalone backlog row triggers an exact lookup
+only when its state is `in_flight` and its home lists its ID in
+`main_inventory.orphan_in_flight`. Any backlog row can still reference a card
+already on the board by display key. A worker dispatch requires an exact
+lookup match to enter `already confirmed`.
 The synthetic Jira pilot is excluded. Resolved targets use the canonical Jira
 card ID in report rows. Owner is independent of whether a verified Jira
 dispatch link is current. Unresolved Jira targets enter `unavailable`
