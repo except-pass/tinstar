@@ -9,7 +9,7 @@ import { evidenceItemSchema } from '../../shared/reviewPacket'
 /** Preserve the version of the saved input, including when the current card has changed. */
 export async function importVerdicts(folder: string, store: TinsnipsStore) {
   const entries = await readLoggedRecommendations(join(folder, 'results.jsonl'))
-  const counts = { imported: 0, unchanged: 0, unreadable: 0 }
+  const counts = { imported: 0, refreshed: 0, unchanged: 0, unreadable: 0 }
   for (const entry of entries) {
     const key = entry.card_key
     if (!/^[A-Z][A-Z0-9_]*-[1-9]\d*$/.test(key)) continue
@@ -26,13 +26,16 @@ export async function importVerdicts(folder: string, store: TinsnipsStore) {
       // The copy can be newer than the result. Later comments were not part of the check.
       const comments_read = packet.comment_marks?.filter(item => Date.parse(item.at) <= Date.parse(verdict.logged_at))
       const previous = store.latestVerdict(key)
-      if (previous && previous.logged_at === verdict.logged_at && !previous.comments_read) store.saveVerdict(key, { ...previous, comments_read })
-      if (previous && Date.parse(previous.logged_at) >= Date.parse(verdict.logged_at)) {
+      // A later result was made on the page itself.
+      if (previous && Date.parse(previous.logged_at) > Date.parse(verdict.logged_at)) {
         counts.unchanged++
         continue
       }
-      store.saveVerdict(key, { ...verdict, packet_version, comments_read, opened_evidence, saved_card_id: copy.card.id })
-      counts.imported++
+      // The same result can have been saved by an earlier program version that named the card version differently.
+      const changed = store.saveVerdict(key, { ...verdict, packet_version, comments_read, opened_evidence, saved_card_id: copy.card.id })
+      if (!changed) counts.unchanged++
+      else if (previous?.logged_at === verdict.logged_at) counts.refreshed++
+      else counts.imported++
     } catch { counts.unreadable++ }
   }
   return counts

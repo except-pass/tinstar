@@ -52,6 +52,8 @@ export interface CriterionView {
   sourceState: SourceState
   sourceUnavailableReason: string | null
   citedTimeS: number | null
+  /** What Inspector opened or read for this check. */
+  proof: ContextLink[]
 }
 
 export interface TimedText {

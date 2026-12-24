@@ -97,7 +97,7 @@ it('takes the comments that an imported result has seen from its saved copy', as
   await writeFile(join(root, 'results.jsonl'), JSON.stringify({ ...verdict, verdict, build_revision: packet().build.revision }))
   // A result saved before comments were recorded receives them on the next import.
   store.saveVerdict('DEMO-51', { ...positive(packet()), comments_read: undefined })
-  expect(await importVerdicts(root, store)).toMatchObject({ unchanged: 1, unreadable: 0 })
+  expect(await importVerdicts(root, store)).toMatchObject({ refreshed: 1, unreadable: 0 })
   expect(store.latestVerdict('DEMO-51')?.comments_read).toHaveLength(1)
   expect((await queue()).cards[0]?.eligible).toBe(true)
   comments[0]!.created_at = later
@@ -105,6 +105,27 @@ it('takes the comments that an imported result has seen from its saved copy', as
   store.db.exec('DELETE FROM verdicts')
   await importVerdicts(root, store)
   expect(store.latestVerdict('DEMO-51')?.comments_read).toEqual([])
+})
+
+it('makes a result current again that an earlier program version saved under another card version', async () => {
+  const { root, store, record, packet, queue } = await setup()
+  const { opened_evidence, comments_read: _read, ...result } = positive(packet())
+  const verdict = { schema: INSPECTOR_VERDICT_SCHEMA, card_key: 'DEMO-51', ...result, proposed_verb: 'Accept Final', proposed_next_status: 'Done',
+    short_reason: 'All rows.', exact_consequence: 'Done.', proof_links: [], falsifying_tests: [], effort_saved_estimate: 'None',
+    exception_record: { needed: false, key_question: null, proposed_next_action: null }, model: 'sample', sandbox: 'read-only' }
+  await mkdir(join(root, 'cards'))
+  await writeFile(join(root, 'cards', 'DEMO-51.json'), JSON.stringify({ ...record, attachments: [], opened_evidence }))
+  await writeFile(join(root, 'results.jsonl'), JSON.stringify({ ...verdict, verdict, build_revision: packet().build.revision }))
+  store.saveVerdict('DEMO-51', { ...positive(packet()), packet_version: 'pkt-earlier' })
+  expect((await queue()).cards[0]?.verdict_currency).toBe('stale')
+  expect(await importVerdicts(root, store)).toEqual({ imported: 0, refreshed: 1, unchanged: 0, unreadable: 0 })
+  expect((await queue()).cards[0]).toMatchObject({ verdict_currency: 'current', eligible: true })
+  expect(store.db.prepare('SELECT packet_version FROM verdicts').all()).toEqual([{ packet_version: packet().packet_version }])
+  expect(await importVerdicts(root, store)).toMatchObject({ refreshed: 0, unchanged: 1 })
+  // A result made later on the page itself stays.
+  store.saveVerdict('DEMO-51', { ...positive(packet()), logged_at: later, short_reason: 'Made on the page.' })
+  expect(await importVerdicts(root, store)).toMatchObject({ refreshed: 0, unchanged: 1 })
+  expect(store.latestVerdict('DEMO-51')?.short_reason).toBe('Made on the page.')
 })
 
 it('reports a queue as incomplete when its order shifts between pages', async () => {

@@ -71,14 +71,20 @@ export class TinsnipsStore {
     this.db.close()
   }
 
-  saveVerdict(cardKey: string, verdict: ReviewerVerdictRef) {
-    this.db.prepare(`
+  /** Answers whether anything changed. The same result under another version name is replaced, not kept beside it. */
+  saveVerdict(cardKey: string, verdict: ReviewerVerdictRef): boolean {
+    const old = this.db.prepare(`
+      DELETE FROM verdicts WHERE card_key = ? AND logged_at = ? AND NOT (review_cycle_id = ? AND packet_version = ?)
+    `).run(cardKey, verdict.logged_at, verdict.review_cycle_id, verdict.packet_version)
+    const saved = this.db.prepare(`
       INSERT INTO verdicts (card_key, review_cycle_id, packet_version, logged_at, payload)
       VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(card_key, review_cycle_id, packet_version) DO UPDATE SET
         logged_at = excluded.logged_at,
         payload = excluded.payload
+        WHERE payload != excluded.payload
     `).run(cardKey, verdict.review_cycle_id, verdict.packet_version, verdict.logged_at, JSON.stringify(verdict))
+    return Number(old.changes) + Number(saved.changes) > 0
   }
 
   latestVerdict(cardKey: string, cardId?: string): ReviewerVerdictRef | null {

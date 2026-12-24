@@ -550,6 +550,9 @@ export function DetailView({
                       {item.sourceUnavailableReason && (item.sourceLabel ? ' · ' : '') + item.sourceUnavailableReason}
                     </span>
                   )}
+                  {item.proof.filter(link => !link.url || link.url !== item.sourceUrl).map(link => (
+                    <ContextAnchor key={link.label + (link.url ?? '')} link={link} onLeave={leaveForEvidence} />
+                  ))}
                 </div>
               </div>
             </div>

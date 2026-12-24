@@ -7,6 +7,7 @@ import {
   batchSelectionItemSchema,
   batchSelectionSchema,
   evidenceRequestSchema,
+  findingStateSchema,
   queueCoverageSchema,
   reviewPacketSchema,
   reviewQueueBucketSchema,
@@ -286,6 +287,21 @@ export const tinsnipsReviewRunSchema = z.object({
 })
 export type TinsnipsReviewRun = z.infer<typeof tinsnipsReviewRunSchema>
 
+/** One finding of the current Inspector result, with the proof it names. */
+export const tinsnipsCheckSchema = z.object({
+  criterion_id: shortLabel,
+  /** False for a requirement that Inspector found in the text of the card. */
+  on_card: z.boolean(),
+  expected: nullableText,
+  state: findingStateSchema,
+  /** False when only Inspector's draft holds the finding. A pass there is not confirmed by the fixed rules. */
+  confirmed: z.boolean(),
+  note: nullableText,
+  gap: nullableText,
+  links: z.array(z.object({ label: nonEmptyText, url: nullableText })),
+})
+export type TinsnipsCheck = z.infer<typeof tinsnipsCheckSchema>
+
 export const tinsnipsCardAnswerSchema = z.object({
   area: z.string().trim().max(256).optional(),
   schema: z.literal(TINSNIPS_API_SCHEMA),
@@ -303,6 +319,8 @@ export const tinsnipsCardAnswerSchema = z.object({
   hold: tinsnipsHoldSchema.nullable(),
   /** What the current result asks, and what it is about. */
   decision: ownerDecisionSchema.nullable(),
+  /** The findings of the current result. */
+  checks: z.array(tinsnipsCheckSchema).optional(),
   coverage: queueCoverageSchema,
   chapters: z.array(tinsnipsChapterSchema),
   /** Why a recording has no clip, and other remarks about the clips. */

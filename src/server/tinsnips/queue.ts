@@ -22,6 +22,7 @@ import { ownerDecision, QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { runWithConcurrency } from '../inspector/reader'
 import { findHold } from './chapters/written'
 import { approvalDestination } from './hold'
+import { inspectorChecks } from './findings'
 import { faultLine, TinsnipsNotFoundError } from './errors'
 import { buildPresentationOverlay, cardArea, packetMediaFallback } from './overlay'
 import type { CardSource, CardFacts } from './source'
@@ -309,6 +310,7 @@ export async function buildCardAnswer(input: {
     destination: approvalDestination(ranked.destination),
     hold,
     decision: ranked.decision,
+    checks: verdict && ranked.verdict_currency === 'current' ? inspectorChecks(packet, verdict, media) : [],
     coverage: Array.isArray(packet.read_gaps) && packet.read_gaps.length
       ? { complete: false, expected: 1, read: 1, reason: packet.read_gaps.join('; ') }
       : { complete: true, expected: 1, read: 1, reason: null },

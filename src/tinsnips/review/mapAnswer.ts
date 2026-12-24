@@ -1,6 +1,7 @@
 import type { FindingState, ReviewFinding, ReviewPacket } from '../../shared/reviewPacket'
 import type {
   TinsnipsCardAnswer,
+  TinsnipsCheck,
   TinsnipsMediaStatus,
   TinsnipsQueueAnswer,
   TinsnipsQueueCard,
@@ -146,6 +147,29 @@ function criterionFromDetail(
       supplied(detail?.source_unavailable_reason) ??
       (evidence?.access.status === 'inaccessible' ? evidence.access.reason : state === 'available' ? null : 'This source is not available.'),
     citedTimeS: detail?.cited_time_s ?? citing?.original_start_s ?? null,
+    proof: proofOf(answer.checks?.find(item => item.criterion_id === criterionId)),
+  }
+}
+
+const proofOf = (check: TinsnipsCheck | undefined) =>
+  (check?.links ?? []).map(link => ({ label: link.label, url: link.url, unavailableReason: null }))
+
+/** A requirement that is not in the card's own list, so there is no worker report for it. */
+function foundCheck(check: TinsnipsCheck, index: number): CriterionView {
+  return {
+    id: `Found ${index + 1}`,
+    expected: supplied(check.expected) ?? 'A requirement that Inspector found in the card.',
+    workerReport: '',
+    independentResult: supplied(check.note?.replace(/\s*\|\s*proof:\s*/i, ' Proof: ')) ?? '',
+    statusLabel: check.state === 'pass' && !check.confirmed ? 'Seen by Inspector, not confirmed'
+      : check.state === 'unknown' ? 'Not proven yet' : labels[check.state],
+    gap: supplied(check.gap),
+    sourceLabel: '',
+    sourceUrl: null,
+    sourceState: 'available',
+    sourceUnavailableReason: null,
+    citedTimeS: null,
+    proof: proofOf(check),
   }
 }
 
@@ -191,6 +215,8 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
       context?.check_details[criterion.criterion_id],
     ),
   )
+  const listed = criteria.length
+  criteria.push(...(answer.checks ?? []).filter(item => !item.on_card).map(foundCheck))
 
   const independentCurrent = Boolean(verdict) && independent.length > 0
   // A hold or missing evidence comes before the question.
@@ -312,7 +338,8 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
       message: supplied(answer.review_run.message),
     },
     voiceNotice: supplied(answer.voice_notice),
-    criteriaIntro: independentCurrent
+    criteriaIntro: !listed && criteria.length ? 'The card has no list of criteria. Inspector found these requirements in its text.'
+      : independentCurrent
       ? 'Each check lists the reported evidence and the independent result where available.'
       : answer.verdict_currency === 'stale' ? 'Only the worker’s reports are shown until the next check.'
       : 'These are the tester’s results. Inspector hasn’t independently verified them.',
