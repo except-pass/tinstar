@@ -46,7 +46,10 @@ beforeEach(() => {
   failRender = false
   fetchMedia.mockClear()
 })
-afterEach(() => rmSync(dir, { recursive: true, force: true }))
+afterEach(() => {
+  vi.unstubAllEnvs()
+  rmSync(dir, { recursive: true, force: true })
+})
 
 const twoMoments = (second = 'lamp.mp4 shows the lamp off at 1:10') => demoPacket({ evidence: [
   demoComment('1', 'AC-01: lamp.mp4 shows the menu opening at 0:12'), demoComment('2', second),
@@ -155,7 +158,8 @@ describe('chapter service', () => {
   })
 
   it('keeps captions and says so when there is no voice', async () => {
-    const result = await make({ speak: async () => null }).make(demoContext(), fetchMedia)
+    vi.stubEnv('TINSNIPS_VOICE_COMMAND', '')
+    const result = await new ChapterService({ dir: join(dir, 'out'), clipJobs: { ffmpegExec } }).make(demoContext(), fetchMedia)
     expect(result.voice_available).toBe(false)
     expect(result.voice_notice).toContain('Captions remain')
     expect(result.chapters[0]).toMatchObject({ current: true, voice_available: false })

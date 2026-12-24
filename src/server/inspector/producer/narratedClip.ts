@@ -67,16 +67,20 @@ function assTime(value: number): string {
   return `${Math.floor(cs / 360000)}:${two(Math.floor(cs / 6000) % 60)}:${two(Math.floor(cs / 100) % 60)}.${two(cs % 100)}`
 }
 
-/** Burned-in state labels, sized so they stay readable when the clip is 390 pixels wide. */
+/** Height of the strip above the picture. The labels stand there, so they never cover the evidence. */
+export const labelStrip = (width: number) => Math.ceil(width * 0.045) * 2
+
+/** State labels, sized so they stay readable when the clip is 390 pixels wide. */
 export function labelsAsAss(spec: Pick<NarratedClipSpec, 'labels' | 'frame'>): string {
-  const { width, height } = spec.frame
+  const { width } = spec.frame
+  const height = spec.frame.height + labelStrip(width)
   const size = Math.round(width * 0.05)
   const edge = Math.round(width * 0.025)
   return [
     '[Script Info]', 'ScriptType: v4.00+', `PlayResX: ${width}`, `PlayResY: ${height}`, 'WrapStyle: 0', '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV',
-    `Style: State,DejaVu Sans,${size},&H00FFFFFF,&H00231A10,&H00231A10,1,3,${Math.round(size * 0.25)},0,7,${edge},${edge},${edge}`, '',
+    `Style: State,DejaVu Sans,${size},&H00FFFFFF,&H00231A10,&H00231A10,1,3,${Math.round(size * 0.25)},0,7,${edge},${edge},${Math.round(edge / 2)}`, '',
     '[Events]', 'Format: Layer, Start, End, Style, Text',
     ...spec.labels.map(label => `Dialogue: 0,${assTime(label.start_s)},${assTime(label.end_s)},State,${label.text.replace(/[{}\\\r\n]/g, ' ')}`),
     '',
@@ -142,7 +146,7 @@ export async function makeNarratedClip(params: {
       buildArgs: tempPath => ['-hide_banner', '-nostats', ...soundArgs(spec, source, playS, totalS), '-y', tempPath],
     })
     writeFileAtomic(labels, labelsAsAss(spec))
-    graph.push(`[pic]subtitles=filename=${filterPath(labels)},format=yuv420p[vid]`)
+    graph.push(`[pic]pad=${width}:${height + labelStrip(width)}:0:${labelStrip(width)}:color=0x101a23,subtitles=filename=${filterPath(labels)},format=yuv420p[vid]`)
     await runAtomicFfmpegOutputJob({
       outputPath: params.outputPath,
       failureLabel: 'Narrated clip',

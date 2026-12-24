@@ -104,6 +104,7 @@ The server binds to loopback by default. For a separately authorized address, us
 | `TINSTAR_CONFIG_HOME` | Use a separate config root instead of `~/.config/tinstar`. |
 | `TINSTAR_HOST` | Additional bind addresses, equivalent to `--host`. |
 | `TINSTAR_TELEMETRY=0` | Disable the embedded observability stack. |
+| `TINSNIPS_VOICE_COMMAND` | Program that speaks TinSnips narration. It gets the text on stdin and the WAV path as its last argument. Not set: clips have captions only. |
 
 The server and API use port 5273 by default. Worker view ttyd processes use loopback ports from `firstmate.ports` (default 8781–8830), proxied through the server.
 

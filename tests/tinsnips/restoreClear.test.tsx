@@ -27,6 +27,7 @@ describe('TinSnips playback restore', () => {
 
   it('clears a restored playback time before the next card opens', async () => {
     const client = new SampleTinSnipsClient()
+    const { card } = await client.loadCard('DEMO-202')
     saveReturnState({
       cardId: 'DEMO-202',
       chapterId: null,
@@ -34,8 +35,8 @@ describe('TinSnips playback restore', () => {
       timeS: 12,
       playing: false,
       selectedIds: ['DEMO-202'],
-      selectedVersions: { 'DEMO-202': 'pkt-demo-202-1' },
-      revision: (await client.loadCard('DEMO-202')).card.revision!,
+      selectedVersions: { 'DEMO-202': JSON.stringify([card.packetVersion, card.verdictAt, card.ownerQuestion]) },
+      revision: card.revision!,
     })
     render(<TinSnipsApp client={client} />)
     const first = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' }, { timeout: 5000 })
