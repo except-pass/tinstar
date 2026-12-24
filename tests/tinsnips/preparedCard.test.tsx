@@ -43,6 +43,19 @@ it('shows a prepared clip without empty labels, with its poster and no chapter b
   expect(within(dialog).queryByText('1 of 1')).toBeNull()
 })
 
+it('warns above a stale prepared clip and prevents decisions', async () => {
+  const client = new SampleTinSnipsClient()
+  const answer = await client.loadCard('DEMO-202')
+  answer.card.stale = true
+  answer.card.chapters[0]!.id = 'prepared'
+  vi.spyOn(client, 'loadCard').mockResolvedValue(answer)
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByText('Spot-check'))
+  const dialog = await screen.findByRole('dialog', { name: answer.card.title })
+  expect(dialog.querySelector('video')?.previousElementSibling).toHaveTextContent('This card changed after the clip was made.')
+  expect(within(dialog).queryByRole('button', { name: /^(Approve|Skip)$/ })).toBeNull()
+})
+
 it('shows chapter buttons only when there are two or more chapters', async () => {
   const client = new SampleTinSnipsClient()
   const answer = await client.loadCard('DEMO-202')

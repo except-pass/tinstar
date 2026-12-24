@@ -102,12 +102,12 @@ export class TinsnipsApi {
         return ok(res, await this.actions.submit(route, body, owner.login, req), { headers })
       }
       if (req.method === 'POST' && route === 'restore-skip') {
-        const body = JSON.parse(await readBody(req)) as { scope?: string; card_key?: string }
+        const body = JSON.parse(await readBody(req)) as { scope?: string; card_key?: string; skip_id?: string }
         const scope = body.scope === 'isolated' ? 'isolated' : 'live'
-        if (typeof body.card_key !== 'string' || !body.card_key.trim()) {
+        if (typeof body.card_key !== 'string' || !body.card_key.trim() || typeof body.skip_id !== 'string' || !body.skip_id) {
           return fail(res, 'BAD_REQUEST', 'The request is not valid', { headers })
         }
-        await this.actions.restoreSkip(this.actions.scopes[scope], body.card_key, owner.login, req)
+        await this.actions.restoreSkip(this.actions.scopes[scope], body.card_key, body.skip_id, owner.login, req)
         this.snapshots[scope].invalidate(scope, [body.card_key])
         return ok(res, { card_key: body.card_key, restored: true }, { headers })
       }
@@ -167,7 +167,10 @@ export class TinsnipsApi {
         const mediaId = decodeURIComponent(mediaMatch[2]!)
         const target = await resolveCardTarget(source, cardKey)
         if (scope === 'live' && (mediaId === 'prepared' || mediaId === 'prepared-captions' || mediaId === 'prepared-poster')) {
-          const saved = this.actions.scopes.live.store.latestVerdict(cardKey, target?.id, releasedResults(this.root))
+          const packet = target && await source.readPacket(target).catch(() => null)
+          if (!target || !packet || packet.read_failed || packet.card_key !== cardKey)
+            return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
+          const saved = this.actions.scopes.live.store.latestVerdict(cardKey, target.id, releasedResults(this.root))
           const clip = preparedClip(cardKey, saved?.logged_at, this.root ?? getConfigRoot())
           if (!clip) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
           if (mediaId === 'prepared-poster' && !clip.posterPath) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })

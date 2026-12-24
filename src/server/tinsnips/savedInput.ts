@@ -9,7 +9,7 @@ import type { TinsnipsStore } from './store'
 type CardText = { name?: string | null; description?: string | null; status?: string | null }
 type CardFile = { id: string; filename: string; size: number }
 
-const textHash = (card: CardText) => createHash('sha256')
+export const textHash = (card: CardText) => createHash('sha256')
   .update(JSON.stringify([card.name, card.description, card.status].map(text => (text ?? '').trim()))).digest('hex')
 const fileList = (files: CardFile[]) => files.filter(file => !/^tinstar-contract-[a-f0-9-]+\.json$/i.test(file.filename))
   .map(file => JSON.stringify([file.id, file.filename, file.size])).sort()
@@ -36,6 +36,14 @@ export function keptVersion(previous: ReviewerVerdictRef | null, logged_at: stri
 const upTo = (comments: CommentMark[], at: number) =>
   comments.filter(comment => Date.parse(comment.at) <= at).map(comment => comment.id + ' ' + comment.hash).sort().join()
 
+export const textVersion = (packet: ReviewPacket) =>
+  typeof packet.text_version === 'string' ? packet.text_version : packet.card_title
+
+export function textChanged(packet: ReviewPacket, verdict: ReviewerVerdictRef | null) {
+  const expected = verdict?.text_version ?? savedInputSchema.safeParse(verdict?.saved_input).data?.text
+  return typeof expected === 'string' && expected !== textVersion(packet)
+}
+
 const refused = new WeakMap<TinsnipsStore, Map<string, string>>()
 
 /**
@@ -56,7 +64,7 @@ export async function matchSavedInput(source: CardSource, store: TinsnipsStore, 
   if (!notes?.comments_complete || notes.attachments_status !== 'available'
     || packet.evidence.some(item => item.source.kind === 'jira_attachment' && item.access.status !== 'available')) return verdict
   // A card that did change is compared once, not on every load of the queue.
-  const compared = JSON.stringify([packet.packet_version, packet.review_cycle_id, verdict.logged_at, saved.data.version, upTo(packet.comment_marks ?? [], at)])
+  const compared = JSON.stringify([packet.packet_version, packet.review_cycle_id, verdict.logged_at, saved.data.version, textVersion(packet), upTo(packet.comment_marks ?? [], at)])
   const known = refused.get(store) ?? new Map<string, string>()
   refused.set(store, known)
   if (known.get(target.key) === compared) return verdict

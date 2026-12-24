@@ -5,11 +5,17 @@ import { join } from 'node:path'
 import { onTestFinished } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
 import { tinsnipsQueueOkSchema } from '../../../shared/tinsnipsApi'
+import { resultVersion } from '../queue'
 import { TinsnipsApi } from '../api'
 import type { TestIdentity } from '../config'
 import { IsolatedSource } from '../isolated'
 import { TinsnipsStore } from '../store'
 import type { Whois } from '../writeGate'
+
+export function displayed<T extends { card_key: string }>(request: T) {
+  const row = fixture.cards.find(item => item.packet.card_key === request.card_key)!
+  return { ...request, verdict_at: row.verdict!.logged_at, text_version: row.packet.card_title, result_version: resultVersion(row.verdict) }
+}
 
 /** A live scope on invented cards. Every Jira request ends in IsolatedSource. */
 export async function liveApi(options: { tinsnips?: object; whois?: Whois; test?: TestIdentity; titles?: Record<string, string> } = {}) {
@@ -26,7 +32,7 @@ export async function liveApi(options: { tinsnips?: object; whois?: Whois; test?
   }
   await writeFile(join(root, 'released.json'), JSON.stringify(released))
   await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'] }, tinsnips: { liveActions: true,
-    live_action_cards: packets.map(packet => packet.card_key), ...options.tinsnips } }))
+    test_identity: options.test, live_action_cards: packets.map(packet => packet.card_key), ...options.tinsnips } }))
   const api = new TinsnipsApi({ kind: 'live', label: null, jiraTarget: cards.jiraTarget, resolveCard: key => cards.resolveCard(key),
     listReviewCards: () => cards.listReviewCards(), readPacket: target => cards.readPacket(target) },
   new IsolatedSource(root, store, packets), live, root, store, undefined, { whois: options.whois, test: options.test })
@@ -53,6 +59,7 @@ export async function liveApi(options: { tinsnips?: object; whois?: Whois; test?
   const skip = (from: string | null, key: string, path: 'request_changes' | 'more_evidence' = 'request_changes') => {
     const packet = packets.find(item => item.card_key === key)!
     return call(from, 'skip', { operation_id: ['skip', path, key].join('-'), scope: 'live', card_key: key, review_cycle_id: packet.review_cycle_id,
+      text_version: packet.card_title, verdict_at: released[key], result_version: resultVersion(live.latestVerdict(key)),
       packet_version: packet.packet_version, path, ...(path === 'request_changes' ? { reason: 'The third row is cut off.' } : { request_text: 'Show the third row.' }) })
   }
   /** The Jira notes of one card, as plain JSON. */

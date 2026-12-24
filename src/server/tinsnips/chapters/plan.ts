@@ -44,10 +44,9 @@ export function buildRelation(a: string | null, b: string | null): 'same' | 'dif
 }
 
 export function evidenceFor(packet: ReviewPacket, media: TinsnipsMediaDescriptor): EvidenceItem | null {
-  return packet.evidence.find(item => item.source.id === media.media_id
-    || item.evidence_id === media.media_id
-    || item.evidence_id === `att-${media.media_id}`
-    || media.media_id.replace(/-\d+$/, '') === item.evidence_id) ?? null
+  return packet.evidence.find(item => item.source.kind === 'jira_attachment' && item.source.id === media.media_id)
+    ?? packet.evidence.find(item => item.source.kind !== 'jira_attachment' && (item.evidence_id === media.media_id
+      || media.media_id.replace(/-\d+$/, '') === item.evidence_id)) ?? null
 }
 
 export function sourceBuild(packet: ReviewPacket, media: TinsnipsMediaDescriptor): string | null {
@@ -163,11 +162,9 @@ export function planChapters(
   const own = context.media.filter(item => item.card_key === packet.card_key)
   const recordings: TinsnipsMediaDescriptor[] = []
   for (const item of own.filter(isRecording)) {
-    const twin = recordings.find(other => other.media_id === item.media_id
-      || (other.filename === item.filename && other.size_bytes !== null && other.size_bytes === item.size_bytes))
+    const twin = recordings.find(other => other.media_id === item.media_id)
     if (!twin) recordings.push(item)
     else if (twin.access !== 'available' && item.access === 'available') recordings[recordings.indexOf(twin)] = item
-    if (twin && twin.media_id !== item.media_id) notes.push(`${item.filename} is attached more than once. One copy is used.`)
   }
 
   const decision = ownerDecision(verdict ?? packet)
@@ -377,7 +374,7 @@ export function planChapters(
         summary: (asked.question && open_question) || reason, findings, sources: files, hold, untested, measurements: findMeasurements(packet, findings, own),
       } : null)
     }
-  } else if (!pairs.length && !spokenEnd.question) {
+  } else if (!pairs.length && !spokenEnd.question && !candidates.some(item => /(?:^|[^a-z])reference(?:[^a-z]|$)/i.test(item.filename))) {
     notes.push(`There is no recording and no ${decision?.asks === 'owner' ? 'question that can be spoken' : 'open question for the owner'}. The pictures are shown as they are.`)
   } else if (!pairs.length && NEEDS_MOTION_OR_SOUND.test(judged)) {
     explain('missing_media', `No recording is attached. The question is about sound, motion or time, which the ${plural(pictures.length, 'picture')} cannot show.`)

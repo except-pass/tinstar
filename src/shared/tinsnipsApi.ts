@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { packetPresentationOverlaySchema } from '../tinsnips/presentation'
 import { ownerDecisionSchema } from './ownerDecision'
 import {
+  commentMarkSchema,
   approvalItemResultSchema,
   approvalRecordSchema,
   batchSelectionItemSchema,
@@ -99,6 +100,8 @@ export const tinsnipsQueueCardSchema = z.object({
   /** True when the question does not show what it is about. Such a card cannot be approved. */
   question_incomplete: z.boolean().optional(),
   verdict_at: nullableText.optional(),
+  text_version: nonEmptyText.optional(),
+  result_version: shortLabel.optional(),
   owner_question: nullableText.optional(),
   approval_text: nullableText.optional(),
   /** What stays open when the owner accepts this card. */
@@ -313,6 +316,8 @@ export const tinsnipsCheckSchema = z.object({
 export type TinsnipsCheck = z.infer<typeof tinsnipsCheckSchema>
 
 export const tinsnipsCardAnswerSchema = z.object({
+  text_version: nonEmptyText.optional(),
+  result_version: shortLabel.optional(),
   area: z.string().trim().max(256).optional(),
   schema: z.literal(TINSNIPS_API_SCHEMA),
   snapshot_id: shortLabel,
@@ -441,13 +446,17 @@ export const tinsnipsSkipRequestSchema = z.object({
   review_cycle_id: shortLabel,
   packet_version: shortLabel,
   path: skipPathSchema,
+  text_version: nonEmptyText.optional(),
+  verdict_at: shortLabel.optional(),
+  result_version: shortLabel.optional(),
+  comment_marks: z.array(commentMarkSchema).optional(),
   reason: z.string().min(1).max(12000).nullable().optional().default(null),
   request_text: nullableText.optional().default(null),
 }).passthrough().superRefine((skip, ctx) => {
   if (skip.path === 'more_evidence' && !skip.request_text) {
     ctx.addIssue({ code: 'custom', path: ['request_text'], message: 'Get more evidence needs a note' })
   }
-  if (skip.path === 'request_changes' && !skip.reason) {
+  if (skip.path === 'request_changes' && !skip.reason?.trim()) {
     ctx.addIssue({ code: 'custom', path: ['reason'], message: 'Request changes needs a reason' })
   }
 })

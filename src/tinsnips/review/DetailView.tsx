@@ -81,7 +81,7 @@ export function DetailView({
   remainingApprovals,
   onApproveRest,
 }: DetailViewProps) {
-  const actionsEnabled = enabled && !gathering
+  const actionsEnabled = enabled && !gathering && !card.stale
   const showArea = card.area && card.area !== 'Not recorded' &&
     card.area.trim().toLowerCase() !== card.workItem?.label.trim().toLowerCase()
   const showProblem = card.problem && card.problem !== 'Not recorded'
@@ -372,6 +372,7 @@ export function DetailView({
                       <Icon id="play" size={28} />
                     </button>
                   )}
+                  {preparedClip && card.stale && <p role="alert">This card changed after the clip was made. Decisions are disabled.</p>}
                   <video
                     onError={event => {
                       if (mediaSrc === clipSrc && originalSrc && originalSrc !== clipSrc) switchFile('original')
@@ -545,7 +546,7 @@ export function DetailView({
           <summary>
             Checks and evidence <small>{card.criteria.length} {card.criteria.length === 1 ? 'check' : 'checks'}</small>
           </summary>
-          {!gathering && <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={busy || refreshing || card.reviewRun.state === 'running'}>
+          {!gathering && <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={!enabled || busy || refreshing || card.reviewRun.state === 'running'}>
             Refresh evidence
           </button>}
           {!hasVisual && !sourceNotice && formats}

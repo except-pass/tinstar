@@ -1,8 +1,8 @@
 import { join } from 'node:path'
-import { reviewerVerdictCurrency, type ReviewPacket } from '../../../shared/reviewPacket'
+import type { ReviewPacket } from '../../../shared/reviewPacket'
 import type { TinsnipsMediaDescriptor } from '../../../shared/tinsnipsApi'
 import type { InspectorCardTarget } from '../../inspector/reader'
-import { resolveCardTarget, reviewedPacket } from '../queue'
+import { clipResult, resolveCardTarget, reviewedPacket } from '../queue'
 import type { CardSource } from '../source'
 import type { TinsnipsStore } from '../store'
 import { readMoments } from './moments'
@@ -49,7 +49,7 @@ export class LiveClips {
     if (!target || !this.source.openMedia) return
     const raw = startupPacket ?? await this.source.readPacket(target)
     const saved = this.store.latestVerdict(cardKey, target.id)
-    const verdict = saved && reviewerVerdictCurrency(raw, saved) === 'current' ? saved : null
+    const verdict = saved && clipResult(raw, saved) !== 'stale' ? saved : null
     if (!verdict) return
     if (preparedClip(cardKey, verdict.logged_at, this.root)) return
     const media = await listMedia(this.source, target)

@@ -1,3 +1,4 @@
+import { textHash } from './savedInput'
 import { assembleReviewPacket, type AssembleReviewPacketInput } from '../inspector/assemblePacket'
 import type { ReviewerInput } from './review'
 import type { RawWorkCardRecord } from '../inspector/reviewer/types'
@@ -198,9 +199,11 @@ export class JiraCardSource implements CardSource {
   }
 
   async readPacket(target: InspectorCardTarget): Promise<ReviewPacket> {
-    const packet = await this.reader.readCard(target.id, { readAttachmentPreviews: true, trustIndependentComments: false })
+    let text_version: string | undefined
+    const packet = await this.reader.readCard(target.id, { readAttachmentPreviews: true, trustIndependentComments: false,
+      onCard: card => { text_version = textHash({ name: card.title, description: card.description, status: card.status }) } })
     if (packet.card_key !== target.key) throw new Error('Card identity changed')
-    return packet
+    return { ...packet, text_version }
   }
 
   async readFacts(target: InspectorCardTarget): Promise<CardFacts> {
@@ -481,6 +484,6 @@ export function packetFromCopy(copy: Record<string, unknown>) {
       entry_id: item.id, from: item.from, to: item.to, occurred_at: item.created_at,
     })),
   }
-  return { ...assembleReviewPacket(input, { trustIndependentComments: false }), read_gaps: gaps,
+  return { ...assembleReviewPacket(input, { trustIndependentComments: false }), text_version: textHash(card), read_gaps: gaps,
     read_failed: !record.comments || !attachments || gaps.includes('Contract unavailable') }
 }

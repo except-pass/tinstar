@@ -105,7 +105,9 @@ export function scanCitations(text: string, recordings: TinsnipsMediaDescriptor[
 
       const clause = clauseAround(line, at, end)
       const inLine = [...new Set(mentions.map(item => item.media))]
-      const media = numberedRecording(clause, recordings)
+      const identified = recordings.filter(item => /^\d{4,}$/.test(item.media_id)
+        && new RegExp('(?<!\\d)' + item.media_id + '(?!\\d)').test(clause))
+      const media = identified.length === 1 ? identified[0] : numberedRecording(clause, recordings)
         ?? (near.length === 1 ? near[0]!
           : near.length > 1 ? null
             : before && citations.at(-1)?.line === line ? citations.at(-1)!.media

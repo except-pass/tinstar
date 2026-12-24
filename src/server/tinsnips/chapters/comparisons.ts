@@ -8,7 +8,6 @@ export interface Comparison {
   second: TinsnipsMediaDescriptor
 }
 
-const REFERENCE_WORDS = new Set(['legacy', 'reference', 'baseline', 'old'])
 const COMMIT = /^(?=.*\d)(?=.*[a-f])[0-9a-f]{7,12}$/
 /** A requirement number such as d3 or g11, which older and newer pictures share. */
 const REQUIREMENT = /^[a-z]{1,3}\d{1,3}$/
@@ -21,29 +20,20 @@ export function buildInName(filename: string): string | null {
   return tokens(filename).find(item => COMMIT.test(item)) ?? null
 }
 
-/** Later uploads of a file with the same name replace earlier ones. */
-function newestCopies(pictures: TinsnipsMediaDescriptor[]) {
-  const byName = new Map<string, TinsnipsMediaDescriptor>()
-  for (const item of pictures) {
-    const known = byName.get(item.filename)
-    if (!known || item.media_id.localeCompare(known.media_id, undefined, { numeric: true }) > 0) byName.set(item.filename, item)
-  }
-  return [...byName.values()]
-}
-
 /** Pairs whose names differ in one word only: before and after, or a reference and its counterpart. */
 function namedPairs(pictures: TinsnipsMediaDescriptor[], kind: Comparison['kind'], isFirst: (word: string) => boolean, isSecond: (word: string) => boolean): Comparison[] {
-  const parsed = newestCopies(pictures).map(media => ({ media, words: withoutDates(tokens(media.filename)) }))
+  const parsed = pictures.map(media => ({ media, words: withoutDates(tokens(media.filename)) }))
   return parsed.flatMap(first => {
     const at = first.words.findIndex(isFirst)
     if (at < 0) return []
-    const second = parsed.find(other => other.words.length === first.words.length && isSecond(other.words[at]!)
+    const matches = parsed.filter(other => other.words.length === first.words.length && isSecond(other.words[at]!)
       && other.words.every((word, index) => index === at || word === first.words[index]))
-    return second ? [{
+    const second = matches[0]
+    return second && matches.length === 1 && parsed.filter(item => item.words.join() === first.words.join()).length === 1 ? [{
       kind,
       first: first.media,
       second: second.media,
-      labels: kind === 'before_after' ? ['Before', 'After'] : [`Reference: ${first.words[at]}`, `Actual: ${second.words[at]}`],
+      labels: kind === 'before_after' ? ['Before', 'After'] : ['Reference', 'Actual'],
     } satisfies Comparison] : []
   })
 }
@@ -62,7 +52,7 @@ function versionPairs(older: TinsnipsMediaDescriptor[], newer: TinsnipsMediaDesc
 export function findComparisons(pictures: TinsnipsMediaDescriptor[], versions: { older: TinsnipsMediaDescriptor[]; newer: TinsnipsMediaDescriptor[]; builds: [string, string] } | null): Comparison[] {
   const beforeAfter = namedPairs(pictures, 'before_after', word => word === 'before', word => word === 'after')
   if (beforeAfter.length) return beforeAfter
-  const reference = namedPairs(pictures, 'reference_actual', word => REFERENCE_WORDS.has(word), word => /^[a-z]+$/.test(word) && !REFERENCE_WORDS.has(word))
+  const reference = namedPairs(pictures, 'reference_actual', word => word === 'reference', word => word === 'actual')
   if (reference.length) return reference
   return versions ? versionPairs(versions.older, versions.newer, versions.builds) : []
 }

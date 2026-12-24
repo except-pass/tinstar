@@ -179,6 +179,10 @@ export class LiveTinSnipsClient implements TinSnipsClient {
           review_cycle_id: input.reviewCycleId,
           packet_version: input.packetVersion,
           path: input.path,
+          text_version: input.textVersion,
+          ...(input.path === 'later' ? {} : {
+            result_version: input.resultVersion, verdict_at: input.verdictAt, comment_marks: input.commentMarks,
+          }),
           reason: input.path === 'request_changes' ? input.note : null,
           request_text: input.path === 'more_evidence' ? input.note : null,
         }),
@@ -196,11 +200,11 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     }
   }
 
-  async restoreSkip(cardId: string): Promise<void> {
+  async restoreSkip(cardId: string, skipId: string): Promise<void> {
     const response = await apiFetch(`${TINSNIPS_API_BASE}/restore-skip`, {
       method: 'POST',
       headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ scope: this.scope, card_key: cardId }),
+      body: JSON.stringify({ scope: this.scope, card_key: cardId, skip_id: skipId }),
     })
     await readOk(response, (value) => value)
   }

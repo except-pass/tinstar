@@ -24,7 +24,7 @@ function approvalIds(): ApproveIntent {
   return { selectionOperationId: newOperationId(), approveOperationId: newOperationId() }
 }
 
-const selectionVersion = (card: QueueCard | CardDetail) => JSON.stringify([card.packetVersion, card.verdictAt, card.ownerQuestion])
+const selectionVersion = (card: QueueCard | CardDetail) => JSON.stringify([card.packetVersion, card.textVersion, card.resultVersion, card.verdictAt, card.ownerQuestion])
 const approvalItem = (card: QueueCard | CardDetail) => ({
   id: card.id, packetVersion: card.packetVersion!, destination: card.destination,
   verdictAt: card.verdictAt ?? null, ownerQuestion: card.ownerQuestion ?? null,
@@ -60,7 +60,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const [restore, setRestore] = useState<PlaybackSnapshot | null>(null)
   const [changedMeanwhile, setChangedMeanwhile] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [finished, setFinished] = useState<{ text: string; restoreId: string | null } | null>(null)
+  const [finished, setFinished] = useState<{ text: string; later?: { cardId: string; skipId: string } } | null>(null)
   const current = flow[pos] ?? null
   const currentRef = useRef(current)
   currentRef.current = current
@@ -86,18 +86,18 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const detailCache = useRef(new Map<string, CardDetail>())
   const prefetched = useRef(false)
 
-  const applyQueue = (next: QueueAnswer, quiet: boolean) => {
-    setQueue(previous => {
-      if (!quiet || !previous) return next
-      return next
-    })
+  const applyQueue = (next: QueueAnswer) => {
+    setQueue(next)
     setFlow(items => items.map(item => next.cards.find(card => card.id === item.id) ?? item))
   }
 
-  const reloadQueue = async (wait = false) => {
-    const next = await client.loadQueue(undefined, wait)
+  const queueRead = useRef(0)
+  const reloadQueue = async () => {
+    const read = ++queueRead.current
+    const next = await client.loadQueue(undefined, true)
+    if (read !== queueRead.current) return next
     setQueueError(null)
-    applyQueue(next, Boolean(queue))
+    applyQueue(next)
     return next
   }
 
@@ -107,6 +107,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   })
 
   const markHandled = (ids: string[]) => {
+    for (const id of ids) detailCache.current.delete(id)
     // A failed queue read must not put a completed operation back into the batch.
     setQueue(previous => {
       if (!previous) return null
@@ -130,7 +131,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
 
   const reloadBoth = async (cardId: string) => {
     const next = await reloadQueue()
-    setFlow((items) => items.map((item) => next.cards.find((card) => card.id === item.id) ?? item))
     const card = await reloadCard(cardId)
     const fresh = next.cards.find((item) => item.id === cardId) ?? null
     if (versionsDiffer(fresh, card)) setChangedMeanwhile(true)
@@ -139,12 +139,14 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   useEffect(() => {
     if (initialRead.current === client) return
     initialRead.current = client
+    const read = ++queueRead.current
     void client.loadQueue(setReadingCount).then(next => {
+      if (read !== queueRead.current) return
       setQueue(next)
       setQueueError(null)
       if (next.refreshing || (next.ageMs ?? 0) > 0) {
         void client.loadQueue(undefined, true).then(fresh => {
-          applyQueue(fresh, true)
+          if (read === queueRead.current) applyQueue(fresh)
         }).catch(() => {})
       }
     }).catch((err: unknown) => {
@@ -386,7 +388,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
 
   const runApprove = async () => {
     if (!liveQueue || !detail || !current) return
-    if (busy || !actionsEnabled || detail.hold) return
+    if (busy || !actionsEnabled || detail.stale || detail.hold) return
     if (!detail.destination) {
       setCardError(detail.finding.questionIncomplete ? QUESTION_INCOMPLETE : 'No destination is recorded.')
       return
@@ -411,13 +413,16 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           ? item.receipt
           : `${item.id} moved to ${item.destination ?? detail.destination} in Jira. If this was a mistake, move it back to Ready for Review in Jira.`
         setMessage(text)
-        if (pos + 1 >= flow.length) setFinished({ text, restoreId: null })
+        if (pos + 1 >= flow.length) setFinished({ text })
         advance()
         setBusy(false)
         void refreshQueue()
         return
       }
-      if (item?.result === 'failed' || item?.result === 'skipped') approveIntent.current = null
+      if (item?.result === 'failed' || item?.result === 'skipped') {
+        approveIntent.current = null
+        void refreshQueue()
+      }
       setCardError(item?.reason ?? `Approval result: ${item?.result ?? 'uncertain'}.`)
     } catch (err: unknown) {
       if (err instanceof SelectionChanged) {
@@ -433,22 +438,29 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }
 
   const runSkip = async (path: 'later' | 'more_evidence' | 'request_changes', note: string | null) => {
-    if (!actionsEnabled || busy || !detail || !current) return
+    if (!actionsEnabled || busy || !detail || detail.stale || !current) return
     if (!(await guardSend())) return
-    const operationId = intentFor(skipIntent, [detail.id, detail.reviewCycleId, detail.packetVersion, path, note], newOperationId)
+    const operationId = intentFor(skipIntent, [detail.id, detail.reviewCycleId, revision(detail), path, note], newOperationId)
     setBusy(true)
     setSkipError(null)
     try {
       const receipt = await client.skip({
         cardId: detail.id,
         reviewCycleId: detail.reviewCycleId,
+        textVersion: detail.textVersion,
+        resultVersion: detail.resultVersion,
+        verdictAt: detail.verdictAt,
+        commentMarks: detail.commentMarks,
         packetVersion: detail.packetVersion,
         path,
         note,
         operationId,
       })
       if (receipt.result === 'failed' || receipt.result === 'uncertain') {
-        if (receipt.result === 'failed') skipIntent.current = null
+        if (receipt.result === 'failed') {
+          skipIntent.current = null
+          void refreshQueue()
+        }
         setSkipError(receipt.reason ?? `Skip result: ${receipt.result}.`)
         return
       }
@@ -458,14 +470,15 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         ? `${detail.id} moved to Queued in Jira with your reason${receipt.reason ? `: ${receipt.reason}` : ''}. If this was a mistake, move it back to Ready for Review in Jira.`
         : path === 'later'
           ? `${detail.id} stays in Ready for Review. Show it again to put it back on your list.`
-          : `${detail.id} stays in Ready for Review while more evidence is gathered.`
+          : receipt.receipt ?? receipt.reason ?? 'Evidence check status unavailable.'
       setMessage(text)
-      if (pos + 1 >= flow.length) setFinished({ text, restoreId: path === 'later' ? detail.id : null })
+      if (pos + 1 >= flow.length) setFinished({ text, later: path === 'later' ? { cardId: detail.id, skipId: operationId } : undefined })
       advance()
       setBusy(false)
       void refreshQueue()
       return
     } catch (err: unknown) {
+      void refreshQueue()
       setSkipError(errorMessage(err, 'Skip was refused.'))
     } finally {
       setBusy(false)
@@ -479,9 +492,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         <p className="empty">{queueError}</p>
         <button className="btn" type="button" onClick={() => {
           setQueueError(null)
-          void client.loadQueue(setReadingCount).then(next => {
+          void client.loadQueue(setReadingCount, true).then(next => {
             setQueue(next)
-            if (next.refreshing || (next.ageMs ?? 0) > 0) void client.loadQueue(undefined, true).then(fresh => applyQueue(fresh, true)).catch(() => {})
           }).catch((err: unknown) => setQueueError(errorMessage(err, 'The review queue could not be read.')))
         }}>Try again</button>
       </main>
@@ -512,14 +524,17 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       {!current && finished && (
         <main>
           <p className="empty" role="status">{finished.text}</p>
-          {finished.restoreId ? (
+          {finished.later ? (
             <button className="btn" type="button" onClick={() => {
-              const id = finished.restoreId!
-              void client.restoreSkip(id).then(async () => {
+              const { cardId, skipId } = finished.later!
+              void client.restoreSkip(cardId, skipId).then(async () => {
                 setFinished(null)
                 setMessage(null)
                 await refreshQueue()
-              }).catch((err: unknown) => setQueueError(errorMessage(err, 'The card could not be shown again.')))
+              }).catch(async (err: unknown) => {
+                await refreshQueue()
+                setQueueError(errorMessage(err, 'The card could not be shown again.'))
+              })
             }}>Show it again</button>
           ) : null}
           <button className="btn" type="button" onClick={() => { setFinished(null); setMessage(null) }}>Back to queue</button>

@@ -74,6 +74,7 @@ it('allows live accept, send back and skip only for named cards and rechecks the
   await writeConfig(['DEMO-202'])
   expect(await call('skip', {
     operation_id: 'skip-taken', scope: 'live', card_key: 'DEMO-201', review_cycle_id: send.packet.review_cycle_id,
+    text_version: send.packet.card_title, verdict_at: send.verdict!.logged_at, result_version: queue.cards.find(row => row.card_key === 'DEMO-201')!.result_version,
     packet_version: send.packet.packet_version, path: 'later',
   })).toMatchObject({ error: { message: 'Live actions are switched off.' } })
 
@@ -81,6 +82,7 @@ it('allows live accept, send back and skip only for named cards and rechecks the
   const reason = '  Keep the third sample row fully visible.  '
   const sent = tinsnipsOperationOkSchema.parse(await call('skip', {
     operation_id: 'skip-back', scope: 'live', card_key: 'DEMO-201', review_cycle_id: send.packet.review_cycle_id,
+    text_version: send.packet.card_title, verdict_at: send.verdict!.logged_at, result_version: queue.cards.find(row => row.card_key === 'DEMO-201')!.result_version,
     packet_version: send.packet.packet_version, path: 'request_changes', reason,
   })).data
   expect(sent.skip?.result).toBe('skipped')

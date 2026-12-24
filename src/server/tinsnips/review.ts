@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util'
+import { textVersion } from './savedInput'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { acquireLock } from '../infra/lock'
@@ -61,8 +63,16 @@ export class Reviews {
   constructor(private readonly review: Reviewer = inspect, private readonly root = getConfigRoot()) {}
 
   async run(scope: Scope, target: InspectorCardTarget, packet: ReviewPacket, answer: TinsnipsReviewAnswer,
-    request: EvidenceRequest | null, save: () => void, wait = false) {
+    request: EvidenceRequest | null, save: () => void, authorize: () => Promise<void>, wait = false) {
     const run = answer.review_run
+    const original = scope.store.latestVerdict(target.key, target.id)
+    const unchanged = async () => {
+      const current = await scope.source.readPacket(target)
+      return !current.read_failed && current.card_key === packet.card_key && current.review_cycle_id === packet.review_cycle_id
+        && current.packet_version === packet.packet_version && textVersion(current) === textVersion(packet)
+        && isDeepStrictEqual(current.comment_marks, packet.comment_marks)
+        && isDeepStrictEqual(scope.store.latestVerdict(target.key, target.id), original)
+    }
     const persist = () => {
       if (request) scope.store.saveRequest(request)
       save()
@@ -103,23 +113,20 @@ export class Reviews {
         scope.store.saveReviewRun(run)
         persist()
         await before
-        packet = await scope.source.readPacket(target)
-        if (packet.review_cycle_id !== request?.review_cycle_id) {
+        if (!await unchanged()) {
           fail('The card changed while waiting. Refresh its evidence again.')
           return
         }
-        run.packet_version = answer.packet_version = packet.packet_version
         run.message = 'Inspector is checking this card.'
       }
       unlock = await acquireLock(join(this.root, 'tinsnips', 'review.lock'))
+      await authorize()
       run.revision_id = randomUUID()
       scope.store.saveReviewRun(run)
       persist()
       const input = request ? { ...packet, evidence_requests: [request, ...packet.evidence_requests.filter(item => item.request_id !== request.request_id)] } : packet
       const verdict = await this.review(scope.source, target, input)
-      const current = await scope.source.readPacket(target)
-      if (current.card_key !== packet.card_key || current.review_cycle_id !== packet.review_cycle_id ||
-        current.packet_version !== packet.packet_version || verdict.review_cycle_id !== packet.review_cycle_id ||
+      if (!await unchanged() || verdict.review_cycle_id !== packet.review_cycle_id ||
         verdict.packet_version !== packet.packet_version) {
         fail('The card changed during inspection. Refresh its evidence again.')
         return
@@ -131,13 +138,14 @@ export class Reviews {
         request.result = answered ? { evidence_ids: resolution.evidence_ids, blocker: null }
           : { evidence_ids: [], blocker: resolution?.blocker || 'Inspector could not verify the requested evidence.' }
       }
-      scope.store.saveVerdict(target.key, { ...verdict, revision_id: run.revision_id, comments_read: packet.comment_marks })
+      await authorize()
+      scope.store.saveVerdict(target.key, { ...verdict, text_version: textVersion(packet), revision_id: run.revision_id, comments_read: packet.comment_marks })
       scope.verdictSaved?.(target.key)
       run.state = 'succeeded'
       run.message = request?.result?.blocker ?? (request
         ? scope.source.kind === 'live' ? 'Evidence received. The result is waiting for release.'
           : typeof verdict.short_reason === 'string' ? verdict.short_reason : verdict.recommendation.intent
-        : 'Inspector finished the read-only review.')
+        : scope.source.kind === 'live' ? 'Inspector finished. The result is waiting for release.' : 'Inspector finished the read-only review.')
     } catch (error) {
       const quota = error instanceof QuotaRefusalError || isQuotaRefusalText(String(error))
       fail(quota ? REVIEWER_QUOTA_MESSAGE : 'Inspector could not complete this check. Reopen the sources and try again.', quota)

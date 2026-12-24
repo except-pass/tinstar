@@ -585,7 +585,7 @@ export class ChapterService {
       fallback_reason: null,
       fallback_text: null,
       source_evidence_id: evidenceFor(context.packet, source)?.evidence_id ?? null,
-      moment_id: timeline.play ? `${source.filename}:${source.size_bytes}@${Math.round(timeline.play.start_s)}` : null,
+      moment_id: timeline.play ? `${source.media_id}@${Math.round(timeline.play.start_s)}` : null,
       made_at,
       ...(planned.comparisons?.length ? { blocks: comparisonBlocks(planned.chapter_id, planned.comparisons, planned.criterion_ids,
         item => sameShape(item.first, item.second), media => buildInName(media.filename) ?? sourceBuild(context.packet, media)) }

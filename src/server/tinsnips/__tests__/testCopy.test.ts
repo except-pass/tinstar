@@ -33,11 +33,9 @@ it('moves listed test cards as the test identity and never names the owner', asy
   for (const key of test.cards) expect(notes(key)).not.toMatch(/tinsnips-owner|owner:demo/i)
 })
 
-it.each([
-  ['a card that is not listed', { ...test, cards: ['DEMO-209'] }, titles],
-  ['a listed card with another title', test, { 'DEMO-201': 'Send back TEST CARD', 'DEMO-202': 'Accept a sample' }],
-])('refuses to accept or send back %s', async (_name, identity, names) => {
-  const { select, approve, skip, cards, notes } = await liveApi({ test: identity, titles: names, whois: unasked })
+it('refuses to accept or send back a listed card with another title', async () => {
+  const names = { 'DEMO-201': 'Send back TEST CARD', 'DEMO-202': 'Accept a sample' }
+  const { select, approve, skip, cards, notes } = await liveApi({ test, titles: names, whois: unasked })
   const selection = await select(null, 'DEMO-202') as { data: { selection_id: string } }
   const accepted = tinsnipsOperationOkSchema.parse(await approve(null, selection.data.selection_id)).data
   expect(accepted.items[0]).toMatchObject({ result: 'failed', reason: 'The test copy may change only its listed cards named TEST CARD.' })
@@ -132,3 +130,15 @@ it('shows the banner and reads only the listed cards', async () => {
   expect(queue.live_actions_enabled).toBe(true)
   expect([...asked].sort()).toEqual(test.cards)
 }, 30_000)
+
+it.each([{ ...test, name: 'replacement' }, { ...test, cards: ['DEMO-203'] }])('rechecks test grants after startup for %j', async identity => {
+  const { root, select, approve, skip, call, cards } = await liveApi({ test, titles, whois: unasked })
+  const selection = await select(null, 'DEMO-202') as { data: { selection_id: string } }
+  await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'] },
+    tinsnips: { liveActions: true, live_action_cards: test.cards, test_identity: identity } }))
+  expect(await approve(null, selection.data.selection_id)).toMatchObject({ data: { items: [{ result: 'skipped' }] } })
+  expect(await skip(null, 'DEMO-201')).toMatchObject({ error: { code: 'FORBIDDEN' } })
+  expect(await call(null, 'skip', { ...fixture.requests.skip_later, scope: 'live' })).toMatchObject({ error: { code: 'FORBIDDEN' } })
+  expect(await call(null, 'restore-skip', { scope: 'live', card_key: 'DEMO-201', skip_id: 'later' })).toMatchObject({ error: { code: 'FORBIDDEN' } })
+  expect(cards.writes).toEqual([])
+})

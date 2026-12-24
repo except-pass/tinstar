@@ -110,10 +110,10 @@ it('shows a skipped card again only from a device that may decide', async () => 
   const { review_cycle_id, packet_version } = await row()
   expect(await call('skip', { operation_id: 'later-1', scope: 'live', card_key: 'DEMO-51', review_cycle_id, packet_version, path: 'later' })).toMatchObject({ ok: true })
   device.address = '192.0.2.20'
-  expect(await call('restore-skip', { scope: 'live', card_key: 'DEMO-51' })).toMatchObject({ error: { code: 'FORBIDDEN' } })
+  expect(await call('restore-skip', { scope: 'live', card_key: 'DEMO-51', skip_id: 'later-1' })).toMatchObject({ error: { code: 'FORBIDDEN' } })
   expect((await row()).skip_path).toBe('later')
   device.address = '192.0.2.10'
-  expect(await call('restore-skip', { scope: 'live', card_key: 'DEMO-51' })).toMatchObject({ ok: true })
+  expect(await call('restore-skip', { scope: 'live', card_key: 'DEMO-51', skip_id: 'later-1' })).toMatchObject({ ok: true })
   expect((await row()).skip_path).toBeNull()
 })
 
@@ -122,4 +122,26 @@ it('leaves out only the entry of released.json that is not valid', async () => {
   await writeFile(join(root, 'released.json'), JSON.stringify({
     'DEMO-1': checkedAt, 'DEMO-2': { ...release, open_points: [] }, 'DEMO-3': 7, 'DEMO-4': null, 'DEMO-5': { ...release, note: 'x' }, 'DEMO-51': release }))
   expect(readReleases(root)).toEqual({ results: { 'DEMO-1': checkedAt, 'DEMO-51': checkedAt }, open: { 'DEMO-51': release } })
+})
+
+it('keeps a recommended card with an owner gap out of batches and records it on single acceptance', async () => {
+  const { check, row, card, accept, jira } = await importedCard()
+  await check({ owner_note: note })
+  for (const shown of [await row(), await card()])
+    expect(shown).toMatchObject({ eligible: false, bucket: 'needs_input', destination: 'Done', open_text: gap })
+  expect(await accept('batch')).toBe('CONFLICT')
+  expect(await accept()).toBe('accepted')
+  expect(JSON.stringify(jira.comments.at(-1))).toContain(gap)
+})
+
+it('keeps a newer deferral when an old restore arrives twice', async () => {
+  const { call, row, store } = await gapCard()
+  const { review_cycle_id, packet_version } = await row()
+  const later = { scope: 'live', card_key: 'DEMO-51', review_cycle_id, packet_version, path: 'later' }
+  const restore = { scope: 'live', card_key: 'DEMO-51', skip_id: 'first' }
+  await call('skip', { ...later, operation_id: 'first' })
+  expect(await call('restore-skip', restore)).toMatchObject({ ok: true })
+  await call('skip', { ...later, operation_id: 'second' })
+  expect(await call('restore-skip', restore)).toMatchObject({ error: { code: 'CONFLICT' } })
+  expect(store.skip('DEMO-51', review_cycle_id!, packet_version!)?.operation_id).toBe('second')
 })

@@ -107,7 +107,7 @@ it('serves a matching prepared clip with ranges and skips clip generation', asyn
     result_at: verdict.logged_at, video: 'clip.mp4', captions: 'clip.vtt', poster: 'clip.jpg',
   }))
   await writeFile(join(root, 'prepared-clips', 'clip.mp4'), '0123456789')
-  await writeFile(join(root, 'prepared-clips', 'clip.vtt'), 'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nSample clip.\n')
+  await writeFile(join(root, 'prepared-clips', 'clip.vtt'), 'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nSample clip.\n\n2\n00:00:35.000 --> 00:00:40.250\n123\n')
   await writeFile(join(root, 'prepared-clips', 'clip.jpg'), 'jpeg-bytes')
   await writeFile(join(root, 'prepared-clips', 'DEMO-202-bad.json'), JSON.stringify({
     result_at: verdict.logged_at, video: '../clip.mp4', captions: 'clip.vtt',
@@ -120,6 +120,8 @@ it('serves a matching prepared clip with ranges and skips clip generation', asyn
     poster_url: '/api/tinsnips/media/DEMO-202/prepared-poster',
   })
   expect(card.chapters[0]!.captions[0]?.text).toBe('Sample clip.')
+  expect(card.chapters[0]).toMatchObject({ duration_s: 40.25, end_s: 40.25, voice_available: false })
+  expect(card.chapters[0]!.captions[1]).toEqual({ start_s: 35, end_s: 40.25, text: '123' })
   const part = await call('media/DEMO-202/prepared', undefined, { ...ownerHeaders, Range: 'bytes=2-4' })
   expect(part.status).toBe(206)
   expect(await part.text()).toBe('234')
@@ -137,6 +139,14 @@ it('serves a matching prepared clip with ranges and skips clip generation', asyn
   }
   await api.clips.request('DEMO-202', packet)
   expect(opened).toBe(0)
+  source.replace([{ ...packet, packet_version: 'changed' }])
+  const stale = tinsnipsCardOkSchema.parse(await (await call('card/DEMO-202')).json()).data
+  expect(stale).toMatchObject({ verdict_currency: 'stale', destination: null, eligible: false, owner_note: null,
+    chapters: [{ chapter_id: 'prepared' }] })
+  source.replace([])
+  for (const file of ['prepared', 'prepared-poster', 'prepared-captions'])
+    expect((await call('media/DEMO-202/' + file)).status).toBe(404)
+  source.replace([packet])
 
   await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': '2020-01-01T00:00:00Z' }))
   expect((await call('media/DEMO-202/prepared')).status).toBe(404)
@@ -187,6 +197,7 @@ it('accepts, sends back and skips isolated cards, keeps the reason, and restores
   const reason = '  Keep the third sample row fully visible.  '
   const sent = tinsnipsOperationOkSchema.parse(await call('skip', {
     operation_id: 'skip-words', scope: 'isolated', card_key: 'DEMO-201', review_cycle_id: send.review_cycle_id,
+    text_version: send.card_title, verdict_at: queue.cards[0]!.verdict_at, result_version: queue.cards.find(row => row.card_key === 'DEMO-201')!.result_version,
     packet_version: send.packet_version, path: 'request_changes', reason,
   })).data
   expect(sent.skip?.reason).toBe(reason)
@@ -199,7 +210,7 @@ it('accepts, sends back and skips isolated cards, keeps the reason, and restores
     packet_version: laterCard.packet_version, path: 'later',
   })).data
   expect(later.skip?.receipt).toContain('Show it again')
-  expect(await call('restore-skip', { scope: 'isolated', card_key: 'DEMO-203' })).toMatchObject({ data: { restored: true } })
+  expect(await call('restore-skip', { scope: 'isolated', card_key: 'DEMO-203', skip_id: 'skip-later' })).toMatchObject({ data: { restored: true } })
   const restored = tinsnipsCardOkSchema.parse(await call('card/DEMO-203?scope=isolated')).data
   expect(restored.skip_path).toBeNull()
 })

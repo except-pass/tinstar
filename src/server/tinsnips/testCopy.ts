@@ -1,7 +1,7 @@
 import { ReconciliationSources } from '../reconciliation'
 import { loadReconciliationConfig } from '../reconciliation/config'
 import type { JiraWork } from '../reconciliation/jiraWork'
-import type { LoadedTinsnipsConfig } from './config'
+import { loadTinsnipsConfig, type LoadedTinsnipsConfig } from './config'
 import { JiraCardSource, type CardListResult } from './source'
 
 export const TEST_BANNER = 'TEST COPY - cards named TEST CARD only'
@@ -29,7 +29,10 @@ export function openTestCopy(config: LoadedTinsnipsConfig, root: string, fetcher
   // Only Jira: without the other sources nothing runs in the background.
   const sources = new ReconciliationSources({ fleet: [], jiraWork, warnings: [] }, fetcher, undefined, root)
   const jira = sources.jiraWork!
-  return { identity, source: new JiraCardSource(jira, () => listTestCards(jira, identity.cards), sources.workflow) }
+  return { identity, source: new JiraCardSource(jira, async () => {
+    const current = (await loadTinsnipsConfig(root)).testIdentity
+    return listTestCards(jira, current?.name === identity.name ? current.cards : [])
+  }, sources.workflow) }
 }
 
 /** Adds the banner to the page and to every open dialog, which covers the page behind it. */

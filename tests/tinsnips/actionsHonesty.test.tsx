@@ -322,6 +322,19 @@ describe('TinSnips action honesty', () => {
     expect(client.skipCalls[1]?.operationId).not.toBe(client.skipCalls[0]?.operationId)
   })
 
+  it('waits for the new queue after acceptance', async () => {
+    const queue = liveQueue()
+    const client = new FakeClient(queue, detailsFromQueue(queue))
+    const reads = vi.spyOn(client, 'loadQueue')
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByText('Hold sample checkout until production verification'))
+    await screen.findByRole('button', { name: 'Approve' })
+    client.queue = { ...queue, cards: queue.cards.filter(card => card.id !== 'DEMO-203') }
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    await waitFor(() => expect(reads).toHaveBeenLastCalledWith(undefined, true))
+    expect(screen.queryByText('Hold sample checkout until production verification')).toBeNull()
+  })
+
   it('leaves the accepted card and shows the receipt even if queue refresh fails', async () => {
     const queue = liveQueue()
     const client = new FakeClient(queue, detailsFromQueue(queue))

@@ -136,6 +136,7 @@ export class InspectorReader {
     options: {
       trustIndependentComments?: boolean
       readAttachmentPreviews?: boolean
+      onCard?: (card: AssembleReviewPacketInput['card']) => void
       now?: () => string
     } = {},
   ): Promise<ReviewPacket> {
@@ -194,7 +195,9 @@ export class InspectorReader {
       status_history: statusHistory,
       assembled_at: options.now?.(),
     }
-    return assembleReviewPacket(jiraWorkReadback(input), options)
+    const normalized = jiraWorkReadback(input)
+    options.onCard?.(normalized.card)
+    return assembleReviewPacket(normalized, options)
   }
 
   private async readAttachments(

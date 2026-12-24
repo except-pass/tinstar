@@ -15,7 +15,7 @@ import type {
 } from './types'
 
 const OWNER_RECEIPT_RE = /^(Accept Review|Accept Final|Reject Review)\s+via Tin Star\s*\(([^)]+)\)(?:\r?\n([\s\S]*))?$/i
-const REVIEW_PAGE_NOTE_RE = /\n\([^)\n]+\)\nvia Tin Star \((tinsnips-(?:owner|test):[^)]+)\)\s*$/i
+const REVIEW_PAGE_NOTE_RE = /(?:\n(Accept Review|Accept Final|Reject Review))?\n\([^)\n]+\)\nvia Tin Star \((tinsnips-(?:owner|test):[^)]+)\)\s*$/i
 
 /** Old receipts start with the verb. Review-page notes start with the owner's words. */
 function ownerReceipt(body: string): { action: 'Accept Review' | 'Accept Final' | 'Reject Review'; actor: string; rest?: string } | null {
@@ -24,8 +24,9 @@ function ownerReceipt(body: string): { action: 'Accept Review' | 'Accept Final' 
   const text = body.trim()
   const page = text.match(REVIEW_PAGE_NOTE_RE)
   if (!page) return null
-  const actor = page[1]!.trim()
-  if (/^Accepted on the review page\./.test(text)) return { action: 'Accept Final', actor, rest: text }
+  const actor = page[2]!.trim()
+  if (page[1] === 'Accept Review' || page[1] === 'Accept Final') return { action: page[1], actor, rest: text }
+  if (!page[1] && /^Accepted on the review page\./.test(text)) return null
   const reason = text.slice(0, page.index).trim()
   return reason ? { action: 'Reject Review', actor, rest: `Reason: ${reason}` } : null
 }
@@ -141,7 +142,7 @@ export function classifyOwnerSource(actor: string, body: string): OwnerProvenanc
     }
     return 'unknown'
   }
-  if (clean === 'owner' || clean.startsWith('owner:')) {
+  if (clean === 'owner' || clean.startsWith('owner:') || clean.startsWith('tinsnips-owner:')) {
     return 'owner-chatgpt'
   }
   if (/^Owner\b/i.test(body)) return 'owner-comment'

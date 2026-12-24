@@ -25,7 +25,9 @@ import { approvalDestination } from './hold'
 import { inspectorChecks } from './findings'
 import { inspectorPlan, inspectorProvedAll } from './inspectorPlan'
 import { openDecision, type OpenRelease } from './openPoints'
-import { matchSavedInput } from './savedInput'
+import { createHash } from 'node:crypto'
+import { readOwnerNote } from '../../shared/ownerNote'
+import { matchSavedInput, textChanged, textVersion } from './savedInput'
 import { faultLine, TinsnipsNotFoundError } from './errors'
 import { buildPresentationOverlay, cardArea, packetMediaFallback } from './overlay'
 import type { CardSource, CardFacts } from './source'
@@ -53,13 +55,14 @@ export function cardHold(packet: ReviewPacket, own?: TinsnipsHold | null): Tinsn
   return comment ? { kind: 'blocker', text: comment.text } : null
 }
 
-function actionWords(text: string) {
-  return text.toLowerCase().replace(/^(?:we|i) /, '').replace(/[.!]$/, '')
-    .replace(/\b(?:the|a|an)\s+/g, '').replace(/\b(\w{3,}?)(?:ing|ed)\b/g, '$1')
-    .replace(/^(.+) (?:was|were|has been|have been) (\w+)$/, '$2 $1')
+export function resultVersion(verdict: ReviewerVerdictRef | null, release?: OpenRelease) {
+  return createHash('sha256').update(JSON.stringify([verdict, release])).digest('hex')
 }
 
 export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0] & { release?: OpenRelease }) {
+  if (input.packet && input.verdict && (input.packet.read_failed || textChanged(input.packet, input.verdict)))
+    return { bucket: 'gathering' as const, eligible: false, destination: null, verdict_currency: 'stale' as const,
+      decision: null, blocker: null, approvalText: null, openText: null }
   const rank = rankReviewQueueCard(input)
   if (input.packet && input.readStatus === 'found' && inspectorProvedAll(input.packet, input.verdict, input.hold))
     Object.assign(rank, { bucket: 'recommended', eligible: true, destination: input.verdict!.recommendation.destination })
@@ -74,49 +77,21 @@ export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0] & { re
   }
   const verdict = rank.verdict_currency === 'current' ? input.verdict : null
   const decision = ownerDecision(verdict)
-  const failed = input.packet?.findings.some(item => item.state === 'fail') || verdict?.recommendation.action === 'return'
-    || (Array.isArray(verdict?.findings) && verdict.findings.some(item => item?.state === 'fail'))
-  let destination = verdict ? approvalDestination(rank.destination) : null
-  let blocker = input.hold || (failed ? 'A check failed.' : null)
-  if (decision && verdict?.recommendation.action !== 'gathering') {
-    rank.bucket = 'needs_input'
-    rank.eligible = false
-    const question = decision.question ?? ''
-    const release = (verdict?.model_draft as { needs_release?: unknown } | undefined)?.needs_release
-    const choice = input.packet?.owner_choice
-    destination = typeof release === 'boolean' ? release ? 'Waiting for Prod Release' : 'Done' : null
-    if (choice) destination = choice.kind === 'ship' && (!destination || destination === choice.destination)
-      ? approvalDestination(choice.destination) : null
-    const done = decision.what_was_done
-    const original = (typeof verdict?.open_question === 'string' && verdict.open_question.trim() || verdict?.recommendation.remaining_question || '').split(/\r?\n/)[0]!
-    const subject = question.match(/^(?:do|would|can|could) you (?:approve|accept|allow|authori[sz]e) (.+)\?$/i)?.[1]
-    const accepts = /^(?:is|are) (?:a|an|the|this|these|that|those|our) .+ (?:acceptable|all right|okay|ok)(?: as is)?\?$/i.test(question)
-      || /^should (?:the|this) (?:result|work|card) be accepted(?: as is)?\?$/i.test(question)
-      || /^does (?:the|this) .+ (?:feel|look) (?:balanced|acceptable|right)\?$/i.test(question)
-    const completed = Boolean(done && /(?:^(?:(?:we|i) )?|\b(?:was|were|have|has|been) )(?:\w{2,}ed|done|built|made|set|put|sent|written|shown|run|cut|kept)\b/i.test(done)
-      && !/\b(?:not|never|pending|planned|will|should|would|could|may|must|proposed|awaiting|needs?|yet|before|if|requested|intended|scheduled)\b|n't\b|\?/i.test(done))
-    const sameAction = done && completed && subject && (
-      /^(?:do|would|can|could) you (?:approve|accept|allow|authori[sz]e) (?:this action|the action shown below)\?$/i.test(original)
-      || actionWords(subject) === actionWords(done))
-    const existing = accepts && (!done || completed) && !/\b(?:to|if|after|before|once|when|permission|proposed|planned|future|next|pending|upcoming)\b/i.test(question)
-    if (/\bor\b|\?.+\?|^(?:which|what)\b/i.test([question, ...decision.details].join(' ')) || decision.open_points.length) blocker = 'A choice is needed.'
-    else if (!decision.answerable) blocker = QUESTION_INCOMPLETE
-    else if (decision.asks !== 'owner' || (!existing && !sameAction)) blocker ??= 'The requested action is not recorded as done.'
-    else if (!destination) blocker ??= 'The approval destination is unknown.'
-  }
-  if (blocker) destination = null
-  if (rank.eligible && (input.verdict?.doubt || !destination || destination !== input.verdict?.recommendation.destination)) {
+  const blocker = input.hold || (decision?.answerable === false ? QUESTION_INCOMPLETE
+    : decision ? 'A choice is needed.' : null)
+  const destination = rank.eligible && !blocker && !verdict?.doubt && rank.destination === verdict?.recommendation.destination
+    ? approvalDestination(rank.destination) : null
+  const openText = destination ? readOwnerNote(verdict)?.not_perfect ?? null : null
+  if (rank.eligible && (!destination || openText)) {
     rank.eligible = false
     rank.bucket = 'needs_input'
-    destination = null
   }
-  const action = decision?.what_was_done ?? decision?.question
-  const approvalText = destination && action ? `Approve accepts “${action}” and moves this card to ${destination}.` : null
-  return { ...rank, destination, decision, blocker, approvalText, openText: null }
+  const approvalText = destination && openText ? `Approve accepts this card with this open: “${openText}” It moves this card to ${destination}.` : null
+  return { ...rank, destination, decision, blocker, approvalText, openText }
 }
 
 export function clipResult(packet: ReviewPacket, verdict: ReviewerVerdictRef | null) {
-  return verdict && reviewerVerdictCurrency(packet, verdict) === 'current' ? verdict.logged_at : 'stale'
+  return verdict && !packet.read_failed && !textChanged(packet, verdict) && reviewerVerdictCurrency(packet, verdict) === 'current' ? verdict.logged_at : 'stale'
 }
 
 export function staleReason(packet: ReviewPacket | null, verdict: ReviewerVerdictRef | null): string | null {
@@ -136,7 +111,7 @@ export function reviewedPacket(card: ReviewPacket, verdict: ReviewerVerdictRef |
   const raw = !requests.length ? card : { ...card, evidence_requests: [
     ...card.evidence_requests.filter(item => !requests.some(request => request.request_id === item.request_id)), ...requests,
   ] }
-  if (!verdict || reviewerVerdictCurrency(raw, verdict) !== 'current' || !Array.isArray(verdict.findings)) return raw
+  if (!verdict || clipResult(raw, verdict) === 'stale' || !Array.isArray(verdict.findings)) return raw
   const found = inspectorPlan(raw, verdict)
   const findings = found?.findings ?? raw.findings.map(original => {
     const result = reviewFindingSchema.safeParse((verdict.findings as ReviewPacket['findings']).find(item => item.criterion_id === original.criterion_id))
@@ -221,6 +196,7 @@ export async function buildQueueAnswer(input: {
         contract_version: null,
         target_id: target.id,
         verdict_at: saved?.logged_at ?? null,
+        result_version: resultVersion(saved, input.open?.[target.key]),
         area: '',
         poster_url: null,
         card_url: null,
@@ -288,9 +264,11 @@ export async function buildQueueAnswer(input: {
     return {
       card_key: target.key,
       card_title: packet?.card_title ?? target.title,
+      text_version: packet ? textVersion(packet) : undefined,
       contract_version: packet?.contract_version ?? null,
       target_id: target.id,
       verdict_at: verdict?.logged_at ?? null,
+      result_version: resultVersion(verdict, input.open?.[target.key]),
       area: facts?.area ? cardArea(facts.area) : '',
       poster_url: input.source.kind === 'live' ? poster ?? null : null,
       card_url: facts?.card_url ?? null,
@@ -388,7 +366,7 @@ export async function buildCardAnswer(input: {
   const run = input.store.reviewRun(target.key)
   const clips = readClips(target.key, () => {
     if (hidden) return { chapters: [], notes: [], unavailable_reason: undefined }
-    const prepared = live ? preparedClip(target.key, verdict?.logged_at, input.root ?? getConfigRoot()) : null
+    const prepared = live && !raw.read_failed ? preparedClip(target.key, verdict?.logged_at, input.root ?? getConfigRoot()) : null
     if (prepared) {
       return { chapters: [preparedChapter(target.key, prepared)], notes: [], unavailable_reason: undefined }
     }
@@ -436,7 +414,9 @@ export async function buildCardAnswer(input: {
     destination: approvalDestination(ranked.destination),
     hold,
     decision: ranked.decision,
-    owner_note: note,
+    owner_note: ranked.verdict_currency === 'current' ? note : null,
+    text_version: textVersion(packet),
+    result_version: resultVersion(verdict, input.open?.[target.key]),
     approval_text: ranked.approvalText,
     open_text: ranked.openText,
     approval_blocker: hidden ? null : ranked.blocker,
@@ -459,7 +439,7 @@ export async function buildCardAnswer(input: {
     review_run: run?.packet_version === packet.packet_version ? run : idleRun(target.key, packet.packet_version),
     evidence_requests: packet.evidence_requests,
     skip_path: hidden ? null : skip?.path ?? null,
-    live_actions_enabled: input.liveActions && (input.source.kind === 'isolated'
+    live_actions_enabled: ranked.verdict_currency !== 'stale' && !raw.read_failed && input.liveActions && (input.source.kind === 'isolated'
       || liveActionAllowed(loadTinsnipsConfigSync(input.root ?? getConfigRoot()), target.key)),
     voice_available: voice.voice_available,
     voice_notice: voice.voice_notice,
