@@ -10,7 +10,7 @@ describe('what the owner is asked', () => {
   it('keeps a long action and the earlier approval with the question', () => {
     const what_was_done = `Repainting ${'every lamp in the sample hall and '.repeat(20)}the door`
     expect(result('Do you approve the action shown below?', compared({ what_was_done, owner }))).toEqual({
-      question: 'Do you approve this?', asks: 'owner', details: [], what_was_done,
+      question: 'Do you approve this?', asks: 'owner', to_fix: null, details: [], what_was_done,
       approved: { text: 'Repaint lamp 2 only.', day: '2026-01-05' }, open_points: [], answerable: true,
     })
   })
@@ -59,9 +59,13 @@ describe('what the owner is asked', () => {
     })
     for (const ending of [', and 7 more, see the notes', ' and seven more items, see the notes', ' (and 2 more, see the notes)']) {
       expect(result(`Can you fix the lamp and show the result${ending}?`, { findings }, 'return')).toMatchObject({
-        question: 'Can you fix the lamp and show the result?', asks: 'worker', open_points: [], answerable: true,
+        question: 'Can you fix the lamp and show the result?', asks: 'worker', to_fix: 'Fix the lamp and show the result.', open_points: [], answerable: true,
       })
     }
+  })
+
+  it('takes an instruction on a returned card as work, not as a question', () => {
+    expect(result('Correct the omitted requirement.', {}, 'return')).toMatchObject({ asks: 'worker', to_fix: 'Correct the omitted requirement.' })
   })
 
   it('asks nothing when a finished result has no question or evidence is still gathered', () => {

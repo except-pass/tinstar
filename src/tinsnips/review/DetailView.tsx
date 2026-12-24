@@ -479,6 +479,12 @@ export function DetailView({
                 ))}
               </div>
             ) : null}
+            {card.finding.toFix && (
+              <div className="review-note">
+                <h3>What has to be fixed</h3>
+                <p>{prose(card.finding.toFix)}</p>
+              </div>
+            )}
             {card.finding.questionIncomplete && <p className="subtitle">{QUESTION_INCOMPLETE}</p>}
             {card.finding.requestNote ? <p className="subtitle">Evidence requested · {prose(card.finding.requestNote)}</p> : null}
             {card.finding.nextStep && <FindingText onLeave={leaveForEvidence} text={card.finding.nextStep} />}

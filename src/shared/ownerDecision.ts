@@ -7,6 +7,8 @@ export const ownerDecisionSchema = z.object({
   question: z.string().min(1).nullable(),
   /** A request for more work or proof goes to the worker. */
   asks: z.enum(['owner', 'worker']),
+  /** On a card that goes back: the work that is asked for, as a plain sentence. */
+  to_fix: z.string().min(1).nullable(),
   /** Quotes that Inspector wrote on the lines below the question. */
   details: z.array(z.string().min(1)),
   what_was_done: z.string().min(1).nullable(),
@@ -26,6 +28,7 @@ const comparisonSchema = z.object({ comparison: z.object({
 const findingsSchema = z.array(z.object({ state: z.string(), note: z.string().nullish(), remaining_gap: z.string().nullish() }))
 
 const REQUEST = /^(?:(?:can|could|would) (?:you|the worker)\b(?! (?:please )?(?:accept|approve|authorize|allow|agree|decide)\b)|will (?:you|the worker) (?:please )?(?:provide|show|verify|obtain|collect|attach|supply|resolve|prove|get|share|confirm)\b)/i
+const REQUEST_OPENING = /^(?:can|could|would|will) (?:you|the worker) (?:please )?/i
 const MORE_IN_NOTES = /[\s,;(]*(?:\band\s+)?\b\w+\s+more(?:\s+\w+)?[\s,;]*\bsee the notes\b\)?/gi
 const SHOWN_THING = /\b(?:the|this|these|that|those)\s+(?:\w+\s+){1,4}?(?:shown|listed|described|given|named|noted|mentioned|stated|quoted)\s+(?:below|above)\b(?!\s+[-+]?\d)/gi
 const SHOWN_ELSEWHERE = /\b(?:shown|listed|described|given|named|noted|mentioned|stated|quoted|see|as)\s+(?:below|above)\b(?!\s+[-+]?\d)|\b(?:actions?|changes?|items?|points?|steps?)\s+(?:below|above)\s*[?.!]|\bsee (?:the )?(?:notes?|comments?|findings?|details)\b/i
@@ -82,11 +85,14 @@ export function ownerDecision(result: {
   const content = Boolean(what_was_done) || details.length > 0
   const single = first.replace(MORE_IN_NOTES, '').trim()
   const question = (content ? single.replace(SHOWN_THING, 'this') : single) || null
-  const asks = action === 'gathering' || REQUEST.test(first) ? 'worker' : 'owner'
+  const returned = action === 'return'
+  const asks = action === 'gathering' || REQUEST.test(first) || (returned && !single.endsWith('?')) ? 'worker' : 'owner'
+  const work = returned && asks === 'worker' ? question?.replace(REQUEST_OPENING, '').replace(/\?$/, '.') : null
   const open_points = single !== first && asks === 'owner' ? openPoints(result.findings, single) : []
   return {
     question,
     asks,
+    to_fix: work ? work.charAt(0).toUpperCase() + work.slice(1) : null,
     details,
     what_was_done,
     approved: owner && { text: owner.text, day: /^\d{4}-\d{2}-\d{2}$/.test(owner.day) ? owner.day : null },

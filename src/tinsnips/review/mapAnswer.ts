@@ -196,7 +196,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   // A hold or missing evidence comes before the question.
   const decision = answer.hold || !verdict || verdict.recommendation.action === 'gathering' ? null : answer.decision
   const asked = decision?.answerable ? decision : null
-  const question = supplied(answer.hold?.text) ?? supplied(asked?.question)
+  const question = supplied(answer.hold?.text) ?? (asked?.to_fix ? null : supplied(asked?.question))
   // A reported finding can still be the Inspector's assessment of a claim.
   // Only attribute a worker's own comment to the tester.
   const submission = packet.evidence.find(item => item.evidence_id === packet.submission_evidence_id &&
@@ -295,6 +295,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
         ? supplied(answer.verdict_stale_reason) ?? 'Checked before the card changed.'
         : reason ?? 'Not checked yet.',
       remainingQuestion: question,
+      toFix: supplied(asked?.to_fix),
       questionDetails: asked?.details ?? [],
       whatWasDone: asked?.what_was_done ?? null,
       approved: asked?.approved ? { text: asked.approved.text, day: plainDay(asked.approved.day) } : null,

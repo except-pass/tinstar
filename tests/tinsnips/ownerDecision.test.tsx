@@ -5,9 +5,9 @@ import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 import { DetailView } from '../../src/tinsnips/review/DetailView'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
 
-function show(question: string, extra: object = {}, change: Partial<(typeof TINSNIPS_API_FIXTURE_V1.cards)[number]> = {}) {
+function show(question: string, extra: object = {}, change: Partial<(typeof TINSNIPS_API_FIXTURE_V1.cards)[number]> = {}, action: 'needs_owner' | 'return' = 'needs_owner') {
   const answer = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[1]!)
-  answer.verdict!.recommendation.action = 'needs_owner'
+  answer.verdict!.recommendation.action = action
   answer.verdict!.recommendation.remaining_question = question
   answer.decision = ownerDecision({ ...answer.verdict!, ...extra })
   if (!answer.decision!.answerable) answer.destination = null
@@ -45,6 +45,20 @@ it('shows no decision box and keeps Approve off when the question names nothing'
   expect(screen.getByText(QUESTION_INCOMPLETE)).toBeInTheDocument()
   expect(screen.getByText('Approve is off until Inspector asks again.')).toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+})
+
+it('shows the work for the worker on a returned card, not as a question to the owner', () => {
+  expect(show('Can you repaint the red lamp and show a photo, and 3 more, see the notes?', {}, { destination: null }, 'return')).toBeNull()
+  const block = screen.getByRole('heading', { name: 'What has to be fixed' }).parentElement!
+  expect(block).toHaveTextContent('Repaint the red lamp and show a photo.')
+  expect(block).not.toHaveTextContent('?')
+  expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Skip' })).toBeEnabled()
+})
+
+it('keeps the decision box on a returned card that asks the owner for an approval', () => {
+  expect(show('Do you approve keeping the red lamp?', {}, { destination: null }, 'return')).toHaveTextContent('Do you approve keeping the red lamp?')
+  expect(screen.queryByRole('heading', { name: 'What has to be fixed' })).not.toBeInTheDocument()
 })
 
 it('shows the reason of a hold instead of the question', () => {

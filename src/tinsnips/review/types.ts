@@ -99,6 +99,8 @@ export interface FindingView {
   observation: string
   unverifiedNote: string | null
   remainingQuestion: string | null
+  /** On a card that goes back: what the worker has to do. Not a question to the owner. */
+  toFix: string | null
   /** What the question is about. Empty when the question says it all. */
   questionDetails: string[]
   whatWasDone: string | null
