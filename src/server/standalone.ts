@@ -154,6 +154,7 @@ export function startServer(opts: ServerOptions) {
   const decisionDesk = new DecisionDeskApi(reconciliation.decisionPackets, req => pulls.authorized(req),
     reconciliation.preparedReviews, reconciliation.preparedSubmissions, reconciliation.sourceWriteRecovery())
   const tinsnipsConfig = loadTinsnipsConfigSync(configDir)
+  if (tinsnipsConfig.testIdentity) log.warn('tinsnips', 'tinsnips.test_identity is ignored here. Only the test copy uses it.')
   const tinsnipsStore = new TinsnipsStore()
   void refreshSavedResults(tinsnipsStore, configDir).catch(() => {})
   const liveTinsnipsSource = configuredSource(tinsnipsConfig, reconciliation.jiraWork

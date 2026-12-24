@@ -153,7 +153,7 @@ it('shows one plain card introduction and chapter notes without placeholders or 
   const client = new SampleTinSnipsClient()
   const raw = structuredClone(TINSNIPS_API_FIXTURE_V1.cards.find(item => item.packet.card_key === 'DEMO-201')!)
   const context = raw.presentation!.context
-  const missing = 'The card states no criteria.'
+  const missing = 'The card states no checks.'
   const summary = 'These rows overlap. The timer is unrelated.'
   Object.assign(context, { from_card: summary, problem: 'Not recorded', original_design_intent: 'Not recorded',
     background: summary, broader_objective: 'Not recorded', site_or_env: 'Not recorded', date_label: 'Not recorded',
@@ -201,7 +201,7 @@ it.each([
   expect(dialog.querySelector('#visual')?.textContent).toBe(message)
   expect(dialog.querySelector('#visual video')).toBeNull()
   fireEvent.click(within(dialog).getByText('more'))
-  expect(within(dialog).getByText(/Acceptance criteria and evidence/)).toBeVisible()
+  expect(within(dialog).getByText(/Checks and evidence/)).toBeVisible()
 })
 
 it('shows only the first two sentences of the Inspector short reason until expanded', async () => {
@@ -296,7 +296,7 @@ it.each(['video', 'image'] as const)('shows the original %s inline when an older
   expect(visual.firstElementChild).toHaveTextContent('The saved clip needs to be refreshed.')
   expect(visual.querySelector(kind === 'video' ? 'video' : 'img')).toHaveAttribute('src', raw.media[0]!.media_url)
   fireEvent.click(within(dialog).getByText('more'))
-  expect(within(dialog).getByText(/Acceptance criteria and evidence/)).toBeVisible()
+  expect(within(dialog).getByText(/Checks and evidence/)).toBeVisible()
   expect(dialog).not.toHaveTextContent('The card could not be read.')
 })
 

@@ -38,7 +38,7 @@ describe('TinSnips detail screen', () => {
     render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
     fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
     fireEvent.click(await screen.findByText('more'))
-    fireEvent.click(await screen.findByText(/Acceptance criteria and evidence/))
+    fireEvent.click(await screen.findByText(/Checks and evidence/))
     expect(screen.queryByText('Worker report')).not.toBeInTheDocument()
     expect(screen.queryByText('Independent result')).not.toBeInTheDocument()
     expect(screen.getByText('Not checked')).toBeInTheDocument()

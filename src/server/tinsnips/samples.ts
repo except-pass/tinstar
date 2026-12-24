@@ -41,7 +41,7 @@ const stories = [
   ['Check the order of events', 'The final state appeared too early.', 'Verify the start, progress and finish in order.'],
   ['Summarize a completed check', 'A text-only check had no readable summary.', 'Show the result with its source and no recording.'],
   ['Simulate a refused move', 'A transition may be refused.', 'Keep the other selected cards moving.'],
-  ['Simulate a changed revision', 'A build may change during confirmation.', 'Leave the replacement build for a new review.'],
+  ['Simulate a changed build', 'A build may change during confirmation.', 'Leave the replacement build for a new review.'],
   ['Simulate a lost response', 'A connection may close after a write.', 'Read the receipt again without repeating the move.'],
   ['Simulate evidence closing', 'A recording may become private.', 'Stop playback after access is revoked.'],
   ['Simulate a late arrival', 'A card can arrive during confirmation.', 'Keep the new arrival out of the earlier selection.'],

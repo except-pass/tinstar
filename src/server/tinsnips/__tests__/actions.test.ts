@@ -118,6 +118,16 @@ it('changes version on a same-ID edit and never trusts comment claims of indepen
   expect(packet('All rows').evidence.every(item => item.basis === 'reported')).toBe(true)
 })
 
+it('counts a note of the test identity as an ordinary comment, never as the owner\'s own', () => {
+  const marks = (actor: string) => assembleReviewPacket({
+    card: { id: '1', key: 'DEMO-1', title: 'Sample', status: 'Ready for Review', updated_at: '2026-01-01T00:00:00Z', description: 'AC-01: Show all rows' },
+    comments: { complete: true, items: [{ id: '7', body: `Accepted on the review page.\n(pkt-1)\nvia Tin Star (${actor})`, created_at: '2026-01-01T00:00:00Z' }] },
+    attachments: { status: 'available', items: [] },
+  }).comment_marks
+  expect(marks('tinsnips-owner:demo')).toEqual([])
+  expect(marks('tinsnips-test:sample')).toHaveLength(1)
+})
+
 it('persists the requested revision with no automatic reviews or duplicate taps', async () => {
   let checks = 0
   const { call } = await setup(async (_source, _target, packet) => {

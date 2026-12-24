@@ -26,8 +26,8 @@ function mediaState(status: TinsnipsMediaStatus | undefined, access?: 'available
 
 // Missing fields in older packets can carry a literal placeholder.
 function supplied(value?: string | null): string | null {
-  const text = value?.replace(/\bno-criteria\b/gi, 'unstated criteria').trim()
-  return text && !/^(?:Not recorded(?: · Not recorded)*|The card states no criteria\.?)$/i.test(text) ? text : null
+  const text = value?.replace(/\bno-criteria\b/gi, 'unstated checks').trim()
+  return text && !/^(?:Not recorded(?: · Not recorded)*|The card states no (?:criteria|checks)\.?)$/i.test(text) ? text : null
 }
 
 function recorded(value: string | null | undefined, fallback: string): string {
@@ -198,7 +198,8 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   const reason = supplied(typeof verdict?.short_reason === 'string' ? verdict.short_reason : null)
     ?? supplied(verdict?.recommendation.intent)
   const next = (verdict?.exception_record as { proposed_next_action?: unknown } | undefined)?.proposed_next_action
-  const nextStep = typeof next === 'string' ? supplied(next) : null
+  // The step is for the worker. It does not apply when the owner decides on a card with a named gap.
+  const nextStep = typeof next === 'string' && !answer.open_text ? supplied(next) : null
   const nonBlockingGap = Array.isArray(verdict?.limits_named_by_reviewer)
     ? verdict.limits_named_by_reviewer.flatMap(item => Array.isArray(item?.sentences) ? item.sentences : []).join(' ') : null
   const originalMedia = answer.media.find(item => item.media_url === chapter?.original_url) ?? media
@@ -210,7 +211,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     originalMedia?.access,
   )
 
-  const criteria: CriterionView[] = packet.plan.filter(item => item.criterion_id !== 'no-criteria').map((criterion) =>
+  const criteria: CriterionView[] = packet.plan.filter(item => item.criterion_id !== 'no-criteria' && item.source_kind !== 'inspector_found').map((criterion) =>
     criterionFromDetail(
       packet,
       answer,
@@ -347,7 +348,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
       message: supplied(answer.review_run.message),
     },
     voiceNotice: supplied(answer.voice_notice),
-    criteriaIntro: !listed && criteria.length ? 'The card has no list of criteria. Inspector found these requirements in its text.'
+    criteriaIntro: !listed && criteria.length ? 'The card has no list of checks. Inspector found these requirements in its text.'
       : independentCurrent
       ? 'Each check lists the reported evidence and the independent result where available.'
       : answer.verdict_currency === 'stale' ? 'Only the worker’s reports are shown until the next check.'

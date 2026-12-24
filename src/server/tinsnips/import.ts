@@ -4,6 +4,7 @@ import { inspectorVerdictSchema } from '../inspector/reviewer/types'
 import { readLoggedRecommendations } from '../inspector/reviewer/recommendations'
 import { packetFromCopy } from './source'
 import type { TinsnipsStore } from './store'
+import { keptVersion, savedInput } from './savedInput'
 import { evidenceItemSchema } from '../../shared/reviewPacket'
 
 /** Preserve the version of the saved input, including when the current card has changed. */
@@ -23,11 +24,12 @@ export async function importVerdicts(folder: string, store: TinsnipsStore) {
         throw new Error('Mismatched saved card')
       const sameInput = entry.build_revision === packet.build.revision && entry.review_cycle_id === packet.review_cycle_id
         && verdict.review_cycle_id === packet.review_cycle_id
-      const packet_version = sameInput ? packet.packet_version : 'older-' + packet.packet_version
+      const previous = store.latestVerdict(key)
+      const kept = sameInput ? keptVersion(previous, verdict.logged_at, packet.packet_version) : null
+      const packet_version = kept?.packet_version ?? (sameInput ? packet.packet_version : 'older-' + packet.packet_version)
       const opened_evidence = evidenceItemSchema.array().parse(copy.opened_evidence ?? [])
       // The copy can be newer than the result. Later comments were not part of the check.
       const comments_read = packet.comment_marks?.filter(item => Date.parse(item.at) <= Date.parse(verdict.logged_at))
-      const previous = store.latestVerdict(key)
       // A later result was made on the page itself.
       if (previous && (Date.parse(previous.logged_at) > Date.parse(verdict.logged_at)
         || (previous.logged_at === verdict.logged_at && previous.recommendation.action === 'accept'
@@ -37,7 +39,8 @@ export async function importVerdicts(folder: string, store: TinsnipsStore) {
       }
       // The same result can have been saved by an earlier program version that named the card version differently.
       const changed = store.saveVerdict(key, { ...verdict, packet_version, comments_read, opened_evidence, saved_card_id: copy.card.id,
-        ...(owner_note !== undefined ? { owner_note } : {}) })
+        saved_input: sameInput ? savedInput(copy, packet) : null,
+        ...(owner_note !== undefined ? { owner_note } : {}), ...kept })
       if (!changed) counts.unchanged++
       else if (previous?.logged_at === verdict.logged_at) counts.refreshed++
       else counts.imported++

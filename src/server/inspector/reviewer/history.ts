@@ -15,6 +15,20 @@ import type {
 } from './types'
 
 const OWNER_RECEIPT_RE = /^(Accept Review|Accept Final|Reject Review)\s+via Tin Star\s*\(([^)]+)\)(?:\r?\n([\s\S]*))?$/i
+const REVIEW_PAGE_NOTE_RE = /\n\([^)\n]+\)\nvia Tin Star \((tinsnips-(?:owner|test):[^)]+)\)\s*$/i
+
+/** Old receipts start with the verb. Review-page notes start with the owner's words. */
+function ownerReceipt(body: string): { action: 'Accept Review' | 'Accept Final' | 'Reject Review'; actor: string; rest?: string } | null {
+  const old = body.match(OWNER_RECEIPT_RE)
+  if (old) return { action: old[1] as 'Accept Review' | 'Accept Final' | 'Reject Review', actor: old[2]!.trim(), rest: old[3] }
+  const text = body.trim()
+  const page = text.match(REVIEW_PAGE_NOTE_RE)
+  if (!page) return null
+  const actor = page[1]!.trim()
+  if (/^Accepted on the review page\./.test(text)) return { action: 'Accept Final', actor, rest: text }
+  const reason = text.slice(0, page.index).trim()
+  return reason ? { action: 'Reject Review', actor, rest: `Reason: ${reason}` } : null
+}
 const SUBMIT_REVIEW_RE = /^Submit for Review\s+via Tin Star\s*\(([^)]+)\)(?:\r?\n([\s\S]*))?$/i
 const ANSWER_DECISION_RE = /^Answer Decision\s*(?:\((?<decisionId>[^)]+)\))?\s*via Tin Star\s*\((?<actor>[^)]+)\)(?:\r?\n(?<rest>[\s\S]*))?$/i
 const URL_RE = /https?:\/\/[^\s)>"']+/g
@@ -185,9 +199,16 @@ export function detectScopeMarkers(comments: RawWorkComment[], description: stri
   }
 }
 
+/** Written by the test copy of the review page. It says nothing about what the owner wants. */
+const isTestIdentityNote = (body: string) => {
+  const text = body.trim()
+  return /^[^(\r\n]+ via Tin Star \(tinsnips-test:/i.test(text) || /\nvia Tin Star \(tinsnips-test:[^)]+\)\s*$/i.test(text)
+}
+
 function isOwnerAuthoredComment(body: string): boolean {
-  const receipt = body.match(OWNER_RECEIPT_RE)
-  if (receipt && classifyOwnerSource(receipt[2]!, body) === 'owner-chatgpt') return true
+  if (isTestIdentityNote(body)) return false
+  const receipt = ownerReceipt(body)
+  if (receipt && classifyOwnerSource(receipt.actor, body) === 'owner-chatgpt') return true
   return /^Owner(?:\s+words)?:/im.test(body)
 }
 
@@ -726,10 +747,10 @@ export function extractRelayedOwnerAnswers(
 
   for (const comment of orderedComments) {
     const body = comment.body?.trim()
-    if (!body) continue
+    if (!body || isTestIdentityNote(body)) continue
 
-    const receipt = OWNER_RECEIPT_RE.exec(body)
-    if (receipt && classifyOwnerSource(receipt[2]!, body) === 'owner-chatgpt') {
+    const receipt = ownerReceipt(body)
+    if (receipt && classifyOwnerSource(receipt.actor, body) === 'owner-chatgpt') {
       continue
     }
 
@@ -1181,10 +1202,10 @@ export function evaluateRelayedOwnerAnswer(
       continue
     }
 
-    const receipt = OWNER_RECEIPT_RE.exec(body)
-    if (receipt && classifyOwnerSource(receipt[2]!, body) === 'owner-chatgpt') {
-      const action = receipt[1]!
-      const reason = fieldLines(receipt[3]).reason ?? body.split('\n')[0]?.trim() ?? action
+    const receipt = ownerReceipt(body)
+    if (receipt && classifyOwnerSource(receipt.actor, body) === 'owner-chatgpt') {
+      const action = receipt.action
+      const reason = fieldLines(receipt.rest).reason ?? body.split('\n')[0]?.trim() ?? action
       if (/^Reject Review$/i.test(action) || CONTRADICT_WITHDRAW_OR_LIMIT_RE.test(reason)) {
         const hit = checkStatementAgainstRecord({
           laterDecisionId: null,
@@ -1192,7 +1213,7 @@ export function evaluateRelayedOwnerAnswer(
           laterText: reason,
           laterFullText: reason,
           laterDate: comment.created_at,
-          laterRecorder: sanitizeRecorderName(receipt[2]!.trim()),
+          laterRecorder: sanitizeRecorderName(receipt.actor),
           laterCommentId: comment.id,
           isRejectReceipt: /^Reject Review$/i.test(action),
         })
@@ -1298,6 +1319,7 @@ export function assessLaterComments(
     }
     // Ignore ordinary owner acceptance receipts or plain status relays without conflict words.
     if (/^(Accept Review|Accept Final)\s+via Tin Star/i.test(body)) continue
+    if (/^Accepted on the review page\./.test(body)) continue
     if (/^Submit for Review\s+via Tin Star/i.test(body)) continue
 
     const receipt = ATTACHMENT_RECEIPT_RE.exec(body)
@@ -1506,11 +1528,11 @@ export function reconstructReviewEpisodes(
 
   for (const comment of comments) {
     const body = comment.body ?? ''
-    const match = body.match(OWNER_RECEIPT_RE)
-    if (!match) continue
-    const rawAction = match[1] as 'Accept Review' | 'Accept Final' | 'Reject Review'
-    const actor = match[2]!.trim()
-    const fields = fieldLines(match[3])
+    const match = ownerReceipt(body)
+    if (!match || isTestIdentityNote(body)) continue
+    const rawAction = match.action
+    const actor = match.actor
+    const fields = fieldLines(match.rest)
     const ownerSource = classifyOwnerSource(actor, body)
     const routingMove = isRoutingOnlyMove(rawAction, actor, fields.reason)
     const action: EpisodeOwnerAction = routingMove ? 'Routing Move' : rawAction
@@ -1729,11 +1751,11 @@ export function inventoryOwnerSources(records: RawWorkCardRecord[]): OwnerSource
     const cardKey = inferCardKey(record)
     for (const comment of normalizeCommentsChronological(record.comments)) {
       const body = comment.body ?? ''
-      const receipt = body.match(OWNER_RECEIPT_RE)
+      const receipt = ownerReceipt(body)
       if (receipt) {
-        const action = receipt[1]!
-        const actor = receipt[2]!.trim()
-        const fields = fieldLines(receipt[3])
+        const action = receipt.action
+        const actor = receipt.actor
+        const fields = fieldLines(receipt.rest)
         if (isRoutingOnlyMove(action, actor, fields.reason)) {
           items.push({
             cardKey,

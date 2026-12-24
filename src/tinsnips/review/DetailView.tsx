@@ -21,6 +21,8 @@ interface DetailViewProps {
   gathering: boolean
   sample: boolean
   actionsEnabled: boolean
+  /** Why this device may not decide. Shown in place of the buttons. */
+  actionsNotice?: string | null
   position: number
   total: number
   changedMeanwhile: boolean
@@ -59,6 +61,7 @@ export function DetailView({
   gathering,
   sample,
   actionsEnabled: enabled,
+  actionsNotice = null,
   position,
   total,
   changedMeanwhile,
@@ -540,13 +543,13 @@ export function DetailView({
         </div>
         <details>
           <summary>
-            Acceptance criteria and evidence <small>{card.criteria.length} {card.criteria.length === 1 ? 'check' : 'checks'}</small>
+            Checks and evidence <small>{card.criteria.length} {card.criteria.length === 1 ? 'check' : 'checks'}</small>
           </summary>
           {!gathering && <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={busy || refreshing || card.reviewRun.state === 'running'}>
             Refresh evidence
           </button>}
           {!hasVisual && !sourceNotice && formats}
-          <p>{card.criteria.length ? card.criteriaIntro : 'The card states no criteria.'}</p>
+          <p>{card.criteria.length ? card.criteriaIntro : 'The card states no checks.'}</p>
           {card.criteria.map((item) => (
             <div className="check" key={item.id}>
               <small>{item.id}</small>
@@ -698,14 +701,14 @@ export function DetailView({
       <footer>
         <div className="wrap">
           <div className="transit">
-            {gathering ? 'This card is still being prepared.' : !actionsEnabled ? 'Live actions are switched off.' : card.destination ? (
+            {gathering ? 'This card is still being prepared.' : !actionsEnabled && !actionsNotice ? 'Live actions are switched off.' : card.destination ? (
               card.approvalText ?? <>Approval moves this card to <b>{card.destination}</b></>
             ) : (
               card.approvalBlocker ?? (card.finding.questionIncomplete ? 'Approve is off until Inspector asks again.' : 'No destination recorded.')
             )}
             {stagedApproval ? ' · Approval staged. Tap Approve to confirm.' : ''}
           </div>
-          <div className="rc">
+          {actionsNotice ? <p className="notice" role="status">{actionsNotice}</p> : <div className="rc">
             {actionsEnabled && remainingApprovals > 0 ? (
               <button className="approveRest" type="button" onClick={onApproveRest} disabled={busy}>
                 Approve all {remainingApprovals}
@@ -722,7 +725,7 @@ export function DetailView({
                 Approve
               </button>
             ) : null}
-          </div>
+          </div>}
         </div>
       </footer>
       {enlarge ? (

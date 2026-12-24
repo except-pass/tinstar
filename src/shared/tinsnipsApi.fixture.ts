@@ -381,7 +381,7 @@ function cardAnswer(packetValue: ReviewPacket, extras: Partial<TinsnipsCardAnswe
       entry_id: `hist-${packetValue.card_key.toLowerCase()}`,
       at: ASSEMBLED,
       kind: 'assembled',
-      summary: 'Sample packet assembled from invented records.',
+      summary: 'Sample card assembled from invented records.',
     }],
     review_run: extras.review_run ?? {
       card_key: packetValue.card_key,
@@ -562,7 +562,7 @@ const waivedPacket = packet({
     destination: 'Done',
     eligible: false,
     intent: 'A waived sample check still needs owner input.',
-    remaining_question: 'Does the scoped waiver still apply?',
+    remaining_question: 'Does the waiver still apply?',
     unmet_criterion_ids: ['AC-01'],
     blockers: ['AC-01 is waived'],
   }),

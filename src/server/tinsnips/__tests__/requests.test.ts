@@ -27,7 +27,7 @@ async function setup(liveActions = false) {
   const other = new IsolatedSource(join(root, 'control'), live, structuredClone(packets))
   for (const row of fixture.cards) if (row.verdict) for (const db of [store, live]) db.saveVerdict(row.packet.card_key, row.verdict)
   const switchLive = (on: boolean) => writeFile(join(root, 'config.json'),
-    JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) }, tinsnips: { liveActions: on, live_action_cards: on ? ['DEMO-202'] : [] } }))
+    JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) }, tinsnips: { liveActions: on, no_write_hosts: ['demo-computer'], live_action_cards: on ? ['DEMO-202'] : [] } }))
   await switchLive(liveActions)
   await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': live.latestVerdict('DEMO-202')!.logged_at }))
   const servers: Array<ReturnType<typeof createServer>> = []
@@ -41,13 +41,14 @@ async function setup(liveActions = false) {
   const start = async (reviewer: Reviewer = unclear) => {
     const liveSource: CardSource = { kind: 'live', label: null, jiraTarget: other.jiraTarget,
       listReviewCards: () => other.listReviewCards(), readPacket: target => other.readPacket(target) }
-    const api = new TinsnipsApi(liveSource, source, live, root, store, reviewer)
+    const api = new TinsnipsApi(liveSource, source, live, root, store, reviewer,
+      { whois: async () => ({ Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } }) })
     const server = createServer((req, res) => void api.handle(req, res))
     servers.push(server)
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
     const base = 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/api/tinsnips/'
     return async (route: string, body?: unknown) => (await fetch(base + route, { method: body ? 'POST' : 'GET', body: JSON.stringify(body),
-      headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1' } })).json()
+      headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1', 'X-Forwarded-For': '192.0.2.10' } })).json()
   }
   return { start, switchLive, source, other, store, packets }
 }

@@ -156,7 +156,7 @@ export function planChapters(
   const { packet } = context
   const verdict = usableVerdict(packet, context.verdict)
   const notes: string[] = []
-  if (context.verdict && !verdict) notes.push('The Inspector verdict is for an earlier review, version or build and was not used.')
+  if (context.verdict && !verdict) notes.push('The Inspector check is for an earlier review, version or build and was not used.')
 
   const sources = textSources(packet, verdict)
   const allText = sources.map(item => item.text).join('\n')

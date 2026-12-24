@@ -23,14 +23,15 @@ it('allows live accept, send back and skip only for named cards and rechecks the
   )))
   const writeConfig = (cards: string[]) => writeFile(join(root, 'config.json'), JSON.stringify({
     ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
-    tinsnips: { liveActions: true, live_action_cards: cards },
+    tinsnips: { liveActions: true, live_action_cards: cards, no_write_hosts: ['demo-computer'] },
   }))
   await writeConfig(['DEMO-201', 'DEMO-202'])
   const api = new TinsnipsApi({
     kind: 'live', label: null, jiraTarget: source.jiraTarget,
     listReviewCards: () => source.listReviewCards(), readPacket: target => source.readPacket(target),
     readHold: target => source.readHold(target), readFacts: target => source.readFacts(target),
-  }, other, live, root, isolated)
+  }, other, live, root, isolated, undefined,
+  { whois: async () => ({ Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } }) })
   const server = createServer((req, res) => void api.handle(req, res))
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   onTestFinished(async () => {
@@ -43,7 +44,7 @@ it('allows live accept, send back and skip only for named cards and rechecks the
   const base = 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/api/tinsnips/'
   const call = async (route: string, body?: unknown) => (await fetch(base + route, {
     method: body ? 'POST' : 'GET', body: body ? JSON.stringify(body) : undefined,
-    headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1', 'Content-Type': 'application/json' },
+    headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1', 'X-Forwarded-For': '192.0.2.10', 'Content-Type': 'application/json' },
   })).json()
 
   const queue = tinsnipsQueueOkSchema.parse(await call('queue')).data

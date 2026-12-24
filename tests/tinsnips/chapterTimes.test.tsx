@@ -24,7 +24,7 @@ describe('TinSnips chapter times', () => {
     expect(screen.getByRole('button', { name: /Narrated clip/ })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /0:08Request, decisive moment/ })).toBeNull()
     fireEvent.click(screen.getByText('more'))
-    fireEvent.click(screen.getByText(/Acceptance criteria and evidence/))
+    fireEvent.click(screen.getByText(/Checks and evidence/))
     expect(screen.getByRole('button', { name: 'Play at 0:08' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /Narrated clip/ }))
     expect(dialog.querySelector('video')?.getAttribute('src')).toContain('/clip')

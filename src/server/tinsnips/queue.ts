@@ -23,6 +23,9 @@ import { runWithConcurrency } from '../inspector/reader'
 import { findHold } from './chapters/written'
 import { approvalDestination } from './hold'
 import { inspectorChecks } from './findings'
+import { inspectorPlan, inspectorProvedAll } from './inspectorPlan'
+import { openDecision, type OpenRelease } from './openPoints'
+import { matchSavedInput } from './savedInput'
 import { faultLine, TinsnipsNotFoundError } from './errors'
 import { buildPresentationOverlay, cardArea, packetMediaFallback } from './overlay'
 import type { CardSource, CardFacts } from './source'
@@ -56,8 +59,14 @@ function actionWords(text: string) {
     .replace(/^(.+) (?:was|were|has been|have been) (\w+)$/, '$2 $1')
 }
 
-export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0]) {
+export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0] & { release?: OpenRelease }) {
   const rank = rankReviewQueueCard(input)
+  if (input.packet && input.readStatus === 'found' && inspectorProvedAll(input.packet, input.verdict, input.hold))
+    Object.assign(rank, { bucket: 'recommended', eligible: true, destination: input.verdict!.recommendation.destination })
+  const open = input.packet && input.readStatus === 'found' ? openDecision(input.packet, input.verdict, input.release, input.hold) : null
+  // Never recommended and never offered with other cards. Inspector's question to the worker is not one for the owner.
+  if (open) return { ...rank, bucket: 'needs_input' as const, eligible: false, destination: open.destination as string | null,
+    decision: null, blocker: null, approvalText: open.approvalText, openText: open.text }
   // A new owner question takes priority even when the worker packet still says gathering.
   if (rank.verdict_currency === 'current' && input.verdict?.recommendation.action === 'return') {
     rank.bucket = 'needs_input'
@@ -103,7 +112,7 @@ export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0]) {
   }
   const action = decision?.what_was_done ?? decision?.question
   const approvalText = destination && action ? `Approve accepts “${action}” and moves this card to ${destination}.` : null
-  return { ...rank, destination, decision, blocker, approvalText }
+  return { ...rank, destination, decision, blocker, approvalText, openText: null }
 }
 
 export function clipResult(packet: ReviewPacket, verdict: ReviewerVerdictRef | null) {
@@ -128,7 +137,8 @@ export function reviewedPacket(card: ReviewPacket, verdict: ReviewerVerdictRef |
     ...card.evidence_requests.filter(item => !requests.some(request => request.request_id === item.request_id)), ...requests,
   ] }
   if (!verdict || reviewerVerdictCurrency(raw, verdict) !== 'current' || !Array.isArray(verdict.findings)) return raw
-  const findings = raw.findings.map(original => {
+  const found = inspectorPlan(raw, verdict)
+  const findings = found?.findings ?? raw.findings.map(original => {
     const result = reviewFindingSchema.safeParse((verdict.findings as ReviewPacket['findings']).find(item => item.criterion_id === original.criterion_id))
     if (!result.success || original.state === 'fail' || original.state === 'waived') return original
     return result.data
@@ -137,7 +147,7 @@ export function reviewedPacket(card: ReviewPacket, verdict: ReviewerVerdictRef |
   for (const item of evidenceItemSchema.array().parse(verdict.opened_evidence ?? [])) {
     if (item.reported_by.startsWith('inspector:') && !evidence.has(item.evidence_id)) evidence.set(item.evidence_id, item)
   }
-  return { ...raw, findings, evidence: [...evidence.values()], recommendation: verdict.recommendation }
+  return { ...raw, plan: found?.plan ?? raw.plan, findings, evidence: [...evidence.values()], recommendation: verdict.recommendation }
 }
 
 function mediaStatus(packet: ReviewPacket): TinsnipsQueueCard['media_status'] {
@@ -177,6 +187,8 @@ export async function buildQueueAnswer(input: {
   source: CardSource
   store: TinsnipsStore
   released?: Record<string, string>
+  /** The releases that name open points. */
+  open?: Record<string, OpenRelease>
   liveActions: boolean
   snapshotId?: string
   now?: () => string
@@ -255,7 +267,8 @@ export async function buildQueueAnswer(input: {
       readStatus = 'failed'
       readReason = 'This card could not be read.'
     }
-    const verdict = input.store.latestVerdict(target.key, target.id, released)
+    const latest = input.store.latestVerdict(target.key, target.id, released)
+    const verdict = packet ? await matchSavedInput(input.source, input.store, target, packet, latest) : latest
     const hidden = released && !verdict
     const revision = packet?.build.revision
     const picture = packet?.evidence.find(item => item.source.kind === 'jira_attachment'
@@ -269,7 +282,7 @@ export async function buildQueueAnswer(input: {
         input.clips?.chapters(target.key, packet!.packet_version, clipMedia, clipResult(packet!, verdict)))
         ?.find(item => item.current && item.poster_url)?.poster_url
     if (packet) packet = reviewedPacket(packet, verdict, input.store.requests(target.key, packet.review_cycle_id))
-    const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null })
+    const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null, release: input.open?.[target.key] })
     const skip = packet && input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
     const skipped = Boolean(skip)
     return {
@@ -287,9 +300,10 @@ export async function buildQueueAnswer(input: {
       bucket: hidden ? 'gathering' : skipped ? 'needs_input' : ranked.bucket,
       eligible: !hidden && !skipped && ranked.eligible,
       destination: approvalDestination(ranked.destination),
-      remaining_question: hidden ? null : ranked.decision?.answerable === false ? QUESTION_INCOMPLETE
+      remaining_question: hidden || ranked.openText ? null : ranked.decision?.answerable === false ? QUESTION_INCOMPLETE
         : ranked.decision?.question ?? packet?.recommendation.remaining_question ?? readReason,
       approval_text: ranked.approvalText,
+      open_text: ranked.openText,
       owner_question: ranked.decision?.question ?? null,
       question_incomplete: ranked.decision?.answerable === false,
       hold: hidden ? null : hold,
@@ -336,6 +350,8 @@ export async function buildCardAnswer(input: {
   source: CardSource
   store: TinsnipsStore
   released?: Record<string, string>
+  /** The releases that name open points. */
+  open?: Record<string, OpenRelease>
   liveActions: boolean
   cardKey: string
   snapshotId: string
@@ -348,7 +364,7 @@ export async function buildCardAnswer(input: {
   if (!target) throw new TinsnipsNotFoundError(`Card ${input.cardKey} is not in the current queue`)
   const raw = await input.source.readPacket(target)
   const live = input.source.kind === 'live'
-  const saved = input.store.latestVerdict(target.key, target.id, released)
+  const saved = await matchSavedInput(input.source, input.store, target, raw, input.store.latestVerdict(target.key, target.id, released))
   const note = releasedNote(target.key, saved, released, live)
   const verdict = live && !note ? null : saved
   const hidden = live && !note
@@ -362,6 +378,7 @@ export async function buildCardAnswer(input: {
     readStatus: 'found',
     verdict,
     hold: hold?.text ?? null,
+    release: input.open?.[target.key],
   })
   const skip = input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
   const skipped = Boolean(skip)
@@ -421,9 +438,10 @@ export async function buildCardAnswer(input: {
     decision: ranked.decision,
     owner_note: note,
     approval_text: ranked.approvalText,
+    open_text: ranked.openText,
     approval_blocker: hidden ? null : ranked.blocker,
     worker_findings: raw.findings.filter(item => item.basis === 'reported'),
-    checks: verdict && ranked.verdict_currency === 'current' ? inspectorChecks(packet, verdict, media) : [],
+    checks: verdict && ranked.verdict_currency === 'current' ? inspectorChecks({ ...packet, plan: raw.plan }, verdict, media) : [],
     coverage: Array.isArray(packet.read_gaps) && packet.read_gaps.length
       ? { complete: false, expected: 1, read: 1, reason: packet.read_gaps.join('; ') }
       : { complete: true, expected: 1, read: 1, reason: null },
@@ -435,7 +453,7 @@ export async function buildCardAnswer(input: {
       entry_id: `assembled-${packet.packet_version}`,
       at: packet.assembled_at,
       kind: 'assembled',
-      summary: `Packet ${packet.packet_version} assembled for review cycle ${packet.review_cycle_id}.`,
+      summary: `Card ${packet.packet_version} assembled for this review.`,
     }, ...(run?.finished_at ? [{ entry_id: String(run.revision_id ?? run.finished_at), at: run.finished_at,
       kind: 'reviewed', summary: run.message ?? 'Review finished.' }] : [])],
     review_run: run?.packet_version === packet.packet_version ? run : idleRun(target.key, packet.packet_version),

@@ -97,7 +97,7 @@ export function QueueView({
               </button>
             ) : null}
             {!answer.sample && !answer.liveActionsEnabled && readyCount > 0 ? (
-              <span className="notice">Live actions are switched off.</span>
+              <span className="notice">{answer.liveActionsNotice ?? 'Live actions are switched off.'}</span>
             ) : null}
           </div>
         </div>

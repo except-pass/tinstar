@@ -381,7 +381,7 @@ function inferPlanFromCard(card: AssembleReviewPacketInput['card'], contract?: I
   const history = contract?.design_context
   const effective = history?.amendments.at(-1)?.revision ?? history?.original
   const lines = effective?.acceptance_criteria.length ? effective.acceptance_criteria : statedCriteria(card.description ?? '')
-  const rawCriteria = lines.length ? lines : ['The card states no criteria.']
+  const rawCriteria = lines.length ? lines : ['The card states no checks.']
   const reviewer = clampLabel(card.assignee ? `owner:${card.assignee}` : 'owner:review')
   const reserved = new Set<string>()
   const parsed = rawCriteria.map(text => {
@@ -1049,7 +1049,8 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
   // Outside the version: a new comment makes a result outdated, not the packet a different one.
   // Notes written for an owner action in TinSnips are not new information.
   const comment_marks = input.comments.items
-    .filter(comment => !/^(?:Accept Final|Accept Review|Reject Review) via Tin Star \(tinsnips-owner:/.test(comment.body))
+    .filter(comment => !/^(?:Accept Final|Accept Review|Reject Review) via Tin Star \(tinsnips-owner:/.test(comment.body)
+      && !/\nvia Tin Star \(tinsnips-owner:[^)]+\)\s*$/.test(comment.body.trim()))
     .map(comment => ({ id: comment.id, at: comment.created_at,
       hash: createHash('sha256').update(comment.body.replace(/[\s*_`]+/g, '')).digest('hex').slice(0, 12) }))
 
