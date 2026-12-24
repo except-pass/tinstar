@@ -99,7 +99,7 @@ describe('TinSnips topic lists', () => {
     expect(approved).toEqual([['DEMO-241']])
     fireEvent.click(within(screen.getByRole('dialog', { name: 'Checkout' })).getByText('Close'))
     expect(await screen.findByRole('heading', { name: 'Taken out of a topic' })).toBeInTheDocument()
-    expect(screen.getByText('Sample finished card 2')).toBeInTheDocument()
+    expect(screen.getByText('The pay button stays reachable.')).toBeInTheDocument()
   })
 
   it('keeps a taken-out card after reload, accepts it alone, and sends it back with a reason', async () => {
@@ -132,14 +132,15 @@ describe('TinSnips topic lists', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
     expect(await screen.findByText('1 accepted')).toBeInTheDocument()
     fireEvent.click(within(screen.getByRole('dialog', { name: 'Checkout' })).getByText('Close'))
-    expect(await screen.findByText('Sample finished card 2')).toBeInTheDocument()
+    expect(await screen.findByText('The pay button stays reachable.')).toBeInTheDocument()
     first.unmount()
     render(<TinSnipsApp client={client} />)
     expect(await screen.findByRole('heading', { name: 'Taken out of a topic' })).toBeInTheDocument()
-    fireEvent.click(screen.getByText('Sample finished card 2'))
-    const detail = await screen.findByRole('dialog', { name: 'Sample finished card 2' })
-    expect(within(detail).getByText('You got')).toBeInTheDocument()
-    expect(within(detail).getByText('The pay button stays reachable.')).toBeInTheDocument()
+    fireEvent.click(screen.getByText('The pay button stays reachable.'))
+    const detail = await screen.findByRole('dialog', { name: 'The pay button stays reachable.' })
+    expect(within(detail).queryByText('You got')).toBeNull()
+    expect(within(detail).getAllByText('The pay button stays reachable.')).toHaveLength(1)
+    expect(within(detail).getByRole('heading', { name: 'The pay button stays reachable.' })).toBeInTheDocument()
     expect(within(detail).queryByText('This card is still being prepared.')).toBeNull()
     expect(within(detail).queryByRole('button', { name: 'Refresh evidence' })).toBeNull()
     expect(within(detail).getByText(/Approval moves this card to/)).toBeInTheDocument()
@@ -176,7 +177,7 @@ describe('TinSnips topic lists', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
     expect(await screen.findByText('1 accepted')).toBeInTheDocument()
     fireEvent.click(within(screen.getByRole('dialog', { name: 'Checkout' })).getByText('Close'))
-    fireEvent.click(await screen.findByText('Sample finished card 2'))
+    fireEvent.click(await screen.findByText('The pay button stays reachable.'))
     fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
     fireEvent.click(screen.getByRole('button', { name: /Send back/ }))
     fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Keep the pay button fully visible.' } })
@@ -218,7 +219,7 @@ describe('TinSnips topic lists', () => {
     expect(screen.queryByRole('button', { name: /Accept/ })).toBeNull()
     release()
     expect(await screen.findByText('Checkout')).toBeInTheDocument()
-    expect(screen.getByText('DEMO-245 could not be read. It stays off the finished lists.')).toBeInTheDocument()
+    expect(screen.getByText('1 card follows later.')).toBeInTheDocument()
   })
 
   it('keeps the other topic on the page after one list is accepted', async () => {
@@ -456,10 +457,11 @@ describe('TinSnips topic lists', () => {
     render(<TinSnipsApp client={client} />)
     expect(await screen.findByText('No single cards. The finished cards are in the topics above.')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Search cards' }))
+    expect(screen.getByLabelText('Search by title or card ID')).toHaveFocus()
     fireEvent.change(screen.getByLabelText('Search by title or card ID'), { target: { value: 'receipt' } })
     expect(screen.getByText('No matching single card. Search does not look inside the topics.')).toBeInTheDocument()
     look(0)
-    expect(screen.getByText('Remove a tick to take a card out. It then shows as a single card, with Approve and Skip.')).toBeInTheDocument()
+    expect(screen.getByText('Remove a tick, then tap Take out: the card then shows as a single card, with Approve and Skip.')).toBeInTheDocument()
     for (const box of screen.getAllByRole('checkbox')) fireEvent.click(box)
     expect(screen.getByText('No card is ticked.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /^Accept/ })).toBeNull()
@@ -485,9 +487,9 @@ describe('TinSnips topic lists', () => {
     try {
       render(<TinSnipsApp client={client} />)
       await act(async () => { await vi.advanceTimersByTimeAsync(10) })
-      fireEvent.click(screen.getByText('Sample finished card 2'))
+      fireEvent.click(screen.getByText('The pay button stays reachable.'))
       await act(async () => { await vi.advanceTimersByTimeAsync(10) })
-      expect(within(screen.getByRole('dialog', { name: 'Sample finished card 2' })).getByText('The pay button stays reachable.')).toBeInTheDocument()
+      expect(within(screen.getByRole('dialog', { name: 'The pay button stays reachable.' })).getByRole('heading', { name: 'The pay button stays reachable.' })).toBeInTheDocument()
       now = later
       await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
       expect(screen.queryByRole('dialog')).toBeNull()
@@ -558,7 +560,7 @@ describe('TinSnips topic lists', () => {
       await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
       expect(looks).toBe(3)
       await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
-      expect(screen.queryByText(/DEMO-245 could not be read/)).toBeNull()
+      expect(screen.queryByText('1 card follows later.')).toBeNull()
       await act(async () => { await vi.advanceTimersByTimeAsync(300_000) })
       expect(looks).toBe(4)
     } finally { vi.useRealTimers(); visible.mockRestore() }
@@ -599,7 +601,7 @@ describe('TinSnips topic lists', () => {
       expect(screen.getByText(/Could not refresh the list\./)).toBeInTheDocument()
       await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
       expect(looks).toBe(3)
-      expect(screen.queryByText(/DEMO-245 could not be read/)).toBeNull()
+      expect(screen.queryByText('1 card follows later.')).toBeNull()
     } finally { vi.useRealTimers() }
   })
 
@@ -608,14 +610,14 @@ describe('TinSnips topic lists', () => {
     takeOut()
     const calls = heldAcceptance(client, queue)
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByText('Sample finished card 2'))
+    fireEvent.click(await screen.findByText('The pay button stays reachable.'))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     await waitFor(() => expect(calls).toHaveLength(1))
     act(() => {
       history.replaceState({}, '')
       window.dispatchEvent(new PopStateEvent('popstate'))
     })
-    expect(screen.getByRole('dialog', { name: 'Sample finished card 2' })).toBeInTheDocument()
+    expect(screen.getByRole('dialog', { name: 'The pay button stays reachable.' })).toBeInTheDocument()
     expect(history.state).toEqual({ tinsnips: 'DEMO-242' })
     act(() => calls[0]!.progress({ done: 0, total: 1, lost: true }))
     expect(screen.getByText('No connection. Still checking what was done.')).toBeInTheDocument()
@@ -706,15 +708,112 @@ describe('TinSnips topic lists', () => {
     try {
       render(<TinSnipsApp client={client} />)
       await act(async () => { await vi.advanceTimersByTimeAsync(10) })
-      fireEvent.click(screen.getByText('Sample finished card 2'))
+      fireEvent.click(screen.getByText('The pay button stays reachable.'))
       await act(async () => { await vi.advanceTimersByTimeAsync(10) })
       expect(screen.getByRole('button', { name: 'Approve' })).toBeInTheDocument()
       now = { ...now, ...state, topics: queue.topics.map(group => ({ ...group, cards: group.cards.filter(card => card.id !== 'DEMO-242') })) }
       await act(async () => { await vi.advanceTimersByTimeAsync(1100) })
-      const dialog = within(screen.getByRole('dialog', { name: 'Sample finished card 2' }))
+      const dialog = within(screen.getByRole('dialog', { name: 'The pay button stays reachable.' }))
       expect(dialog.getByText(words)).toBeInTheDocument()
       expect(dialog.queryByText('Live actions are switched off.')).toBeNull()
       expect(dialog.queryByRole('button', { name: 'Approve' })).toBeNull()
     } finally { vi.useRealTimers() }
+  })
+
+  it('shows a taken-out card with its line, without a mark and without an empty picture box', async () => {
+    const { client } = await page()
+    takeOut()
+    render(<TinSnipsApp client={client} />)
+    const list = await screen.findByRole('region', { name: 'Taken out of a topic' })
+    expect(within(list).getByText('The pay button stays reachable.')).toBeInTheDocument()
+    expect(within(list).queryByText('Needs input')).toBeNull()
+    expect(list.querySelector('.thumb')).toBeNull()
+  })
+
+  it('takes the cards without a tick out at once, and closes the list with the last one', async () => {
+    const { client, queue } = await page()
+    const calls = heldAcceptance(client, queue)
+    render(<TinSnipsApp client={client} />)
+    await screen.findByText('Checkout')
+    look(0)
+    expect(screen.queryByRole('button', { name: /^Take out/ })).toBeNull()
+    for (const box of screen.getAllByRole('checkbox')) fireEvent.click(box)
+    expect(screen.getByRole('button', { name: 'Take out 2 cards' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('checkbox', { name: /DEMO-241/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Take out' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
+    expect(screen.queryByText('Only these cards will be accepted.')).toBeNull()
+    // The ticked card stays in the open list.
+    expect(screen.getAllByRole('checkbox')).toHaveLength(1)
+    expect(screen.getByRole('button', { name: 'Accept 1 card' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('checkbox', { name: /DEMO-241/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Take out' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(within(screen.getByRole('region', { name: 'Taken out of a topic' })).getAllByRole('button')).toHaveLength(2)
+    expect(calls).toHaveLength(0)
+    // The second half of a double click lands on the card behind the list.
+    const behind = within(screen.getByRole('region', { name: 'Taken out of a topic' })).getAllByRole('button')[0]!
+    fireEvent.click(behind)
+    look(0)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    afterDoubleTap()
+    fireEvent.click(behind)
+    // A single card is not counted.
+    expect(within(screen.getByRole('dialog')).queryByText('1 of 1')).toBeNull()
+  })
+
+  it('shows no media box and no words about a clip on a taken-out card that has neither clip nor picture', async () => {
+    const { client } = await page()
+    takeOut()
+    const load = client.loadCard.bind(client)
+    const words = 'The card has changed since this clip was made. The clip must be made again.'
+    client.loadCard = async id => {
+      const answer = await load(id)
+      if (id === 'DEMO-242') Object.assign(answer.card, { chapters: [], pictures: [], recordings: [], chapterNotes: [words],
+        media: { ...answer.card.media, kind: 'none', clipSrc: null, originalSrc: null, sourceNote: words } })
+      return answer
+    }
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByText('The pay button stays reachable.'))
+    const detail = await screen.findByRole('dialog', { name: 'The pay button stays reachable.' })
+    expect(await within(detail).findByRole('button', { name: 'Approve' })).toBeInTheDocument()
+    expect(detail.querySelector('figure')).toBeNull()
+    expect(within(detail).queryByText(words)).toBeNull()
+  })
+
+  it('does not say that no cards are left while one waits above', async () => {
+    const { client, queue } = await page()
+    takeOut()
+    queue.cards = []
+    render(<TinSnipsApp client={client} />)
+    await screen.findByRole('region', { name: 'Taken out of a topic' })
+    expect(screen.queryByText('No cards left in this view.')).toBeNull()
+  })
+
+  it('takes an unticked card out only when another one was accepted', async () => {
+    const { client, queue } = await page()
+    const calls = heldAcceptance(client, queue)
+    render(<TinSnipsApp client={client} />)
+    await screen.findByText('Checkout')
+    look(0)
+    fireEvent.click(screen.getByRole('checkbox', { name: /DEMO-242/ }))
+    accept('Checkout')
+    await act(async () => { calls[0]!.fail(new Error('No connection. Nothing was changed. Try again.')) })
+    expect(localStorage.getItem('tinsnips.takenOut.sample') ?? '{}').toBe('{}')
+    fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
+    await act(async () => { calls[1]!.end() })
+    close('Checkout')
+    expect(screen.getByRole('region', { name: 'Taken out of a topic' })).toBeInTheDocument()
+  })
+
+  it('says in one quiet line how many cards follow later', async () => {
+    const { client, queue } = await page()
+    queue.topics = [queue.topics[0]!]
+    queue.topicUnread = ['DEMO-243', 'DEMO-244', 'DEMO-245', 'DEMO-246'].map(id => ({ id, title: 'Sample ' + id }))
+    render(<TinSnipsApp client={client} />)
+    expect(await screen.findByText('4 cards follow later.')).toBeInTheDocument()
+    expect(screen.queryByText(/could not be read|DEMO-24[3-6]/)).toBeNull()
+    expect(screen.queryByText('Export')).toBeNull()
+    expect(screen.getAllByRole('button', { name: 'Look' })).toHaveLength(1)
   })
 })

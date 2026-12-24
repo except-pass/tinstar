@@ -21,6 +21,8 @@ interface TopicDialogProps {
   onToggle: (id: string) => void
   onCancel: () => void
   onConfirm: () => void
+  /** Takes the cards without a tick out of the topic. Nothing is accepted. */
+  onTakeOut: () => void
   onCloseReceipts: () => void
 }
 
@@ -60,13 +62,16 @@ export function TopicDialog({
   onToggle,
   onCancel,
   onConfirm,
+  onTakeOut,
   onCloseReceipts,
 }: TopicDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const [confirming, setConfirming] = useState(false)
   const confirmTap = useTapGuard()
+  const acceptTap = useTapGuard()
   const chosen = topic.cards.filter(card => ticked[card.id] !== false)
   const n = chosen.length
+  const unticked = topic.cards.length - n
   const confirmLabel = `Accept ${n} ${n === 1 ? 'card' : 'cards'}`
   const acceptLabel = n > 1 && n === topic.cards.length ? `Accept all ${n} cards` : confirmLabel
 
@@ -105,7 +110,7 @@ export function TopicDialog({
             <span className="topic-destination">{card.id} moves to {card.destination}.</span>
           </div>
         )) : <>
-        <p className="notice">Remove a tick to take a card out. It then shows as a single card, with Approve and Skip.</p>
+        <p className="notice">Remove a tick, then tap Take out: the card then shows as a single card, with Approve and Skip.</p>
         {topic.cards.map(card => {
           const on = ticked[card.id] !== false
           const stopTick = (event: { stopPropagation: () => void }) => { event.stopPropagation() }
@@ -148,8 +153,14 @@ export function TopicDialog({
           <button className="btn green" type="button" onClick={onCloseReceipts}>Close</button>
         ) : (
           <>
+            {unticked && !confirming && !progress ? (
+              <button className="btn" type="button" onClick={() => { acceptTap.changed(); onTakeOut() }}>{unticked === 1 ? 'Take out' : `Take out ${unticked} cards`}</button>
+            ) : null}
             <p>{progress ? progressSentence(progress) : reading ? `${readingSentence(reading)}.` : n === 0 ? 'No card is ticked.' : (confirming ? 'Only these cards will be accepted.' : `${n} ${n === 1 ? 'card' : 'cards'} selected.`)}</p>
-            {progress ? <p className="notice">You can close this list. The cards are accepted in the meantime.</p> : reading || n === 0 ? null : !actionsEnabled ? (
+            {progress ? <p className="notice">You can close this list. The cards are accepted in the meantime.</p> : reading ? null : n === 0 ? (
+              // Take out must not move to where the green button was.
+              <span className="topic-no-accept" />
+            ) : !actionsEnabled ? (
               <p className="notice">{liveActionsNotice ?? 'Live actions are switched off.'}</p>
             ) : blocked.length ? (
               <p className="notice">{blocked.join(', ')} may not be accepted here. Take {blocked.length === 1 ? 'this card' : 'these cards'} out of the list.</p>
@@ -158,7 +169,7 @@ export function TopicDialog({
                 {confirmLabel}
               </button>
             ) : (
-              <button className="btn green" type="button" onClick={() => { confirmTap.changed(); setConfirming(true) }}>
+              <button className="btn green" type="button" onClick={() => { if (acceptTap.counts()) { confirmTap.changed(); setConfirming(true) } }}>
                 {acceptLabel}
               </button>
             )}

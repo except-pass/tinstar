@@ -68,3 +68,46 @@ it('lets Back close an open card and return to the list', async () => {
   await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Confirm sample cart footer spacing' })).toBeNull())
   expect(screen.getByText('Review queue')).toBeInTheDocument()
 })
+
+it('says One moment on Show it again until the new list is there', async () => {
+  const client = new SampleTinSnipsClient()
+  const queue = await client.loadQueue()
+  Object.assign(queue.cards[0]!, { group: 'skipped', skipId: 'skip-1' })
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  let reads = 0
+  let fail!: (error: Error) => void
+  client.loadQueue = async () => {
+    if (++reads === 1) return queue
+    if (reads === 2) return new Promise<never>((_, reject) => { fail = reject })
+    await held
+    return { ...queue, cards: queue.cards.slice(1) }
+  }
+  client.restoreSkip = async () => {}
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Show it again' }))
+  expect(screen.getByRole('button', { name: 'One moment' })).toBeDisabled()
+  await waitFor(() => expect(reads).toBe(2))
+  expect(screen.getByRole('button', { name: 'One moment' })).toBeDisabled()
+  fail(new Error('Sample fault'))
+  fireEvent.click(await screen.findByRole('button', { name: 'Show it again' }))
+  await waitFor(() => expect(reads).toBe(3))
+  expect(screen.getByRole('button', { name: 'One moment' })).toBeDisabled()
+  release()
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'One moment' })).toBeNull())
+})
+
+it('keeps the reading place when the owner comes back from a link', async () => {
+  render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
+  fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
+  const dialog = await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
+  const body = dialog.querySelector('.body')!
+  body.scrollTop = 300
+  fireEvent.click(dialog.querySelector('a[target="_blank"]')!)
+  expect(loadReturnState()?.cardId).toBe('DEMO-201')
+  document.dispatchEvent(new Event('visibilitychange'))
+  await waitFor(() => expect(loadReturnState()).toBeNull())
+  await new Promise(resolve => setTimeout(resolve, 20))
+  expect(dialog.isConnected).toBe(true)
+  expect(body.scrollTop).toBe(300)
+})
