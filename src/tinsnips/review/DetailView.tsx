@@ -192,9 +192,13 @@ export function DetailView({
       setSeek({ time: restore.timeS, play: restore.playing })
       onRestoreUsed()
     }
-    const body = dialog?.querySelector('.body')
-    if (body) body.scrollTop = 0
   }, [restore, onRestoreUsed, card.id])
+
+  // Only another card starts at the top. Coming back from a link keeps the place.
+  useEffect(() => {
+    const body = dialogRef.current?.querySelector('.body')
+    if (body) body.scrollTop = 0
+  }, [card.id])
 
   useEffect(() => {
     const video = videoRef.current

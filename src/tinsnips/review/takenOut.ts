@@ -50,7 +50,7 @@ export function withTakenOut(answer: QueueAnswer, taken: TakenOut): QueueAnswer 
       held: false, evidenceRequested: false, destination: card.destination, batchEligible: false, poster: row?.poster ?? null,
       textVersion: card.textVersion, resultVersion: card.resultVersion, verdictAt: card.verdictAt ?? null,
       ownerQuestion: card.ownerQuestion ?? null, packetVersion: card.packetVersion, liveActionAllowed: card.liveActionAllowed,
-      commentMarks: card.commentMarks, topic: null,
+      commentMarks: card.commentMarks, topic: null, line: card.line,
     })
     return false
   }) })).filter(group => group.cards.length || group.reading)

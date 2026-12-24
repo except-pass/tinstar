@@ -8,6 +8,8 @@ export interface TopicRun {
   topic: string
   /** The cards that were sent. The topic itself can get others in the meantime. */
   cards: TopicCard[]
+  /** The cards without a tick. They leave the topic when at least one of the others was accepted. */
+  left?: TopicCard[]
   progress: ApproveProgress
   receipts: CardReceipt[] | null
   error: string | null
@@ -16,7 +18,7 @@ export interface TopicRun {
 export const runActive = (run: TopicRun | undefined) => Boolean(run && !run.receipts && !run.error)
 
 const storeKey = (sample: boolean) => sample ? 'tinsnips.topicRuns.sample' : 'tinsnips.topicRuns'
-type StoredRun = Pick<TopicRun, 'id' | 'topic' | 'cards'>
+type StoredRun = Pick<TopicRun, 'id' | 'topic' | 'cards' | 'left'>
 
 /** The acceptances whose end this tab has not seen. They survive a reload. */
 export function storedRuns(sample: boolean): StoredRun[] {

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { BrandMark, Icon } from './icons'
 import { needsInput, recommended, visibleCards } from './queue'
 import { CardThumb } from './thumb'
@@ -10,6 +10,8 @@ interface QueueViewProps {
   selectedCount: number
   onResetSelection: () => void
   onRestore?: (cardId: string, skipId: string) => void
+  /** The skips that are being taken back now. */
+  restoring?: string[]
   answer: QueueAnswer
   filter: QueueFilter
   searchOpen: boolean
@@ -39,6 +41,7 @@ export function QueueView({
   selectedCount,
   onResetSelection,
   onRestore,
+  restoring = [],
   filter,
   searchOpen,
   search,
@@ -56,6 +59,8 @@ export function QueueView({
   const needs = needsInput(answer.cards)
   const rec = recommended(answer.cards)
   const [preparedOpen, setPreparedOpen] = useState(false)
+  const searchField = useRef<HTMLInputElement>(null)
+  useEffect(() => { if (searchOpen) searchField.current?.focus() }, [searchOpen])
   const term = search.trim()
   const ready = visibleCards(answer, filter, search)
   const prepared = answer.cards.filter((card) => card.group === 'gathering' && !card.topic && !ready.includes(card)
@@ -147,17 +152,13 @@ export function QueueView({
           <h2>Taken out of a topic</h2>
           {(answer.takenOut ?? []).map(card => (
             <button key={card.id} className="row" type="button" onClick={() => onOpenCard(card)}>
-              <CardThumb card={card} sample={answer.sample} />
+              {card.poster ? <CardThumb card={card} sample={answer.sample} /> : null}
               <span>
                 <span className="meta">
                   <span className="card-key gold">{card.id}</span>
                   {card.area && card.area !== 'Not recorded' && <span className="area">· {card.area}</span>}
                 </span>
-                <h3>{card.title}</h3>
-              </span>
-              <span className="status gold">
-                <Icon id="ask" size={16} />
-                Needs input
+                <h3>{card.line}</h3>
               </span>
             </button>
           ))}
@@ -176,6 +177,7 @@ export function QueueView({
       {age && <p className="notice">{age}</p>}
       <div className="searchbox" hidden={!searchOpen}>
         <input
+          ref={searchField}
           type="search"
           placeholder="Search by title or card ID"
           aria-label="Search by title or card ID"
@@ -241,9 +243,9 @@ export function QueueView({
           <div key={card.id} className="row">
             <span className="card-key dim">{card.id}</span>
             <span><span className="meta">Skipped for now</span><h3>{card.title}</h3></span>
-            <button className="btn" type="button" disabled={!card.skipId || !onRestore ||
+            <button className="btn" type="button" disabled={!card.skipId || !onRestore || restoring.includes(card.skipId) ||
               (!answer.sample && (!answer.liveActionsEnabled || !card.liveActionAllowed))}
-              onClick={() => onRestore?.(card.id, card.skipId!)}>Show it again</button>
+              onClick={() => onRestore?.(card.id, card.skipId!)}>{card.skipId && restoring.includes(card.skipId) ? 'One moment' : 'Show it again'}</button>
           </div>
         ))}
       </section>
