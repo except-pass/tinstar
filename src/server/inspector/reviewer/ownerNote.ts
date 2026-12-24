@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { parseArgs } from 'node:util'
@@ -10,7 +10,6 @@ import { reviewPacketSchema, type ReviewPacket } from '../../../shared/reviewPac
 import { wrapUntrustedCardData } from './criteria'
 import {
   classifyOwnerSource,
-  extractRelayedOwnerAnswers,
   inferCardKey,
   normalizeCommentsChronological,
   sanitizeRecorderName,
@@ -35,8 +34,11 @@ import {
 } from './types'
 
 export const MAX_OWNER_NOTE_WORDS = 95
+export const MAX_BLOCKER_WORDS = 45
+export const MAX_DECISION_FIELD_WORDS = 20
 export const MAX_COMMENT_CHARS = 1800
 export const OWNER_NOTE_EFFORT = 'low'
+const ORDER_START_RE = /^(?:Open|Verify|Get|Check|Collect|Provide)\b/
 
 const FORBIDDEN_WORD_RE =
   /\b(?:packet|criterion|criteria|revision|scope|disposition|verdict|OMITTED|no-criteria)\b/i
@@ -45,14 +47,19 @@ const COMMIT_HASH_RE = /\b[0-9a-f]{7,40}\b/i
 const FILE_PATH_RE = /(?:^|[\s"'`(])(?:\.{0,2}\/|~\/|[A-Za-z]:\\)[^\s"'`)]+|\/(?:[\w.-]+\/)+[\w.-]+|\b[\w.-]+\.(?:ts|tsx|js|mjs|cjs|json|md|yml|yaml)\b/
 const COMMENT_NUMBER_RE = /\bcomments?\s*(?:id\s*)?#?\d+\b/i
 const NUMBER_RE = /\d+(?:\.\d+)?/g
-const PROMISE_RE = /\b(?:will|I'll|i will|going to|plan to|soon|later)\b/i
-const QUESTIONISH_RE = /\?|^\s*(?:why|what|how|when|where|who|which)\b/i
 
 export const ownerNoteDraftSchema = z.object({
-  wanted: z.string(),
+  what_this_is: z.string(),
   works: z.string(),
   missing: z.string(),
   question: z.string().nullable(),
+  blocker: z.string().nullable(),
+  owner_decision: z.object({
+    question: z.string(),
+    on_yes: z.string(),
+    on_no: z.string(),
+    recommendation: z.string(),
+  }).nullable(),
   agent_notes: z.string(),
   unanswered_owner_question: z.object({
     exact_words: z.string(),
@@ -63,13 +70,15 @@ export const ownerNoteDraftSchema = z.object({
     why_they_do_not_fit: z.string(),
     question_to_the_team: z.string(),
   }).nullable(),
+  team_question: z.string().nullable(),
   ask_in_one_sentence: z.string(),
 }).strict()
 export type OwnerNoteDraft = z.infer<typeof ownerNoteDraftSchema>
 
 export const ownerNoteReaderSchema = z.object({
-  asked: z.string(),
-  same_meaning: z.boolean(),
+  what_this_is: z.string(),
+  asked_of_owner: z.string(),
+  on_yes: z.string(),
 }).strict()
 export type OwnerNoteReaderDraft = z.infer<typeof ownerNoteReaderSchema>
 
@@ -105,7 +114,6 @@ export interface OwnerNoteCardInput {
   cardKey: string
   title: string
   description: string
-  ownerName: string | null
   comments: OwnerNoteCommentInput[]
   commentsCut: number
   contractOrDecisionQuestions: string[]
@@ -129,7 +137,7 @@ export interface WriteOwnerNoteOptions {
 }
 
 export interface WriteOwnerNoteResult {
-  note: OwnerNote
+  note: OwnerNote | null
   verdict: InspectorVerdict
   calls: number
   seconds: number
@@ -137,14 +145,35 @@ export interface WriteOwnerNoteResult {
 }
 
 export function ownerFacingNoteText(note: OwnerNote): string {
-  return [note.wanted, note.works, note.missing, note.question]
+  const decision = note.owner_decision
+  return [
+    note.what_this_is,
+    note.works,
+    note.missing,
+    note.question,
+    note.blocker,
+    decision?.question,
+    decision?.on_yes,
+    decision?.on_no,
+    decision?.recommendation,
+  ]
+    .map(part => (part ?? '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .join(' ')
+}
+
+export function ownerMainText(note: Pick<OwnerNote, 'what_this_is' | 'works' | 'missing' | 'question'>): string {
+  return [note.what_this_is, note.works, note.missing, note.question]
     .map(part => (part ?? '').replace(/\s+/g, ' ').trim())
     .filter(Boolean)
     .join(' ')
 }
 
 export function ownerFacingRecommendationText(verdict: InspectorVerdict): string {
-  return verdict.owner_note ? ownerFacingNoteText(verdict.owner_note) : verdict.short_reason
+  if (verdict.owner_note && !verdict.owner_note.reader_failed && !verdict.owner_note_reader_failed) {
+    return ownerFacingNoteText(verdict.owner_note)
+  }
+  return verdict.short_reason
 }
 
 function countWords(text: string): number {
@@ -152,17 +181,15 @@ function countWords(text: string): number {
   return trimmed ? trimmed.split(' ').length : 0
 }
 
-function normalizeSpace(text: string): string {
+function foldSpace(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
 }
 
-function cardCorpus(input: OwnerNoteCardInput): string {
-  return input.cardText
+function exactWordsStandInCard(exactWords: string, cardText: string): boolean {
+  return foldSpace(cardText).includes(foldSpace(exactWords))
 }
 
-export function commentAuthorLabel(
-  comment: RawWorkComment,
-): string {
+export function commentAuthorLabel(comment: RawWorkComment): string {
   const body = comment.body ?? ''
   const source = classifyOwnerSource(comment.author_id ?? '', body)
   if (source === 'owner-chatgpt' || source === 'owner-comment') return 'owner'
@@ -203,7 +230,6 @@ export function buildOwnerNoteCardInput(
 ): OwnerNoteCardInput {
   const title = record.card.name?.trim() || inferCardKey(record)
   const description = record.card.description?.trim() ?? ''
-  const ownerName = record.card.owner?.trim() || null
   const ordered = normalizeCommentsChronological(record.comments)
   let commentsCut = 0
   const comments = ordered.map(comment => {
@@ -220,21 +246,14 @@ export function buildOwnerNoteCardInput(
     ...decisionQuestionLines(record),
     ...(extras.contractText?.trim() ? [extras.contractText.trim()] : []),
   ]
-  const cardText = [
-    title,
-    description,
-    ...ordered.map(comment => comment.body ?? ''),
-    ...questions,
-  ].join('\n')
   return {
     cardKey: inferCardKey(record),
     title,
     description,
-    ownerName,
     comments,
     commentsCut,
     contractOrDecisionQuestions: questions,
-    cardText,
+    cardText: [title, description, ...ordered.map(comment => comment.body ?? ''), ...questions].join('\n'),
   }
 }
 
@@ -258,118 +277,63 @@ function judgmentCorpus(judgment: OwnerNoteJudgmentInput): string {
   ].join('\n')
 }
 
-export function extractOwnerQuestions(card: OwnerNoteCardInput, comments: RawWorkComment[], ownerName?: string | null): Array<{
-  exact_words: string
-  stands_in: string
-  index: number
-}> {
-  const found: Array<{ exact_words: string; stands_in: string; index: number }> = []
-  const ownerAlt = ['owner', ownerName?.trim()].filter(Boolean).join('|')
-  const relayAsk = new RegExp(
-    `\\b(?:${ownerAlt}|Will)\\s+asks\\s*:\\s*["“]?([^"”\\n]+\\?)`,
-    'i',
-  )
-  const verbatimAsk = /\bowner,\s*verbatim\s*:\s*["“]?([^"”\n]+\?)/i
-
-  const consider = (text: string, standsIn: string, index: number, ownerish: boolean) => {
-    if (!ownerish) return
-    const sentences = text.split(/(?<=[?])\s+|\n+/).map(part => part.trim()).filter(Boolean)
-    for (const sentence of sentences) {
-      if (!QUESTIONISH_RE.test(sentence)) continue
-      found.push({ exact_words: sentence.replace(/^["“]|["”]$/g, '').trim(), stands_in: standsIn, index })
-    }
-  }
-
-  consider(card.description, 'description', -1, QUESTIONISH_RE.test(card.description) && /\b(?:why|please|owner)\b/i.test(card.description))
-
-  comments.forEach((comment, index) => {
-    const body = comment.body ?? ''
-    const label = commentAuthorLabel(comment)
-    const relayed = extractRelayedOwnerAnswers([comment], { ownerName, cardKey: card.cardKey })
-    const relayMatch = body.match(relayAsk) ?? body.match(verbatimAsk)
-    if (relayMatch?.[1]) {
-      found.push({ exact_words: relayMatch[1].trim(), stands_in: `comment ${comment.created_at}`, index })
-    }
-    for (const record of relayed) {
-      if (record.raw_quote && QUESTIONISH_RE.test(record.raw_quote)) {
-        found.push({ exact_words: record.raw_quote.trim(), stands_in: `comment ${comment.created_at}`, index })
-      }
-    }
-    consider(body, `comment ${comment.created_at}`, index, label === 'owner')
-  })
-
-  const seen = new Set<string>()
-  return found.filter(item => {
-    const key = normalizeSpace(item.exact_words).toLowerCase()
-    if (!key || seen.has(key)) return false
-    seen.add(key)
-    return card.cardText.includes(item.exact_words) || normalizeSpace(card.cardText).includes(normalizeSpace(item.exact_words))
-  })
-}
-
-function laterCommentAnswers(question: string, later: RawWorkComment[]): boolean {
-  const keys = normalizeSpace(question).toLowerCase().replace(/[?]/g, '').split(' ').filter(word => word.length > 3)
-  if (keys.length === 0) return false
-  for (const comment of later) {
-    const body = normalizeSpace(comment.body ?? '')
-    if (!body) continue
-    if (body.includes('?')) continue
-    const hits = keys.filter(word => body.toLowerCase().includes(word)).length
-    const explains = hits >= Math.min(3, keys.length) && !PROMISE_RE.test(body)
-    const promiseOnly = PROMISE_RE.test(body) && hits < Math.min(3, keys.length)
-    if (explains && !promiseOnly) return true
-  }
-  return false
-}
-
-export function findUnansweredOwnerQuestion(
-  card: OwnerNoteCardInput,
-  comments: RawWorkComment[],
-): { exact_words: string; stands_in: string } | null {
-  const questions = extractOwnerQuestions(card, comments, card.ownerName)
-  for (const question of questions) {
-    const later = comments.slice(question.index + 1)
-    if (!laterCommentAnswers(question.exact_words, later)) {
-      return { exact_words: question.exact_words, stands_in: question.stands_in }
-    }
-  }
-  return null
-}
-
 function numbersIn(text: string): string[] {
   return [...text.matchAll(NUMBER_RE)].map(match => match[0]!)
 }
 
+export function validOwnerDecision(decision: OwnerNote['owner_decision']): boolean {
+  if (!decision) return false
+  const fields = [decision.question, decision.on_yes, decision.on_no, decision.recommendation]
+  if (fields.some(field => !field.trim())) return false
+  if ((decision.question.match(/\?/g) ?? []).length !== 1) return false
+  if (ORDER_START_RE.test(decision.question.trim())) return false
+  return true
+}
+
+function cardNamesBlocker(card: OwnerNoteCardInput, judgment: OwnerNoteJudgmentInput): boolean {
+  return /\bblocker\b/i.test(`${card.cardText}\n${judgmentCorpus(judgment)}`)
+}
+
 export function ownerNoteCheckErrors(
-  note: Pick<OwnerNote, 'wanted' | 'works' | 'missing' | 'question' | 'unanswered_owner_question' | 'odd_numbers'>,
+  note: Pick<OwnerNote, 'what_this_is' | 'works' | 'missing' | 'question' | 'blocker' | 'owner_decision' | 'unanswered_owner_question' | 'odd_numbers' | 'team_question'>,
   card: OwnerNoteCardInput,
   judgment: OwnerNoteJudgmentInput,
 ): string[] {
   const errors: string[] = []
   const facing = ownerFacingNoteText({
     ...note,
+    blocker: note.blocker ?? null,
+    owner_decision: note.owner_decision ?? null,
     agent_notes: '',
+    team_question: note.team_question ?? null,
     ask_in_one_sentence: 'x',
     reader_failed: false,
     comments_cut: 0,
   })
-  const words = countWords(facing)
-  if (words > MAX_OWNER_NOTE_WORDS) errors.push(`owner note has ${words} words; at most ${MAX_OWNER_NOTE_WORDS}`)
-  const marks = facing.match(/\?/g)?.length ?? 0
+  const mainWords = countWords(ownerMainText(note))
+  if (mainWords > MAX_OWNER_NOTE_WORDS) errors.push(`owner note has ${mainWords} words; at most ${MAX_OWNER_NOTE_WORDS}`)
+  if (note.blocker && countWords(note.blocker) > MAX_BLOCKER_WORDS) {
+    errors.push(`blocker has more than ${MAX_BLOCKER_WORDS} words`)
+  }
+  if (note.owner_decision) {
+    for (const field of ['on_yes', 'on_no', 'recommendation'] as const) {
+      if (countWords(note.owner_decision[field]) > MAX_DECISION_FIELD_WORDS) {
+        errors.push(`${field} has more than ${MAX_DECISION_FIELD_WORDS} words`)
+      }
+    }
+  }
+  const marks = ownerMainText(note).match(/\?/g)?.length ?? 0
   if (marks > 1) errors.push('owner note has more than one question mark')
   if (FORBIDDEN_WORD_RE.test(facing) || AC_ID_RE.test(facing) || COMMENT_NUMBER_RE.test(facing)
     || COMMIT_HASH_RE.test(facing) || FILE_PATH_RE.test(facing)) {
     errors.push('owner note uses a forbidden word, id, hash, path, or comment number')
   }
-  const allowed = `${cardCorpus(card)}\n${judgmentCorpus(judgment)}`
+  const allowed = `${card.cardText}\n${judgmentCorpus(judgment)}`
   for (const number of numbersIn(facing)) {
     if (!allowed.includes(number)) errors.push(`number ${number} is not in the card or the judgment`)
   }
-  if (note.unanswered_owner_question) {
-    const wordsExact = note.unanswered_owner_question.exact_words
-    if (!card.cardText.includes(wordsExact) && !normalizeSpace(card.cardText).includes(normalizeSpace(wordsExact))) {
-      errors.push('unanswered owner question exact words are not in the card text')
-    }
+  if (note.unanswered_owner_question && !exactWordsStandInCard(note.unanswered_owner_question.exact_words, card.cardText)) {
+    errors.push('unanswered owner question exact words are not in the card text')
   }
   if (note.odd_numbers) {
     for (const number of numbersIn(note.odd_numbers.numbers_quoted)) {
@@ -378,28 +342,64 @@ export function ownerNoteCheckErrors(
       }
     }
   }
+  if (cardNamesBlocker(card, judgment) && !note.blocker?.trim()) {
+    errors.push('the card or judgment names a blocker, so the note must say what it is')
+  }
+  if (!validOwnerDecision(note.owner_decision) && note.question) {
+    errors.push('a card sent back to the team must not put a question in the owner text')
+  }
   return errors
 }
 
-function sanitizeDraft(
-  draft: OwnerNoteDraft,
-  card: OwnerNoteCardInput,
-  comments: RawWorkComment[],
-): OwnerNoteDraft {
+function dropUnverifiedOwnerQuestion(draft: OwnerNoteDraft, card: OwnerNoteCardInput): {
+  draft: OwnerNoteDraft
+  dropped: boolean
+} {
   const unanswered = draft.unanswered_owner_question
-  const verifiedUnanswered = unanswered
-    && (card.cardText.includes(unanswered.exact_words) || normalizeSpace(card.cardText).includes(normalizeSpace(unanswered.exact_words)))
-    ? unanswered
-    : findUnansweredOwnerQuestion(card, comments)
-  const codeUnanswered = findUnansweredOwnerQuestion(card, comments)
+  if (!unanswered) return { draft, dropped: false }
+  if (exactWordsStandInCard(unanswered.exact_words, card.cardText)) return { draft, dropped: false }
+  return {
+    draft: { ...draft, unanswered_owner_question: null },
+    dropped: true,
+  }
+}
+
+function shapeSendBack(draft: OwnerNoteDraft): OwnerNoteDraft {
+  const decision = draft.owner_decision && validOwnerDecision({
+    question: draft.owner_decision.question.trim(),
+    on_yes: draft.owner_decision.on_yes.trim(),
+    on_no: draft.owner_decision.on_no.trim(),
+    recommendation: draft.owner_decision.recommendation.trim(),
+  }) ? {
+    question: draft.owner_decision.question.trim(),
+    on_yes: draft.owner_decision.on_yes.trim(),
+    on_no: draft.owner_decision.on_no.trim(),
+    recommendation: draft.owner_decision.recommendation.trim(),
+  } : null
+  if (decision && !draft.unanswered_owner_question && !draft.odd_numbers) {
+    return {
+      ...draft,
+      owner_decision: decision,
+      question: null,
+      team_question: draft.team_question?.trim() || null,
+      blocker: draft.blocker?.trim() || null,
+    }
+  }
+  const teamQuestion = draft.team_question?.trim()
+    || draft.unanswered_owner_question?.exact_words
+    || draft.odd_numbers?.question_to_the_team
+    || 'Please finish the missing work and say what changed.'
+  let missing = draft.missing.trim()
+  if (!/\bnothing to decide\b/i.test(missing)) {
+    missing = `${missing.replace(/[.]+$/, '')}. Nothing to decide. The team has the card.`
+  }
   return {
     ...draft,
-    unanswered_owner_question: verifiedUnanswered ?? codeUnanswered,
-    question: (verifiedUnanswered ?? codeUnanswered)?.exact_words
-      ? ((verifiedUnanswered ?? codeUnanswered)!.exact_words.endsWith('?')
-        ? (verifiedUnanswered ?? codeUnanswered)!.exact_words
-        : `${(verifiedUnanswered ?? codeUnanswered)!.exact_words}?`)
-      : draft.question,
+    owner_decision: null,
+    question: null,
+    missing,
+    team_question: teamQuestion,
+    blocker: draft.blocker?.trim() || null,
   }
 }
 
@@ -407,18 +407,30 @@ export function applyOwnerNoteAction(
   verdict: InspectorVerdict,
   note: OwnerNote,
 ): InspectorVerdict {
-  const sendBack = Boolean(note.unanswered_owner_question || note.odd_numbers)
-  if (!sendBack) return { ...verdict, owner_note: note }
-  if (verdict.recommendation.action !== 'accept' && verdict.recommendation.action !== 'needs_owner') {
-    return { ...verdict, owner_note: note }
+  if (note.reader_failed) {
+    return { ...verdict, owner_note_reader_failed: true }
   }
-  const teamQuestion = note.question
+  const withNote = { ...verdict, owner_note: note, owner_note_reader_failed: false }
+  if (validOwnerDecision(note.owner_decision) && !note.unanswered_owner_question && !note.odd_numbers) {
+    if (verdict.recommendation.action === 'accept' || verdict.recommendation.action === 'needs_owner') {
+      return {
+        ...withNote,
+        recommendation: {
+          ...verdict.recommendation,
+          remaining_question: note.owner_decision!.question,
+        },
+        open_question: note.owner_decision!.question,
+      }
+    }
+    return withNote
+  }
+  if (verdict.recommendation.action === 'return') return withNote
+  const teamQuestion = note.team_question
     ?? note.unanswered_owner_question?.exact_words
     ?? note.odd_numbers?.question_to_the_team
-    ?? 'Why do these numbers not fit?'
+    ?? 'Please finish the missing work and say what changed.'
   return {
-    ...verdict,
-    owner_note: note,
+    ...withNote,
     recommendation: {
       ...verdict.recommendation,
       action: 'return',
@@ -439,14 +451,6 @@ export function applyOwnerNoteAction(
   }
 }
 
-function ensureSentBack(note: OwnerNote, sendBack: boolean): OwnerNote {
-  if (!sendBack) return note
-  const facing = ownerFacingNoteText(note)
-  if (/\bsent back\b/i.test(facing)) return note
-  const missing = `${note.missing.replace(/\s+$/g, '')} Sent back for that.`
-  return { ...note, missing }
-}
-
 export function buildOwnerNotePrompt(
   card: OwnerNoteCardInput,
   judgment: OwnerNoteJudgmentInput,
@@ -454,16 +458,22 @@ export function buildOwnerNotePrompt(
 ): string {
   return [
     'Write a short note for a busy reader who has not seen the card.',
-    'First say what was wanted, then what works now, then what does not, then ONE question or null.',
+    'what_this_is is the first sentence: what the thing is for, in everyday words, not the card title.',
+    'Then say what works now, then what does not.',
     'At most about 90 words together. Short sentences. Everyday words. Numbers with their meaning.',
+    'Wanted tone, invented example: "What this is: picking a battery size should stay quick. Works: one run finishes in 70 seconds. Does not work yet: 24 sizes still take 3 hours. Nothing to decide. The team has the card."',
+    'owner_decision is set only for a real decision that only the owner can make: accept a finished proven result, or choose between options with a consequence for the product, money, or risk. Fill question, on_yes, on_no, and recommendation. The question is one sentence with one question mark and must not start with Open, Verify, Get, Check, Collect, or Provide.',
+    'Missing proof, missing tests, follow-up cards, blockers, and checks to open are never a decision. Then owner_decision is null, the card returns to the team with team_question, and the text ends with "Nothing to decide." plus who has the card.',
+    'If the card or the judgment names an open blocker, fill blocker in one or two sentences: what it is, whether anybody is hit, and whether approving this card changes it.',
     'Do not use packet, criterion, revision, scope, disposition, verdict, tool names, file paths, commit hashes, or comment numbers.',
     'Put advice to agents in agent_notes. The owner never sees that field.',
-    'Look first for questions the owner asked on the card or earlier comments. A quote of the owner inside a worker comment counts. A promise is not an answer.',
-    'If a result looks odd against the card\'s own numbers, ask the team why.',
+    'Look first for questions the owner asked. A quote of the owner inside a worker comment counts. A question a worker prepared for the owner is not a question by the owner. You alone decide whether that owner question is still unanswered. A promise is not an answer.',
+    'Odd numbers: do the simple sum yourself. Invented example: one run takes 70 seconds, 24 runs should take about half an hour, the card says 3 hours: ask why. Put the sum in why_they_do_not_fit. A later comment that explains the numbers settles it.',
     'Also return ask_in_one_sentence: what is asked of whom, or nothing.',
     'Output valid JSON matching the schema only.',
-    feedback ? `Rewrite using this reader feedback: ${feedback}` : '',
+    feedback ? `Rewrite using this feedback: ${feedback}` : '',
     wrapUntrustedCardData('card', {
+      card_key: card.cardKey,
       title: card.title,
       description: card.description,
       comments: card.comments,
@@ -477,15 +487,35 @@ export function buildOwnerNotePrompt(
   ].filter(Boolean).join('\n')
 }
 
-export function buildOwnerNoteReaderPrompt(noteText: string, askInOneSentence: string): string {
+export function ownerShownFields(note: OwnerNote): Record<string, unknown> {
+  return {
+    what_this_is: note.what_this_is,
+    works: note.works,
+    missing: note.missing,
+    question: note.question,
+    blocker: note.blocker,
+    owner_decision: note.owner_decision,
+  }
+}
+
+export function buildOwnerNoteReaderPrompt(note: OwnerNote | string): string {
   return [
     'You are a fresh reader. You see only the note below, not the card.',
-    'Say in one sentence what is asked of whom, or "nothing".',
-    'Then say whether that sentence means the same as the supplied ask.',
+    'Answer three things: what this is, what is asked of the owner or "nothing", and what happens on yes or "nothing".',
     'Output valid JSON matching the schema only.',
-    wrapUntrustedCardData('note', noteText, 'owner-note-reader'),
-    wrapUntrustedCardData('ask_in_one_sentence', askInOneSentence, 'owner-note-reader'),
+    wrapUntrustedCardData('note', typeof note === 'string' ? note : ownerShownFields(note), 'owner-note-reader'),
   ].join('\n')
+}
+
+function readerAgrees(note: OwnerNote, reader: OwnerNoteReaderDraft): boolean {
+  const what = reader.what_this_is.trim()
+  const asked = reader.asked_of_owner.trim()
+  const onYes = reader.on_yes.trim()
+  if (!what || !asked || !onYes) return false
+  if (!validOwnerDecision(note.owner_decision)) {
+    return asked.toLowerCase() === 'nothing' && onYes.toLowerCase() === 'nothing'
+  }
+  return asked.toLowerCase() !== 'nothing' && onYes.toLowerCase() !== 'nothing'
 }
 
 function parseUsageFromCodexJson(stdout: string): OwnerNoteUsage | undefined {
@@ -529,14 +559,13 @@ async function invokeReadOnlyOwnerNoteModel(request: OwnerNoteModelRequest): Pro
     writeFileSync(schemaPath, JSON.stringify(request.schema, null, 2), 'utf8')
     const baseArgs = buildCodexExecArgs({ model: request.model, schemaPath, outputPath })
     const stdinMarker = baseArgs.pop()
-    const codexArgs = [
-      ...baseArgs,
-      '-c', `model_reasoning_effort="${OWNER_NOTE_EFFORT}"`,
-      '--json',
-      stdinMarker ?? '-',
-    ]
     const { code, stdout, stderr } = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-      const child = spawn('codex', codexArgs, {
+      const child = spawn('codex', [
+        ...baseArgs,
+        '-c', `model_reasoning_effort="${OWNER_NOTE_EFFORT}"`,
+        '--json',
+        stdinMarker ?? '-',
+      ], {
         env: request.env,
         cwd: dir,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -584,13 +613,23 @@ function usageTokens(usage?: OwnerNoteUsage): number {
 
 function draftToNote(draft: OwnerNoteDraft, commentsCut: number, readerFailed: boolean): OwnerNote {
   return ownerNoteSchema.parse({
-    wanted: draft.wanted.trim(),
+    what_this_is: draft.what_this_is.trim(),
     works: draft.works.trim(),
     missing: draft.missing.trim(),
     question: draft.question?.trim() || null,
+    blocker: draft.blocker?.trim() || null,
+    owner_decision: draft.owner_decision
+      ? {
+          question: draft.owner_decision.question.trim(),
+          on_yes: draft.owner_decision.on_yes.trim(),
+          on_no: draft.owner_decision.on_no.trim(),
+          recommendation: draft.owner_decision.recommendation.trim(),
+        }
+      : null,
     agent_notes: draft.agent_notes ?? '',
     unanswered_owner_question: draft.unanswered_owner_question,
     odd_numbers: draft.odd_numbers,
+    team_question: draft.team_question?.trim() || null,
     ask_in_one_sentence: draft.ask_in_one_sentence.trim() || 'nothing',
     reader_failed: readerFailed,
     comments_cut: commentsCut,
@@ -609,7 +648,6 @@ export async function writeOwnerNote(
   const card = buildOwnerNoteCardInput(record, {
     contractText: record.implementation_contract?.chunks?.map(chunk => chunk.text).join('\n') ?? null,
   })
-  const comments = normalizeCommentsChronological(record.comments)
   const judgment = judgmentInputFromVerdict(verdict)
   const invokeNote = options.invokeNote ?? spawnOwnerNoteModel
   const invokeReader = options.invokeReader ?? spawnOwnerNoteReader
@@ -628,14 +666,16 @@ export async function writeOwnerNote(
       timeoutMs,
     })
     tokens += usageTokens(result.usage)
-    return sanitizeDraft(ownerNoteDraftSchema.parse(result.draft), card, comments)
+    const parsed = ownerNoteDraftSchema.parse(result.draft)
+    const verified = dropUnverifiedOwnerQuestion(parsed, card)
+    return { draft: shapeSendBack(verified.draft), dropped: verified.dropped }
   }
 
   const runReader = async (note: OwnerNote) => {
     calls++
     const result = await invokeReader({
       model,
-      prompt: buildOwnerNoteReaderPrompt(ownerFacingNoteText(note), note.ask_in_one_sentence),
+      prompt: buildOwnerNoteReaderPrompt(note),
       schema: readerSchema,
       env,
       timeoutMs,
@@ -644,30 +684,36 @@ export async function writeOwnerNote(
     return ownerNoteReaderSchema.parse(result.draft)
   }
 
-  let draft = await runNote()
-  let note = draftToNote(draft, card.commentsCut, false)
-  let reader = await runReader(note)
-  const asked = reader.asked.trim().toLowerCase()
-  const readerClear = asked === 'nothing' || asked.split(/\s+/).length >= 3
-  if (!reader.same_meaning || !readerClear) {
-    draft = await runNote(reader.asked)
-    note = draftToNote(draft, card.commentsCut, false)
-    reader = await runReader(note)
-    if (!reader.same_meaning) {
-      note = { ...note, reader_failed: true }
-    }
+  const readUntilClear = async (note: OwnerNote, rewrite: (feedback: string) => Promise<OwnerNote>) => {
+    let current = note
+    let reader = await runReader(current)
+    if (readerAgrees(current, reader)) return current
+    current = await rewrite([reader.what_this_is, reader.asked_of_owner, reader.on_yes].filter(Boolean).join(' '))
+    reader = await runReader(current)
+    if (!readerAgrees(current, reader)) return { ...current, reader_failed: true }
+    return current
   }
 
-  const sendBack = Boolean(note.unanswered_owner_question || note.odd_numbers)
-  note = ensureSentBack(note, sendBack && (verdict.recommendation.action === 'accept' || verdict.recommendation.action === 'needs_owner'))
+  let written = await runNote()
+  if (written.dropped) {
+    written = await runNote('The unanswered owner question exact words were not in the card text. Quote the owner words from the card, or set unanswered_owner_question to null.')
+  }
+  let note = draftToNote(written.draft, card.commentsCut, false)
+  note = await readUntilClear(note, async feedback => {
+    written = await runNote(feedback)
+    return draftToNote(written.draft, card.commentsCut, false)
+  })
+
   let errors = ownerNoteCheckErrors(note, card, judgment)
   if (errors.length > 0) {
-    draft = await runNote(errors.join('; '))
-    note = draftToNote(draft, card.commentsCut, note.reader_failed)
-    note = ensureSentBack(note, Boolean(note.unanswered_owner_question || note.odd_numbers)
-      && (verdict.recommendation.action === 'accept' || verdict.recommendation.action === 'needs_owner'))
+    written = await runNote(errors.join('; '))
+    note = draftToNote(written.draft, card.commentsCut, false)
+    note = await readUntilClear(note, async feedback => {
+      written = await runNote(feedback)
+      return draftToNote(written.draft, card.commentsCut, false)
+    })
     errors = ownerNoteCheckErrors(note, card, judgment)
-    if (errors.length > 0) {
+    if (errors.length > 0 && !note.reader_failed) {
       throw new Error(`Owner note failed checks: ${errors.join('; ')}`)
     }
   }
@@ -677,7 +723,7 @@ export async function writeOwnerNote(
     throw new Error('Owner note must never turn a result into accept')
   }
   return {
-    note,
+    note: note.reader_failed ? null : note,
     verdict: updated,
     calls,
     seconds: Math.round((performance.now() - started) / 10) / 100,
@@ -794,28 +840,82 @@ export async function runOwnerNoteCli(
   const logged = await readLoggedRecommendations(values.log)
   const byKey = new Map(logged.map(entry => [entry.card_key, entry]))
   const timeoutMs = Number(values['timeout-ms'])
-  const written: LoggedRecommendationEntry[] = []
+  await mkdir(dirname(values.out), { recursive: true })
+  writeFileSync(values.out, '', 'utf8')
 
   for (const key of keys) {
     const entry = byKey.get(key)
     const record = queue.get(key)
-    if (!entry) throw new Error(`No saved result for ${key}`)
-    if (!record) throw new Error(`No queue card for ${key}`)
-    const result = await writeOwnerNote(entry.verdict, record, {
-      ...options,
-      model: values.model,
-      timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_REVIEWER_TIMEOUT_MS,
-    })
-    stdout(`${key} calls=${result.calls} seconds=${result.seconds} tokens=${result.tokens}\n`)
-    written.push({
-      ...entry,
-      proposed_verb: result.verdict.proposed_verb,
-      proposed_next_status: result.verdict.proposed_next_status,
-      batch_eligible: result.verdict.recommendation.eligible,
-      verdict: result.verdict,
-    })
+    let written: LoggedRecommendationEntry
+    try {
+      if (!entry) throw new Error(`No saved result for ${key}`)
+      if (!record) throw new Error(`No queue card for ${key}`)
+      const result = await writeOwnerNote(entry.verdict, record, {
+        ...options,
+        model: values.model,
+        timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_REVIEWER_TIMEOUT_MS,
+      })
+      stdout(`${key} calls=${result.calls} seconds=${result.seconds} tokens=${result.tokens}\n`)
+      written = {
+        ...entry,
+        proposed_verb: result.verdict.proposed_verb,
+        proposed_next_status: result.verdict.proposed_next_status,
+        batch_eligible: result.verdict.recommendation.eligible,
+        verdict: result.verdict,
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      stdout(`${key} failed: ${message}\n`)
+      written = entry ?? {
+        logged_at: new Date().toISOString(),
+        card_key: key,
+        review_cycle_id: 'unknown',
+        build_revision: 'unknown',
+        proposed_verb: 'Not Reviewed',
+        proposed_next_status: 'Ready for Review (Open)',
+        batch_eligible: false,
+        owner_acted_at: null,
+        verdict: {
+          schema: 'tinstar.inspector-verdict.v1',
+          card_key: key,
+          review_cycle_id: 'unknown',
+          recommendation: {
+            action: 'gathering',
+            destination: null,
+            eligible: false,
+            blockers: [message],
+            remaining_question: null,
+            intent: message,
+            unmet_criterion_ids: [],
+          },
+          proposed_verb: 'Not Reviewed',
+          proposed_next_status: 'Ready for Review (Open)',
+          short_reason: message.slice(0, 1000) || 'Owner note failed',
+          exact_consequence: 'Owner note was not written.',
+          proof_links: [],
+          falsifying_tests: [],
+          findings: [],
+          omitted_criteria_caught: [],
+          conflicting_comments: [],
+          unavailable_sources: [],
+          effort_saved_estimate: '0 min',
+          doubt: true,
+          open_question: null,
+          exception_record: {
+            needed: true,
+            key_question: null,
+            relevant_evidence: [],
+            proposed_next_action: null,
+          },
+          evidence_request_resolution: null,
+          playbook_refs_used: [],
+          prompt_injection_detected: false,
+          logged_at: new Date().toISOString(),
+          model: values.model ?? DEFAULT_REVIEWER_MODEL,
+          sandbox: 'read-only',
+        },
+      }
+    }
+    await appendFile(values.out, JSON.stringify(written) + '\n', 'utf8')
   }
-
-  await mkdir(dirname(values.out), { recursive: true })
-  await writeFile(values.out, written.map(entry => JSON.stringify(entry)).join('\n') + '\n', 'utf8')
 }

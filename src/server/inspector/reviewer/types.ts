@@ -344,14 +344,25 @@ export const oddNumbersSchema = z.object({
 })
 export type OddNumbers = z.infer<typeof oddNumbersSchema>
 
+export const ownerDecisionSchema = z.object({
+  question: z.string().trim().min(1).max(500),
+  on_yes: z.string().trim().min(1).max(300),
+  on_no: z.string().trim().min(1).max(300),
+  recommendation: z.string().trim().min(1).max(300),
+})
+export type OwnerDecision = z.infer<typeof ownerDecisionSchema>
+
 export const ownerNoteSchema = z.object({
-  wanted: z.string().trim().min(1).max(1000),
+  what_this_is: z.string().trim().min(1).max(1000),
   works: z.string().trim().min(1).max(1000),
   missing: z.string().trim().min(1).max(1000),
   question: z.string().trim().min(1).max(500).nullable(),
+  blocker: z.string().trim().min(1).max(600).nullable().default(null),
+  owner_decision: ownerDecisionSchema.nullable().default(null),
   agent_notes: z.string().max(4000).default(''),
   unanswered_owner_question: unansweredOwnerQuestionSchema.nullable().default(null),
   odd_numbers: oddNumbersSchema.nullable().default(null),
+  team_question: z.string().trim().min(1).max(500).nullable().default(null),
   ask_in_one_sentence: z.string().trim().min(1).max(500),
   reader_failed: z.boolean().default(false),
   comments_cut: z.number().int().nonnegative().default(0),
@@ -363,6 +374,7 @@ export const inspectorVerdictSchema = z.object({
   // Earlier saved verdicts predate the judged plan and per-card accounting.
   plan: z.array(planCriterionSchema).optional(),
   owner_note: ownerNoteSchema.optional(),
+  owner_note_reader_failed: z.boolean().optional(),
   problem: z.string().trim().min(1).max(200).optional(),
   problem_quote: z.string().trim().min(1).max(12000).optional(),
   asked_for: z.string().trim().min(1).max(200).optional(),
