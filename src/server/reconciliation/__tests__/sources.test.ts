@@ -142,6 +142,25 @@ describe('fleet collection', () => {
     }, fleet: [{ source: { home: '/farm/hulk', machineBasis: 'configured' }, observation }] }, Date.parse(timestamp)).backlog[0]!.source.unresolved_blocker_ids).toEqual(['one', 'two'])
   })
 
+  it.each([
+    ['in-flight backlog item has no child metadata', ['elsewhere'], 'complete'],
+    ['other inventory failure', ['elsewhere'], 'partial'],
+    ['in-flight backlog item has no child metadata', [], 'partial'],
+  ])('checks inventory reason %s and named items %j before accepting coverage', async (reason, ids, coverage) => {
+    const home = await temp(), file = join(home, 'fleet.json')
+    await writeFile(file, JSON.stringify({ ...snapshot(home), generated: new Date().toISOString(),
+      main_inventory: { valid: false, reason, orphan_in_flight: ids },
+      backlog: { present: true, records: [{ id: 'elsewhere', state: 'in_flight' }] },
+    }))
+    const result = await fleetObservation({ home, snapshotFile: file }).get()
+    expect(result.coverage).toBe(coverage)
+    if (coverage === 'complete') {
+      expect(result.status).toBe('fresh')
+      expect(result.data?.main_inventory).toMatchObject({ valid: false, orphan_in_flight: ids })
+      expect(result.data?.tasks).toHaveLength(1)
+    }
+  })
+
   it.each(['inventory', 'backlog'] as const)('does not certify missing %s completeness metadata', async missing => {
     vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date(timestamp))
     const dir = await temp(), file = join(dir, 'incomplete.json')

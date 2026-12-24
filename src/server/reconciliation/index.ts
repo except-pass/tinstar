@@ -653,13 +653,19 @@ export class ReconciliationSources {
     const fleetRead = this.fleetSnapshot(force)
     const declaredKeys = fleetRead.then(fleet => {
       const keys = new Set<string>()
+      const collect = (dispatch: ReturnType<typeof dispatchForTask>) => {
+        const key = dispatch.status === 'card' ? tswKey(dispatch.cardId) : null
+        if (key) keys.add(key)
+      }
       for (const { observation } of this.config.jiraWork?.projectId === tswProjectId ? fleet : []) {
+        const rows = observation.data?.backlog ?? []
+        const standalone = new Set(rows)
         for (const task of observation.data?.tasks ?? []) {
-          const backlog = observation.data?.backlog?.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
-          const dispatch = dispatchForTask(task, backlog)
-          const key = dispatch.status === 'card' ? tswKey(dispatch.cardId) : null
-          if (key) keys.add(key)
+          const backlog = rows.find(row => row.id === (task.backlog.id ?? task.identity.task_id))
+          if (backlog) standalone.delete(backlog)
+          collect(dispatchForTask(task, backlog))
         }
+        for (const row of standalone) collect(dispatchForTask(row))
       }
       return [...keys]
     })
