@@ -13,6 +13,8 @@ import {
   chooseRecordingTimes,
   extractRecordingStills,
   formatRecordingTime,
+  measureRecordingPauses,
+  recordingSpeechEvidenceId,
   recordingStillEvidenceId,
   transcribeRecordingSpeech,
 } from '../recordingStills'
@@ -158,6 +160,42 @@ function writeColorRecording(
 
 function recordingRead(dir: string) {
   return { lockFilePath: join(dir, 'media.lock') }
+}
+
+function writeSoundRecording(
+  outputPath: string,
+  parts: Array<{ kind: 'tone' | 'silence'; seconds: number }>,
+): void {
+  const ffmpeg = resolveFfmpegBinary()
+  const durationS = parts.reduce((sum, part) => sum + part.seconds, 0)
+  const args = ['-y', '-f', 'lavfi', '-i', `color=c=navy:s=320x240:d=${durationS}`]
+  for (const part of parts) {
+    if (part.kind === 'tone') {
+      args.push('-f', 'lavfi', '-i', `sine=frequency=440:sample_rate=44100:duration=${part.seconds}`)
+    } else {
+      args.push('-f', 'lavfi', '-i', `anullsrc=r=44100:cl=mono:d=${part.seconds}`)
+    }
+  }
+  const audioInputs = parts.map((_, idx) => `[${idx + 1}:a]`).join('')
+  args.push(
+    '-filter_complex',
+    `${audioInputs}concat=n=${parts.length}:v=0:a=1[a]`,
+    '-map', '0:v',
+    '-map', '[a]',
+    '-shortest',
+    '-pix_fmt', 'yuv420p',
+    outputPath,
+  )
+  execFileSync(ffmpeg, args, { stdio: 'ignore' })
+}
+
+function writeSpeechCommand(dir: string, lines: Array<{ start: number; end: number; text: string }>): string {
+  const speechPath = join(dir, 'fake-speech')
+  writeFileSync(speechPath, `#!/usr/bin/env node
+process.stdout.write(${JSON.stringify(JSON.stringify(lines))})
+`)
+  chmodSync(speechPath, 0o755)
+  return speechPath
 }
 
 describe('Inspector recording stills', () => {
@@ -542,6 +580,213 @@ process.stdout.write(JSON.stringify([{ start: 0.4, end: 1.1, text: "ready on the
     expect(recordingPictures.length).toBeLessThanOrEqual(2)
     expect((opened?.openedImages ?? []).length).toBeLessThanOrEqual(24)
     expect(opened?.recordingNotes).toContain('recording one.mp4, at ')
+  })
+})
+
+function spokenWordsFromPrompt(prompt: string): string[] {
+  return [...prompt.matchAll(/^- \d+:\d{2}-\d+:\d{2}: (.+)$/gm)].map(match => match[1]!)
+}
+
+function pauseLineFromPrompt(prompt: string): string {
+  return prompt.split('\n').find(line => line.includes('Measured pauses in the sound:')) ?? ''
+}
+
+function notCutOffClaimHolds(prompt: string): boolean {
+  const words = spokenWordsFromPrompt(prompt)
+  const pauses = pauseLineFromPrompt(prompt)
+  const repeatedOpening = words.length >= 2
+    && words[0]!.trim().toLowerCase() === words[1]!.trim().toLowerCase()
+  const measuredGap = /Measured pauses in the sound: \d+:\d{2} to /.test(pauses)
+  if (measuredGap || repeatedOpening) return false
+  return words.some(word => /forty two/i.test(word))
+    && pauses.includes('none of 0.5 s or longer')
+}
+
+describe('Inspector recording pauses as proof', () => {
+  it('treats completed words and no long pause as proof the answer was not cut off', async () => {
+    const dir = makeTempDir()
+    const clipPath = join(dir, 'complete.mp4')
+    writeSoundRecording(clipPath, [{ kind: 'tone', seconds: 3 }])
+    const clipBytes = statSync(clipPath).size
+    const speechLines = [{ start: 0.2, end: 2.6, text: 'the answer is forty two' }]
+    const speechPath = writeSpeechCommand(dir, speechLines)
+
+    const measured = await measureRecordingPauses({
+      recordingPath: clipPath,
+      ...recordingRead(dir),
+    })
+    expect(measured.line).toBe('Measured pauses in the sound: none of 0.5 s or longer')
+
+    let seenPrompt = ''
+    const verdict = await reviewSinglePacket(
+      {
+        packet: makePacket({
+          card_key: 'DEMO-620',
+          plan: [{
+            ...makePacket().plan[0]!,
+            outcome: {
+              given: 'A spoken answer is recorded',
+              when: 'Independent review inspects the recording',
+              expect: 'The answer is not cut off',
+              fails_if: 'The answer is cut off or has a gap',
+            },
+          }],
+        }),
+        cardId: 'jira:demo:1:620',
+      },
+      {
+        independentCheck: createReadOnlyEvidenceOpener({
+          attachmentReader: {
+            list: async () => [{ id: '90', filename: 'complete.mp4', mime_type: 'video/mp4', size: clipBytes, created_at: '2026-12-22T10:00:00Z' }],
+            download: async () => VALID_PNG,
+            downloadToFile: async (_cardId, _attachmentId, _maxBytes, destPath) => {
+              copyFileSync(clipPath, destPath)
+              return clipBytes
+            },
+          },
+          recordingRead: { ...recordingRead(dir), speechCommand: speechPath },
+        }),
+        invokeModel: async ({ prompt, images }) => {
+          seenPrompt = prompt
+          const holds = notCutOffClaimHolds(prompt)
+          const speechId = recordingSpeechEvidenceId('90', speechLines[0]!.start)
+          const picture = (images ?? []).find(image => image.filename.startsWith('recording complete.mp4, at '))
+          const evidenceId = holds ? speechId : (picture?.evidenceId ?? speechId)
+          return makeDraft({
+            falsifying_tests: [{
+              criterion_id: 'AC-01',
+              hypothesis: 'The spoken answer is cut off or gapped',
+              check_attempted: 'Read written words with times and measured pauses',
+              result: holds ? 'confirmed_true' : 'confirmed_false',
+              evidence_ids: [evidenceId],
+              note: holds ? 'Words completed with no long pause' : 'Claim did not hold',
+            }],
+            findings: [{
+              criterion_id: 'AC-01',
+              state: holds ? 'pass' : 'fail',
+              basis: 'independent',
+              evidence_ids: [evidenceId],
+              opened_proof: 'the answer is forty two',
+              needs_browser: false,
+              disclosed: 'none',
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              remaining_gap: null,
+              note: holds
+                ? 'Words and measured pauses show the answer completed'
+                : 'Words and pauses do not show a completed answer',
+            }],
+            proposed_action: holds ? 'accept' : 'gathering',
+            doubt: !holds,
+            open_question: holds ? null : 'Need a complete answer',
+            key_question: holds ? null : 'Need a complete answer',
+          })
+        },
+      },
+    )
+
+    expect(seenPrompt).toContain('the answer is forty two')
+    expect(seenPrompt).toContain('Measured pauses in the sound: none of 0.5 s or longer')
+    expect(seenPrompt).toContain('Words written down with their times, together with measured pauses, are proof')
+    expect(verdict.findings[0]?.state).toBe('pass')
+  })
+
+  it('counts a real gap or a repeated opening against a not-cut-off claim', async () => {
+    const dir = makeTempDir()
+    const clipPath = join(dir, 'gapped.mp4')
+    writeSoundRecording(clipPath, [
+      { kind: 'tone', seconds: 1.2 },
+      { kind: 'silence', seconds: 0.9 },
+      { kind: 'tone', seconds: 1.9 },
+    ])
+    const clipBytes = statSync(clipPath).size
+    const speechLines = [
+      { start: 0.1, end: 0.8, text: 'let me start' },
+      { start: 2.2, end: 3.6, text: 'let me start the answer is forty two' },
+    ]
+    const speechPath = writeSpeechCommand(dir, speechLines)
+
+    const measured = await measureRecordingPauses({
+      recordingPath: clipPath,
+      ...recordingRead(dir),
+    })
+    expect(measured.pauses.length).toBeGreaterThan(0)
+    expect(measured.line).toMatch(/^Measured pauses in the sound: \d+:\d{2} to \d+:\d{2} \(\d+\.\d s\)/)
+
+    let seenPrompt = ''
+    const verdict = await reviewSinglePacket(
+      {
+        packet: makePacket({
+          card_key: 'DEMO-621',
+          plan: [{
+            ...makePacket().plan[0]!,
+            outcome: {
+              given: 'A spoken answer is recorded',
+              when: 'Independent review inspects the recording',
+              expect: 'The answer is not cut off and was not restarted',
+              fails_if: 'The answer is cut off, gapped, or restarted',
+            },
+          }],
+        }),
+        cardId: 'jira:demo:1:621',
+      },
+      {
+        independentCheck: createReadOnlyEvidenceOpener({
+          attachmentReader: {
+            list: async () => [{ id: '91', filename: 'gapped.mp4', mime_type: 'video/mp4', size: clipBytes, created_at: '2026-12-22T10:00:00Z' }],
+            download: async () => VALID_PNG,
+            downloadToFile: async (_cardId, _attachmentId, _maxBytes, destPath) => {
+              copyFileSync(clipPath, destPath)
+              return clipBytes
+            },
+          },
+          recordingRead: { ...recordingRead(dir), speechCommand: speechPath },
+        }),
+        invokeModel: async ({ prompt, images }) => {
+          seenPrompt = prompt
+          const holds = notCutOffClaimHolds(prompt)
+          const speechId = recordingSpeechEvidenceId('91', speechLines[0]!.start)
+          const picture = (images ?? []).find(image => image.filename.startsWith('recording gapped.mp4, at '))
+          const evidenceId = picture?.evidenceId ?? speechId
+          return makeDraft({
+            falsifying_tests: [{
+              criterion_id: 'AC-01',
+              hypothesis: 'The spoken answer is cut off, gapped, or restarted',
+              check_attempted: 'Read written words with times and measured pauses',
+              result: holds ? 'confirmed_true' : 'confirmed_false',
+              evidence_ids: [evidenceId],
+              note: holds ? 'Claim held' : 'Gap or repeated opening counted against the claim',
+            }],
+            findings: [{
+              criterion_id: 'AC-01',
+              state: holds ? 'pass' : 'fail',
+              basis: 'independent',
+              evidence_ids: [evidenceId],
+              opened_proof: pauseLineFromPrompt(prompt) || 'gapped recording',
+              needs_browser: false,
+              disclosed: 'none',
+              waiver_source: null,
+              follow_up_card: null,
+              follow_up_status: null,
+              remaining_gap: holds ? null : 'Answer has a gap or a repeated opening',
+              note: holds
+                ? 'Words and pauses supported the claim'
+                : 'A measured gap or repeated opening counts against the claim',
+            }],
+            proposed_action: 'gathering',
+            doubt: true,
+            open_question: holds ? null : 'Answer was cut off or restarted',
+            key_question: holds ? null : 'Answer was cut off or restarted',
+          })
+        },
+      },
+    )
+
+    expect(seenPrompt).toContain('let me start')
+    expect(seenPrompt).toMatch(/Measured pauses in the sound: \d+:\d{2} to /)
+    expect(seenPrompt).toContain('A real gap or a repeated opening in the words must count against')
+    expect(verdict.findings[0]?.state).not.toBe('pass')
   })
 })
 

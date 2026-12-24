@@ -9,6 +9,7 @@ import { cardProjects, normalizeCommentsChronological, reconstructReviewEpisodes
 import {
   buildRecordingJudgeNotes,
   extractRecordingStills,
+  measureRecordingPauses,
   recordingOpenFailureReason,
   recordingPictureLabel,
   formatRecordingTime,
@@ -2358,6 +2359,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       let hitTotalByteCap = false
       const openedRecordingPictures: Array<{ filename: string; timeS: number }> = []
       const recordingSpeechNotes: Array<{ filename: string; lines: SpeechLine[]; notice: string | null }> = []
+      const recordingPauseNotes: Array<{ filename: string; line: string }> = []
       const unopenedRecordings: Array<{ filename: string; reason: string }> = []
       const mediaDir = tempDir ?? mkdtempSync(join(tmpdir(), 'tinstar-inspector-rec-'))
       if (tempDir) mkdirSync(tempDir, { recursive: true })
@@ -2607,6 +2609,11 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
             ...recordingRead,
           })
           recordingSpeechNotes.push({ filename: att.filename, lines: speech.lines, notice: speech.notice })
+          const pauses = await measureRecordingPauses({
+            recordingPath,
+            ...recordingRead,
+          })
+          recordingPauseNotes.push({ filename: att.filename, line: pauses.line })
           for (const line of speech.lines) {
             const evidenceId = recordingSpeechEvidenceId(att.id, line.start)
             newEvidence.push(evidenceItemSchema.parse({
@@ -2668,6 +2675,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         recordingNotes = buildRecordingJudgeNotes({
           pictures: openedRecordingPictures,
           speech: recordingSpeechNotes,
+          pauses: recordingPauseNotes,
           unopened: unopenedRecordings,
         })
       }

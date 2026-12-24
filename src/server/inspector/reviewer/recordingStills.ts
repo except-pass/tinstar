@@ -19,6 +19,15 @@ export const MAX_RECORDING_WIDTH = 1280
 export const RECORDING_GAP_FILL_S = 8
 export const SPEECH_JOB_TIMEOUT_MS = 90_000
 export const INSPECTOR_SPEECH_COMMAND_ENV = 'INSPECTOR_SPEECH_COMMAND'
+export const SILENCE_NOISE_DB = -38
+export const SILENCE_MIN_S = 0.5
+export const MAX_MEASURED_PAUSES = 40
+
+export interface MeasuredPause {
+  start: number
+  end: number
+  durationS: number
+}
 
 const SCENE_THRESHOLD = 0.3
 const NEAR_IDENTICAL_SSIM = 0.98
@@ -421,6 +430,77 @@ export async function transcribeRecordingSpeech(
   }
 }
 
+function parseSilencePauses(stderr: string): MeasuredPause[] {
+  const pauses: MeasuredPause[] = []
+  let pendingStart: number | null = null
+  for (const line of stderr.split('\n')) {
+    const startMatch = /silence_start:\s*(-?\d+(?:\.\d+)?)/.exec(line)
+    if (startMatch) {
+      pendingStart = Number(startMatch[1])
+      continue
+    }
+    const endMatch = /silence_end:\s*(-?\d+(?:\.\d+)?)\s*\|\s*silence_duration:\s*(\d+(?:\.\d+)?)/.exec(line)
+    if (endMatch) {
+      const end = Number(endMatch[1])
+      const durationS = Number(endMatch[2])
+      const start = pendingStart ?? Math.max(0, end - durationS)
+      if (Number.isFinite(start) && Number.isFinite(end) && durationS >= SILENCE_MIN_S) {
+        pauses.push({ start: Math.max(0, start), end, durationS })
+      }
+      pendingStart = null
+    }
+  }
+  return pauses
+}
+
+export function formatMeasuredPausesLine(pauses: MeasuredPause[], failureReason?: string | null): string {
+  if (failureReason) return `Measured pauses in the sound: not measured (${failureReason})`
+  if (pauses.length === 0) return 'Measured pauses in the sound: none of 0.5 s or longer'
+  const kept = [...pauses]
+    .sort((a, b) => b.durationS - a.durationS || a.start - b.start)
+    .slice(0, MAX_MEASURED_PAUSES)
+    .sort((a, b) => a.start - b.start)
+  const parts = kept.map(pause =>
+    `${formatRecordingTime(pause.start)} to ${formatRecordingTime(pause.end)} (${pause.durationS.toFixed(1)} s)`,
+  )
+  return `Measured pauses in the sound: ${parts.join(', ')}`
+}
+
+export async function measureRecordingPauses(
+  params: {
+    recordingPath: string
+  } & RecordingReadOptions,
+): Promise<{ pauses: MeasuredPause[]; line: string }> {
+  const binary = params.ffmpegBinary ?? resolveFfmpegBinary()
+  if (!params.ffmpegExec && !ffmpegBinaryAvailable(binary)) {
+    return { pauses: [], line: formatMeasuredPausesLine([], 'ffmpeg is not available') }
+  }
+  try {
+    const exec = resolveExec(params)
+    const probe = await runFfmpeg(exec, [
+      '-hide_banner',
+      '-threads', String(MAX_CLIP_THREADS),
+      '-i', params.recordingPath,
+    ], DEFAULT_CLIP_JOB_TIMEOUT_MS, true)
+    if (!/Audio:/i.test(probe.stderr)) {
+      return { pauses: [], line: formatMeasuredPausesLine([], 'recording has no sound track') }
+    }
+    const detected = await runFfmpeg(exec, [
+      '-hide_banner',
+      '-threads', String(MAX_CLIP_THREADS),
+      '-i', params.recordingPath,
+      '-af', `silencedetect=noise=${SILENCE_NOISE_DB}dB:d=${SILENCE_MIN_S}`,
+      '-f', 'null',
+      '-',
+    ])
+    const pauses = parseSilencePauses(detected.stderr)
+    return { pauses, line: formatMeasuredPausesLine(pauses) }
+  } catch (error) {
+    const reason = recordingOpenFailureReason(error).slice(0, 160)
+    return { pauses: [], line: formatMeasuredPausesLine([], reason) }
+  }
+}
+
 export function recordingOpenFailureReason(error: unknown): string {
   if (error instanceof ClipJobBusyError) {
     return 'busy lock: another media job is already running on this machine'
@@ -435,15 +515,18 @@ export function recordingOpenFailureReason(error: unknown): string {
 export function buildRecordingJudgeNotes(params: {
   pictures: Array<{ filename: string; timeS: number }>
   speech: Array<{ filename: string; lines: SpeechLine[]; notice: string | null }>
+  pauses?: Array<{ filename: string; line: string }>
   unopened: Array<{ filename: string; reason: string }>
 }): string {
   const lines = [
     'These pictures come from attached recordings, in time order.',
     'Each picture is named recording <file name>, at m:ss.',
     'Text on the screen counts as seen, including a spoken conversation that the page shows as text.',
-    'Spoken words, when present, were written down by a program; small mistakes are possible. Tone and quality of the sound were not judged.',
-    'Movement between two pictures was not seen.',
-    'If the question is about sound or smooth movement, say exactly what a person has to listen for or watch, and at which second, instead of asking for a transcript.',
+    'Spoken words, when present, were written down by a program; small mistakes are possible.',
+    'Words written down with their times, together with measured pauses, are proof for: what was said, in which order, whether an answer was completed, cut off, repeated or restarted, and whether there was a gap.',
+    'A real gap or a repeated opening in the words must count against a claim that the answer was not cut off or not restarted.',
+    'Only tone, voice quality and loudness are not judged. Ask for a person only for those, or when words and pauses contradict the claim.',
+    'Movement between two pictures was not seen. If the question is about smooth movement, say exactly what a person has to watch, and at which second.',
     'An opened recording picture proves only what it directly shows at that second. Name the recording and the second as proof.',
   ]
   if (params.pictures.length > 0) {
@@ -464,6 +547,9 @@ export function buildRecordingJudgeNotes(params: {
     for (const line of item.lines) {
       lines.push(`- ${formatRecordingTime(line.start)}-${formatRecordingTime(line.end)}: ${line.text}`)
     }
+  }
+  for (const item of params.pauses ?? []) {
+    lines.push(`Recording ${item.filename}: ${item.line}`)
   }
   for (const item of params.unopened) {
     lines.push(`Recording ${item.filename} was not opened: ${item.reason}`)
