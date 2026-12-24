@@ -624,20 +624,26 @@ export class EventerStore {
   }
 
   private fillSeenTypesFromHistory(): void {
-    const count = this.db.prepare('SELECT COUNT(*) AS n FROM eventer_seen_types').get() as { n: number }
-    if (count.n > 0) return
-    const rows = this.db.prepare('SELECT recorded_at, recorded_at_ms, entry_json FROM eventer_history').all() as Array<{
-      recorded_at: string
-      recorded_at_ms: number
-      entry_json: string
-    }>
-    for (const row of rows) {
-      const entry = JSON.parse(row.entry_json) as EventerHistoryEntry
-      const name = entry.event?.kind === 'fact' ? entry.event.event_type
-        : entry.event?.kind === 'state' ? entry.event.topic
-          : null
-      if (name) this.noteSeenType(name, row.recorded_at, row.recorded_at_ms)
-    }
+    this.inTx(() => {
+      const count = this.db.prepare('SELECT COUNT(*) AS n FROM eventer_seen_types').get() as { n: number }
+      if (count.n > 0) return
+      const rows = this.db.prepare('SELECT recorded_at, recorded_at_ms, entry_json FROM eventer_history').all() as Array<{
+        recorded_at: string
+        recorded_at_ms: number
+        entry_json: string
+      }>
+      for (const row of rows) {
+        const entry = JSON.parse(row.entry_json) as EventerHistoryEntry
+        if (entry.event?.kind === 'fact') this.noteSeenType(entry.event.event_type, row.recorded_at, row.recorded_at_ms)
+        else if (entry.event?.kind === 'state') {
+          const observedMs = Date.parse(entry.event.observed_at)
+          this.noteSeenType(entry.event.topic, Number.isFinite(observedMs) ? entry.event.observed_at : row.recorded_at, Number.isFinite(observedMs) ? observedMs : row.recorded_at_ms)
+        }
+      }
+      for (const row of this.db.prepare('SELECT topic, observed_at_ms FROM eventer_states').all() as Array<{ topic: string; observed_at_ms: number }>) {
+        this.noteSeenType(row.topic, new Date(row.observed_at_ms).toISOString(), row.observed_at_ms)
+      }
+    })
   }
 
   private noteSeenType(name: string, lastSeenAt: string, lastSeenMs: number): void {
@@ -656,6 +662,11 @@ export class EventerStore {
     } catch {
       return null
     }
+  }
+
+  lastSeenAtForType(eventType: string): string | null {
+    const row = this.db.prepare('SELECT last_seen_at FROM eventer_seen_types WHERE name = ? OR instr(name, ? || \':\') = 1 ORDER BY last_seen_ms DESC LIMIT 1').get(eventType, eventType) as { last_seen_at: string } | undefined
+    return row?.last_seen_at ?? null
   }
 
   close(): void {
@@ -875,8 +886,6 @@ export class EventerStore {
       INSERT INTO eventer_history (sequence, cursor, recorded_at, recorded_at_ms, kind, event_id, entry_json)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(seq, cursor, entry.recorded_at, nowMs, entry.kind, entry.event?.event_id ?? null, JSON.stringify(entry))
-    if (entry.event?.kind === 'fact') this.noteSeenType(entry.event.event_type, entry.recorded_at, nowMs)
-    if (entry.event?.kind === 'state') this.noteSeenType(entry.event.topic, entry.recorded_at, nowMs)
 
     const delta: EventerDelta = {
       schema: EVENTER_CONTRACT_SCHEMA,
@@ -2386,6 +2395,7 @@ export class EventerStore {
       const seen = this.db.prepare('SELECT 1 FROM eventer_processed_events WHERE event_id = ?').get(event.event_id)
       if (seen) return { duplicate: true, entry: null, deliveries: [] as EventerDelivery[] }
       this.db.prepare('INSERT INTO eventer_processed_events (event_id, processed_at) VALUES (?, ?)').run(event.event_id, nowIso)
+      this.noteSeenType(event.event_type, nowIso, nowMs)
 
       // An incoming fact updates last_observed_at only; it does not prove source health or fresh polling.
       const sourcesMap = this.readSourcesMap()
@@ -2543,6 +2553,7 @@ export class EventerStore {
       const seen = this.db.prepare('SELECT 1 FROM eventer_processed_events WHERE event_id = ?').get(state.event_id)
       if (seen) return { duplicate: true, entry: null, deliveries: [] as EventerDelivery[] }
       this.db.prepare('INSERT INTO eventer_processed_events (event_id, processed_at) VALUES (?, ?)').run(state.event_id, nowIso)
+      this.noteSeenType(state.topic, nowIso, nowMs)
 
       const observedMs = Date.parse(state.observed_at)
       const freshUntilMs = Date.parse(state.fresh_until)
@@ -2661,7 +2672,6 @@ export class EventerStore {
 
       const hasMatch = deliveries.length > 0 || outcomes.some(o => o.result === 'matched')
       if (isUnchangedRepeat && !hasMatch) {
-        this.noteSeenType(state.topic, nowIso, nowMs)
         if (extraChanges.length > 0) {
           emitDelta = this.appendDelta(extraChanges, nowIso, nowMs)
         }

@@ -5,8 +5,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventerService } from '../service'
 import { normalizeIncomingEvent } from '../normalize'
+import type { CardWaitAdapter } from '../types'
 
 const req = createRequire(import.meta.url)
+const { DatabaseSync } = req('node:sqlite') as typeof import('node:sqlite')
 const { Journal } = req('../../../../event-publisher/journal.js') as {
   Journal: new (path: string) => {
     registerSources(sources: Array<{ provider: string; source_id: string; home_path: string | null }>): void
@@ -29,14 +31,30 @@ afterEach(() => {
 const T0 = Date.parse('2026-10-15T14:00:00Z')
 const iso = (ms: number) => new Date(ms).toISOString()
 
-function makeService(dir: string) {
+function makeService(dir: string, now: () => number = () => T0, extra: Record<string, unknown> = {}) {
   return new EventerService({
     dbPath: join(dir, 'eventer.sqlite'),
     requireWaitRegistration: false,
     retention: { maxEvents: 100, maxDeltas: 500, maxAgeMs: 86_400_000, processedRetentionMs: 86_400_000, closedWatchRetentionMs: 86_400_000 },
     targets: [],
     delivery: { maxAttempts: 3, initialBackoffMs: 100, maxBackoffMs: 1000, timeoutMs: 1000 },
-  }, { configRoot: dir, now: () => T0 })
+    ...extra,
+  }, { configRoot: dir, now })
+}
+
+function withDb(dir: string, sql: string) {
+  const db = new DatabaseSync(join(dir, 'eventer.sqlite'))
+  db.exec(sql)
+  db.close()
+}
+
+const cardWaitAdapter: CardWaitAdapter = {
+  readPreWaitCard: async () => ({ card_id: '1', issue_id: '1', card_key: 'WORK-1', status: 'In Progress', owner: 'mate-alpha', blocker: null, native_blocker_count: 0, wait_generation: null, block_offered: true, matches_requested_wait: false, card_view: {} }),
+  isOwnerAnotherHome: () => false,
+  writeConditionalBlockWait: async () => ({ outcome: 'saved', code: 'confirmed', wait_generation: '1', card_key: 'WORK-1', owner: 'mate-alpha', card: {} }),
+  readBackCardWait: async () => ({ status: 'confirmed', wait_generation: '1', card_key: 'WORK-1', owner: 'mate-alpha', card: {} }),
+  recheckCardWait: async () => ({ status: 'mismatch', reason: 'unused' }),
+  resolveCardWait: async () => ({ status: 'kept_waiting', receipt_id: 'r', summary: 'unused' }),
 }
 
 const caller = {
@@ -103,6 +121,16 @@ describe('Eventer listener type warning and comment notices', () => {
       const afterRestart = await service.subscriptionsTool(createArgs('op-restart', 'ticket.created'), caller)
       expect(afterRestart).toMatchObject({ ok: true, status: 'armed' })
       expect(afterRestart).not.toHaveProperty('warning')
+
+      service.stop()
+      withDb(dir, 'DELETE FROM eventer_seen_types')
+      service = makeService(dir)
+      expect(service.store.lastSeenAt('ticket.created')).toBe(iso(T0))
+
+      service.stop()
+      withDb(dir, 'DELETE FROM eventer_history')
+      service = makeService(dir)
+      expect(service.store.lastSeenAt('ticket.created')).toBe(iso(T0))
 
       service.store.registerPublisher({
         name: 'mate.alpha.example',
@@ -193,6 +221,72 @@ describe('Eventer listener type warning and comment notices', () => {
       expect(history).toContain('456')
     } finally {
       journal.close()
+      service.stop()
+    }
+  })
+
+  it('keeps last arrival on match, fills from live states, and warns on every wake-up path', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-type-warning-more-'))
+    dirs.push(dir)
+    let now = T0
+    const publish = { enabled: true, environments: ['prod'], sources: [] }
+    let service = makeService(dir, () => now, { publish })
+    service.setCardWaitAdapter(cardWaitAdapter)
+    const topic = 'tinstar.state.resource.bench'
+    const warn = 'No event of this type has reached the Eventer yet, so this wake-up may never fire: '
+    const state = (event_id: string, at: number, topicName = topic, family: 'resource' | 'team' = 'resource') => ({
+      kind: 'state' as const, event_id, source_id: 'resource:bench', environment: 'lab', family,
+      topic: topicName, subject: { type: 'resource', id: topicName }, observed_at: iso(at),
+      fresh_until: iso(at + 60_000), revision: null, freshness: 'fresh' as const,
+      state: { clean: true }, summary: 'bench clean', evidence_pointer: null,
+    })
+    try {
+      service.store.ingestState(state('bench-1', T0), T0)
+      now = T0 + 1_000
+      service.store.ingestState(state('bench-2', now), now)
+      now = T0 + 2_000
+      await service.subscriptionsTool({
+        action: 'create', operation_id: 'op-state', label: 'bench',
+        condition: { type: 'current_state', topic, filters: [{ field: 'clean', op: 'eq', value: true }] },
+        lifetime: { kind: 'once' }, watch_action: { kind: 'wake_me', message: 'Resume' },
+      }, caller)
+      expect(service.store.lastSeenAt(topic)).toBe(iso(T0 + 1_000))
+
+      service.stop()
+      withDb(dir, 'DELETE FROM eventer_history; DELETE FROM eventer_seen_types')
+      service = makeService(dir, () => now, { publish })
+      service.setCardWaitAdapter(cardWaitAdapter)
+      expect(service.store.lastSeenAt(topic)).toBe(iso(T0 + 1_000))
+
+      const missing = await service.subscriptionsTool({
+        ...createArgs('op-missing', 'ticket.note.invented'),
+        condition: { type: 'missing_expected_event', family: 'jira', event_type: 'ticket.note.invented', filters: [], window_ms: 60_000, deadline_at: iso(T0 + 120_000), require_complete_coverage: true },
+      }, caller)
+      expect(missing).toMatchObject({ ok: true, status: 'armed' })
+      expect(missing).not.toHaveProperty('warning')
+
+      expect(await service.subscriptionsTool({
+        ...createArgs('op-all', 'unused'),
+        condition: { type: 'all_of', parts: [
+          { kind: 'event_in_window', part_id: 'a', window_ms: 60_000, event_type: 'ticket.note.invented', filters: [] },
+          { kind: 'current_truth', part_id: 'b', topic: 'tinstar.state.resource.unseen', filters: [{ field: 'clean', op: 'eq', value: true }] },
+        ] },
+      }, caller)).toMatchObject({ ok: true, warning: `${warn}ticket.note.invented, tinstar.state.resource.unseen` })
+
+      const block = {
+        card_id: '1', operation_id: 'op-block', actor: 'mate-alpha',
+        blocker: { type: 'Event' as const, target: 'org/demo-app#71', unblocks_when: 'note arrives' },
+        next_check_in: '2099-02-01',
+        listener: { condition: { type: 'next_occurrence' as const, family: 'jira' as const, event_type: 'ticket.note.invented', filters: [] } },
+      }
+      expect(await service.blockCardWait(block, caller)).toMatchObject({ outcome: 'saved', code: 'confirmed', warning: `${warn}ticket.note.invented` })
+      expect(await service.blockCardWait(block, caller)).toMatchObject({ outcome: 'saved', code: 'already-saved', warning: `${warn}ticket.note.invented` })
+
+      service.store.registerPublisher({ name: 'mate.alpha.example', version: 1, event_type: 'mate.alpha.example.v1', family: 'team', fields: { n: 'number' } })
+      service.store.ingestState({ ...state('pub-1', now, 'mate.alpha.example.v1:prod', 'team'), state: { n: 1 }, summary: 'mate.alpha.example.v1' }, now)
+      const discovered = service.eventsTool({ action: 'discover' }) as { publishing: { types: Array<{ event_type: string; last_seen_at: string | null }> } }
+      expect(discovered.publishing.types.find(type => type.event_type === 'mate.alpha.example.v1')?.last_seen_at).toBe(iso(now))
+    } finally {
       service.stop()
     }
   })

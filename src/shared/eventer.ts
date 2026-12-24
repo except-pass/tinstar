@@ -977,6 +977,7 @@ export function publishedEventDisplayName(eventType: string, displayText?: strin
 
 export function eventDisplaySummary(event: { kind: string; summary: string; event_type?: string } | null | undefined): string {
   if (!event) return 'Event recorded'
-  if (event.kind !== 'fact' || !event.event_type || !publishedEventTypePattern.test(event.event_type)) return event.summary
-  return publishedEventDisplayName(event.event_type, event.summary)
+  const raw = event.kind === 'fact' ? event.event_type : event.kind === 'state' ? event.summary : undefined
+  if (!raw || !publishedEventTypePattern.test(raw)) return event.summary
+  return publishedEventDisplayName(raw, event.summary)
 }

@@ -115,12 +115,12 @@ const builtinFamilyCatalog = [
 ] as const
 
 function namedWakeTypes(condition: EventerCondition): string[] {
-  if (condition.type === 'next_occurrence' || condition.type === 'missing_expected_event' || condition.type === 'count') {
+  if (condition.type === 'next_occurrence' || condition.type === 'count') {
     return condition.event_type ? [condition.event_type] : []
   }
   if (condition.type === 'current_state') return [condition.topic]
   if (condition.type === 'all_of' || condition.type === 'any_of') {
-    return condition.parts.flatMap(part => part.kind === 'event_in_window' && part.event_type ? [part.event_type] : [])
+    return condition.parts.flatMap(part => part.kind === 'current_truth' ? [part.topic] : part.kind === 'event_in_window' && part.event_type ? [part.event_type] : [])
   }
   return []
 }
@@ -719,6 +719,7 @@ export class EventerService {
         const deliveries = this.store.listDeliveriesForListener(listener.listener_id)
         const latestDelivery = deliveries[0]
         const pre = await adapter.readPreWaitCard(input.card_id, input.blocker, input.next_check_in).catch(() => null)
+        const warning = this.unseenWakeWarning(listener.condition)
         return {
           outcome: 'saved' as const,
           code: 'already-saved' as const,
@@ -744,6 +745,7 @@ export class EventerService {
           deadline_at: deadlineForLifetime(listener.lifetime),
           listener,
           ...(latestDelivery ? { delivery: latestDelivery } : {}),
+          ...(warning ? { warning } : {}),
         }
       }
       if (intent.phase === 'failed' || intent.phase === 'cancelled') return this.stoppedCardWait(intent)
@@ -902,6 +904,7 @@ export class EventerService {
       : armed.listener
     const first = armed.deliveries[0]
     const delivery = first && (this.store.getDelivery(first.delivery_id)?.delivery ?? first)
+    const warning = this.unseenWakeWarning(listener.condition)
 
     return {
       outcome: 'saved' as const,
@@ -928,6 +931,7 @@ export class EventerService {
       deadline_at: deadlineForLifetime(listener.lifetime),
       listener,
       ...(delivery ? { delivery } : {}),
+      ...(warning ? { warning } : {}),
     }
   }
 
@@ -1009,8 +1013,14 @@ export class EventerService {
   }
 
   private inventory(sources: EventerSourceHealth[]) {
+    const publishing = this.publisher?.catalog() ?? { enabled: false as const }
     return {
-      publishing: this.publisher?.catalog() ?? { enabled: false },
+      publishing: 'types' in publishing
+        ? {
+            ...publishing,
+            types: publishing.types.map(type => ({ ...type, last_seen_at: this.store.lastSeenAtForType(type.event_type) })),
+          }
+        : publishing,
       inventory: [
         ...eventerFamilies.map(family => {
           const reports = sources.filter(s => s.family === family)
@@ -1437,12 +1447,11 @@ export class EventerService {
 
   private unseenWakeWarning(condition: EventerCondition): string | undefined {
     const published = this.store.publisherTypes()
-    for (const name of namedWakeTypes(condition)) {
-      if (published.some(type => type.event_type === name || name.startsWith(`${type.event_type}:`))) continue
-      if (this.store.lastSeenAt(name)) continue
-      return `No event of this type has reached the Eventer yet, so this wake-up may never fire: ${name}`
-    }
-    return undefined
+    const unseen = namedWakeTypes(condition).filter(name =>
+      !published.some(type => type.event_type === name || name.startsWith(`${type.event_type}:`))
+      && !this.store.lastSeenAt(name))
+    if (!unseen.length) return undefined
+    return `No event of this type has reached the Eventer yet, so this wake-up may never fire: ${unseen.join(', ')}`
   }
 
   private mapMutationError(error: unknown) {
