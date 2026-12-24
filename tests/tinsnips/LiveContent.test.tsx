@@ -243,8 +243,10 @@ it('shows the queue title and loading line before the detail response arrives', 
   fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
   const pending = within(screen.getByRole('dialog'))
   expect(pending.getByRole('heading')).toHaveTextContent('Keep sample export jobs idempotent')
-  expect(pending.getByRole('status')).toHaveTextContent('Loading the card')
+  expect(pending.getByRole('status')).toHaveTextContent('Opening this card. It takes about ten seconds.')
   expect(pending.queryByText('Approve')).toBeNull()
+  fireEvent.click(pending.getByRole('button', { name: 'Queue' }))
+  expect(screen.queryByRole('dialog')).toBeNull()
 })
 
 it('uses previous and next for long picture sets and stops at both ends', async () => {

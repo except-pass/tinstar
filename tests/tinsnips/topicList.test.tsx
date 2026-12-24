@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
@@ -82,5 +82,48 @@ describe('TinSnips topic lists', () => {
     fireEvent.click(screen.getAllByRole('button', { name: 'Look' })[0]!)
     expect(screen.getByRole('checkbox', { name: /DEMO-241/ })).toHaveAttribute('aria-checked', 'false')
     expect(screen.getByRole('button', { name: 'Accept 1' })).toBeEnabled()
+  })
+
+  it('says when finished cards are still being read, hides accept until they are read, and names a card that could not be read', async () => {
+    const client = new SampleTinSnipsClient()
+    const queue = await client.loadQueue()
+    withTopics(client, queue)
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    let calls = 0
+    client.loadQueue = async () => {
+      calls += 1
+      if (calls === 1) return { ...queue, topics: [], topicsReading: { done: 12, total: 45 } }
+      await held
+      return { ...queue, topicUnread: [{ id: 'DEMO-245', title: 'Sample unread card' }] }
+    }
+    render(<TinSnipsApp client={client} />)
+    expect(await screen.findByText('Reading the finished cards: 12 of 45')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Look' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Accept/ })).toBeNull()
+    release()
+    expect(await screen.findByText('Checkout')).toBeInTheDocument()
+    expect(screen.getByText('DEMO-245 could not be read. It stays off the finished lists.')).toBeInTheDocument()
+  })
+
+  it('keeps the other topic on the page after one list is accepted', async () => {
+    const client = new SampleTinSnipsClient()
+    const queue = await client.loadQueue()
+    withTopics(client, queue)
+    const approve = client.approve.bind(client)
+    client.approve = async (items, snapshotId, intent, purpose) => {
+      const receipts = await approve(items, snapshotId, intent, purpose)
+      queue.topics = (queue.topics ?? []).map(group => ({
+        ...group, cards: group.cards.filter(card => !items.some(item => item.id === card.id)),
+      })).filter(group => group.cards.length)
+      return receipts
+    }
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Look' }))[0]!)
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Checkout' })).getByRole('button', { name: 'Accept 2' }))
+    expect(await screen.findByText('2 accepted')).toBeInTheDocument()
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Checkout' })).getByText('Close'))
+    await waitFor(() => expect(screen.queryByText('Checkout')).toBeNull())
+    expect(screen.getByText('Export')).toBeInTheDocument()
   })
 })

@@ -100,6 +100,12 @@ export function QueueView({
           </div>
         </div>
       </section>
+      {answer.topicsReading ? (
+        <p className="notice" role="status">Reading the finished cards: {answer.topicsReading.done} of {answer.topicsReading.total}</p>
+      ) : null}
+      {(answer.topicUnread ?? []).map(card => (
+        <p className="notice" key={card.id} role="status">{card.id} could not be read. It stays off the finished lists.</p>
+      ))}
       {(answer.topics ?? []).length > 0 ? (
         <section className="topic-list" aria-label="Finished cards">
           {(answer.topics ?? []).map(topic => (
@@ -113,7 +119,7 @@ export function QueueView({
           ))}
         </section>
       ) : null}
-      {readyCount === 0 && (answer.topics ?? []).length === 0 ? <p className="empty">Nothing needs you right now.</p> : null}
+      {readyCount === 0 && (answer.topics ?? []).length === 0 && !answer.topicsReading && !(answer.topicUnread ?? []).length ? <p className="empty">Nothing needs you right now.</p> : null}
       {(answer.sample || answer.liveActionsEnabled) && selectedCount < rec.length && <button className="mint" type="button" onClick={onResetSelection}>
         Select all {rec.length} recommended cards
       </button>}

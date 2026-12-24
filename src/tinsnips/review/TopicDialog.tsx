@@ -9,6 +9,7 @@ interface TopicDialogProps {
   receipts: CardReceipt[] | null
   progress: string | null
   actionsEnabled: boolean
+  reading: boolean
   liveActionsNotice: string | null
   busy: boolean
   error: string | null
@@ -40,6 +41,7 @@ export function TopicDialog({
   receipts,
   progress,
   actionsEnabled,
+  reading,
   liveActionsNotice,
   busy,
   error,
@@ -127,8 +129,8 @@ export function TopicDialog({
           <button className="btn green" type="button" onClick={onCloseReceipts}>Close</button>
         ) : (
           <>
-            <p>{progress ?? destinationSentence(chosen)}</p>
-            {!actionsEnabled ? (
+            <p>{progress ?? (reading ? 'These cards are still being read.' : destinationSentence(chosen))}</p>
+            {reading ? null : !actionsEnabled ? (
               <p className="notice">{liveActionsNotice ?? 'Live actions are switched off.'}</p>
             ) : (
               <button className="btn green" type="button" onClick={onConfirm} disabled={n === 0 || busy}>

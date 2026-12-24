@@ -184,6 +184,8 @@ export const tinsnipsQueueAnswerSchema = z.object({
   live_actions_notice: nullableText,
   cards: z.array(tinsnipsQueueCardSchema),
   topics: z.array(tinsnipsTopicSchema).optional(),
+  topics_reading: z.object({ done: nonNegInt, total: nonNegInt }).optional(),
+  topic_unread: z.array(z.object({ card_key: shortLabel, title: z.string() })).optional(),
   age_ms: nonNegInt.optional(),
   refreshing: z.boolean().optional(),
 }).passthrough().superRefine((queue, ctx) => {

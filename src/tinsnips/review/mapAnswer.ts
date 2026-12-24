@@ -104,6 +104,8 @@ export function mapQueueAnswer(answer: TinsnipsQueueAnswer): QueueAnswer {
     coverageReason: answer.coverage.complete ? null : answer.coverage.reason,
     ageMs: answer.age_ms,
     refreshing: answer.refreshing,
+    topicsReading: answer.topics_reading,
+    topicUnread: (answer.topic_unread ?? []).map(card => ({ id: card.card_key, title: card.title })),
     counts: {
       needs: answer.counts.needs_input,
       recommended: answer.counts.recommended,

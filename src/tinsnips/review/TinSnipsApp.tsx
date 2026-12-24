@@ -98,17 +98,33 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const prefetched = useRef(false)
 
   const applyQueue = (next: QueueAnswer) => {
-    setQueue(next)
+    setQueue(previous => {
+      const topics = next.topicsReading && previous?.topics?.length && !(next.topics ?? []).length
+        ? previous.topics
+        : next.topics
+      return { ...next, topics }
+    })
     setFlow(items => items.map(item => next.cards.find(card => card.id === item.id) ?? item))
   }
 
   const queueRead = useRef(0)
+  const followTopicReads = async (read: number) => {
+    for (;;) {
+      await new Promise(resolve => setTimeout(resolve, 400))
+      if (read !== queueRead.current) return
+      const next = await client.loadQueue()
+      if (read !== queueRead.current) return
+      applyQueue(next)
+      if (!next.topicsReading) return next
+    }
+  }
   const reloadQueue = async () => {
     const read = ++queueRead.current
     const next = await client.loadQueue(undefined, true)
     if (read !== queueRead.current) return next
     setQueueError(null)
     applyQueue(next)
+    if (next.topicsReading) return await followTopicReads(read) ?? next
     return next
   }
 
@@ -123,7 +139,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     setQueue(previous => {
       if (!previous) return null
       const cards = previous.cards.filter(card => !ids.includes(card.id))
-      return { ...previous, cards, counts: {
+      const topics = (previous.topics ?? []).map(group => ({
+        ...group, cards: group.cards.filter(card => !ids.includes(card.id)),
+      })).filter(group => group.cards.length)
+      return { ...previous, cards, topics, counts: {
         ...previous.counts, needs: needsInput(cards).length, recommended: recommended(cards).length,
       } }
     })
@@ -153,7 +172,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     const read = ++queueRead.current
     void client.loadQueue(setReadingCount).then(next => {
       if (read !== queueRead.current) return
-      setQueue(next)
+      applyQueue(next)
       setQueueError(null)
       const savedOp = sessionStorage.getItem(TOPIC_OP)
       if (savedOp && client.readOperation) {
@@ -169,7 +188,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           await refreshQueue()
         }).catch(() => {})
       }
-      if (next.refreshing || (next.ageMs ?? 0) > 0) {
+      if (next.topicsReading) {
+        void followTopicReads(read).catch((err: unknown) => {
+          if (read === queueRead.current) setQueueError(errorMessage(err, 'The finished cards could not be read.'))
+        })
+      } else if (next.refreshing || (next.ageMs ?? 0) > 0) {
         void client.loadQueue(undefined, true).then(fresh => {
           if (read === queueRead.current) applyQueue(fresh)
         }).catch(() => {})
@@ -520,6 +543,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         setStagedApproval(false)
         setChangedMeanwhile(true)
         await reloadBoth(detail.id).catch(() => setQueueError('Could not refresh the queue.'))
+        return
       }
       setCardError(errorMessage(err, 'Approval was refused.'))
     } finally {
@@ -708,7 +732,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               <div className="cite">
                 <ContextAnchor link={{ label: 'Open in Jira', url: current.cardUrl, unavailableReason: 'Link unavailable' }} />
               </div>
-            </> : <p className="subtitle" role="status">Loading the card</p>}
+            </> : <p className="subtitle" role="status">Opening this card. It takes about ten seconds.</p>}
           </section>
           {cardError && <footer><div className="wrap">
             <button type="button" className="btn" onClick={advance}>
@@ -877,6 +901,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           receipts={topicReceipts}
           progress={topicProgress}
           actionsEnabled={Boolean(liveQueue.sample || (liveQueue.liveActionsEnabled && topic.cards.every(card => card.liveActionAllowed)))}
+          reading={Boolean(liveQueue.topicsReading) || topic.cards.some(card => !card.packetVersion)}
           liveActionsNotice={liveQueue.liveActionsNotice}
           busy={busy}
           error={topicError}
