@@ -220,6 +220,42 @@ function grantedWaiver(line: string) {
   return scope && !/\b(?:denied|rejected|revoked|not granted|not approved)\b/i.test(scope) ? scope.trim() : undefined
 }
 
+function requirementResultOnLine(line: string, id: string): boolean {
+  const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`(?:^|[^\\w-])${escaped}(?:\\s*:\\s*|\\s+)(?:FAIL(?:ED)?|not ok)\\b`, 'i').test(line)
+    || new RegExp(`\\bFAIL(?:ED)?\\b\\s*[:\\-]?\\s*${escaped}(?:[^\\w-]|$)`, 'i').test(line)
+}
+
+function summaryDoubtIds(lines: string[], criterionIds: string[], matchIds: ReturnType<typeof criterionMatcher>): Set<string> {
+  const namedFails = new Set<string>()
+  let inSummary = false
+  let passingMention = false
+  let maxCount = 0
+  for (const line of lines) {
+    if (/^\s*(?:#+\s|Summary:\s*$)/i.test(line)) {
+      inSummary = !matchIds(line).length && /^\s*(?:#+\s+)?Summary\b/i.test(line)
+      continue
+    }
+    if (!inSummary || !hasFailure(line)) continue
+    const count = /\b([1-9]\d*)\s+failed\b/i.exec(line)
+    if (count) maxCount = Math.max(maxCount, Number(count[1]))
+    const mentioned = matchIds(line).filter(id => criterionIds.includes(id))
+    if (!mentioned.length) continue
+    let namedResult = false
+    for (const id of mentioned) {
+      if (!requirementResultOnLine(line, id)) continue
+      namedFails.add(id)
+      namedResult = true
+    }
+    if (!namedResult) {
+      passingMention = true
+      for (const id of mentioned) namedFails.add(id)
+    }
+  }
+  if (!passingMention && !(namedFails.size > 0 && maxCount > namedFails.size)) return new Set()
+  return new Set(criterionIds.filter(id => !namedFails.has(id)))
+}
+
 function criterionParts(text: string, criterionIds: string[], matchIds: ReturnType<typeof criterionMatcher>, explicit: boolean) {
   if (criterionIds.length < 2) return [{ criterionIds, text }]
 
@@ -229,6 +265,7 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
   let depth = 0
   let inSummary = false
   const lines = text.split(/\r?\n/)
+  const doubtIds = summaryDoubtIds(lines, criterionIds, matchIds)
   for (const line of lines) {
     const heading = /^\s*(#+)\s/.exec(line)?.[1]?.length ?? 0
     let inline: string[] | undefined
@@ -252,9 +289,13 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
         rest = rest.slice(end)
       }
       if (ids.length && /^\s*:?\s*$/.test(rest)) {
-        active = ids
-        inSummary = false
-        depth = 0
+        // A headed section keeps its owner; a bare id line is not a new heading.
+        if (depth > 0) inline = active
+        else {
+          active = ids
+          inSummary = false
+          depth = 0
+        }
       } else if (ids.length && (/^\s*(?:[:–—(\[-]|(?:PASS(?:ED)?|OK)\b)/.test(rest) || /^\s*(?:fail(?:ed)?|not ok)\b/i.test(rest))) {
         inline = ids
         if (!depth || active.length > 1) {
@@ -272,6 +313,11 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
       }
     }
     const targets = inline ?? active
+    // An unnamed pass under a heading that names several requirements proves none of them.
+    if (targets.length > 1 && !matchIds(line).length && textVerdict(line) === 'pass') {
+      outside.push(line)
+      continue
+    }
     if (!targets.length) outside.push(line)
     for (const id of targets) sections.get(id)?.push(line)
   }
@@ -281,8 +327,13 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
   const common = outside.filter(line => grantedWaiver(line) || textVerdict(line) !== 'pass')
   const sharedFailure = textVerdict(shared) === 'fail'
   return [...sections]
-    .filter(([, lines]) => explicit || lines.length || sharedFailure)
-    .map(([id, lines]) => ({ criterionIds: [id], text: [...common, ...lines].join('\n') }))
+    .filter(([, sectionLines]) => explicit || sectionLines.length || sharedFailure || doubtIds.size > 0)
+    .map(([id, sectionLines]) => {
+      const doubted = doubtIds.has(id)
+      const partCommon = doubted ? common.filter(line => !hasFailure(line) || matchIds(line).includes(id)) : common
+      const partLines = doubted ? sectionLines.filter(line => textVerdict(line) !== 'pass') : sectionLines
+      return { criterionIds: [id], text: [...partCommon, ...partLines].join('\n') }
+    })
 }
 
 function inferEnvironment(text: string): string {

@@ -813,7 +813,7 @@ describe('Inspector assembler', () => {
       ['## AC-01 and AC-02\n' + prefix + 'AC-01: PASS\n' + prefix + 'AC-02: queued\nOverall run: PASS', 'pass', 'unknown']),
     ['## AC-01\nAC-02 supplied the input. FAIL: count mismatch\n## AC-02\nPASS', 'fail', 'pass'],
     ['## AC-01 and AC-02\n- AC-01: recorded\n- AC-02: recorded\nOverall run: PASS', 'unknown', 'unknown'],
-    ['## AC-01\nPASS\n## AC-02\nPending\n## Summary\nFAIL while saving AC-02', 'pass', 'fail'],
+    ['## AC-01\nPASS\n## AC-02\nPending\n## Summary\nFAIL while saving AC-02', 'unknown', 'fail'],
     ['## AC-01\nPASS\n## AC-02\nPending\n## Summary\nFAIL during setup', 'fail', 'fail'],
     ...[': FAIL', ' — FAIL', ' [FAIL]', ' (FAIL)', ' FAILED'].map(label =>
       [`## AC-01\nPASS\nAC-02${label}`, 'pass', 'fail']),
@@ -841,6 +841,37 @@ describe('Inspector assembler', () => {
     })
     expect(packet.recommendation.action).not.toBe('accept')
     expect(packet.recommendation.eligible).toBe(false)
+  })
+
+  it('does not move later results when a free-text line begins with another requirement id', () => {
+    const text = '## AC-01\nObserved A\nAC-02\nPASS\n## AC-02\nObserved B'
+    for (const packet of [logPacket(text), commentPacket(text)]) {
+      expect(packet.findings.map(f => f.state)).toEqual(['pass', 'unknown'])
+      expect(packet.recommendation.action).not.toBe('accept')
+    }
+  })
+
+  it('does not count a general pass under a heading that names several requirements', () => {
+    const text = '## AC-01 and AC-02\nPASS'
+    for (const packet of [logPacket(text), commentPacket(text)]) {
+      expect(packet.findings.map(f => f.state)).toEqual(['unknown', 'unknown'])
+      expect(packet.recommendation.action).not.toBe('accept')
+    }
+  })
+
+  it('leaves unnamed requirements unknown when a summary failure is not clearly theirs', () => {
+    const cases = [
+      '## AC-01\nPASS\n## AC-02\nPASS\n## Summary\n3 failed, including AC-02',
+      '## AC-01\nPASS\n## AC-02\nPASS\n## Summary\nFAIL: AC-02 crashed\n2 failed',
+      '## AC-01\nPASS\n## AC-02\nPending\n## Summary\nFAIL while saving AC-02',
+    ]
+    for (const text of cases) {
+      for (const packet of [logPacket(text), commentPacket(text)]) {
+        expect(packet.findings.map(f => f.state)).toEqual(['unknown', 'fail'])
+        expect(packet.findings[0]?.state).not.toBe('fail')
+        expect(packet.recommendation.action).not.toBe('accept')
+      }
+    }
   })
 
   it('narrows a group heading to each named section', () => {
