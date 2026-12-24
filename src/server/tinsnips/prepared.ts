@@ -12,6 +12,7 @@ const preparedClipSchema = z.object({
   video: z.string().trim().min(1),
   captions: z.string().trim().min(1),
   poster: z.string().trim().min(1).optional(),
+  title: z.string().optional(),
 }).passthrough()
 
 export interface PreparedClip {
@@ -19,9 +20,16 @@ export interface PreparedClip {
   video: string
   captions: string
   poster?: string
+  title?: string
   videoPath: string
   captionsPath: string
   posterPath: string | null
+}
+
+function preparedTitle(value: string | undefined): string | undefined {
+  const title = value?.trim()
+  if (!title || title.length > 80) return undefined
+  return title
 }
 
 export function preparedPosterUrl(cardKey: string): string {
@@ -49,15 +57,16 @@ export function preparedClip(
     if (!safeMediaName(parsed.video) || !safeMediaName(parsed.captions)) return null
     const posterName = parsed.poster && safeMediaName(parsed.poster) && parsed.poster.toLowerCase().endsWith('.jpg')
       ? parsed.poster : null
+    const title = preparedTitle(parsed.title)
     const videoPath = join(folder, parsed.video)
     const captionsPath = join(folder, parsed.captions)
     const posterPath = posterName ? join(folder, posterName) : null
     if (!statSync(videoPath, { throwIfNoEntry: false })?.isFile()) return null
     if (!statSync(captionsPath, { throwIfNoEntry: false })?.isFile()) return null
     if (posterPath && !statSync(posterPath, { throwIfNoEntry: false })?.isFile()) {
-      return { ...parsed, poster: undefined, videoPath, captionsPath, posterPath: null }
+      return { ...parsed, poster: undefined, title, videoPath, captionsPath, posterPath: null }
     }
-    return { ...parsed, videoPath, captionsPath, posterPath }
+    return { ...parsed, title, videoPath, captionsPath, posterPath }
   } catch {
     return null
   }

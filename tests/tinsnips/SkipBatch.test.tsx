@@ -90,6 +90,7 @@ describe('TinSnips skip and batch', () => {
     fireEvent.click(screen.getByText('Save and continue'))
     const row = await screen.findByRole('button', { name: /Evidence requested.*Hold sample checkout/ })
     fireEvent.click(row)
+    fireEvent.click(await screen.findByText('more'))
     expect(await screen.findByText('Evidence requested · Show the final count')).toBeInTheDocument()
   })
 })

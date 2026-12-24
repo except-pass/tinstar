@@ -300,6 +300,7 @@ export async function buildQueueAnswer(input: {
       area: facts?.area ? cardArea(facts.area) : '',
       poster_url: input.source.kind === 'live' ? poster ?? null : null,
       clip_url: input.source.kind === 'live' ? clipUrl : null,
+      prepared_title: prepared?.title ?? null,
       owner_note: note,
       card_url: facts?.card_url ?? null,
       review_cycle_id: packet?.review_cycle_id ?? null,
@@ -418,6 +419,7 @@ export async function buildCardAnswer(input: {
   }) ?? { chapters: [], notes: [], unavailable_reason: 'The saved clip could not be read.' }
   const storedChapters: TinsnipsChapter[] = clips.chapters
   const voice = cardVoiceState(storedChapters)
+  const prepared = live ? preparedClip(target.key, verdict?.logged_at, input.root ?? getConfigRoot()) : null
   return tinsnipsCardAnswerSchema.parse({
     schema: TINSNIPS_API_SCHEMA,
     snapshot_id: input.snapshotId,
@@ -445,6 +447,7 @@ export async function buildCardAnswer(input: {
     hold,
     decision: ranked.decision,
     owner_note: note,
+    prepared_title: prepared?.title ?? null,
     approval_text: ranked.approvalText,
     open_text: ranked.openText,
     approval_blocker: hidden ? null : ranked.blocker,

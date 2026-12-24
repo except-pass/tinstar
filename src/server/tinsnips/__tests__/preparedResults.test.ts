@@ -104,7 +104,7 @@ it('serves a matching prepared clip with ranges and skips clip generation', asyn
   await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': verdict.logged_at }))
   await mkdir(join(root, 'prepared-clips'))
   await writeFile(join(root, 'prepared-clips', 'DEMO-202.json'), JSON.stringify({
-    result_at: verdict.logged_at, video: 'clip.mp4', captions: 'clip.vtt', poster: 'clip.jpg',
+    result_at: verdict.logged_at, video: 'clip.mp4', captions: 'clip.vtt', poster: 'clip.jpg', title: 'Sample clip title',
   }))
   await writeFile(join(root, 'prepared-clips', 'clip.mp4'), '0123456789')
   await writeFile(join(root, 'prepared-clips', 'clip.vtt'), 'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nSample clip.\n')
@@ -120,6 +120,9 @@ it('serves a matching prepared clip with ranges and skips clip generation', asyn
     poster_url: '/api/tinsnips/media/DEMO-202/prepared-poster',
   })
   expect(card.chapters[0]!.captions[0]?.text).toBe('Sample clip.')
+  expect(card.prepared_title).toBe('Sample clip title')
+  const queue = tinsnipsQueueOkSchema.parse(await (await call('queue?wait=1')).json()).data
+  expect(queue.cards.find(row => row.card_key === 'DEMO-202')?.prepared_title).toBe('Sample clip title')
   const part = await call('media/DEMO-202/prepared', undefined, { ...ownerHeaders, Range: 'bytes=2-4' })
   expect(part.status).toBe(206)
   expect(await part.text()).toBe('234')

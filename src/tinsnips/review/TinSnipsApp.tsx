@@ -426,6 +426,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         setStagedApproval(false)
         setChangedMeanwhile(true)
         await reloadBoth(detail.id).catch(() => setQueueError('Could not refresh the queue.'))
+        return
       }
       setCardError(errorMessage(err, 'Approval was refused.'))
     } finally {
@@ -455,8 +456,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       }
       skipIntent.current = null
       markHandled([detail.id])
+      const reason = receipt.reason?.trim().replace(/\.+$/, '')
       const text = path === 'request_changes'
-        ? `${detail.id} moved to Queued in Jira with your reason${receipt.reason ? `: ${receipt.reason}` : ''}. If this was a mistake, move it back to Ready for Review in Jira.`
+        ? `${detail.id} moved to Queued in Jira with your reason${reason ? `: ${reason}` : ''}. If this was a mistake, move it back to Ready for Review in Jira.`
         : path === 'later'
           ? `${detail.id} stays in Ready for Review. Show it again to put it back on your list.`
           : `${detail.id} stays in Ready for Review while more evidence is gathered.`
@@ -561,7 +563,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       />
       {current && !detailReady ? (
         <dialog className="reading" ref={node => { if (node && !node.open) node.showModal() }}
-          aria-label={current.title} onCancel={closeDetail}>
+          aria-label={current.preparedTitle ?? current.title} onCancel={closeDetail}>
           {message && <div className="toast" role="status">{message}</div>}
           <nav>
             {liveQueue.sample && <TestRecordsBand />}
@@ -584,7 +586,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               if (!clipSrc && !poster) return null
               return (
                 <figure className="jump" id="visual">
-                  <div className="viewer">
+                  <div className={clipSrc?.includes('/prepared') ? 'viewer prepared-clip' : 'viewer'}>
                     {clipSrc ? (
                       <video playsInline controls muted={false} preload="metadata" src={clipSrc} poster={poster ?? undefined} aria-label="Clip" />
                     ) : (
@@ -594,7 +596,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
                 </figure>
               )
             })()}
-            <h2>{current.title}</h2>
+            <h2>{current.preparedTitle ?? current.title}</h2>
             {current.group === 'gathering' ? <p className="notice">This card is still being prepared.</p> : current.ownerNote ? (
               <div className="owner-note">
                 <div><strong>You asked for</strong><p>{current.ownerNote.askedFor}</p></div>

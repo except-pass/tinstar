@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import type { ApproveIntent, ApproveItem, SkipInput, TinSnipsClient } from '../../src/tinsnips/review/client'
+import { SelectionChanged, type ApproveIntent, type ApproveItem, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
 import { SAMPLE_QUEUE } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
@@ -218,6 +218,33 @@ describe('TinSnips action honesty', () => {
     expect(await screen.findByText('This card changed. Take a fresh look before you decide.')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
     expect(client.approveCalls).toHaveLength(0)
+    expect(screen.queryByText('The selection changed. Check the cards and destinations again before approving.')).toBeNull()
+  })
+
+  it('keeps only the changed-card sentence when approval finds a new version', async () => {
+    const queue = liveQueue()
+    const client = new FakeClient(queue, detailsFromQueue(queue))
+    client.approveImpl = async () => { throw new SelectionChanged() }
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+    expect(await screen.findByText('This card changed. Take a fresh look before you decide.')).toBeInTheDocument()
+    expect(screen.queryByText('The selection changed. Check the cards and destinations again before approving.')).toBeNull()
+  })
+
+  it('ends a send-back reason with one full stop', async () => {
+    const queue = liveQueue()
+    const client = new FakeClient(queue, detailsFromQueue(queue))
+    client.skipImpl = async (input) => ({ ...receipt(input.cardId, 'skipped'), reason: 'Make the third row clearer.' })
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
+    fireEvent.click(screen.getByRole('button', { name: /Send back/ }))
+    fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Make the third row clearer.' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save and continue' }))
+    await waitFor(() => expect(client.skipCalls).toHaveLength(1))
+    expect(await screen.findByText(/with your reason: Make the third row clearer\. If this was a mistake/)).toBeInTheDocument()
+    expect(screen.queryByText(/clearer\.\./)).toBeNull()
   })
 
   it('says when no destination is recorded and disables Approve', async () => {
@@ -340,6 +367,8 @@ describe('TinSnips action honesty', () => {
     const client = new FakeClient(queue, details)
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByText('Keep sample export jobs idempotent'))
+    fireEvent.click(await screen.findByText('more'))
+    fireEvent.click(await screen.findByText(/Checks and evidence/))
     const refresh = await screen.findByText('Refresh evidence')
     let reads = 0
     client.loadCardImpl = async id => {

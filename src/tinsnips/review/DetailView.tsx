@@ -107,6 +107,10 @@ export function DetailView({
   const [picture, setPicture] = useState(0)
   const [paused, setPaused] = useState(true)
   const [moreOpen, setMoreOpen] = useState(false)
+  const [checksOpen, setChecksOpen] = useState(false)
+  const [designOpen, setDesignOpen] = useState(false)
+  const [sourcesOpen, setSourcesOpen] = useState(false)
+  const heading = card.preparedTitle ?? card.title
   const activeChapter = card.chapters.find(chapter => chapter.id === chapterId)
   const stills = activeChapter?.stills ?? []
   const still = !recording && playback === 'clip' ? stills[Math.min(stills.length - 1, Math.floor(timeS * stills.length / (activeChapter?.durationS || 1)))] : undefined
@@ -361,7 +365,7 @@ export function DetailView({
                     ))}
                   </div>
                 ) : null}
-                <div className="viewer">
+                <div className={preparedClip ? 'viewer prepared-clip' : 'viewer'}>
                   {paused && (
                     <button className="play-clip" type="button" aria-label="Play clip with sound" onClick={() => {
                       const video = videoRef.current
@@ -446,7 +450,7 @@ export function DetailView({
             </>}
           </figure>
           <div className="card-copy">
-        <h2 id="title">{card.title}</h2>
+        <h2 id="title">{heading}</h2>
         {card.ownerNote ? (
           <div className="owner-note">
             <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div>
@@ -455,8 +459,10 @@ export function DetailView({
             <div className="question"><strong>{card.ownerNote.question}</strong></div>
           </div>
         ) : gathering ? <p className="notice">This card is still being prepared.</p> : null}
-        <details open={moreOpen} onToggle={event => setMoreOpen((event.target as HTMLDetailsElement).open)}>
-          <summary>more</summary>
+        <details open={moreOpen}>
+          <summary onClick={event => { event.preventDefault(); setMoreOpen(open => !open) }}>more</summary>
+        {moreOpen ? <>
+        {card.preparedTitle ? <p>{card.title}</p> : null}
         <div className="crumb">
           {showArea && <span className="area">{card.area}</span>}
           {card.workItem ? (
@@ -541,10 +547,11 @@ export function DetailView({
             ) : null}
           </aside>
         </div>
-        <details>
-          <summary>
+        <details open={checksOpen}>
+          <summary onClick={event => { event.preventDefault(); setChecksOpen(open => !open) }}>
             Checks and evidence <small>{card.criteria.length} {card.criteria.length === 1 ? 'check' : 'checks'}</small>
           </summary>
+          {checksOpen ? <>
           {!gathering && <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={busy || refreshing || card.reviewRun.state === 'running'}>
             Refresh evidence
           </button>}
@@ -600,9 +607,11 @@ export function DetailView({
               </div>
             </div>
           ))}
+          </> : null}
         </details>
-        <details>
-          <summary>Original design and background</summary>
+        <details open={designOpen}>
+          <summary onClick={event => { event.preventDefault(); setDesignOpen(open => !open) }}>Original design and background</summary>
+          {designOpen ? <>
           {card.background.map((line, index) => (
             <p key={`${index}-${line}`}>{prose(line)}</p>
           ))}
@@ -612,9 +621,11 @@ export function DetailView({
             ))}
             <ContextAnchor link={card.cardLink} onLeave={leaveForEvidence} />
           </div>
+          </> : null}
         </details>
-        <details>
-          <summary>Implementation and sources</summary>
+        <details open={sourcesOpen}>
+          <summary onClick={event => { event.preventDefault(); setSourcesOpen(open => !open) }}>Implementation and sources</summary>
+          {sourcesOpen ? <>
           {card.sourceLine && <p>{card.sourceLine}</p>}
           {card.history.length > 0 && (
             <details className="source-history">
@@ -635,6 +646,7 @@ export function DetailView({
               <ContextAnchor key={`${index}-${link.label}-${link.url ?? ''}`} link={link} onLeave={leaveForEvidence} />
             ))}
           </div>
+          </> : null}
         </details>
         {card.ownerNote?.more ? <p>{prose(card.ownerNote.more)}</p> : null}
         {extraMediaBehindMore ? (
@@ -694,6 +706,7 @@ export function DetailView({
             ) : null}
           </div>
         ) : null}
+        </> : null}
         </details>
           </div>
         </div>
