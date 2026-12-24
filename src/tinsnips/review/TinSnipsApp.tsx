@@ -125,6 +125,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const versionReloadFor = useRef<string | null>(null)
   const restored = useRef(false)
   const returning = useRef<ReturnType<typeof loadReturnState>>(null)
+  /** Where the card opens again. Not state: React may show the card before a state that was set together with it. */
+  const reopenAt = useRef<ReturnType<typeof loadReturnState>>(null)
   const onRestoreUsed = useCallback(() => setRestore(null), [])
   const detailCache = useRef(new Map<string, CardDetail>())
   const cardLoads = useRef(new Map<string, Promise<CardAnswer>>())
@@ -610,6 +612,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }, [current?.id])
 
   useEffect(() => {
+    reopenAt.current = returning.current
     if (!current?.id) {
       setDetail(null)
       return
@@ -1019,6 +1022,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           changedMeanwhile={changedMeanwhile}
           stagedApproval={stagedApproval}
           restore={restore}
+          place={reopenAt.current?.cardId === detail.id && reopenAt.current.revision === revision(detail) ? reopenAt.current : null}
           busy={busy}
           actionError={cardError}
           receiptMessage={message}

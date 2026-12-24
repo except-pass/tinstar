@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { flushSync } from 'react-dom'
 import { afterEach, expect, it, vi } from 'vitest'
 import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
@@ -205,4 +206,55 @@ it('opens a thrown-away page again at the reading place, with the same parts ope
   body.scrollTop = 120
   fireEvent.load(picture)
   expect(body.scrollTop).toBe(120)
+})
+
+it('keeps "more" open when a part inside it is closed, also after loading again', async () => {
+  const title = 'Confirm sample cart footer spacing'
+  const parts = () => {
+    const more = screen.getByText('more', { selector: 'summary' }).closest('details')!
+    return { more, nested: more.querySelector('details')! }
+  }
+  const first = render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
+  fireEvent.click(await screen.findByRole('heading', { level: 3, name: title }))
+  const dialog = await screen.findByRole('dialog', { name: title })
+  fireEvent.click(within(dialog).getByText('more'))
+  parts().nested.open = true
+  fireEvent(parts().nested, new Event('toggle'))
+  parts().nested.open = false
+  fireEvent(parts().nested, new Event('toggle'))
+  expect(parts().more.open).toBe(true)
+  fireEvent.click(dialog.querySelector('a[target="_blank"]')!)
+  window.dispatchEvent(new Event('pagehide'))
+  first.unmount()
+
+  render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
+  await screen.findByRole('dialog', { name: title })
+  await waitFor(() => expect(parts().more.open).toBe(true))
+  expect(parts().nested.open).toBe(false)
+  fireEvent(parts().nested, new Event('toggle'))
+  expect(parts().more.open).toBe(true)
+})
+
+it('opens at the reading place when the fresh card is shown before the page has taken over the saved state', async () => {
+  const title = 'Confirm sample cart footer spacing'
+  const client = new SampleTinSnipsClient()
+  const load = client.loadCard.bind(client)
+  const answer = await load('DEMO-201')
+  saveReturnState({ cardId: 'DEMO-201', chapterId: null, timeS: 0, playing: false, selectedIds: [],
+    revision: answer.card.revision!, scrollTop: 300, parts: [true, true] })
+  let reads = 0
+  // The first read is the one ahead of time. The second answer is shown at once, ahead of all other changes.
+  client.loadCard = id => {
+    if (id !== 'DEMO-201' || ++reads !== 2) return load(id)
+    const shown = {
+      then: (show: (value: typeof answer) => void) => { flushSync(() => show(answer)); return Promise.resolve() },
+      finally: () => shown,
+    }
+    return shown as unknown as ReturnType<typeof load>
+  }
+  render(<TinSnipsApp client={client} />)
+  const dialog = await screen.findByRole('dialog', { name: title })
+  await waitFor(() => expect(dialog.querySelector('.body')!.scrollTop).toBe(300))
+  expect(reads).toBe(2)
+  expect([...dialog.querySelectorAll('details')].slice(0, 3).map(item => item.open)).toEqual([true, true, false])
 })
