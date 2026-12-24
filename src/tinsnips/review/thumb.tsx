@@ -3,11 +3,13 @@ import { sameOriginMediaUrl } from './links'
 import type { QueueCard } from './types'
 
 export function CardThumb({ card, sample }: { card: QueueCard; sample: boolean }) {
-  const [failed, setFailed] = useState<string | null>(null)
-  const poster = sameOriginMediaUrl(card.poster)
-  if (poster && poster !== failed) {
+  const [failed, setFailed] = useState<string[]>([])
+  const supplied = sameOriginMediaUrl(card.poster)
+  const prepared = sample ? null : sameOriginMediaUrl(`/api/tinsnips/media/${encodeURIComponent(card.id)}/prepared-poster`)
+  const poster = [supplied, prepared].find(url => url && !failed.includes(url)) ?? null
+  if (poster) {
     return <span className="thumb">
-      <img loading="lazy" alt="" src={poster} onError={() => setFailed(poster)} />
+      <img loading="lazy" alt="" src={poster} onError={() => setFailed(current => current.includes(poster) ? current : [...current, poster])} />
     </span>
   }
   return sample ? <span className="thumb"><ThumbArt seed={card.area} label={card.id} /></span> : null

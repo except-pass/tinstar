@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, within } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 
@@ -69,4 +69,20 @@ it('finds a gathering card by exact key or number under every filter, with read-
   expect(dialog.queryByRole('button', { name: 'Skip' })).toBeNull()
   expect(dialog.queryByRole('button', { name: 'Approve' })).toBeNull()
   expect(dialog.queryByText('Refresh evidence')).toBeNull()
+})
+
+it('hides empty-row buttons, shows one live-off notice, and says when nothing is ready', async () => {
+  const client = new SampleTinSnipsClient()
+  const queue = await client.loadQueue()
+  queue.cards = queue.cards.filter(card => card.group === 'gathering')
+  queue.counts = { needs: 0, recommended: 0, gathering: queue.cards.length }
+  queue.sample = false
+  queue.liveActionsEnabled = false
+  vi.spyOn(client, 'loadQueue').mockResolvedValue(queue)
+  render(<TinSnipsApp client={client} />)
+  expect(await screen.findByText('Nothing needs you right now.')).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Review' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Spot-check' })).toBeNull()
+  expect(screen.queryByText('Live actions are switched off.')).toBeNull()
+  expect(screen.getByText(/ready for you, .* being prepared/)).toBeInTheDocument()
 })

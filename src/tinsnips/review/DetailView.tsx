@@ -131,8 +131,9 @@ export function DetailView({
   const caption = activeChapter?.captions.find(atTime)?.text
   const cue = !silent ? activeChapter?.narrationCues.find(atTime)?.text : null
   const inChapter = activeChapter && containsTime(activeChapter, timeS)
+  const preparedClip = activeChapter?.id === 'prepared' || Boolean(clipSrc?.includes('/prepared'))
   const subtitle = playHint ? 'Press Play to listen.' : recording || (!inChapter && activeChapter)
-    ? null : cue ?? caption ?? silent?.reason ?? activeChapter?.decisiveMoment ?? card.media.caption
+    ? null : cue ?? caption ?? silent?.reason ?? (preparedClip ? null : activeChapter?.decisiveMoment ?? card.media.caption)
   const formatBlocks = (activeChapter?.blocks ?? []).filter(
     (block) => block.format !== 'demonstration' || !(card.media.kind === 'video' && mediaSrc),
   )
@@ -143,7 +144,8 @@ export function DetailView({
   const noClip = activeChapter?.fallbackText
   const chapterNotes = card.chapterNotes.filter(note => note !== subtitle && note !== card.media.sourceNote &&
     !formatBlocks.some(block => block.summary === note) && note !== card.finding.remainingQuestion)
-  const mediaLabel = pictures.length > 6 && card.media.kind === 'image' ? null
+  const mediaLabel = preparedClip ? null
+    : pictures.length > 6 && card.media.kind === 'image' ? null
     : playback === 'clip' && clipSrc ? clipLabel
     : recordings.length > 1 ? 'Recording'
     : pictures.length > 1 && card.media.kind === 'image' ? 'Picture' : card.media.label
@@ -296,9 +298,9 @@ export function DetailView({
           <button type="button" disabled={busy} onClick={onClose}>
             <Icon id="close" size={18} /> Queue
           </button>
-          <span className="progress">
+          {total > 1 ? <span className="progress">
             {position} of {total}
-          </span>
+          </span> : <span />}
           <small />
         </div>
       </nav>
@@ -307,7 +309,7 @@ export function DetailView({
           <p className="question">This card changed. Take a fresh look before you decide.</p>
         ) : null}
         {actionError ? <p className="action-error">{actionError}</p> : null}
-        <div className="demo">
+        <div className="card-layout">
           <figure className="jump" id="visual">
             {mediaMessage ? (
               <p className="subtitle" role={failed ? 'alert' : undefined}>
@@ -387,7 +389,7 @@ export function DetailView({
                   />
                 </div>
                 {recordingIndex >= 0 && <div className="subtitle">{recordings[recordingIndex]?.label}</div>}
-                {card.chapters.length > 0 ? (
+                {card.chapters.length > 1 ? (
                   <div className="chapters">
                     {card.chapters.map((chapter) => (
                       <button
@@ -438,7 +440,7 @@ export function DetailView({
             {chapterNotes.map(note => <p className="subtitle" key={note}>{prose(note)}</p>)}
             </>}
           </figure>
-        </div>
+          <div className="card-copy">
         <h2 id="title">{card.title}</h2>
         {card.ownerNote ? (
           <div className="owner-note">
@@ -631,6 +633,8 @@ export function DetailView({
         </details>
         {card.ownerNote?.more ? <p>{prose(card.ownerNote.more)}</p> : null}
         </details>
+          </div>
+        </div>
       </section>
       <footer>
         <div className="wrap">

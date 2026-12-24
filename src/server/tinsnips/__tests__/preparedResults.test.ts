@@ -104,23 +104,31 @@ it('serves a matching prepared clip with ranges and skips clip generation', asyn
   await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': verdict.logged_at }))
   await mkdir(join(root, 'prepared-clips'))
   await writeFile(join(root, 'prepared-clips', 'DEMO-202.json'), JSON.stringify({
-    result_at: verdict.logged_at, video: 'clip.mp4', captions: 'clip.vtt',
+    result_at: verdict.logged_at, video: 'clip.mp4', captions: 'clip.vtt', poster: 'clip.jpg',
   }))
   await writeFile(join(root, 'prepared-clips', 'clip.mp4'), '0123456789')
   await writeFile(join(root, 'prepared-clips', 'clip.vtt'), 'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nSample clip.\n')
+  await writeFile(join(root, 'prepared-clips', 'clip.jpg'), 'jpeg-bytes')
   await writeFile(join(root, 'prepared-clips', 'DEMO-202-bad.json'), JSON.stringify({
     result_at: verdict.logged_at, video: '../clip.mp4', captions: 'clip.vtt',
   }))
   const source = new MemoryCardSource('live', [packet])
   const { api, call } = await startLive(root, source, store, isolated)
   const card = tinsnipsCardOkSchema.parse(await (await call('card/DEMO-202')).json()).data
-  expect(card.chapters[0]).toMatchObject({ chapter_id: 'prepared', media_url: '/api/tinsnips/media/DEMO-202/prepared' })
+  expect(card.chapters[0]).toMatchObject({
+    chapter_id: 'prepared', media_url: '/api/tinsnips/media/DEMO-202/prepared',
+    poster_url: '/api/tinsnips/media/DEMO-202/prepared-poster',
+  })
   expect(card.chapters[0]!.captions[0]?.text).toBe('Sample clip.')
   const part = await call('media/DEMO-202/prepared', undefined, { ...ownerHeaders, Range: 'bytes=2-4' })
   expect(part.status).toBe(206)
   expect(await part.text()).toBe('234')
   const captions = await call('media/DEMO-202/prepared-captions')
   expect(await captions.text()).toContain('Sample clip.')
+  const poster = await call('media/DEMO-202/prepared-poster', undefined, { ...ownerHeaders, Range: 'bytes=0-3' })
+  expect(poster.status).toBe(206)
+  expect(poster.headers.get('content-type')).toMatch(/image\/jpeg/)
+  expect(await poster.text()).toBe('jpeg')
 
   let opened = 0
   source.openMedia = async () => {

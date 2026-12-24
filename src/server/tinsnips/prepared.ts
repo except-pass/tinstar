@@ -11,14 +11,21 @@ const preparedClipSchema = z.object({
   result_at: z.string().trim().min(1),
   video: z.string().trim().min(1),
   captions: z.string().trim().min(1),
+  poster: z.string().trim().min(1).optional(),
 }).passthrough()
 
 export interface PreparedClip {
   result_at: string
   video: string
   captions: string
+  poster?: string
   videoPath: string
   captionsPath: string
+  posterPath: string | null
+}
+
+export function preparedPosterUrl(cardKey: string): string {
+  return `/api/tinsnips/media/${encodeURIComponent(cardKey)}/prepared-poster`
 }
 
 /** File names stay inside the prepared-clips folder. */
@@ -40,11 +47,17 @@ export function preparedClip(
     const parsed = preparedClipSchema.parse(JSON.parse(readFileSync(metaPath, 'utf8')))
     if (parsed.result_at !== resultAt) return null
     if (!safeMediaName(parsed.video) || !safeMediaName(parsed.captions)) return null
+    const posterName = parsed.poster && safeMediaName(parsed.poster) && parsed.poster.toLowerCase().endsWith('.jpg')
+      ? parsed.poster : null
     const videoPath = join(folder, parsed.video)
     const captionsPath = join(folder, parsed.captions)
+    const posterPath = posterName ? join(folder, posterName) : null
     if (!statSync(videoPath, { throwIfNoEntry: false })?.isFile()) return null
     if (!statSync(captionsPath, { throwIfNoEntry: false })?.isFile()) return null
-    return { ...parsed, videoPath, captionsPath }
+    if (posterPath && !statSync(posterPath, { throwIfNoEntry: false })?.isFile()) {
+      return { ...parsed, poster: undefined, videoPath, captionsPath, posterPath: null }
+    }
+    return { ...parsed, videoPath, captionsPath, posterPath }
   } catch {
     return null
   }
@@ -93,6 +106,7 @@ export function preparedChapter(cardKey: string, clip: PreparedClip): TinsnipsCh
     original_url: null,
     original_start_s: null,
     media_id: 'prepared',
+    poster_url: clip.posterPath ? preparedPosterUrl(cardKey) : null,
     captions,
     narration_cues: [],
     silent_stretches: [],

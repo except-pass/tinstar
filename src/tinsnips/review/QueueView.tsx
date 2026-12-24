@@ -63,9 +63,7 @@ export function QueueView({
           <BrandMark />
           TinSnips
         </div>
-        <div className="actions">
-          {!answer.sample && !answer.liveActionsEnabled && <span className="tag">Live actions off</span>}
-        </div>
+        <div className="actions" />
       </header>
       <section className="summary" aria-label="Review options">
         <div className="line">
@@ -73,10 +71,12 @@ export function QueueView({
             <span className="num gold">{counts.needs}</span>
             {counts.needs === 1 ? 'Needs' : 'Need'} your input
           </div>
-          <button className="btn yellow" type="button" onClick={onReview} disabled={counts.needs === 0}>
-            <Icon id="play" size={17} />
-            Review
-          </button>
+          {counts.needs > 0 ? (
+            <button className="btn yellow" type="button" onClick={onReview}>
+              <Icon id="play" size={17} />
+              Review
+            </button>
+          ) : null}
         </div>
         <div className="line">
           <div className="count">
@@ -84,21 +84,25 @@ export function QueueView({
             Recommended for approval
           </div>
           <div className="actions">
-            <button className="btn" type="button" onClick={onSpotCheck} disabled={rec.length === 0}>
-              <Icon id="play" size={17} />
-              Spot-check
-            </button>
-            {(answer.sample || answer.liveActionsEnabled) ? (
+            {rec.length > 0 ? (
+              <button className="btn" type="button" onClick={onSpotCheck}>
+                <Icon id="play" size={17} />
+                Spot-check
+              </button>
+            ) : null}
+            {(answer.sample || answer.liveActionsEnabled) && rec.length > 0 ? (
               <button className="btn green" type="button" onClick={onApproveBatch} disabled={selectedCount === 0}>
                 <Icon id="yes" size={17} />
                 Approve {selectedCount}
               </button>
-            ) : (
+            ) : null}
+            {!answer.sample && !answer.liveActionsEnabled && readyCount > 0 ? (
               <span className="notice">Live actions are switched off.</span>
-            )}
+            ) : null}
           </div>
         </div>
       </section>
+      {readyCount === 0 ? <p className="empty">Nothing needs you right now.</p> : null}
       {(answer.sample || answer.liveActionsEnabled) && selectedCount < rec.length && <button className="mint" type="button" onClick={onResetSelection}>
         Select all {rec.length} recommended cards
       </button>}

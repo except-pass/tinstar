@@ -157,21 +157,24 @@ export class TinsnipsApi {
         const cardKey = decodeURIComponent(mediaMatch[1]!)
         const mediaId = decodeURIComponent(mediaMatch[2]!)
         const target = await resolveCardTarget(source, cardKey)
-        if (scope === 'live' && (mediaId === 'prepared' || mediaId === 'prepared-captions')) {
+        if (scope === 'live' && (mediaId === 'prepared' || mediaId === 'prepared-captions' || mediaId === 'prepared-poster')) {
           const saved = this.actions.scopes.live.store.latestVerdict(cardKey, target?.id, releasedResults(this.root))
           const clip = preparedClip(cardKey, saved?.logged_at, this.root ?? getConfigRoot())
           if (!clip) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
+          if (mediaId === 'prepared-poster' && !clip.posterPath) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
           const range = typeof req.headers.range === 'string' ? req.headers.range : undefined
           const opened = mediaId === 'prepared'
             ? openPreparedFile(clip.videoPath, 'video/mp4', range)
-            : openPreparedFile(clip.captionsPath, 'text/vtt', range)
+            : mediaId === 'prepared-captions'
+              ? openPreparedFile(clip.captionsPath, 'text/vtt', range)
+              : openPreparedFile(clip.posterPath!, 'image/jpeg', range)
           if (opened.closedReason || !opened.body) {
             return fail(res, opened.status === 404 ? 'NOT_FOUND' : 'FORBIDDEN', opened.closedReason ?? 'This source cannot be opened', { headers: { ...headers, ...opened.headers }, status: opened.status === 416 ? 416 : undefined })
           }
           const mediaHeaders = {
             ...headers,
             ...opened.headers,
-            ...mediaResponseHeaders(opened.headers['Content-Type'], mediaId === 'prepared' ? clip.video : clip.captions),
+            ...mediaResponseHeaders(opened.headers['Content-Type'], mediaId === 'prepared' ? clip.video : mediaId === 'prepared-captions' ? clip.captions : clip.poster ?? 'poster.jpg'),
           }
           res.writeHead(opened.status, mediaHeaders)
           if (req.method === 'HEAD') {
