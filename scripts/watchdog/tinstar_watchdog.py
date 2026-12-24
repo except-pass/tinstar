@@ -1364,19 +1364,12 @@ def _execution_identity(worker_id: str) -> tuple[str | None, str | None]:
     return None, None
 
 
-def _claim_home_task(link: dict) -> tuple[str | None, str | None]:
-    ident = link.get("identity") or {}
-    home, task = ident.get("fm_home"), ident.get("task_id")
-    if isinstance(home, str) and home and isinstance(task, str) and task:
-        return home, task
-    return _execution_identity(str(link.get("executionId") or ""))
-
-
-def _orphan_missing_claim(links: list, observed_ids: set, home_by_id: dict) -> bool:
+def _orphan_claim(links: list, home_by_id: dict) -> bool:
     for link in links:
-        if link.get("state") == "historical" or link.get("executionId") in observed_ids:
+        if link.get("state") == "historical":
             continue
-        home, task = _claim_home_task(link)
+        identity = link.get("identity") or {}
+        home, task = identity.get("fm_home"), identity.get("task_id")
         if home and task and task in (home_by_id.get(home, {}).get("orphanIds") or ()):
             return True
     return False
@@ -1601,7 +1594,7 @@ def check_card_worker_reconciliation(
                            and all(w.get("activity") != "executing" and _worker_status(w) in _STOPPED for w in linked))
                 uncertain = (
                     bool(external) or (rec.get("card") or {}).get("orphanInFlight")
-                    or _orphan_missing_claim(links, observed_ids, home_by_id)
+                    or _orphan_claim(links, home_by_id)
                     or "unverified-conflicting" in kinds or ("unknown-stale-source" in kinds and not stopped)
                     or card_id in uncertain_refs or card_key in uncertain_refs
                     or any(w.get("activity") == "unknown" and _worker_status(w) not in _STOPPED for w in linked)

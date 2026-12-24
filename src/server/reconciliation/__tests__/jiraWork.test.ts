@@ -2751,6 +2751,47 @@ it('looks up only current-task and named in-flight cards on a board read', async
   expect(lookedUp.sort()).toEqual([live.card.key, orphan.card.key].sort())
 })
 
+it('reuses overlapping targets and drops a key immediately when Jira stops resolving it', async () => {
+  const f = await fixture(tswProjectId)
+  const jira = f.jira()
+  const a = f.make('60101', 'TSW-101', tswProjectId)
+  const b = f.make('60102', 'TSW-102', tswProjectId)
+  f.issues.set(a.id, a)
+  f.issues.set(b.id, b)
+  await jira.readTswTargets([a.key])
+  const before = f.requests.length
+  const both = await jira.readTswTargets([a.key, b.key, a.key])
+  expect(both.data?.cards.map(card => card.source?.displayKey)).toEqual([a.key, b.key])
+  expect(f.requests.slice(before).filter(request => request.path.startsWith('issue/TSW-')).map(request => request.path))
+    .toEqual([`issue/${b.key}`])
+  f.issues.delete(a.id)
+  expect((await jira.readTswTargets([a.key, b.key], true)).data?.cards.map(card => card.source?.displayKey)).toEqual([b.key])
+  expect((await jira.readTswTargets([a.key])).data?.cards).toEqual([])
+  f.issues.set(a.id, a)
+  expect((await jira.readTswTargets([a.key])).data?.cards).toHaveLength(1)
+  f.issues.delete(a.id)
+  await expect(jira.readTswCard(a.key)).rejects.toThrow()
+  expect((await jira.readTswTargets([a.key])).data?.cards).toEqual([])
+})
+
+it('invalidates cached targets on issue eviction and access loss', async () => {
+  const f = await fixture(tswProjectId)
+  const jira = f.jira()
+  const issue = f.make('60101', 'TSW-101', tswProjectId)
+  f.issues.set(issue.id, issue)
+  const read = () => jira.readTswTargets([issue.key])
+  expect((await read()).data?.cards).toHaveLength(1)
+  for (const status of [404, 403]) {
+    f.search.deniedRead = `issue/${issue.id}`
+    f.search.deniedReadStatus = status
+    await expect(jira.readTswCard(issue.key)).rejects.toThrow()
+    f.search.deniedRead = ''
+    const before = f.requests.length
+    expect((await read()).data?.cards).toHaveLength(1)
+    expect(f.requests.slice(before).map(request => request.path)).toContain(`issue/${issue.key}`)
+  }
+})
+
 it('reuses dispatch-target lookups until a refresh or a tool write', async () => {
   const f = await tswFixture()
   const live = await f.create('cached')

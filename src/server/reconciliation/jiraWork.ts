@@ -193,6 +193,7 @@ function issueLinks(value: unknown): Link[] {
 function tendIssueLinks(value: unknown): TendLink[] {
   return issueLinkEntries(value).map(({ link, targetStatus }) => targetStatus ? { ...link, target_status: targetStatus } : link)
 }
+type TswTarget = { observedAt?: number; cardId?: string; card?: WorkCard }
 type Issue = {
   initiative?: HierarchyRef; epic?: HierarchyRef
   id: string; issue_id: string; key: string; url: string; project_id: string; projectName?: string | null; issue_type: string; status: string; name: string;
@@ -323,7 +324,7 @@ export class JiraWork extends JiraClient {
   }
   private readonly issueEvictions = new Map<string, { revision: number; readmitted: boolean }>()
   private readonly scoped = new Map<string, { scope: WorkScope; observation: CachedObservation<WorkData> }>()
-  private readonly tswTargets = new Map<string, { keys: ReadonlySet<string>; observation: CachedObservation<WorkData> }>()
+  private readonly tswTargets = new Map<string, TswTarget>()
   private reviewHistoryCursor?: string
   private ownerDecisionHistoryOffset = 0
   readonly ownerRequests = new CachedObservation(() => this.readOwnerRequests(), 20_000, 60_000,
@@ -565,7 +566,7 @@ export class JiraWork extends JiraClient {
     this.observation.discard()
     this.ownerRequests.discard()
     for (const { observation } of this.scoped.values()) observation.discard()
-    for (const { observation } of this.tswTargets.values()) observation.discard()
+    this.tswTargets.clear()
     this.onAccessDenied?.()
     this.onObservationChanged?.({ projectPrefix: this.qualified('') })
   }
@@ -707,12 +708,14 @@ export class JiraWork extends JiraClient {
     const cardId = this.qualified(id)
     const alreadyExcluded = evictionRecheck && this.issueEvictions.get(cardId)?.readmitted === false
     this.issueEvictions.set(cardId, { revision: ++this.issueEvictionRevision, readmitted: false })
+    for (const [key, target] of this.tswTargets) {
+      if (target.cardId === cardId) this.tswTargets.delete(key)
+    }
     if (alreadyExcluded) return
     this.confirmed.delete(cardId)
     const remove = (data: WorkData) => ({ ...data, cards: data.cards.filter(card => card.id !== cardId) })
     this.observation.updateData(remove)
     for (const { observation } of this.scoped.values()) observation.updateData(remove)
-    for (const { observation } of this.tswTargets.values()) observation.updateData(remove)
     this.ownerRequests.updateData(issues => issues.filter(issue => issue.id !== cardId))
     this.onIssueEvicted?.()
     this.onObservationChanged?.({ cardId })
@@ -1404,43 +1407,60 @@ export class JiraWork extends JiraClient {
   }
 
   readTswTargets(keys: readonly string[], force = false) {
-    const unique = [...new Set(keys)].sort()
-    const cacheKey = unique.join('\0')
-    let entry = this.tswTargets.get(cacheKey)
-    if (!entry) {
-      if (this.tswTargets.size >= 8) this.tswTargets.delete(this.tswTargets.keys().next().value!)
-      const frozen = unique
-      entry = { keys: new Set(frozen), observation: new CachedObservation<WorkData>(async () => {
-        const signal = AbortSignal.timeout(20_000)
-        const issues: Issue[] = []
-        let complete = true
-        for (let offset = 0; offset < frozen.length; offset += 4) {
-          signal.throwIfAborted()
-          const batch = await Promise.all(frozen.slice(offset, offset + 4).map(async key => {
-            try { return await this.readTswIssue(key, signal, true) }
-            catch (error) {
-              if (accessDenied(error)) throw error
-              if (!(error instanceof JiraWriteError && error.status === 404)) complete = false
-              return null
-            }
-          }))
-          issues.push(...batch.filter(issue => issue !== null))
+    return new CachedObservation<WorkData>(async () => {
+      const signal = AbortSignal.timeout(20_000)
+      const evictionRevision = this.issueEvictionRevision
+      const revision = this.accessRevision
+      const targets = new Map<string, TswTarget>()
+      const missing: string[] = []
+      for (const key of new Set(keys)) {
+        const cached = this.tswTargets.get(key)
+        if (!force && cached?.observedAt !== undefined && cached.observedAt > Date.now() - 60_000) {
+          targets.set(key, cached)
+          continue
         }
-        const cards: WorkCard[] = []
-        await this.withDecisionHistoryBudget(issues, 0, async (issue, budget) => {
-          try { cards.push(await this.projectCard(issue, budget)) }
+        const target: TswTarget = {}
+        targets.set(key, target)
+        missing.push(key)
+        this.tswTargets.delete(key)
+        if (this.tswTargets.size >= 256) this.tswTargets.delete(this.tswTargets.keys().next().value!)
+        this.tswTargets.set(key, target)
+      }
+      const issues: Issue[] = []
+      for (let offset = 0; offset < missing.length; offset += 4) {
+        signal.throwIfAborted()
+        const batch = await Promise.all(missing.slice(offset, offset + 4).map(async key => {
+          try { return await this.readTswIssue(key, signal, true) }
           catch (error) {
             if (accessDenied(error)) throw error
-            complete = false
+            if (error instanceof JiraWriteError && error.status === 404) targets.delete(key)
+            return null
           }
-        })
-        return { observedAt: new Date().toISOString(), coverage: complete ? 'complete' : 'partial',
-          data: { dataSourceId: `jira:${this.site}:${this.config.projectId}`, schema: {}, cards, hasMore: !complete,
-            truncatedRelations: [], missingSchemaProperties: [], scope: 'Declared TSW targets' } }
-      }, 60_000, 120_000, 'Jira dispatch target read failed') }
-      this.tswTargets.set(cacheKey, entry)
-    }
-    return entry.observation.get(force)
+        }))
+        issues.push(...batch.filter(issue => issue !== null))
+      }
+      await this.withDecisionHistoryBudget(issues, 0, async (issue, budget) => {
+        try {
+          const card = await this.projectCard(issue, budget)
+          if (!this.issueEvictedSince(card.id, evictionRevision)) targets.get(issue.key)!.card = card
+        } catch (error) {
+          if (accessDenied(error)) throw error
+        }
+      })
+      if (revision !== this.accessRevision) throw new Error('Jira access changed during the read')
+      const cards: WorkCard[] = []
+      let complete = true
+      let observedAt = Date.now()
+      for (const target of targets.values()) {
+        target.observedAt ??= Date.now()
+        observedAt = Math.min(observedAt, target.observedAt)
+        if (target.card && !this.issueEvictedSince(target.card.id, evictionRevision)) cards.push(target.card)
+        else complete = false
+      }
+      return { observedAt: new Date(observedAt).toISOString(), coverage: complete ? 'complete' : 'partial',
+        data: { dataSourceId: `jira:${this.site}:${this.config.projectId}`, schema: {}, cards, hasMore: !complete,
+          truncatedRelations: [], missingSchemaProperties: [], scope: 'Declared TSW targets' } }
+    }, 60_000, 120_000, 'Jira dispatch target read failed').get()
   }
 
   private async readTswIssue(key: string, signal?: AbortSignal, boardOnly = false) {
@@ -1448,7 +1468,10 @@ export class JiraWork extends JiraClient {
     const target = await this.resolveLinkTarget(key, signal)
     if (target.key !== key || target.projectId !== tswProjectId) throw new JiraWorkInputError('Jira key no longer identifies this TSW issue')
     const issue = await this.read(target.id, false, signal, boardOnly)
-    if (issue.key !== key) throw new JiraWorkInputError('Jira key changed while reading the TSW issue')
+    if (issue.key !== key) {
+      this.tswTargets.delete(key)
+      throw new JiraWorkInputError('Jira key changed while reading the TSW issue')
+    }
     return issue
   }
 
@@ -2740,9 +2763,20 @@ export class JiraWork extends JiraClient {
   }
 
   private async resolveLinkTarget(key: string, signal?: AbortSignal) {
-    const target = await this.request(`issue/${key}?fields=project`, 'GET', undefined, signal)
+    const target = await this.request(`issue/${key}?fields=project`, 'GET', undefined, signal).catch(error => {
+      if (error instanceof JiraWriteError && error.status === 404) this.tswTargets.delete(key)
+      throw error
+    })
     if (!nativeId(target.id) || typeof target.key !== 'string' || !nativeId(target.fields?.project?.id)) {
+      this.tswTargets.delete(key)
       throw new JiraWorkInputError('Jira did not resolve the link target identity')
+    }
+    const cached = this.tswTargets.get(key)
+    if (cached) {
+      const cardId = this.qualified(target.id)
+      if (target.key !== key || target.fields.project.id !== tswProjectId || cached.cardId && cached.cardId !== cardId) {
+        this.tswTargets.delete(key)
+      } else cached.cardId = cardId
     }
     return { id: target.id, key: target.key, projectId: target.fields.project.id }
   }
@@ -2819,8 +2853,11 @@ export class JiraWork extends JiraClient {
       update(observation, scopeMatches(card, scope) ? card : undefined)
     }
     const displayKey = card.source?.displayKey
-    for (const { keys, observation } of this.tswTargets.values()) {
-      if (displayKey && keys.has(displayKey)) update(observation, card)
+    for (const [key, target] of this.tswTargets) {
+      if (key !== displayKey && target.cardId === card.id) this.tswTargets.delete(key)
+      if (key === displayKey && (!target.card || Date.parse(target.card.last_edited_time) <= Date.parse(card.last_edited_time))) {
+        this.tswTargets.set(key, { cardId: card.id, card, observedAt: Date.now() })
+      }
     }
     this.onObservationChanged?.()
   }

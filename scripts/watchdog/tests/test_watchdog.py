@@ -477,6 +477,16 @@ class CardGapTests(unittest.TestCase):
         self.run_at(1)
         self.assertIn("card_gap:gap", self.state["incidents"])
 
+    def test_orphan_identity_outweighs_a_previously_observed_stopped_worker(self):
+        worker = self.link("inactive", "done", state="last-known")
+        self.card["links"][0]["identity"] = worker["identity"]
+        self.coverage["homes"][0]["orphanIds"] = ["step"]
+        self.run_at(0)
+        self.assertNotIn("card_gap:gap", self.state["incidents"])
+        self.coverage["homes"][0]["orphanIds"] = []
+        self.run_at(1)
+        self.assertIn("card_gap:gap", self.state["incidents"])
+
     def test_remote_running_then_finished(self):
         self.settings["remote_jobs_command"] = ["jobs"]
         self.jobs = [{"id": "job", "card_keys": ["Example"], "running": True}]
