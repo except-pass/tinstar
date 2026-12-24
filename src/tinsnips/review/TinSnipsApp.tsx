@@ -498,9 +498,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       if (item?.result === 'accepted') {
         approveIntent.current = null
         markHandled([item.id])
-        const text = item.receipt && /Jira/.test(item.receipt)
+        const text = (item.receipt && /Jira/.test(item.receipt)
           ? item.receipt
           : `${item.id} moved to ${item.destination ?? detail.destination} in Jira. If this was a mistake, move it back to Ready for Review in Jira.`
+        ).replace(/\.{2,}/g, '.')
         setMessage(text)
         if (pos + 1 >= flow.length) setFinished({ text })
         advance()
@@ -558,7 +559,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       }
       skipIntent.current = null
       markHandled([detail.id])
-      const savedReason = (receipt.reason ?? reason)?.trim().replace(/\.+$/, '')
+      const savedReason = (receipt.reason ?? reason)?.trim().replace(/\.+$/, '').replace(/\.{2,}/g, '.')
       const text = sendBack
         ? `${detail.id} moved to Queued in Jira with your reason${savedReason ? `: ${savedReason}` : ''}. If this was a mistake, move it back to Ready for Review in Jira.`
         : path === 'later'

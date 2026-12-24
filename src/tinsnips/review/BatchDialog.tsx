@@ -75,7 +75,7 @@ export function BatchDialog({
               <div>
                 <small>
                   {receipt.result}
-                  {receipt.reason ? ` · ${receipt.reason}` : ''}
+                  {receipt.reason ? ` · ${receipt.reason.replace(/\.{2,}/g, '.')}` : ''}
                   {receipt.destination ? ` · ${receipt.destination}` : ''}
                 </small>
               </div>
