@@ -55,7 +55,7 @@ export class SampleTinSnipsClient implements TinSnipsClient {
       title: this.queue.cards.find((card) => card.card_key === input.cardId)?.card_title ?? input.cardId,
       destination: null,
       result: 'skipped',
-      reason: null,
+      reason: input.path === 'request_changes' ? input.note : null,
       receipt: `sample-skip-${input.operationId}`,
     }
   }
@@ -72,7 +72,7 @@ export class SampleTinSnipsClient implements TinSnipsClient {
     this.recount()
   }
 
-  async approve(items: ApproveItem[], _snapshotId: string, _intent: ApproveIntent, _purpose: 'single' | 'batch'): Promise<CardReceipt[]> {
+  async approve(items: ApproveItem[], _snapshotId: string, _intent: ApproveIntent, _purpose: 'single' | 'batch' | 'topic'): Promise<CardReceipt[]> {
     const cardIds = items.map((item) => item.id)
     const receipts = cardIds.map((id) => {
       const card = this.queue.cards.find((item) => item.card_key === id)
@@ -88,6 +88,9 @@ export class SampleTinSnipsClient implements TinSnipsClient {
     const gone = new Set(cardIds)
     this.queue.cards = this.queue.cards.filter((card) => !gone.has(card.card_key))
     this.cards = this.cards.filter((card) => !gone.has(card.packet.card_key))
+    this.queue.topics = (this.queue.topics ?? []).map(group => ({
+      ...group, cards: group.cards.filter(card => !gone.has(card.card_key)),
+    })).filter(group => group.cards.length)
     this.recount()
     return receipts
   }

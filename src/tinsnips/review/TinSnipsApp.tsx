@@ -1,18 +1,25 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { LIVE_ACTIONS_OFF_MESSAGE } from '../../shared/tinsnipsApi'
 import { BatchDialog } from './BatchDialog'
-import { SelectionChanged, type ApproveIntent, type TinSnipsClient } from './client'
+import { progressSentence, TopicDialog } from './TopicDialog'
+import { SelectionChanged, type ApproveIntent, type ApproveProgress, type TinSnipsClient } from './client'
 import { DetailView, type PlaybackSnapshot } from './DetailView'
-import { errorMessage, newOperationId } from './operationId'
+import { errorMessage, mayHaveArrived, newOperationId } from './operationId'
 import { ContextAnchor } from './links'
 import { QueueView } from './QueueView'
 import { needsInput, recommended } from './queue'
 import { clearReturnState, loadReturnState, saveReturnState } from './returnState'
 import { TestRecordsBand } from './TestRecordsBand'
 import { SkipSheet } from './SkipSheet'
-import type { CardDetail, CardReceipt, QueueAnswer, QueueCard, QueueFilter } from './types'
+import type { CardDetail, CardReceipt, QueueAnswer, QueueCard, QueueFilter, TopicGroup } from './types'
+import { readTakenOut, stillTakenOut, takenOutDetail, takenOutRecord, topicCard, withTakenOut, writeTakenOut, type TakenOut } from './takenOut'
+import { forgetRun, runActive, storedRuns, storeRun, type TopicRun } from './topicRuns'
+import { useTapGuard } from './tapGuard'
 import './tinsnips.css'
+
+const RETRY_MS = 30_000
+const LIST_NOT_REFRESHED = 'Could not refresh the list.'
 
 function intentFor<T>(ref: { current: { key: string; value: T } | null }, input: unknown, create: () => T) {
   const key = JSON.stringify(input)
@@ -39,6 +46,8 @@ function versionsDiffer(queueCard: QueueCard | null, detail: CardDetail | null):
 
 export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const [queue, setQueue] = useState<QueueAnswer | null>(null)
+  const [taken, setTaken] = useState<TakenOut>(() => readTakenOut(client.sample))
+  const takenRef = useRef(taken)
   const [readingCount, setReadingCount] = useState<number | null>(null)
   const initialRead = useRef<TinSnipsClient | null>(null)
   const [queueError, setQueueError] = useState<string | null>(null)
@@ -50,9 +59,13 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const [search, setSearch] = useState('')
   const [flow, setFlow] = useState<QueueCard[]>([])
   const [pos, setPos] = useState(0)
-  const [detail, setDetail] = useState<CardDetail | null>(null)
+  const [loaded, setDetail] = useState<CardDetail | null>(null)
   const [skipOpen, setSkipOpen] = useState(false)
   const [batch, setBatch] = useState<{ cards: QueueCard[]; snapshotId: string } | null>(null)
+  /** The open topic list, with the lines and the snapshot that it was opened with. */
+  const [topic, setTopic] = useState<{ group: TopicGroup; snapshotId: string; view: string; runId?: string } | null>(null)
+  const [topicRuns, setTopicRuns] = useState<TopicRun[]>([])
+  const [topicTicks, setTopicTicks] = useState<Record<string, Record<string, boolean>>>({})
   const [selection, setSelection] = useState<Record<string, string | null> | null>(null)
   const [message, setMessage] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
@@ -65,7 +78,16 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const current = flow[pos] ?? null
   const currentRef = useRef(current)
   currentRef.current = current
-  const liveQueue = queue
+  const leavingHistory = useRef(false)
+  const liveQueue = useMemo(() => queue && withTakenOut(queue, taken), [queue, taken])
+  const fromTopic = Boolean(current && taken[current.id])
+  const currentTopicCard = fromTopic ? topicCard(queue, current?.id) : undefined
+  // What the server says about a card in a topic is put over it here, at each showing, and kept nowhere.
+  const detail = useMemo(() => loaded && currentTopicCard?.id === loaded.id ? takenOutDetail(loaded, currentTopicCard) : loaded,
+    [loaded, currentTopicCard])
+  const rereadNotice = !fromTopic || currentTopicCard ? null
+    : queue?.topicUnread?.some(card => card.id === current?.id) ? 'This card could not be read just now. The page tries again.'
+    : 'This card is being read again.'
   const cardActions = (card: QueueCard | CardDetail | null) => {
     if (!liveQueue) return false
     if (liveQueue.sample) return true
@@ -74,12 +96,22 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     const queued = liveQueue.cards.find(item => item.id === card.id)
     return queued?.liveActionAllowed !== false
   }
-  const actionsEnabled = current?.group !== 'skipped' && cardActions(current)
+  const actionsEnabled = current?.group !== 'skipped' && (!fromTopic || Boolean(currentTopicCard)) && cardActions(current)
   const detailReady = Boolean(detail && current && detail.id === current.id)
+  // After an approval the next card comes by itself, with its Approve button in the same place.
+  const movedOn = useRef(false)
+  const approveTap = useTapGuard()
+  useEffect(() => {
+    if (!detailReady || !movedOn.current) return
+    movedOn.current = false
+    approveTap.changed()
+  }, [detailReady, current?.id])
   const approveIntent = useRef<{ key: string; value: ApproveIntent } | null>(null)
   const skipIntent = useRef<{ key: string; value: string } | null>(null)
   const refreshIntent = useRef<{ key: string; value: string } | null>(null)
   const batchIntent = useRef<{ key: string; value: ApproveIntent } | null>(null)
+  const topicIntents = useRef(new Map<string, { current: { key: string; value: ApproveIntent } | null }>())
+  const runsUnderWay = useRef(new Set<string>())
   const versionReloadFor = useRef<string | null>(null)
   const restored = useRef(false)
   const returning = useRef<ReturnType<typeof loadReturnState>>(null)
@@ -87,33 +119,99 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const detailCache = useRef(new Map<string, CardDetail>())
   const prefetched = useRef(false)
 
-  const applyQueue = (next: QueueAnswer) => {
+  const updateTaken = (change: (taken: TakenOut) => TakenOut) => {
+    const next = change(takenRef.current)
+    if (JSON.stringify(next) === JSON.stringify(takenRef.current)) return
+    takenRef.current = next
+    writeTakenOut(client.sample, next)
+    setTaken(next)
+  }
+  const putBack = (id: string) => updateTaken(({ [id]: _gone, ...others }) => others)
+
+  /** The list on the page came from the board for this request, not from the server's memory. */
+  const listIsFresh = useRef(false)
+  const applyQueue = (next: QueueAnswer, fresh = false) => {
+    listIsFresh.current = fresh
+    updateTaken(saved => stillTakenOut(saved, next))
     setQueue(next)
-    setFlow(items => items.map(item => next.cards.find(card => card.id === item.id) ?? item))
+    const single = withTakenOut(next, takenRef.current).takenOut ?? []
+    setFlow(items => items.map(item => single.find(card => card.id === item.id) ?? next.cards.find(card => card.id === item.id) ?? item))
   }
 
   const queueRead = useRef(0)
-  const reloadQueue = async () => {
+  const reloadQueue = async (onCount?: (count: number) => void) => {
     const read = ++queueRead.current
-    const next = await client.loadQueue(undefined, true)
+    const next = await client.loadQueue(onCount, true)
     if (read !== queueRead.current) return next
     setQueueError(null)
-    applyQueue(next)
+    applyQueue(next, true)
     return next
   }
 
-  const refreshQueue = () => reloadQueue().catch((err: unknown) => {
-    setQueueError(errorMessage(err, 'Could not refresh the queue.'))
+  const refreshQueue = () => reloadQueue().catch(() => {
+    setQueueError(LIST_NOT_REFRESHED)
     return null
   })
 
+  // The only place that asks again by itself. While finished cards are read it looks each second. After
+  // that it fetches the fresh list once, and while a card could not be read it looks every 30 seconds.
+  const [lookAgain, setLookAgain] = useState(0)
+  useEffect(() => {
+    if (!queue) return
+    const reading = Boolean(queue.topicsReading)
+    if (!reading && !listIsFresh.current && (queue.refreshing || (queue.ageMs ?? 0) > 0)) {
+      void refreshQueue().then(next => {
+        if (next) return
+        // Once is enough for the list. A card that could not be read is still asked for.
+        listIsFresh.current = true
+        setLookAgain(count => count + 1)
+      })
+      return
+    }
+    if (!reading && !queue.topicUnread?.length) return
+    let current = true
+    const look = () => {
+      if (!reading && document.visibilityState !== 'visible') {
+        document.addEventListener('visibilitychange', look, { once: true })
+        return
+      }
+      void (reading ? client.loadQueue() : client.loadQueue(undefined, true)).then(next => {
+        if (!current) return
+        setQueueError(null)
+        applyQueue(next, !reading)
+      }).catch(() => {
+        if (!current) return
+        setQueueError(LIST_NOT_REFRESHED)
+        setLookAgain(count => count + 1)
+      })
+    }
+    const timer = setTimeout(look, reading ? 1000 : RETRY_MS)
+    return () => {
+      current = false
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', look)
+    }
+  }, [client, queue, lookAgain])
+
+  // The open list is still being read, so nothing in it was chosen yet. It grows with the topic.
+  useEffect(() => {
+    if (!topic || topic.runId || !topic.group.reading || !liveQueue) return
+    const group = liveQueue.topics.find(item => item.name === topic.group.name)
+    if (group && group !== topic.group) setTopic({ ...topic, group, snapshotId: liveQueue.snapshotId })
+  }, [liveQueue, topic])
+
   const markHandled = (ids: string[]) => {
     for (const id of ids) detailCache.current.delete(id)
+    // An answer that was asked for before this moment could still show these cards.
+    queueRead.current += 1
     // A failed queue read must not put a completed operation back into the batch.
     setQueue(previous => {
       if (!previous) return null
       const cards = previous.cards.filter(card => !ids.includes(card.id))
-      return { ...previous, cards, counts: {
+      const topics = (previous.topics ?? []).map(group => ({
+        ...group, cards: group.cards.filter(card => !ids.includes(card.id)),
+      })).filter(group => group.cards.length || group.reading)
+      return { ...previous, cards, topics, counts: {
         ...previous.counts, needs: needsInput(cards).length, recommended: recommended(cards).length,
       } }
     })
@@ -125,9 +223,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
 
   const reloadCard = async (cardId: string) => {
     const answer = await client.loadCard(cardId)
-    rememberCard(answer.card)
-    if (currentRef.current?.id === cardId) setDetail(answer.card)
-    return answer.card
+    const card = answer.card
+    rememberCard(card)
+    if (currentRef.current?.id === cardId) setDetail(card)
+    return card
   }
 
   const reloadBoth = async (cardId: string) => {
@@ -143,17 +242,92 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     const read = ++queueRead.current
     void client.loadQueue(setReadingCount).then(next => {
       if (read !== queueRead.current) return
-      setQueue(next)
+      applyQueue(next)
       setQueueError(null)
-      if (next.refreshing || (next.ageMs ?? 0) > 0) {
-        void client.loadQueue(undefined, true).then(fresh => {
-          if (read === queueRead.current) applyQueue(fresh)
-        }).catch(() => {})
-      }
     }).catch((err: unknown) => {
       setQueueError(errorMessage(err, 'The review queue could not be read.'))
     })
   }, [client])
+
+  const patchRun = (id: string, change: Partial<TopicRun>) =>
+    setTopicRuns(runs => runs.map(run => run.id === id ? { ...run, ...change } : run))
+  const showProgress = (id: string) => (progress: ApproveProgress) => {
+    setTopicRuns(runs => runs.map(run => run.id === id && runActive(run)
+      ? { ...run, progress: { ...progress, total: progress.total || run.progress.total, done: Math.max(progress.done, run.progress.done) } } : run))
+  }
+
+  const finishRun = async (id: string, name: string, receipts: CardReceipt[]) => {
+    // An uncertain card is looked at again after a reload.
+    if (receipts.every(item => item.result !== 'uncertain')) {
+      forgetRun(client.sample, id)
+      topicIntents.current.delete(name)
+    }
+    patchRun(id, { receipts })
+    setTopicTicks(({ [name]: _done, ...others }) => others)
+    markHandled(receipts.filter(item => item.result === 'accepted').map(item => item.id))
+    await refreshQueue()
+  }
+
+  // Acceptances that were under way when the page was closed.
+  useEffect(() => {
+    if (!client.followOperation) return
+    for (const { id, topic: name, cards } of storedRuns(client.sample)) {
+      if (runsUnderWay.current.has(id)) continue
+      runsUnderWay.current.add(id)
+      setTopicRuns(runs => [...runs.filter(run => run.id !== id),
+        { id, topic: name, cards, progress: { done: 0, total: cards.length, lost: false }, receipts: null, error: null }])
+      void client.followOperation(id, showProgress(id)).then(async receipts => {
+        if (receipts) return finishRun(id, name, receipts)
+        forgetRun(client.sample, id)
+        setTopicRuns(runs => runs.filter(run => run.id !== id))
+      }).catch((err: unknown) => patchRun(id, { error: errorMessage(err, 'The result is not known yet.') }))
+        .finally(() => runsUnderWay.current.delete(id))
+    }
+  }, [client])
+
+  const acceptTopic = (open: NonNullable<typeof topic>) => {
+    const { group, snapshotId } = open
+    const ticked = (card: TopicGroup['cards'][number]) => topicTicks[group.name]?.[card.id] !== false
+    const chosen = group.cards.filter(ticked)
+    if (!liveQueue || !chosen.length) return
+    if (!(liveQueue.sample || (liveQueue.liveActionsEnabled && chosen.every(card => card.liveActionAllowed)))) return
+    const items = chosen.map(card => ({
+      resultVersion: card.resultVersion, textVersion: card.textVersion, commentMarks: card.commentMarks ?? [],
+      id: card.id, packetVersion: card.packetVersion!, destination: card.destination,
+      verdictAt: card.verdictAt ?? null, ownerQuestion: card.ownerQuestion ?? null,
+    }))
+    const kept = topicIntents.current.get(group.name) ?? { current: null }
+    topicIntents.current.set(group.name, kept)
+    const intent = intentFor(kept, [snapshotId, items], approvalIds)
+    const id = intent.approveOperationId
+    // A second tap comes before the page has drawn the first one.
+    if (runsUnderWay.current.has(id)) return
+    runsUnderWay.current.add(id)
+    updateTaken(saved => ({ ...saved, ...Object.fromEntries(group.cards.filter(card => !ticked(card)).map(card =>
+      [card.id, takenOutRecord(card)])) }))
+    storeRun(client.sample, { id, topic: group.name, cards: chosen })
+    setTopicRuns(runs => [...runs.filter(run => run.id !== id),
+      { id, topic: group.name, cards: chosen, progress: { done: 0, total: items.length, lost: false }, receipts: null, error: null }])
+    setTopic({ ...open, runId: id })
+    void client.approve(items, snapshotId, intent, 'topic', showProgress(id)).then(receipts => finishRun(id, group.name, receipts)).catch(async (err: unknown) => {
+      const listIsNew = err instanceof SelectionChanged
+      const error = listIsNew ? 'The list is new. Please look again.' : errorMessage(err, 'The cards could not be accepted.')
+      if (!mayHaveArrived(error)) forgetRun(client.sample, id)
+      patchRun(id, { error })
+      if (!listIsNew) return
+      topicIntents.current.delete(group.name)
+      const next = await refreshQueue()
+      const fresh = next && withTakenOut(next, takenRef.current).topics.find(item => item.name === group.name)
+      // Only a list that is still open gets the new cards.
+      if (fresh) setTopic(now => now?.runId === id ? { ...now, group: fresh, snapshotId: next.snapshotId, view: next.snapshotId } : now)
+    }).finally(() => runsUnderWay.current.delete(id))
+  }
+
+  const closeTopic = () => {
+    // A result that was read is done. An acceptance under way moves to the home page.
+    setTopicRuns(runs => runs.filter(run => run.id !== topic?.runId || runActive(run)))
+    setTopic(null)
+  }
 
   useEffect(() => {
     detailCache.current = new Map()
@@ -223,6 +397,85 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }, [queue, current, detail, flow, restore])
 
   useEffect(() => {
+    if (!current) return
+    if ((history.state as { tinsnips?: string } | null)?.tinsnips !== current.id) {
+      history.pushState({ tinsnips: current.id }, '')
+    }
+  }, [current?.id])
+
+  useEffect(() => {
+    const mark = (history.state as { tinsnips?: string } | null)?.tinsnips
+    if (skipOpen) {
+      if (mark !== 'sheet') history.pushState({ tinsnips: 'sheet' }, '')
+      return
+    }
+    if (batch) {
+      if (mark !== 'batch') history.pushState({ tinsnips: 'batch' }, '')
+      return
+    }
+    if (topic) {
+      if (mark !== 'topic') history.pushState({ tinsnips: 'topic' }, '')
+      return
+    }
+    if (leavingHistory.current) {
+      leavingHistory.current = false
+      if (mark === 'sheet' || mark === 'batch' || mark === 'topic') return
+    }
+    if (mark === 'sheet' || mark === 'batch' || mark === 'topic') {
+      history.replaceState(current ? { tinsnips: current.id } : {}, '')
+    }
+  }, [skipOpen, batch, topic, current?.id])
+
+  useEffect(() => {
+    const onBack = () => {
+      const mark = (history.state as { tinsnips?: string } | null)?.tinsnips
+      if (skipOpen && mark !== 'sheet') {
+        if (busy) {
+          history.pushState({ tinsnips: 'sheet' }, '')
+          return
+        }
+        setSkipOpen(false)
+        return
+      }
+      if (batch && mark !== 'batch') {
+        if (busy) {
+          history.pushState({ tinsnips: 'batch' }, '')
+          return
+        }
+        setBatch(null)
+        setReceipts(null)
+        setBatchError(null)
+        batchIntent.current = null
+        return
+      }
+      if (topic && mark !== 'topic') {
+        closeTopic()
+        return
+      }
+      if (current && mark !== current.id) {
+        if (busy) {
+          history.pushState({ tinsnips: current.id }, '')
+          return
+        }
+        closeDetail()
+      }
+    }
+    window.addEventListener('popstate', onBack)
+    return () => window.removeEventListener('popstate', onBack)
+  }, [skipOpen, batch, topic, current, busy])
+
+  const leaveOverlay = () => {
+    if ((history.state as { tinsnips?: string } | null)?.tinsnips) {
+      leavingHistory.current = true
+      history.back()
+    }
+  }
+
+  const dropCardHistory = () => {
+    if ((history.state as { tinsnips?: string } | null)?.tinsnips) history.replaceState({}, '')
+  }
+
+  useEffect(() => {
     if (!message || finished) return
     const timer = setTimeout(() => setMessage(null), 4500)
     return () => clearTimeout(timer)
@@ -236,9 +489,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       try {
         const answer = await client.loadCard(detail.id)
         if (cancelled) return
-        if (detail.packetVersion !== answer.card.packetVersion) setChangedMeanwhile(true)
-        setDetail(answer.card)
-        if (answer.card.reviewRun.state !== 'running') {
+        const card = answer.card
+        if (detail.packetVersion !== card.packetVersion) setChangedMeanwhile(true)
+        setDetail(card)
+        if (card.reviewRun.state !== 'running') {
           await refreshQueue()
           return
         }
@@ -257,21 +511,22 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       if (document.visibilityState !== 'visible') return
       void client.loadCard(current.id).then((answer) => {
         if (currentRef.current?.id !== current.id) return
+        const card = answer.card
         const saved = loadReturnState()
         if (saved?.cardId === current.id) {
           clearReturnState()
-          if (saved.revision === revision(answer.card)) setRestore(saved)
+          if (saved.revision === revision(card)) setRestore(saved)
           else setChangedMeanwhile(true)
         }
-        rememberCard(answer.card)
+        rememberCard(card)
         setDetail((previous) => {
-          if (previous && previous.id === answer.card.id && revision(previous) !== revision(answer.card)) {
+          if (previous && previous.id === card.id && revision(previous) !== revision(card)) {
             setChangedMeanwhile(true)
           }
-          return answer.card
+          return card
         })
         const queued = queue?.cards.find((item) => item.id === current.id) ?? current
-        if (versionsDiffer(queued, answer.card)) setChangedMeanwhile(true)
+        if (versionsDiffer(queued, card)) setChangedMeanwhile(true)
       }).catch((err: unknown) => {
         if (currentRef.current?.id === current.id) setCardError(errorMessage(err, 'Could not load this card.'))
       })
@@ -311,15 +566,16 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     }
     void client.loadCard(cardId).then(async (answer) => {
       if (cancelled) return
-      rememberCard(answer.card)
+      const card = answer.card
+      rememberCard(card)
       const saved = returning.current
       returning.current = null
       if (saved?.cardId === cardId) {
-        if (saved.revision === revision(answer.card)) setRestore(saved)
+        if (saved.revision === revision(card)) setRestore(saved)
         else setChangedMeanwhile(true)
       }
       const queued = currentRef.current
-      if (queued && versionsDiffer(queued, answer.card)) {
+      if (queued && versionsDiffer(queued, card)) {
         setChangedMeanwhile(true)
         if (versionReloadFor.current !== cardId) {
           versionReloadFor.current = cardId
@@ -327,7 +583,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           return
         }
       }
-      setDetail(answer.card)
+      setDetail(card)
     }).catch((err: unknown) => {
       if (!cancelled && !detailCache.current.get(cardId)) setCardError(errorMessage(err, 'Could not load this card.'))
     })
@@ -336,8 +592,12 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     }
   }, [client, current?.id])
 
+  const listScroll = useRef(0)
+
   const openFlow = (cards: QueueCard[], index = 0) => {
     if (cards.length === 0) return
+    listScroll.current = window.scrollY
+    try { window.scrollTo(0, 0) } catch { /* jsdom has no scroll */ }
     setFlow(cards)
     setPos(Math.min(Math.max(index, 0), cards.length - 1))
     setStagedApproval(false)
@@ -356,7 +616,23 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     setRestore(null)
     setFinished(null)
     clearReturnState()
+    try { window.scrollTo(0, listScroll.current) } catch { /* jsdom has no scroll */ }
   }
+
+  // An open card that was taken out of a topic and changed is not that card any more.
+  const openTakenOut = useRef<string | null>(null)
+  useEffect(() => {
+    const id = current?.id ?? null
+    if (!id || taken[id]) {
+      openTakenOut.current = id
+      return
+    }
+    if (openTakenOut.current !== id || busy) return
+    openTakenOut.current = null
+    closeDetail()
+    dropCardHistory()
+    setMessage('This card changed.')
+  }, [taken, current?.id, busy])
 
   const advance = () => {
     setChangedMeanwhile(false)
@@ -372,6 +648,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       setPos(0)
       setDetail(null)
       clearReturnState()
+      dropCardHistory()
       return
     }
     setPos(pos + 1)
@@ -396,25 +673,36 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     }
     if (!(await guardSend())) return
     const items = [approvalItem(detail)]
-    const intent = intentFor(approveIntent, [liveQueue.snapshotId, items], approvalIds)
+    const { snapshotId } = liveQueue
+    const intent = intentFor(approveIntent, [snapshotId, items], approvalIds)
+    // The answer belongs to this card. It says nothing on another one that is open by then.
+    const stillOpen = () => currentRef.current?.id === detail.id
     setBusy(true)
     setCardError(null)
     try {
       const nextReceipts = await client.approve(
         items,
-        liveQueue.snapshotId,
+        snapshotId,
         intent,
-        'single',
+        fromTopic ? 'topic' : 'single',
+        progress => { if (stillOpen()) setCardError(progress.lost ? progressSentence(progress) : null) },
       )
       const item = nextReceipts.find((receipt) => receipt.id === detail.id)
       if (item?.result === 'accepted') {
         approveIntent.current = null
+        putBack(item.id)
         markHandled([item.id])
-        const text = item.receipt && /Jira/.test(item.receipt)
+        if (!stillOpen()) {
+          void refreshQueue()
+          return
+        }
+        const text = (item.receipt && /Jira/.test(item.receipt)
           ? item.receipt
           : `${item.id} moved to ${item.destination ?? detail.destination} in Jira. If this was a mistake, move it back to Ready for Review in Jira.`
+        ).replace(/\.{2,}/g, '.')
         setMessage(text)
-        if (pos + 1 >= flow.length) setFinished({ text })
+        movedOn.current = pos + 1 < flow.length
+        if (!movedOn.current) setFinished({ text })
         advance()
         setBusy(false)
         void refreshQueue()
@@ -424,15 +712,20 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         approveIntent.current = null
         void refreshQueue()
       }
-      setCardError(item?.reason ?? `Approval result: ${item?.result ?? 'uncertain'}.`)
+      if (stillOpen()) setCardError(item?.reason ?? `Approval result: ${item?.result ?? 'uncertain'}.`)
     } catch (err: unknown) {
       if (err instanceof SelectionChanged) {
         approveIntent.current = null
+        if (!stillOpen()) {
+          void refreshQueue()
+          return
+        }
         setStagedApproval(false)
         setChangedMeanwhile(true)
         await reloadBoth(detail.id).catch(() => setQueueError('Could not refresh the queue.'))
+        return
       }
-      setCardError(errorMessage(err, 'Approval was refused.'))
+      if (stillOpen()) setCardError(errorMessage(err, 'Approval was refused.'))
     } finally {
       setBusy(false)
     }
@@ -441,7 +734,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const runSkip = async (path: 'later' | 'more_evidence' | 'request_changes', note: string | null) => {
     if (!actionsEnabled || busy || !detail || detail.stale || !current) return
     if (!(await guardSend())) return
-    const operationId = intentFor(skipIntent, [detail.id, detail.reviewCycleId, revision(detail), path, note], newOperationId)
+    const sendBack = path === 'more_evidence' || path === 'request_changes'
+    const reason = path === 'more_evidence' && note ? `Proof missing: ${note}` : note
+    const writePath = sendBack ? 'request_changes' : path
+    const operationId = intentFor(skipIntent, [detail.id, detail.reviewCycleId, revision(detail), writePath, reason], newOperationId)
     setBusy(true)
     setSkipError(null)
     try {
@@ -453,10 +749,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         verdictAt: detail.verdictAt,
         commentMarks: detail.commentMarks,
         packetVersion: detail.packetVersion,
-        path,
-        note,
+        path: writePath,
+        note: reason,
         operationId,
-      })
+      }, progress => setSkipError(progress.lost ? progressSentence(progress) : null))
       if (receipt.result === 'failed' || receipt.result === 'uncertain') {
         if (receipt.result === 'failed') {
           skipIntent.current = null
@@ -466,9 +762,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         return
       }
       skipIntent.current = null
+      putBack(detail.id)
       markHandled([detail.id])
-      const text = path === 'request_changes'
-        ? `${detail.id} moved to Queued in Jira with your reason${receipt.reason ? `: ${receipt.reason}` : ''}. If this was a mistake, move it back to Ready for Review in Jira.`
+      const savedReason = (receipt.reason ?? reason)?.trim().replace(/\.+$/, '').replace(/\.{2,}/g, '.')
+      const text = sendBack
+        ? `${detail.id} moved to Queued in Jira with your reason${savedReason ? `: ${savedReason}` : ''}. If this was a mistake, move it back to Ready for Review in Jira.`
         : path === 'later'
           ? `${detail.id} stays in Ready for Review. Show it again to put it back on your list.`
           : receipt.receipt ?? receipt.reason ?? 'Evidence check status unavailable.'
@@ -493,9 +791,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         <p className="empty">{queueError}</p>
         <button className="btn" type="button" onClick={() => {
           setQueueError(null)
-          void client.loadQueue(setReadingCount, true).then(next => {
-            setQueue(next)
-          }).catch((err: unknown) => setQueueError(errorMessage(err, 'The review queue could not be read.')))
+          void reloadQueue(setReadingCount).catch((err: unknown) => setQueueError(errorMessage(err, 'The review queue could not be read.')))
         }}>Try again</button>
       </main>
     )
@@ -563,15 +859,20 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         }}
         onSearch={setSearch}
         onReview={() => openFlow(needsInput(liveQueue.cards))}
-        onSpotCheck={() => openFlow(recommended(liveQueue.cards))}
         onApproveBatch={() => {
           setReceipts(null)
           setBatchError(null)
           batchIntent.current = null
           setBatch({ cards: selected, snapshotId: liveQueue.snapshotId })
         }}
+        topicRuns={topicRuns.filter(run => run.id !== topic?.runId)}
+        onCloseRun={id => setTopicRuns(runs => runs.filter(run => run.id !== id))}
+        onLookTopic={(group) => {
+          setTopic({ group, snapshotId: liveQueue.snapshotId, view: liveQueue.snapshotId,
+            runId: topicRuns.find(run => run.topic === group.name && runActive(run))?.id })
+        }}
         onOpenCard={(card) => {
-          if (card.group === 'gathering') return openFlow([card])
+          if (liveQueue.takenOut?.some(item => item.id === card.id) || card.group === 'gathering') return openFlow([card])
           const items = card.group === 'needs_input'
             ? needsInput(liveQueue.cards)
             : recommended(liveQueue.cards)
@@ -580,12 +881,18 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       />
       {current && !detailReady ? (
         <dialog className="reading" ref={node => { if (node && !node.open) node.showModal() }}
-          aria-label={cardError ? current.title : 'Loading card'} onCancel={closeDetail}>
+          aria-label={cardError ? current.title : 'Loading card'} onCancel={() => {
+            closeDetail()
+            dropCardHistory()
+          }}>
           {message && <div className="toast" role="status">{message}</div>}
           <nav>
             {liveQueue.sample && <TestRecordsBand />}
             <div className="wrap">
-              <button type="button" onClick={closeDetail}>
+              <button type="button" onClick={() => {
+                closeDetail()
+                dropCardHistory()
+              }}>
                 Queue
               </button>
               <span className="progress">
@@ -600,7 +907,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               <div className="cite">
                 <ContextAnchor link={{ label: 'Open in Jira', url: current.cardUrl, unavailableReason: 'Link unavailable' }} />
               </div>
-            </> : <p className="subtitle" role="status">Loading the card</p>}
+            </> : <p className="subtitle" role="status">Opening this card. It takes about ten seconds.</p>}
           </section>
           {cardError && <footer><div className="wrap">
             <button type="button" className="btn" onClick={advance}>
@@ -614,9 +921,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           key={`detail-${detail.id}-${revision(detail)}`}
           card={detail}
           sample={liveQueue.sample}
-          gathering={current?.group === 'gathering' || detail.gathering}
+          gathering={!fromTopic && (current?.group === 'gathering' || detail.gathering)}
+          fromTopic={fromTopic}
           actionsEnabled={actionsEnabled}
-          actionsNotice={liveQueue.liveActionsNotice === LIVE_ACTIONS_OFF_MESSAGE ? null : liveQueue.liveActionsNotice}
+          actionsNotice={rereadNotice ?? (liveQueue.liveActionsNotice === LIVE_ACTIONS_OFF_MESSAGE ? null : liveQueue.liveActionsNotice)}
           position={pos + 1}
           total={flow.length}
           changedMeanwhile={changedMeanwhile}
@@ -626,11 +934,14 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           actionError={cardError}
           receiptMessage={message}
           refreshing={refreshing}
-          onClose={closeDetail}
+          onClose={() => {
+            closeDetail()
+            dropCardHistory()
+          }}
           onSkip={() => { if (actionsEnabled && !busy) setSkipOpen(true) }}
           onStageApproval={() => setStagedApproval(true)}
           onApprove={() => {
-            void runApprove()
+            if (approveTap.counts()) void runApprove()
           }}
           onRefreshEvidence={() => {
             if (!detailReady || !detail) return
@@ -640,9 +951,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             void client.refreshEvidence(detail.id, operationId).then((answer) => {
               if (currentRef.current?.id !== detail.id) return
               refreshIntent.current = null
-              if (answer.card.packetVersion !== detail.packetVersion) setChangedMeanwhile(true)
-              setDetail(answer.card)
-              if (answer.card.reviewRun.state !== 'running') void refreshQueue()
+              const card = answer.card
+              if (card.packetVersion !== detail.packetVersion) setChangedMeanwhile(true)
+              setDetail(card)
+              if (card.reviewRun.state !== 'running') void refreshQueue()
             }).catch((err: unknown) => {
               if (currentRef.current?.id !== detail.id) return
               setCardError(errorMessage(err, 'Could not refresh evidence.'))
@@ -682,7 +994,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           busy={busy}
           error={skipError}
           onCancel={() => {
-            if (!busy) setSkipOpen(false)
+            if (busy) return
+            setSkipOpen(false)
+            leaveOverlay()
           }}
           onLater={() => {
             void runSkip('later', null)
@@ -708,6 +1022,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           onCancel={() => {
             if (busy) return
             setBatch(null)
+            leaveOverlay()
             setReceipts(null)
             setBatchError(null)
             batchIntent.current = null
@@ -725,6 +1040,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             setBatchError(null)
             void client.approve(
               items, batch.snapshotId, intent, 'batch',
+              progress => setBatchError(progress.lost ? progressSentence(progress) : null),
             ).then(async (nextReceipts) => {
               const accepted = nextReceipts.filter(item => item.result === 'accepted').map(item => item.id)
               markHandled(accepted)
@@ -756,6 +1072,36 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           }}
         />
       ) : null}
+      {topic ? (() => {
+        const run = topicRuns.find(item => item.id === topic.runId)
+        // During an acceptance the list shows exactly the cards that were sent.
+        const sent = run && runActive(run) ? run.cards : null
+        const group = sent ? { ...topic.group, cards: sent } : topic.group
+        const ticks = sent ? {} : topicTicks[group.name] ?? {}
+        const now = liveQueue.topics.find(item => item.name === group.name)
+        return (
+          <TopicDialog
+            key={topic.view}
+            topic={group}
+            ticked={ticks}
+            receipts={run?.receipts ?? null}
+            progress={run && runActive(run) ? run.progress : null}
+            actionsEnabled={liveQueue.sample || liveQueue.liveActionsEnabled}
+            blocked={liveQueue.sample ? [] : group.cards.filter(card => ticks[card.id] !== false && !card.liveActionAllowed).map(card => card.id)}
+            reading={now ? now.reading : group.reading}
+            liveActionsNotice={liveQueue.liveActionsNotice}
+            error={run?.error ?? null}
+            onToggle={(id) => setTopicTicks(previous => ({ ...previous,
+              [group.name]: { ...previous[group.name], [id]: previous[group.name]?.[id] === false } }))}
+            onCancel={() => {
+              closeTopic()
+              leaveOverlay()
+            }}
+            onConfirm={() => acceptTopic(topic)}
+            onCloseReceipts={closeTopic}
+          />
+        )
+      })() : null}
     </>
   )
 }

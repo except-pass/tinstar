@@ -106,7 +106,7 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 .reading .crumb{font-size:.89rem;color:#adb8c9;display:flex;gap:8px;align-items:center}
 .reading a{color:var(--mint);text-decoration:none}
 .reading a:hover{text-decoration:underline}
-.reading .body{margin-block:0;padding-block:23px 24px;flex:1;overflow:auto}
+.reading .body{margin-block:0;padding-block:23px calc(24px + 8.5rem + env(safe-area-inset-bottom));flex:1;overflow:auto}
 .reading .card-layout{display:grid;grid-template-columns:1fr;gap:16px;align-items:start}
 .reading .card-copy{min-width:0}
 .reading h2{font-size:clamp(1.45rem,3.1vw,2rem);letter-spacing:-.04em;margin:7px 0 17px;line-height:1.14}
@@ -117,12 +117,15 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 .reading .demo{grid-template-columns:minmax(0,1.44fr) minmax(0,1fr);align-items:start;gap:24px;margin-bottom:23px}
 .reading figure{margin:0;min-width:0}
 .reading .viewer{background:#080a0f;border-radius:13px;overflow:hidden;position:relative;border:1px solid #323a46}
+/* The real size wins. Until it is known, 4:5 keeps the room free. */
+.reading .viewer.clip video{aspect-ratio:auto 4/5}
 .reading video{display:block;width:100%;height:auto;max-height:50dvh;object-fit:contain;background:black;margin-inline:auto}
 .reading .chapters{gap:5px;margin-top:9px}
 .reading .chapters button{font-size:.82rem;color:var(--dim);font-weight:550;flex:1;padding:6px 4px;min-height:36px;gap:6px}
 .reading .chapters button.active,.reading .choices button.active{background:#233830;color:var(--mint)}
 .reading .chapters b{font-size:.78rem;letter-spacing:.01em;font-variant-numeric:tabular-nums}
 .reading .subtitle{font-size:.87rem;line-height:1.35;color:#b9c4d1;margin-top:7px}
+.reading .caption-room{min-height:calc(2 * 1.35em)}
 .reading .review-note{margin:17px 0;padding-top:17px;border-top:1px solid var(--line)}
 .reading .question{padding:16px 17px;background:#2a241a;border:1px solid #57472e;border-radius:13px}
 .reading .question p{font-weight:550;color:#fff5df;line-height:1.38}
@@ -237,7 +240,29 @@ body,button,dialog{overflow-wrap:anywhere}
 .reading nav .test-records{position:static}
 .reading:has(.test-records) .jump{scroll-margin-top:calc(100px + env(safe-area-inset-top))}
 .prepared{width:100%;min-height:48px;text-align:left;color:var(--text,inherit);background:none;border:0}.prepared strong{margin-left:auto;color:var(--mint,inherit)}
+.topic-list{margin:18px 0 8px}
+.topic-list .line{padding:14px 0}
+.topic-reading{display:block;margin-top:4px;color:var(--dim);font-size:.82rem;font-weight:400;letter-spacing:0}
+.topic-list .btn{flex:none;width:96px;justify-content:center}
+.topic-run{display:grid;gap:8px;margin:14px 0}
+.topic-run .btn{justify-self:start}
+.taken-out{margin:18px 0 8px}
+.taken-out h2{font-size:1.05rem;margin:0 0 8px}
+dialog.topic{width:min(560px,95%);padding:0;display:flex;flex-direction:column;max-height:94dvh}
+dialog.topic .topic-body{padding:22px;overflow:auto;flex:1}
+dialog.topic .topic-foot{position:sticky;bottom:0;padding:14px 22px calc(14px + env(safe-area-inset-bottom));border-top:1px solid var(--line);background:#191d24;display:grid;gap:10px}
+.topic-row{display:grid;grid-template-columns:1fr;gap:4px;min-height:44px;padding:10px 0;border-bottom:1px solid var(--line)}
+.topic-tick{display:flex;align-items:flex-start;gap:12px;cursor:pointer}
+.topic-row input{width:20px;height:20px;margin-top:3px;flex:none}
+.topic-line{display:block;font-size:1rem;line-height:1.4;color:var(--ink);font-weight:500}
+.topic-destination{display:block;margin-left:0;color:var(--dim);font-size:.88rem}
+.topic-card-link{margin-left:32px}
+.topic-row a{font-size:.86rem}
+@media(max-width:620px){
+dialog.topic{width:100%;max-width:none;max-height:none;height:100dvh;margin:0;border-radius:0;border:0}
+}
 .owner-note{display:grid;gap:12px;margin:16px 0}
 .owner-note strong{display:block;margin-bottom:4px}
+.reading .owner-question{margin:4px 0 0;padding:0;border:0;background:none;color:var(--ink);font-weight:550}
 .play-clip{position:absolute;inset:0;margin:auto;width:72px;height:72px;border-radius:50%;background:#101216cc;color:var(--ink);z-index:2}
 .viewer{position:relative}

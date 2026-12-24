@@ -10,7 +10,8 @@ import {
   type TinsnipsOperationAnswer,
 } from '../../shared/tinsnipsApi'
 import { mapCardAnswer, mapQueueAnswer } from './mapAnswer'
-import type { ApproveIntent, ApproveItem, SkipInput, TinSnipsClient } from './client'
+import type { ApproveIntent, ApproveItem, ApproveProgress, SkipInput, TinSnipsClient } from './client'
+import { MAY_HAVE_ARRIVED, NEVER_ARRIVED, NOT_READ, neverArrived, refusedAnswer } from './operationId'
 import type { ActionResult, CardAnswer, CardReceipt, QueueAnswer } from './types'
 
 const UI_HEADERS = { 'X-Tinstar-UI': '1' }
@@ -49,7 +50,36 @@ async function readWithRetry<T>(read: () => Promise<T>): Promise<T> {
       if (pause) await new Promise(resolve => setTimeout(resolve, pause))
     }
   }
+  if (neverArrived(last)) throw new Error(NOT_READ)
   throw readFailure(last)
+}
+
+function offlineNow(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false
+}
+
+const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+/** Operations that were sent at least once. Of these the page never says that nothing was changed. */
+const sent = new Set<string>()
+
+async function writeWithReadBack<T>(id: string, post: () => Promise<T>, read: () => Promise<T | null>): Promise<T> {
+  if (offlineNow()) throw new Error(sent.has(id) ? MAY_HAVE_ARRIVED : NEVER_ARRIVED)
+  sent.add(id)
+  try {
+    return await post()
+  } catch (err) {
+    if (!isLostAnswer(err)) throw err
+    const found = await read()
+    if (found) return found
+    try {
+      return await post()
+    } catch (again) {
+      if (!isLostAnswer(again)) throw again
+      const againFound = await read()
+      if (againFound) return againFound
+      throw new Error(MAY_HAVE_ARRIVED)
+    }
+  }
 }
 
 async function readJson(response: Response): Promise<unknown> {
@@ -91,6 +121,11 @@ function receiptsFrom(operation: TinsnipsOperationAnswer): CardReceipt[] {
     receipt: item.receipt,
   }))
 }
+
+const countDone = (operation: TinsnipsOperationAnswer) => operation.items.filter(item => item.result !== 'uncertain').length
+
+const settled = (operation: TinsnipsOperationAnswer) => operation.reconciled
+  && countDone(operation) === operation.items.length && operation.skip?.result !== 'uncertain'
 
 function skipReceiptFrom(operation: TinsnipsOperationAnswer, cardId: string): CardReceipt {
   const skip = operation.skip
@@ -156,18 +191,13 @@ export class LiveTinSnipsClient implements TinSnipsClient {
         headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
         body: JSON.stringify({ scope: this.scope, operation_id: operationId, kind: 'refresh' }),
       })
-      await readOk(response, (value) => tinsnipsReviewOkSchema.parse(value))
-      return this.loadCard(cardId)
+      return readOk(response, (value) => tinsnipsReviewOkSchema.parse(value))
     }
-    try {
-      return await post()
-    } catch (err) {
-      if (!isLostAnswer(err)) throw err
-      return post()
-    }
+    await writeWithReadBack(operationId, post, async () => null)
+    return this.loadCard(cardId)
   }
 
-  async skip(input: SkipInput): Promise<CardReceipt> {
+  async skip(input: SkipInput, onProgress?: (progress: ApproveProgress) => void): Promise<CardReceipt> {
     const post = async () => {
       const response = await apiFetch(`${TINSNIPS_API_BASE}/skip`, {
         method: 'POST',
@@ -190,30 +220,45 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       const operation = await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))
       return skipReceiptFrom(operation.data, input.cardId)
     }
-    try {
-      return await post()
-    } catch (err) {
-      if (!isLostAnswer(err)) throw err
-      const found = await this.readOperation(input.operationId)
-      if (found) return skipReceiptFrom(found, input.cardId)
-      return post()
-    }
+    return writeWithReadBack(input.operationId, post, async () => {
+      const found = await this.waitForOperation(input.operationId, onProgress)
+      return found ? skipReceiptFrom(found, input.cardId) : null
+    })
   }
 
   async restoreSkip(cardId: string, skipId: string): Promise<void> {
-    const response = await apiFetch(`${TINSNIPS_API_BASE}/restore-skip`, {
-      method: 'POST',
-      headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ scope: this.scope, card_key: cardId, skip_id: skipId }),
-    })
-    await readOk(response, (value) => value)
+    if (offlineNow()) throw new Error(sent.has('restore ' + skipId) ? MAY_HAVE_ARRIVED : NEVER_ARRIVED)
+    sent.add('restore ' + skipId)
+    const post = async () => {
+      const response = await apiFetch(`${TINSNIPS_API_BASE}/restore-skip`, {
+        method: 'POST',
+        headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: this.scope, card_key: cardId, skip_id: skipId }),
+      })
+      await readOk(response, (value) => value)
+    }
+    try {
+      await post()
+    } catch (err) {
+      if (!isLostAnswer(err)) throw err
+      try {
+        const queue = await this.loadQueue()
+        const card = queue.cards.find(item => item.id === cardId)
+        // Without the skip mark it was shown again, but only if the card behind this row was really read.
+        const read = card?.packetVersion && !queue.topicUnread?.some(item => item.id === cardId)
+          && !queue.topics.some(group => group.name === card.topic && group.reading)
+        if (read && card.skipId !== skipId) return
+      } catch {}
+      throw new Error(MAY_HAVE_ARRIVED)
+    }
   }
 
   async approve(
     items: ApproveItem[],
     snapshotId: string,
     intent: ApproveIntent,
-    purpose: 'single' | 'batch',
+    purpose: 'single' | 'batch' | 'topic',
+    onProgress?: (progress: ApproveProgress) => void,
   ): Promise<CardReceipt[]> {
     const select = async () => {
       const selectionResponse = await apiFetch(`${TINSNIPS_API_BASE}/selection`, {
@@ -227,25 +272,22 @@ export class LiveTinSnipsClient implements TinSnipsClient {
           items: items.map((item) => ({ card_key: item.id, packet_version: item.packetVersion,
             result_version: item.resultVersion, text_version: item.textVersion, comment_marks: item.commentMarks,
             verdict_at: item.verdictAt, question: item.ownerQuestion })),
-          filter: purpose === 'batch' ? { filter: 'recommended' } : null,
+          filter: purpose === 'batch' ? { filter: 'recommended' } : purpose === 'topic' ? { purpose: 'topic' } : null,
         }),
       })
       if (selectionResponse.status === 409) throw new SelectionChanged()
       return readOk(selectionResponse, (value) => tinsnipsSelectionOkSchema.parse(value))
     }
 
-    let selection
-    try {
-      selection = await select()
-    } catch (err) {
-      if (!isLostAnswer(err)) throw err
-      selection = await select()
-    }
+    const selection = await writeWithReadBack(intent.selectionOperationId, select, async () => null)
 
     const frozen = selection.data
+    // The server names the cards of a topic that are gone or changed. They come back as left out.
+    const refused = new Set(purpose === 'topic' ? frozen.refused?.map(item => item.card_key) : [])
+    const kept = items.filter(item => !refused.has(item.id))
     if (frozen.scope !== this.scope || frozen.snapshot_id !== snapshotId ||
-        frozen.items.length !== items.length || frozen.destinations.length !== items.length ||
-        !items.every(({ id, packetVersion, destination, verdictAt, ownerQuestion, resultVersion, textVersion }) =>
+        frozen.items.length !== kept.length || frozen.destinations.length !== kept.length ||
+        !kept.every(({ id, packetVersion, destination, verdictAt, ownerQuestion, resultVersion, textVersion }) =>
           frozen.items.some(item => item.card_key === id && item.packet_version === packetVersion &&
             (resultVersion === undefined || item.result_version === resultVersion) &&
             (textVersion === undefined || item.text_version === textVersion) &&
@@ -254,38 +296,80 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       throw new SelectionChanged()
     }
 
-    const postApprove = async () => {
+    const id = intent.approveOperationId
+    const send = async () => {
       const approveResponse = await apiFetch(`${TINSNIPS_API_BASE}/approve`, {
         method: 'POST',
         headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           scope: this.scope,
-          operation_id: intent.approveOperationId,
+          operation_id: id,
           selection_id: selection.data.selection_id,
           confirmed: true,
         }),
       })
-      const operation = await readOk(approveResponse, (value) => tinsnipsOperationOkSchema.parse(value))
-      return receiptsFrom(operation.data)
+      return (await readOk(approveResponse, (value) => tinsnipsOperationOkSchema.parse(value))).data
     }
-
-    try {
-      return await postApprove()
-    } catch (err) {
-      if (!isLostAnswer(err)) throw err
-      const found = await this.readOperation(intent.approveOperationId)
-      if (found) return receiptsFrom(found)
-      return postApprove()
+    // The answer comes only when the last card is done. Until then the page looks how far it is.
+    const post = async () => {
+      if (!onProgress) return send()
+      const watch = { sending: true }
+      try {
+        return await Promise.race([send(), this.waitForOperation(id, onProgress, watch)
+          .then(found => found ?? new Promise<never>(() => {}))])
+      } finally { watch.sending = false }
     }
+    const answer = await writeWithReadBack(id, post, () => this.waitForOperation(id, onProgress))
+    return receiptsFrom(settled(answer) ? answer : await this.waitForOperation(id, onProgress) ?? answer)
   }
 
-  private async readOperation(id: string): Promise<TinsnipsOperationAnswer | null> {
+  async followOperation(id: string, onProgress: (progress: ApproveProgress) => void): Promise<CardReceipt[] | null> {
+    const found = await this.waitForOperation(id, onProgress)
+    return found ? receiptsFrom(found) : null
+  }
+
+  /**
+   * Follows an operation for as long as the server works on it. A failed look, also after the phone slept,
+   * says nothing about the operation: the page looks again. Null means that the server does not know it.
+   * With `watch` the request itself is still under way, so an unknown operation may only not be there yet.
+   */
+  private async waitForOperation(id: string, onProgress?: (progress: ApproveProgress) => void,
+    watch?: { sending: boolean }): Promise<TinsnipsOperationAnswer | null> {
+    let done = 0
+    let total = 0
+    if (watch) await pause(1000)
+    while (!watch || watch.sending) {
+      const read = await this.readOperationAnswer(id)
+      if (watch && !watch.sending) return null
+      if (read === null && !watch) return null
+      if (read && read !== 'lost') {
+        if (!read.working) return read
+        done = countDone(read)
+        total = read.items.length
+      }
+      if (read) onProgress?.({ done, total, lost: read === 'lost' })
+      await pause(1000)
+    }
+    return null
+  }
+
+  private async readOperationAnswer(id: string): Promise<TinsnipsOperationAnswer | null | 'lost'> {
+    let response: Response
     try {
-      const response = await apiFetch(`${TINSNIPS_API_BASE}/operation/${encodeURIComponent(id)}`, { headers: UI_HEADERS })
-      if (response.status === 404) return null
+      response = await apiFetch(`${TINSNIPS_API_BASE}/operation/${encodeURIComponent(id)}`, { headers: UI_HEADERS })
+    } catch {
+      return 'lost'
+    }
+    if (response.status === 404) return null
+    // A refusal stays one, however often the page asks.
+    if (response.status === 400 || response.status === 403) {
+      const body = await response.json().catch(() => null) as { error?: { message?: string } } | null
+      throw new Error(refusedAnswer(body?.error?.message ?? 'The server refused to answer.'))
+    }
+    try {
       return (await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))).data
     } catch {
-      return null
+      return 'lost'
     }
   }
 }

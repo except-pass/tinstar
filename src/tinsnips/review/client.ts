@@ -29,19 +29,29 @@ export interface ApproveItem {
   packetVersion: string
 }
 
+export interface ApproveProgress {
+  done: number
+  total: number
+  /** The last look at the server failed. The acceptance itself goes on. */
+  lost: boolean
+}
+
 export interface TinSnipsClient {
   readonly sample: boolean
   loadQueue(onCount?: (count: number) => void, wait?: boolean): Promise<QueueAnswer>
   loadCard(cardId: string): Promise<CardAnswer>
   refreshEvidence(cardId: string, operationId: string): Promise<CardAnswer>
-  skip(input: SkipInput): Promise<CardReceipt>
+  skip(input: SkipInput, onProgress?: (progress: ApproveProgress) => void): Promise<CardReceipt>
   restoreSkip(cardId: string, skipId: string): Promise<void>
   approve(
     items: ApproveItem[],
     snapshotId: string,
     intent: ApproveIntent,
-    purpose: 'single' | 'batch',
+    purpose: 'single' | 'batch' | 'topic',
+    onProgress?: (progress: ApproveProgress) => void,
   ): Promise<CardReceipt[]>
+  /** Waits for an acceptance that was sent before. Null when the server does not know it. */
+  followOperation?(operationId: string, onProgress: (progress: ApproveProgress) => void): Promise<CardReceipt[] | null>
 }
 
 export class SelectionChanged extends Error {

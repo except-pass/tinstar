@@ -2,7 +2,9 @@ import { useState } from 'react'
 import { BrandMark, Icon } from './icons'
 import { needsInput, recommended, visibleCards } from './queue'
 import { CardThumb } from './thumb'
-import type { QueueAnswer, QueueCard, QueueFilter } from './types'
+import { progressSentence, readingSentence, ResultLines } from './TopicDialog'
+import type { TopicRun } from './topicRuns'
+import type { QueueAnswer, QueueCard, QueueFilter, TopicGroup } from './types'
 
 interface QueueViewProps {
   selectedCount: number
@@ -16,9 +18,12 @@ interface QueueViewProps {
   onToggleSearch: () => void
   onSearch: (value: string) => void
   onReview: () => void
-  onSpotCheck: () => void
   onApproveBatch: () => void
   onOpenCard: (card: QueueCard) => void
+  onLookTopic?: (topic: TopicGroup) => void
+  /** Acceptances of whole topics, under way or just finished. */
+  topicRuns?: TopicRun[]
+  onCloseRun?: (id: string) => void
 }
 
 function ageLabel(ageMs?: number): string | null {
@@ -41,9 +46,11 @@ export function QueueView({
   onToggleSearch,
   onSearch,
   onReview,
-  onSpotCheck,
   onApproveBatch,
   onOpenCard,
+  onLookTopic,
+  topicRuns = [],
+  onCloseRun,
 }: QueueViewProps) {
   const counts = answer.counts
   const needs = needsInput(answer.cards)
@@ -51,7 +58,7 @@ export function QueueView({
   const [preparedOpen, setPreparedOpen] = useState(false)
   const term = search.trim()
   const ready = visibleCards(answer, filter, search)
-  const prepared = answer.cards.filter((card) => card.group === 'gathering' && !ready.includes(card)
+  const prepared = answer.cards.filter((card) => card.group === 'gathering' && !card.topic && !ready.includes(card)
     && [card.id, card.area, card.title].join(' ').toLowerCase().includes(term.toLowerCase()))
   const skipped = filter === 'all' ? answer.cards.filter(card => card.group === 'skipped'
     && [card.id, card.area, card.title].join(' ').toLowerCase().includes(term.toLowerCase())) : []
@@ -59,6 +66,10 @@ export function QueueView({
   const showGathering = filter === 'all' && prepared.length > 0
   const readyCount = needs.length + rec.length
   const age = ageLabel(answer.ageMs)
+  const inTopics = (answer.topics ?? []).length > 0
+  const emptyText = term ? inTopics ? 'No matching single card. Search does not look inside the topics.' : 'No matching cards.'
+    : inTopics && readyCount === 0 && !(answer.takenOut ?? []).length ? 'No single cards. The finished cards are in the topics above.'
+    : 'No cards left in this view.'
 
   return (
     <main>
@@ -88,12 +99,6 @@ export function QueueView({
             Recommended for approval
           </div>
           <div className="actions">
-            {rec.length > 0 ? (
-              <button className="btn" type="button" onClick={onSpotCheck}>
-                <Icon id="play" size={17} />
-                Spot-check
-              </button>
-            ) : null}
             {(answer.sample || answer.liveActionsEnabled) && rec.length > 0 ? (
               <button className="btn green" type="button" onClick={onApproveBatch} disabled={selectedCount === 0}>
                 <Icon id="yes" size={17} />
@@ -106,7 +111,59 @@ export function QueueView({
           </div>
         </div>
       </section>
-      {readyCount === 0 ? <p className="empty">Nothing needs you right now.</p> : null}
+      {topicRuns.map(run => (
+        <section className="topic-run" key={run.id} aria-label={`Accepting ${run.topic}`}>
+          <strong>{run.topic}</strong>
+          {run.receipts ? <ResultLines receipts={run.receipts} />
+            : run.error ? <p role="alert">{run.error}</p>
+            : <p role="status">{run.progress.lost ? progressSentence(run.progress) : `Accepting: ${run.progress.done} of ${run.progress.total} done`}</p>}
+          {run.receipts || run.error ? <button className="btn" type="button" onClick={() => onCloseRun?.(run.id)}>Close</button> : null}
+        </section>
+      ))}
+      {answer.topicsReading ? (
+        <p className="notice" role="status">Reading the finished cards: {answer.topicsReading.done} of {answer.topicsReading.total}</p>
+      ) : null}
+      {(answer.topicUnread ?? []).map(card => (
+        <p className="notice" key={card.id} role="status">{card.id} could not be read. It stays off the finished lists.</p>
+      ))}
+      {(answer.topics ?? []).length > 0 ? (
+        <section className="topic-list" aria-label="Finished cards">
+          {(answer.topics ?? []).map(topic => (
+            <div className="line" key={topic.name}>
+              <div className="count">
+                <span className="num mint">{topic.cards.length}</span>
+                <span>
+                  {topic.name}
+                  {topic.reading ? <small className="topic-reading" role="status">{readingSentence(topic.reading)}</small> : null}
+                </span>
+              </div>
+              {topic.cards.length ? <button className="btn" type="button" onClick={() => onLookTopic?.(topic)}>Look</button> : null}
+            </div>
+          ))}
+        </section>
+      ) : null}
+      {(answer.takenOut ?? []).length > 0 ? (
+        <section className="taken-out" aria-label="Taken out of a topic">
+          <h2>Taken out of a topic</h2>
+          {(answer.takenOut ?? []).map(card => (
+            <button key={card.id} className="row" type="button" onClick={() => onOpenCard(card)}>
+              <CardThumb card={card} sample={answer.sample} />
+              <span>
+                <span className="meta">
+                  <span className="card-key gold">{card.id}</span>
+                  {card.area && card.area !== 'Not recorded' && <span className="area">· {card.area}</span>}
+                </span>
+                <h3>{card.title}</h3>
+              </span>
+              <span className="status gold">
+                <Icon id="ask" size={16} />
+                Needs input
+              </span>
+            </button>
+          ))}
+        </section>
+      ) : null}
+      {readyCount === 0 && !topicRuns.length && !(answer.takenOut ?? []).length && (answer.topics ?? []).length === 0 && !answer.topicsReading && !(answer.topicUnread ?? []).length ? <p className="empty">Nothing needs you right now.</p> : null}
       {(answer.sample || answer.liveActionsEnabled) && selectedCount < rec.length && <button className="mint" type="button" onClick={onResetSelection}>
         Select all {rec.length} recommended cards
       </button>}
@@ -155,7 +212,7 @@ export function QueueView({
           </button>
         )}
         {visible.length === 0 ? (
-          showGathering || skipped.length ? null : <p className="empty">{term ? 'No matching cards.' : 'No cards left in this view.'}</p>
+          showGathering || skipped.length ? null : <p className="empty">{emptyText}</p>
         ) : (
           visible.map((card) => {
             const ask = needs.includes(card)

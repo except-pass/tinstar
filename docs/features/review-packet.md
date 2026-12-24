@@ -131,6 +131,15 @@ For an individual decision with a known gap, use the [open-point release
 format](../../src/server/tinsnips/openPoints.ts) instead of the timestamp alone.
 Name every unproven criterion and check the gap text that approval will record.
 
+To list finished cards by topic without an Inspector result, add `topics.json`
+beside `released.json`. Map each card key to its [topic
+entry](../../src/server/tinsnips/topics.ts): the topic, one sentence, the
+destination, and the approved text version and comment marks. Invalid entries
+are ignored, and a card in `released.json` stays out of the topics. A card whose
+text or comments no longer match is not listed, and is refused by name if it
+changes before acceptance. Accepting a topic needs the same live action
+settings as any other decision.
+
 For prepared media, put the [clip metadata](../../src/server/tinsnips/prepared.ts)
 in `prepared-clips/<card-key>.json` alongside the video, captions and optional
 JPEG poster. Its result timestamp must match the release.
@@ -139,6 +148,8 @@ Live actions default to off. To enable owner decisions, set `tinsnips.liveAction
 to `true`, list permitted Jira keys in `tinsnips.live_action_cards` and list
 devices that may only read in `tinsnips.no_write_hosts`. An empty host list
 or a failed `tailscale whois` lookup blocks owner writes.
+The live list leaves out cards whose title starts with `TEST CARD` unless their
+key is in `tinsnips.live_action_cards`.
 
 For a separate test copy, run `npm run tinsnips` with a built client and a
 separate `TINSTAR_CONFIG_HOME`. The pilot listens on loopback port 8454 by

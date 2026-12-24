@@ -5,6 +5,7 @@ import type {
   TinsnipsMediaStatus,
   TinsnipsQueueAnswer,
   TinsnipsQueueCard,
+  TinsnipsTopicCard,
 } from '../../shared/tinsnipsApi'
 import type { CheckDetailOverlay, PacketPresentationOverlay } from '../presentation'
 import { readOwnerNote } from '../../shared/ownerNote'
@@ -59,6 +60,24 @@ function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     verdictAt: card.verdict_at ?? null,
     ownerQuestion: card.owner_question ?? null,
     liveActionAllowed: card.live_action_allowed !== false,
+    topic: card.topic ?? null,
+  }
+}
+
+function mapTopicCard(card: TinsnipsTopicCard) {
+  return {
+    id: card.card_key,
+    title: card.title,
+    line: card.line,
+    destination: card.destination,
+    cardUrl: card.card_url,
+    liveActionAllowed: card.live_action_allowed !== false,
+    packetVersion: card.packet_version,
+    textVersion: card.text_version,
+    resultVersion: card.result_version,
+    commentMarks: card.comment_marks,
+    verdictAt: card.verdict_at ?? null,
+    ownerQuestion: card.owner_question ?? null,
   }
 }
 
@@ -85,12 +104,15 @@ export function mapQueueAnswer(answer: TinsnipsQueueAnswer): QueueAnswer {
     coverageReason: answer.coverage.complete ? null : answer.coverage.reason,
     ageMs: answer.age_ms,
     refreshing: answer.refreshing,
+    topicsReading: answer.topics_reading,
+    topicUnread: (answer.topic_unread ?? []).map(card => ({ id: card.card_key, title: card.title })),
     counts: {
       needs: answer.counts.needs_input,
       recommended: answer.counts.recommended,
       gathering: answer.counts.gathering,
     },
     cards,
+    topics: (answer.topics ?? []).map(group => ({ name: group.name, cards: group.cards.map(mapTopicCard), reading: group.reading })),
   }
 }
 
@@ -380,7 +402,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     stale: answer.verdict_currency === 'stale',
     textVersion: answer.text_version,
     resultVersion: answer.result_version,
-    commentMarks: packet.comment_marks,
+    commentMarks: answer.comment_marks ?? packet.comment_marks,
     revision: JSON.stringify([packet.packet_version, answer.text_version, answer.result_version, answer.verdict?.logged_at, answer.verdict_currency, answer.verdict_stale_reason]),
     verdictAt: answer.verdict?.logged_at ?? null,
     ownerQuestion: answer.decision?.question ?? null,

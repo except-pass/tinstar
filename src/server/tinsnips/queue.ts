@@ -17,6 +17,8 @@ import {
   type TinsnipsQueueAnswer,
   type TinsnipsQueueCard,
   type TinsnipsReviewRun,
+  type TinsnipsTopic,
+  type TinsnipsTopicCard,
 } from '../../shared/tinsnipsApi'
 import { ownerDecision, QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { runWithConcurrency } from '../inspector/reader'
@@ -30,7 +32,7 @@ import { readOwnerNote } from '../../shared/ownerNote'
 import { matchSavedInput, textChanged, textVersion } from './savedInput'
 import { faultLine, TinsnipsNotFoundError } from './errors'
 import { buildPresentationOverlay, cardArea, packetMediaFallback } from './overlay'
-import type { CardSource, CardFacts } from './source'
+import type { CardSource, CardFacts, CardListResult } from './source'
 import type { TinsnipsStore } from './store'
 import type { ChapterService } from './chapters/service'
 import { releasedResults } from './config'
@@ -39,6 +41,8 @@ import { getConfigRoot } from '../configRoot'
 import { cardReady, releasedNote } from './ready'
 import { loadTinsnipsConfigSync, liveActionAllowed } from './config'
 import { preparedChapter, preparedClip } from './prepared'
+import { belongsToTopic, groupTopics, topicsForScope, type TopicEntry } from './topics'
+import { IsolatedSource } from './isolated'
 
 /** Clips help to read a card. Without them the card stays open. */
 function readClips<T>(cardKey: string, read: () => T): T | undefined {
@@ -100,7 +104,7 @@ export function staleReason(packet: ReviewPacket | null, verdict: ReviewerVerdic
 }
 
 /** A copy is only worth keeping when it is complete and nothing outside the card can change it. */
-function reusable(packet: ReviewPacket, hold: TinsnipsHold | null, facts: CardFacts | null, readsFacts: boolean) {
+export function reusable(packet: ReviewPacket, hold: TinsnipsHold | null, facts: CardFacts | null, readsFacts: boolean) {
   const notes = packet.coverage_notes as { attachments_status?: string } | undefined
   return hold?.kind !== 'unreadable' && packet.read_failed !== true && notes?.attachments_status !== 'unavailable'
     && !packet.evidence.some(item => item.source.kind === 'jira_attachment' && item.access.status === 'inaccessible')
@@ -158,6 +162,18 @@ export interface QueueCopy {
   hold: TinsnipsHold | null
 }
 
+export const listCards = (source: CardSource): Promise<CardListResult> => source.listReviewCards().catch(() => ({
+  targets: [], complete: false, expected: null, reason: 'Queue search failed',
+}))
+
+/** A live card that is on the page only because topics.json names it. Its copy comes from the topic reader. */
+export const onlyInTopic = (source: CardSource, key: string, topics: Record<string, TopicEntry>, released?: Record<string, string>) =>
+  source.kind === 'live' && Boolean(topics[key]) && !released?.[key]
+
+/** Test cards are left out quietly unless they are named in live_action_cards. */
+export const hiddenTestCard = (title: string, key: string, liveActionCards?: string[] | null) =>
+  title.startsWith('TEST CARD') && !liveActionCards?.includes(key)
+
 export async function buildQueueAnswer(input: {
   source: CardSource
   store: TinsnipsStore
@@ -174,22 +190,38 @@ export async function buildQueueAnswer(input: {
   packets?: Map<string, ReviewPacket>
   root?: string
   liveActionCards?: string[] | null
+  topics?: Record<string, TopicEntry>
+  /** The kept copy of a card that is only in a topic. Such a card is never read here. */
+  topicCopy?: (target: CardListResult['targets'][number]) => QueueCopy | undefined
+  /** The board as it was listed before. Without it the board is listed now. */
+  listed?: CardListResult
+  /** Topic cards that an incomplete listing did not return. They stay on the page. */
+  carried?: CardListResult['targets']
+  /** Rows of an earlier answer for the same listing. Only cards in topics are built again. */
+  keptRows?: Map<string, TinsnipsQueueCard>
+  rows?: Map<string, TinsnipsQueueCard>
 }): Promise<TinsnipsQueueAnswer> {
   const root = input.root ?? getConfigRoot()
   const released = input.source.kind === 'live' ? input.released ?? releasedResults(root) : undefined
+  const topicFile = input.topics ?? topicsForScope(input.source.kind, root,
+    input.source instanceof IsolatedSource ? input.source.sampleTopics : undefined)
   const now = input.now ?? (() => new Date().toISOString())
-  const listed = await input.source.listReviewCards().catch(() => ({
-    targets: [], complete: false, expected: null, reason: 'Queue search failed',
-  }))
+  const listed = input.listed ?? await listCards(input.source)
   input.onListed?.(listed.targets.length)
-  const cards = await runWithConcurrency(listed.targets, 6, async (target): Promise<TinsnipsQueueCard> => {
+  const cards = await runWithConcurrency([...listed.targets, ...input.carried ?? []], 6, async (target): Promise<TinsnipsQueueCard> => {
+    const topicOnly = onlyInTopic(input.source, target.key, topicFile, released)
+    const kept = topicOnly ? undefined : input.keptRows?.get(target.key)
+    if (kept) return kept
     const live = input.source.kind === 'live'
     const saved = input.store.latestVerdict(target.key, target.id, released)
     const ready = cardReady(target.key, saved, released, live)
     const allowed = input.source.kind === 'isolated' || (input.liveActionCards == null
       ? input.liveActions
       : input.liveActions && input.liveActionCards.includes(target.key))
-    if (!ready) {
+    const topicEntry = topicFile[target.key]
+    const releasedResult = Boolean(live && released?.[target.key])
+    const topicCopy = topicOnly ? input.topicCopy?.(target) : undefined
+    if (!ready && !topicCopy) {
       return {
         card_key: target.key,
         card_title: target.title,
@@ -227,7 +259,11 @@ export async function buildQueueAnswer(input: {
     let facts: CardFacts | null = null
     const previous = input.previous?.get(target.id)
     try {
-      if (listed.complete && target.lastEdited && previous?.lastEdited === target.lastEdited && previous.packet.card_key === target.key) {
+      if (topicCopy) {
+        packet = topicCopy.packet
+        facts = topicCopy.facts
+        hold = topicCopy.hold
+      } else if (listed.complete && target.lastEdited && previous?.lastEdited === target.lastEdited && previous.packet.card_key === target.key) {
         packet = previous.packet
         facts = previous.facts
         hold = previous.hold
@@ -236,7 +272,7 @@ export async function buildQueueAnswer(input: {
         hold = cardHold(packet, await input.source.readHold?.(target))
         facts = await input.source.readFacts?.(target).catch(() => null) ?? null
       }
-      if (target.lastEdited && reusable(packet, hold, facts, Boolean(input.source.readFacts)))
+      if (!topicCopy && target.lastEdited && reusable(packet, hold, facts, Boolean(input.source.readFacts)))
         input.copies?.set(target.id, { lastEdited: target.lastEdited, packet, facts, hold })
       input.packets?.set(target.key, packet)
     } catch {
@@ -261,12 +297,17 @@ export async function buildQueueAnswer(input: {
     const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null, release: input.open?.[target.key] })
     const skip = packet && input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
     const skipped = Boolean(skip)
+    const inTopic = belongsToTopic({
+      packet, readStatus, hold, skipped, ownerQuestion: ranked.decision?.question ?? null,
+      released: releasedResult, entry: topicEntry,
+    })
     return {
       card_key: target.key,
       card_title: packet?.card_title ?? target.title,
       comment_marks: packet?.comment_marks ?? [],
       skip_id: skip?.path === 'later' ? skip.operation_id : undefined,
       text_version: packet ? textVersion(packet) : undefined,
+      topic: inTopic ? topicEntry!.topic : null,
       contract_version: packet?.contract_version ?? null,
       target_id: target.id,
       verdict_at: verdict?.logged_at ?? null,
@@ -277,7 +318,8 @@ export async function buildQueueAnswer(input: {
       review_cycle_id: packet?.review_cycle_id ?? null,
       packet_version: packet?.packet_version ?? null,
       build_revision: packet?.build.revision ?? null,
-      bucket: hidden ? 'gathering' : skip?.path === 'later' ? 'skipped' : skipped ? 'needs_input' : ranked.bucket,
+      // A finished card has no result, but the owner can still skip it and show it again.
+      bucket: topicCopy && skip?.path === 'later' ? 'skipped' : hidden ? 'gathering' : skip?.path === 'later' ? 'skipped' : skipped ? 'needs_input' : ranked.bucket,
       eligible: !hidden && !skipped && ranked.eligible,
       destination: skip?.path === 'later' ? null : approvalDestination(ranked.destination),
       remaining_question: hidden || ranked.openText ? null : ranked.decision?.answerable === false ? QUESTION_INCOMPLETE
@@ -298,8 +340,16 @@ export async function buildQueueAnswer(input: {
     }
   })
 
-  const read = cards.filter(card => card.read_status === 'found').length
-  const complete = listed.complete && read === cards.length && (listed.expected === null || read === listed.expected)
+  for (const card of cards) input.rows?.set(card.card_key, card)
+
+  const visible = input.source.kind === 'live'
+    ? cards.filter(card => !hiddenTestCard(card.card_title, card.card_key, input.liveActionCards))
+    : cards
+  const dropped = cards.length - visible.length
+  const expected = listed.expected === null ? null : Math.max(0, listed.expected - dropped)
+  const carried = new Set(input.carried?.map(target => target.key))
+  const read = visible.filter(card => card.read_status === 'found' && !carried.has(card.card_key)).length
+  const complete = listed.complete && read === visible.length && (expected === null || read === expected)
   const takenAt = now()
   const answer: TinsnipsQueueAnswer = {
     schema: TINSNIPS_API_SCHEMA,
@@ -308,22 +358,43 @@ export async function buildQueueAnswer(input: {
     scope: input.source.kind,
     coverage: {
       complete,
-      expected: listed.expected,
+      expected,
       read,
       reason: complete ? null : (listed.reason ?? 'Queue coverage is incomplete'),
     },
     counts: {
-      needs_input: cards.filter(card => card.bucket === 'needs_input').length,
-      recommended: cards.filter(card => card.bucket === 'recommended').length,
-      gathering: cards.filter(card => card.bucket === 'gathering').length,
+      needs_input: visible.filter(card => !card.topic && card.bucket === 'needs_input').length,
+      recommended: visible.filter(card => !card.topic && card.bucket === 'recommended').length,
+      gathering: visible.filter(card => !card.topic && card.bucket === 'gathering').length,
     },
+    topics: topicAnswer(topicFile, visible),
     live_actions_enabled: input.source.kind === 'isolated' ? input.liveActions
       : input.liveActions && Boolean(input.liveActionCards?.length),
     live_actions_notice: (input.source.kind === 'isolated' ? input.liveActions
       : input.liveActions && Boolean(input.liveActionCards?.length)) ? null : LIVE_ACTIONS_OFF_MESSAGE,
-    cards: cards.sort((a, b) => Number(a.bucket === 'skipped') - Number(b.bucket === 'skipped')),
+    cards: visible.sort((a, b) => Number(a.bucket === 'skipped') - Number(b.bucket === 'skipped')),
   }
   return tinsnipsQueueAnswerSchema.parse(answer)
+}
+
+function topicAnswer(file: Record<string, TopicEntry>, cards: TinsnipsQueueCard[]): TinsnipsTopic[] {
+  const found = new Map<string, TinsnipsTopicCard>()
+  for (const card of cards) {
+    if (!card.topic || !card.packet_version || !card.text_version || !card.review_cycle_id || !card.build_revision) continue
+    const entry = file[card.card_key]
+    if (!entry) continue
+    const contract = card.contract_version
+    found.set(card.card_key, {
+      card_key: card.card_key, title: card.card_title, line: entry.line, destination: entry.destination,
+      live_action_allowed: card.live_action_allowed, card_url: card.card_url, packet_version: card.packet_version,
+      text_version: card.text_version, result_version: card.result_version, comment_marks: card.comment_marks,
+      verdict_at: card.verdict_at ?? null, owner_question: card.owner_question ?? null, review_cycle_id: card.review_cycle_id,
+      contract_version: contract === null || typeof contract === 'string' ? contract : null,
+      build_revision: card.build_revision,
+      target_id: typeof card.target_id === 'string' && card.target_id ? card.target_id : undefined,
+    })
+  }
+  return groupTopics(file, found)
 }
 
 export async function buildCardAnswer(input: {
@@ -347,11 +418,24 @@ export async function buildCardAnswer(input: {
   const saved = await matchSavedInput(input.source, input.store, target, raw, input.store.latestVerdict(target.key, target.id, released))
   const note = releasedNote(target.key, saved, released, live)
   const verdict = live && !note ? null : saved
-  const hidden = live && !note
+  const root = input.root ?? getConfigRoot()
+  const topicEntry = live && released?.[target.key] ? undefined : topicsForScope(input.source.kind, root,
+    input.source instanceof IsolatedSource ? input.source.sampleTopics : undefined)[target.key]
+  const holdNow = live && !note && !topicEntry ? null : cardHold(raw, await input.source.readHold?.(target))
+  const skipNow = input.store.skip(target.key, raw.review_cycle_id, raw.packet_version)
+  const rankedNow = rankCard({
+    packet: raw, readStatus: 'found', verdict, hold: holdNow?.text ?? null, release: input.open?.[target.key],
+  })
+  const inTopic = belongsToTopic({
+    packet: raw, readStatus: 'found', hold: holdNow, skipped: Boolean(skipNow),
+    ownerQuestion: rankedNow.decision?.question ?? null,
+    released: false, entry: topicEntry,
+  })
+  const hidden = live && !note && !inTopic
   const packet: ReviewPacket = hidden ? { ...raw, recommendation: { ...raw.recommendation, action: 'gathering',
     eligible: false, destination: null, remaining_question: null, intent: 'Still gathering evidence.', blockers: [] } }
     : reviewedPacket(raw, verdict, input.store.requests(target.key, raw.review_cycle_id))
-  const hold = hidden ? null : cardHold(raw, await input.source.readHold?.(target))
+  const hold = hidden ? null : holdNow
   const facts = input.source.readFacts ? await input.source.readFacts(target) : null
   const ranked = rankCard({
     packet,
@@ -413,11 +497,12 @@ export async function buildCardAnswer(input: {
     verdict_stale_reason: staleReason(packet, verdict),
     bucket: hidden ? 'gathering' : skip?.path === 'later' ? 'skipped' : skipped ? 'needs_input' : ranked.bucket,
     eligible: !hidden && !skipped && ranked.eligible,
-    destination: skip?.path === 'later' ? null : approvalDestination(ranked.destination),
+    destination: skip?.path === 'later' ? null : inTopic ? topicEntry!.destination : approvalDestination(ranked.destination),
     hold,
     decision: ranked.decision,
     owner_note: ranked.verdict_currency === 'current' ? note : null,
     text_version: textVersion(packet),
+    comment_marks: packet.comment_marks ?? [],
     result_version: resultVersion(verdict, input.open?.[target.key]),
     approval_text: ranked.approvalText,
     open_text: ranked.openText,

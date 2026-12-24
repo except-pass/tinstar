@@ -19,6 +19,7 @@ export interface PlaybackSnapshot {
 interface DetailViewProps {
   card: CardDetail
   gathering: boolean
+  fromTopic?: boolean
   sample: boolean
   actionsEnabled: boolean
   /** Why this device may not decide. Shown in place of the buttons. */
@@ -59,6 +60,7 @@ function runLabel(card: CardDetail, busy: boolean): string | null {
 export function DetailView({
   card,
   gathering,
+  fromTopic = false,
   sample,
   actionsEnabled: enabled,
   actionsNotice = null,
@@ -135,8 +137,9 @@ export function DetailView({
   const cue = !silent ? activeChapter?.narrationCues.find(atTime)?.text : null
   const inChapter = activeChapter && containsTime(activeChapter, timeS)
   const preparedClip = activeChapter?.id === 'prepared' || Boolean(clipSrc?.includes('/prepared'))
-  const subtitle = playHint ? 'Press Play to listen.' : recording || (!inChapter && activeChapter)
+  const spoken = recording || (!inChapter && activeChapter)
     ? null : cue ?? caption ?? silent?.reason ?? (preparedClip ? null : activeChapter?.decisiveMoment ?? card.media.caption)
+  const subtitle = playHint ? 'Press Play to listen.' : spoken
   const formatBlocks = (activeChapter?.blocks ?? []).filter(
     (block) => block.format !== 'demonstration' || !(card.media.kind === 'video' && mediaSrc),
   )
@@ -189,7 +192,9 @@ export function DetailView({
       setSeek({ time: restore.timeS, play: restore.playing })
       onRestoreUsed()
     }
-  }, [restore, onRestoreUsed])
+    const body = dialog?.querySelector('.body')
+    if (body) body.scrollTop = 0
+  }, [restore, onRestoreUsed, card.id])
 
   useEffect(() => {
     const video = videoRef.current
@@ -361,7 +366,8 @@ export function DetailView({
                     ))}
                   </div>
                 ) : null}
-                <div className="viewer">
+                {preparedClip && card.stale && <p role="alert">This card changed after the clip was made. Decisions are disabled.</p>}
+                <div className="viewer clip">
                   {paused && (
                     <button className="play-clip" type="button" aria-label="Play clip with sound" onClick={() => {
                       const video = videoRef.current
@@ -372,7 +378,6 @@ export function DetailView({
                       <Icon id="play" size={28} />
                     </button>
                   )}
-                  {preparedClip && card.stale && <p role="alert">This card changed after the clip was made. Decisions are disabled.</p>}
                   <video
                     onError={event => {
                       if (mediaSrc === clipSrc && originalSrc && originalSrc !== clipSrc) switchFile('original')
@@ -440,7 +445,9 @@ export function DetailView({
                 </div>
               </>
             ) : null}
-            {subtitle ? <div className="subtitle">{subtitle}</div> : null}
+            {card.media.kind === 'video' && mediaSrc
+              ? <div className="subtitle caption-room">{subtitle}</div>
+              : subtitle ? <div className="subtitle">{subtitle}</div> : null}
             {card.media.sourceNote && card.media.sourceNote !== subtitle && !sourceNotice && card.media.kind !== 'none' ? <div className="subtitle">{card.media.sourceNote}</div> : null}
             {formats}
             {chapterNotes.map(note => <p className="subtitle" key={note}>{prose(note)}</p>)}
@@ -450,12 +457,12 @@ export function DetailView({
         <h2 id="title">{card.title}</h2>
         {card.ownerNote ? (
           <div className="owner-note">
-            <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div>
+            {card.ownerNote.askedFor ? <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div> : null}
             <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div>
             {card.ownerNote.notPerfect ? <div><strong>Still open</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
-            <div className="question"><strong>{card.ownerNote.question}</strong></div>
+            {card.ownerNote.question ? <p className="owner-question">{card.ownerNote.question}</p> : null}
           </div>
-        ) : gathering ? <p className="notice">This card is still being prepared.</p> : null}
+        ) : gathering && !fromTopic ? <p className="notice">This card is still being prepared.</p> : null}
         <details open={moreOpen} onToggle={event => setMoreOpen((event.target as HTMLDetailsElement).open)}>
           <summary>more</summary>
         <div className="crumb">
@@ -484,8 +491,8 @@ export function DetailView({
         )}
         <div className="demo">
           <aside className="finding">
-            {runLabel(card, refreshing) && <p className="source-state">{runLabel(card, refreshing)}</p>}
-            {card.finding.form === 'recommend' ? (
+            {!fromTopic && runLabel(card, refreshing) && <p className="source-state">{runLabel(card, refreshing)}</p>}
+            {fromTopic ? null : card.finding.form === 'recommend' ? (
               <>
                 <h3>
                   Inspector <span className={card.finding.tone}>· {card.finding.recommendation}</span>
@@ -506,7 +513,7 @@ export function DetailView({
                 </div>
               </>
             )}
-            {card.finding.remainingQuestion ? (
+            {!fromTopic && card.finding.remainingQuestion ? (
               <div className="question">
                 <h3 className="gold">Your decision</h3>
                 <p>{prose(card.finding.remainingQuestion)}</p>
@@ -523,16 +530,16 @@ export function DetailView({
                 ))}
               </div>
             ) : null}
-            {card.finding.toFix && (
+            {!fromTopic && card.finding.toFix && (
               <div className="review-note">
                 <h3>What has to be fixed</h3>
                 <p>{prose(card.finding.toFix)}</p>
               </div>
             )}
-            {card.finding.questionIncomplete && <p className="subtitle">{QUESTION_INCOMPLETE}</p>}
-            {card.finding.requestNote ? <p className="subtitle">Evidence requested · {prose(card.finding.requestNote)}</p> : null}
-            {card.finding.nextStep && <FindingText onLeave={leaveForEvidence} text={card.finding.nextStep} />}
-            {card.finding.testGap ? (
+            {!fromTopic && card.finding.questionIncomplete && <p className="subtitle">{QUESTION_INCOMPLETE}</p>}
+            {!fromTopic && card.finding.requestNote ? <p className="subtitle">Evidence requested · {prose(card.finding.requestNote)}</p> : null}
+            {!fromTopic && card.finding.nextStep && <FindingText onLeave={leaveForEvidence} text={card.finding.nextStep} />}
+            {!fromTopic && card.finding.testGap ? (
               <div className="testnote">
                 <h3>
                   Test gap <span>· Non-blocking</span>
@@ -546,7 +553,7 @@ export function DetailView({
           <summary>
             Checks and evidence <small>{card.criteria.length} {card.criteria.length === 1 ? 'check' : 'checks'}</small>
           </summary>
-          {!gathering && <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={!enabled || busy || refreshing || card.reviewRun.state === 'running'}>
+          {!gathering && !fromTopic && <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={!enabled || busy || refreshing || card.reviewRun.state === 'running'}>
             Refresh evidence
           </button>}
           {!hasVisual && !sourceNotice && formats}
@@ -561,7 +568,7 @@ export function DetailView({
                     <p><small>Worker report</small><br />{prose(item.workerReport)}</p>
                     <p><small>Independent result</small><br />{prose(item.independentResult)}</p>
                   </>
-                ) : <p>{prose(item.workerReport || item.independentResult || 'No result is recorded.')}</p>}
+                ) : <p>{prose(item.workerReport || item.independentResult || (fromTopic ? '' : 'No result is recorded.'))}</p>}
                 <small className={item.statusLabel === 'Verified' ? 'mint' : 'gold'}>{item.statusLabel}</small>
                 {item.gap && item.gap !== item.workerReport && item.gap !== item.independentResult ? <p>{prose(item.gap)}</p> : null}
                 {sourceStateLabel(item.sourceState) ? (
@@ -702,10 +709,10 @@ export function DetailView({
       <footer>
         <div className="wrap">
           <div className="transit">
-            {gathering ? 'This card is still being prepared.' : !actionsEnabled && !actionsNotice ? 'Live actions are switched off.' : card.destination ? (
+            {gathering && !fromTopic ? 'This card is still being prepared.' : !actionsEnabled ? (actionsNotice ? null : 'Live actions are switched off.') : card.destination ? (
               card.approvalText ?? <>Approval moves this card to <b>{card.destination}</b></>
             ) : (
-              card.approvalBlocker ?? (card.finding.questionIncomplete ? 'Approve is off until Inspector asks again.' : 'No destination recorded.')
+              fromTopic ? 'No destination recorded.' : card.approvalBlocker ?? (card.finding.questionIncomplete ? 'Approve is off until Inspector asks again.' : 'No destination recorded.')
             )}
             {stagedApproval ? ' · Approval staged. Tap Approve to confirm.' : ''}
           </div>

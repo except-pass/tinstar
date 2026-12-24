@@ -1,3 +1,4 @@
+import { afterDoubleTap } from './taps'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { SelectionChanged, type ApproveIntent, type ApproveItem, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
@@ -124,7 +125,7 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Skip' }))
     fireEvent.click(screen.getByRole('button', { name: /Get more evidence/ }))
     fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Need a receipt picture.' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save and continue' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Send back' }))
     expect(await screen.findByText('A reason is required.')).toBeInTheDocument()
     expect(screen.getByLabelText('Review note')).toHaveValue('Need a receipt picture.')
   })
@@ -172,6 +173,7 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(screen.getByRole('button', { name: /Queue/ }))
 
     fireEvent.click(screen.getByRole('button', { name: /Approve 2/ }))
+    afterDoubleTap()
     const confirm = screen.getAllByRole('button', { name: /Approve 2/ }).at(-1)!
     fireEvent.click(confirm)
     expect(await screen.findByText('1 accepted, 1 skipped')).toBeInTheDocument()
@@ -195,7 +197,7 @@ describe('TinSnips action honesty', () => {
       return client.cardAnswer(cardId)
     }
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('button', { name: /Spot-check/ }))
+    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     expect(await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
     expect(await screen.findByText('2 of 2')).toBeInTheDocument()
@@ -218,6 +220,33 @@ describe('TinSnips action honesty', () => {
     expect(await screen.findByText('This card changed. Take a fresh look before you decide.')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
     expect(client.approveCalls).toHaveLength(0)
+    expect(screen.queryByText('The selection changed. Check the cards and destinations again before approving.')).toBeNull()
+  })
+
+  it('keeps only the changed-card sentence when approval finds a new version', async () => {
+    const queue = liveQueue()
+    const client = new FakeClient(queue, detailsFromQueue(queue))
+    client.approveImpl = async () => { throw new SelectionChanged() }
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+    expect(await screen.findByText('This card changed. Take a fresh look before you decide.')).toBeInTheDocument()
+    expect(screen.queryByText('The selection changed. Check the cards and destinations again before approving.')).toBeNull()
+  })
+
+  it('ends a send-back reason with one full stop', async () => {
+    const queue = liveQueue()
+    const client = new FakeClient(queue, detailsFromQueue(queue))
+    client.skipImpl = async (input) => ({ ...receipt(input.cardId, 'skipped'), reason: 'Make the third row clearer.' })
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
+    fireEvent.click(screen.getByRole('button', { name: /Send back/ }))
+    fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Make the third row clearer.' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send back' }))
+    await waitFor(() => expect(client.skipCalls).toHaveLength(1))
+    expect(await screen.findByText(/with your reason: Make the third row clearer\. If this was a mistake/)).toBeInTheDocument()
+    expect(screen.queryByText(/clearer\.\./)).toBeNull()
   })
 
   it('says when no destination is recorded and disables Approve', async () => {
@@ -262,6 +291,7 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     const detail = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })
     expect(within(detail).getByText(notice)).toBeInTheDocument()
+    expect(within(detail).queryByText(/Approval moves this card/)).toBeNull()
     expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Skip' })).not.toBeInTheDocument()
   })
@@ -291,6 +321,7 @@ describe('TinSnips action honesty', () => {
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: 'Approve 2' }))
     const dialog = within(screen.getByRole('dialog'))
+    afterDoubleTap()
     fireEvent.click(dialog.getByRole('button', { name: 'Approve 2' }))
     await dialog.findByText('Lost answer')
     fireEvent.click(dialog.getByText(/View selected/))
@@ -316,7 +347,7 @@ describe('TinSnips action honesty', () => {
     await screen.findByText('Lost answer')
     fireEvent.click(screen.getByText('Send back'))
     fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Fix the button' } })
-    fireEvent.click(screen.getByText('Save and continue'))
+    fireEvent.click(screen.getByRole('button', { name: 'Send back' }))
     await waitFor(() => expect(client.skipCalls).toHaveLength(2))
     expect(client.skipCalls[1]?.note).toBe('Fix the button')
     expect(client.skipCalls[1]?.operationId).not.toBe(client.skipCalls[0]?.operationId)
@@ -342,7 +373,7 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(await screen.findByText('Hold sample checkout until production verification'))
     client.loadQueue = async () => { throw new Error('Queue offline') }
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
-    await screen.findByText(/Queue offline/)
+    await screen.findByText(/Could not refresh the list\./)
     expect(screen.getByRole('status')).toHaveTextContent('DEMO-203 moved to Waiting for Prod Release in Jira.')
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
@@ -390,6 +421,7 @@ it('keeps removed cards out of the selection after closing batch receipts', asyn
   const dialog = within(screen.getByRole('dialog'))
   fireEvent.click(dialog.getByText(/View selected/))
   fireEvent.click(dialog.getAllByText('Remove')[0]!)
+  afterDoubleTap()
   fireEvent.click(dialog.getByRole('button', { name: 'Approve 1' }))
   await dialog.findByText('1 accepted')
   fireEvent.click(dialog.getByText('Close'))
@@ -401,7 +433,7 @@ it('retries definite refusals with new ids and uncertain approvals and skips wit
   const queue = liveQueue()
   const client = new FakeClient(queue, detailsFromQueue(queue))
   render(<TinSnipsApp client={client} />)
-  fireEvent.click(await screen.findByText('Spot-check'))
+  fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
   const approve = await screen.findByRole('button', { name: 'Approve' })
   for (const result of ['failed', 'skipped', 'uncertain', 'failed'] as const) {
     client.approveImpl = async items => [receipt(items[0]!.id, result, 'Approval ' + result)]
@@ -437,11 +469,12 @@ it('confirms the displayed batch when a refresh replaces a result with the same 
   fireEvent.click(await screen.findByRole('button', { name: 'Approve 2' }))
   await act(async () => refresh({ ...queue, snapshotId: 'replacement', refreshing: false,
     cards: queue.cards.map(row => row === card ? { ...row, resultVersion: 'replacement-result' } : row) }))
+  afterDoubleTap()
   fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Approve 2' }))
   expect(await screen.findByText('The selection changed. Review the cards again.')).toBeInTheDocument()
   expect(approve).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({
     id: card.id, resultVersion: 'original-result',
-  })]), 'original', expect.anything(), 'batch')
+  })]), 'original', expect.anything(), 'batch', expect.any(Function))
 })
 
 it('keeps skipped cards last and restores exactly the displayed skip', async () => {
@@ -456,4 +489,36 @@ it('keeps skipped cards last and restores exactly the displayed skip', async () 
   expect(screen.getByRole('button', { name: 'Approve 1' })).toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Show it again' }))
   await waitFor(() => expect(restore).toHaveBeenCalledWith(card.id, 'later-202'))
+})
+
+it('takes no tap on the batch button right after the question opened', async () => {
+  const queue = liveQueue()
+  const client = new FakeClient(queue, detailsFromQueue(queue))
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Approve 2' }))
+  const confirm = within(screen.getByRole('dialog')).getByRole('button', { name: 'Approve 2' })
+  fireEvent.click(confirm)
+  expect(client.approveCalls).toHaveLength(0)
+  afterDoubleTap()
+  fireEvent.click(confirm)
+  await waitFor(() => expect(client.approveCalls).toHaveLength(1))
+})
+
+it('does not accept the next card with an impatient second tap', async () => {
+  const queue = liveQueue()
+  const client = new FakeClient(queue, detailsFromQueue(queue))
+  render(<TinSnipsApp client={client} />)
+  // Two cards one after the other.
+  fireEvent.click(await screen.findByText(queue.cards.find(card => card.id === 'DEMO-202')!.title))
+  const total = await screen.findByText(/^1 of [2-9]/)
+  expect(total).toBeInTheDocument()
+  fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+  await screen.findByText(/^2 of /)
+  const next = await screen.findByRole('button', { name: 'Approve' })
+  fireEvent.click(next)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  expect(client.approveCalls).toHaveLength(1)
+  afterDoubleTap()
+  fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+  await waitFor(() => expect(client.approveCalls).toHaveLength(2))
 })
