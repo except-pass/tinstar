@@ -23,6 +23,8 @@ import { runWithConcurrency } from '../inspector/reader'
 import { findHold } from './chapters/written'
 import { approvalDestination } from './hold'
 import { inspectorChecks } from './findings'
+import { inspectorPlan, inspectorProvedAll } from './inspectorPlan'
+import { matchSavedInput } from './savedInput'
 import { faultLine, TinsnipsNotFoundError } from './errors'
 import { buildPresentationOverlay, cardArea, packetMediaFallback } from './overlay'
 import type { CardSource, CardFacts } from './source'
@@ -54,6 +56,8 @@ function actionWords(text: string) {
 
 export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0]) {
   const rank = rankReviewQueueCard(input)
+  if (input.packet && input.readStatus === 'found' && inspectorProvedAll(input.packet, input.verdict, input.hold))
+    Object.assign(rank, { bucket: 'recommended', eligible: true, destination: input.verdict!.recommendation.destination })
   // A new owner question takes priority even when the worker packet still says gathering.
   if (rank.verdict_currency === 'current' && input.verdict?.recommendation.action === 'return') {
     rank.bucket = 'needs_input'
@@ -124,7 +128,8 @@ export function reviewedPacket(card: ReviewPacket, verdict: ReviewerVerdictRef |
     ...card.evidence_requests.filter(item => !requests.some(request => request.request_id === item.request_id)), ...requests,
   ] }
   if (!verdict || reviewerVerdictCurrency(raw, verdict) !== 'current' || !Array.isArray(verdict.findings)) return raw
-  const findings = raw.findings.map(original => {
+  const found = inspectorPlan(raw, verdict)
+  const findings = found?.findings ?? raw.findings.map(original => {
     const result = reviewFindingSchema.safeParse((verdict.findings as ReviewPacket['findings']).find(item => item.criterion_id === original.criterion_id))
     if (!result.success || original.state === 'fail' || original.state === 'waived') return original
     return result.data
@@ -133,7 +138,7 @@ export function reviewedPacket(card: ReviewPacket, verdict: ReviewerVerdictRef |
   for (const item of evidenceItemSchema.array().parse(verdict.opened_evidence ?? [])) {
     if (item.reported_by.startsWith('inspector:') && !evidence.has(item.evidence_id)) evidence.set(item.evidence_id, item)
   }
-  return { ...raw, findings, evidence: [...evidence.values()], recommendation: verdict.recommendation }
+  return { ...raw, plan: found?.plan ?? raw.plan, findings, evidence: [...evidence.values()], recommendation: verdict.recommendation }
 }
 
 function mediaStatus(packet: ReviewPacket): TinsnipsQueueCard['media_status'] {
@@ -212,7 +217,8 @@ export async function buildQueueAnswer(input: {
       readStatus = 'failed'
       readReason = 'This card could not be read.'
     }
-    const verdict = input.store.latestVerdict(target.key, target.id, released)
+    const saved = input.store.latestVerdict(target.key, target.id, released)
+    const verdict = packet ? await matchSavedInput(input.source, input.store, target, packet, saved) : saved
     const hidden = released && !verdict
     const revision = packet?.build.revision
     const picture = packet?.evidence.find(item => item.source.kind === 'jira_attachment'
@@ -300,7 +306,7 @@ export async function buildCardAnswer(input: {
   const target = await resolveCardTarget(input.source, input.cardKey)
   if (!target) throw new TinsnipsNotFoundError(`Card ${input.cardKey} is not in the current queue`)
   const raw = await input.source.readPacket(target)
-  const verdict = input.store.latestVerdict(target.key, target.id, released)
+  const verdict = await matchSavedInput(input.source, input.store, target, raw, input.store.latestVerdict(target.key, target.id, released))
   const hidden = released && !verdict
   const packet: ReviewPacket = hidden ? { ...raw, recommendation: { ...raw.recommendation, action: 'gathering',
     eligible: false, destination: null, remaining_question: null, intent: 'Still gathering evidence.', blockers: [] } }
@@ -368,7 +374,7 @@ export async function buildCardAnswer(input: {
     approval_text: ranked.approvalText,
     approval_blocker: hidden ? null : ranked.blocker,
     worker_findings: raw.findings.filter(item => item.basis === 'reported'),
-    checks: verdict && ranked.verdict_currency === 'current' ? inspectorChecks(packet, verdict, media) : [],
+    checks: verdict && ranked.verdict_currency === 'current' ? inspectorChecks({ ...packet, plan: raw.plan }, verdict, media) : [],
     coverage: Array.isArray(packet.read_gaps) && packet.read_gaps.length
       ? { complete: false, expected: 1, read: 1, reason: packet.read_gaps.join('; ') }
       : { complete: true, expected: 1, read: 1, reason: null },

@@ -87,6 +87,15 @@ export class TinsnipsStore {
     return Number(old.changes) + Number(saved.changes) > 0
   }
 
+  /** The same result under the names that this server uses for the card it was made from. */
+  renameVerdict(cardKey: string, loggedAt: string, cycle: string, version: string) {
+    this.db.prepare(`
+      UPDATE OR REPLACE verdicts SET review_cycle_id = @cycle, packet_version = @version,
+        payload = json_set(payload, '$.review_cycle_id', @cycle, '$.packet_version', @version)
+        WHERE card_key = @cardKey AND logged_at = @loggedAt
+    `).run({ cardKey, loggedAt, cycle, version })
+  }
+
   latestVerdict(cardKey: string, cardId?: string, released?: Record<string, string>): ReviewerVerdictRef | null {
     const row = this.db.prepare(`
       SELECT payload FROM verdicts WHERE card_key = ? ORDER BY logged_at DESC LIMIT 1

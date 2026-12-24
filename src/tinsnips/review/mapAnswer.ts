@@ -206,7 +206,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     originalMedia?.access,
   )
 
-  const criteria: CriterionView[] = packet.plan.filter(item => item.criterion_id !== 'no-criteria').map((criterion) =>
+  const criteria: CriterionView[] = packet.plan.filter(item => item.criterion_id !== 'no-criteria' && item.source_kind !== 'inspector_found').map((criterion) =>
     criterionFromDetail(
       packet,
       answer,
