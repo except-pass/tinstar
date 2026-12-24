@@ -11,7 +11,9 @@ import {
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, join } from 'node:path'
 import ffmpegStatic from 'ffmpeg-static'
-import type { FfmpegExecutor, LockMode, MemoryLimitWrapper } from './types'
+import type { FfmpegExecResult, FfmpegExecutor, LockMode, MemoryLimitWrapper } from './types'
+
+export type { FfmpegExecResult, FfmpegExecutor }
 
 export const MAX_OUTPUT_CLIP_DURATION_S = 60
 export const MAX_CLIP_MEMORY_BYTES = 2 * 1024 * 1024 * 1024 // 2 GB

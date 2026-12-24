@@ -501,8 +501,8 @@ process.stdout.write(JSON.stringify([{ start: 0.4, end: 1.1, text: "ready on the
       tempDir: dir,
     })
     expect(opened?.openedImages ?? []).toHaveLength(0)
-    expect(opened?.unavailableSources.some(item => item.reason.includes('Recording broken.mp4 was not opened'))).toBe(true)
-    expect(opened?.unavailableSources.some(item => item.reason.includes('Recording huge.mov was not opened') && item.reason.includes('25 MB'))).toBe(true)
+    expect(opened?.unavailableSources?.some(item => item.reason.includes('Recording broken.mp4 was not opened'))).toBe(true)
+    expect(opened?.unavailableSources?.some(item => item.reason.includes('Recording huge.mov was not opened') && item.reason.includes('25 MB'))).toBe(true)
     expect(opened?.recordingNotes).toContain('Recording broken.mp4 was not opened')
     expect(opened?.recordingNotes).toContain('the words were not written down')
 
@@ -527,7 +527,7 @@ process.stdout.write(JSON.stringify([{ start: 0.4, end: 1.1, text: "ready on the
       sourceAvailability,
       tempDir: dir,
     })
-    expect(noFfmpeg?.unavailableSources.some(item => item.reason.includes('ffmpeg is not available'))).toBe(true)
+    expect(noFfmpeg?.unavailableSources?.some(item => item.reason.includes('ffmpeg is not available'))).toBe(true)
     expect(noFfmpeg?.recordingNotes).toContain('ffmpeg is not available')
   })
 
@@ -674,7 +674,7 @@ describe('Inspector recording pauses as proof', () => {
               criterion_id: 'AC-01',
               hypothesis: 'The spoken answer is cut off or gapped',
               check_attempted: 'Read written words with times and measured pauses',
-              result: holds ? 'confirmed_true' : 'confirmed_false',
+              result: holds ? 'confirmed_true' : 'falsified',
               evidence_ids: [evidenceId],
               note: holds ? 'Words completed with no long pause' : 'Claim did not hold',
             }],
@@ -771,7 +771,7 @@ describe('Inspector recording pauses as proof', () => {
               criterion_id: 'AC-01',
               hypothesis: 'The spoken answer is cut off, gapped, or restarted',
               check_attempted: 'Read written words with times and measured pauses',
-              result: holds ? 'confirmed_true' : 'confirmed_false',
+              result: holds ? 'confirmed_true' : 'falsified',
               evidence_ids: [evidenceId],
               note: holds ? 'Claim held' : 'Gap or repeated opening counted against the claim',
             }],
