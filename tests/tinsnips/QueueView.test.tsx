@@ -10,7 +10,7 @@ describe('TinSnips queue screen', () => {
     const options = screen.getByRole('region', { name: 'Review options' })
     expect(within(options).getByRole('button', { name: 'Review' })).toBeEnabled()
     expect(screen.getByText('Recommended for approval')).toBeInTheDocument()
-    expect(within(options).getByRole('button', { name: 'Spot-check' })).toBeEnabled()
+    expect(within(options).queryByRole('button', { name: 'Spot-check' })).toBeNull()
     expect(within(options).getByRole('button', { name: /Approve 2/ })).toBeEnabled()
     expect(screen.getByRole('button', { name: 'All' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: 'Needs input' })).toBeInTheDocument()
