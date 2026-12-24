@@ -36,7 +36,7 @@ describe('TinSnips playback restore', () => {
       timeS: 12,
       playing: false,
       selectedIds: ['DEMO-202'],
-      selectedVersions: { 'DEMO-202': JSON.stringify([card.packetVersion, card.verdictAt, card.ownerQuestion]) },
+      selectedVersions: { 'DEMO-202': JSON.stringify([card.packetVersion, card.textVersion, card.resultVersion, card.commentMarks ?? [], card.verdictAt, card.ownerQuestion]) },
       revision: card.revision!,
     })
     render(<TinSnipsApp client={client} />)
