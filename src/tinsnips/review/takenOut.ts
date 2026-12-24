@@ -46,7 +46,7 @@ export function withTakenOut(answer: QueueAnswer, taken: TakenOut): QueueAnswer 
     if (!same(card, taken[card.id])) return true
     const row = answer.cards.find(item => item.id === card.id)
     takenOut.push({
-      id: card.id, area: row?.area ?? '', title: card.line, group: 'needs_input', cardUrl: card.cardUrl, readReason: null,
+      id: card.id, area: row?.area ?? '', title: card.line, preparedTitle: null, group: 'needs_input', cardUrl: card.cardUrl, readReason: null,
       held: false, evidenceRequested: false, destination: card.destination, batchEligible: false, poster: row?.poster ?? null,
       textVersion: card.textVersion, resultVersion: card.resultVersion, verdictAt: card.verdictAt ?? null,
       ownerQuestion: card.ownerQuestion ?? null, packetVersion: card.packetVersion, liveActionAllowed: card.liveActionAllowed,
@@ -61,7 +61,7 @@ export function withTakenOut(answer: QueueAnswer, taken: TakenOut): QueueAnswer 
 /** The card as the owner knows it from the topic: the approved line, and no words about an Inspector result. */
 export function takenOutDetail(card: CardDetail, { line, destination }: TopicCard): CardDetail {
   return {
-    ...card, title: line, gathering: false, stale: false, destination, batchEligible: false, approvalText: null, approvalBlocker: null,
+    ...card, title: line, preparedTitle: null, gathering: false, stale: false, destination, batchEligible: false, approvalText: null, approvalBlocker: null,
     // The line is the title already.
     ownerNote: { askedFor: card.askedFor === 'Not recorded' ? '' : card.askedFor, got: '', notPerfect: null, question: '', more: '' },
     criteria: card.criteria.map(item => ({ ...item, independentResult: '', statusLabel: '', gap: null,

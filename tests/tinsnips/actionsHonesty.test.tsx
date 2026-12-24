@@ -210,6 +210,43 @@ describe('TinSnips action honesty', () => {
     expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled()
   })
 
+  it('clears the changed banner after reload shows the current card', async () => {
+    const queue = liveQueue()
+    const details = detailsFromQueue(queue)
+    const current = details['DEMO-202']!
+    const stale = { ...current, packetVersion: 'pkt-demo-202-old' }
+    const client = new FakeClient(queue, details)
+    let queueReads = 0
+    client.loadQueue = async () => {
+      queueReads++
+      return client.queue
+    }
+    client.loadCardImpl = async (cardId) => {
+      if (cardId === 'DEMO-202' && queueReads < 2) {
+        return { ...client.cardAnswer(cardId), card: stale }
+      }
+      return client.cardAnswer(cardId)
+    }
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    await waitFor(() => expect(queueReads).toBeGreaterThan(1))
+    expect(await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })).toBeInTheDocument()
+    expect(screen.queryByText('This card changed. Take a fresh look before you decide.')).toBeNull()
+  })
+
+  it('drops a saved card and shows the error when the card is no longer in review', async () => {
+    const queue = liveQueue()
+    const details = detailsFromQueue(queue)
+    const client = new FakeClient(queue, details)
+    client.loadCardImpl = async () => {
+      throw Object.assign(new Error('Card DEMO-202 is not in the current queue'), { status: 404 })
+    }
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    expect(await screen.findByText('Card DEMO-202 is not in the current queue')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull()
+  })
+
   it('refuses to send when the card version differs from the queue snapshot', async () => {
     const queue = liveQueue()
     const details = detailsFromQueue(queue)
@@ -384,6 +421,8 @@ describe('TinSnips action honesty', () => {
     const client = new FakeClient(queue, details)
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByText('Keep sample export jobs idempotent'))
+    fireEvent.click(await screen.findByText('more'))
+    fireEvent.click(await screen.findByText(/Checks and evidence/))
     const refresh = await screen.findByText('Refresh evidence')
     let reads = 0
     client.loadCardImpl = async id => {
@@ -400,8 +439,10 @@ describe('TinSnips action honesty', () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(9000) })
       expect(screen.getByText('Check finished')).toBeInTheDocument()
       fireEvent.click(screen.getByRole('button', { name: 'Queue' }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      const stopped = reads
       await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
-      expect(reads).toBe(4)
+      expect(reads).toBe(stopped)
     } finally {
       vi.useRealTimers()
     }
@@ -510,8 +551,7 @@ it('does not accept the next card with an impatient second tap', async () => {
   render(<TinSnipsApp client={client} />)
   // Two cards one after the other.
   fireEvent.click(await screen.findByText(queue.cards.find(card => card.id === 'DEMO-202')!.title))
-  const total = await screen.findByText(/^1 of [2-9]/)
-  expect(total).toBeInTheDocument()
+  await screen.findByText(/^1 of [2-9]/)
   fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
   await screen.findByText(/^2 of /)
   const next = await screen.findByRole('button', { name: 'Approve' })

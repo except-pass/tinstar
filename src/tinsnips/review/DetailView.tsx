@@ -109,7 +109,8 @@ export function DetailView({
   const [recording, setRecording] = useState(restore?.recording ?? null)
   const [picture, setPicture] = useState(0)
   const [paused, setPaused] = useState(true)
-  const [moreOpen, setMoreOpen] = useState(false)
+  const [moreOpen, setMoreOpen] = useState(Boolean(restore?.parts?.[0]))
+  const heading = card.preparedTitle ?? card.title
   const activeChapter = card.chapters.find(chapter => chapter.id === chapterId)
   const stills = activeChapter?.stills ?? []
   const still = !recording && playback === 'clip' ? stills[Math.min(stills.length - 1, Math.floor(timeS * stills.length / (activeChapter?.durationS || 1)))] : undefined
@@ -280,7 +281,7 @@ export function DetailView({
           leaveForEvidence()
           window.open(source, '_blank', 'noopener,noreferrer')
         } else if (originalSrc) switchFile('original')
-        else dialogRef.current?.querySelector('details')?.setAttribute('open', '')
+        else setMoreOpen(true)
       }}
       onEnlarge={(src, label) => {
         const safe = sameOriginMediaUrl(src)
@@ -384,7 +385,7 @@ export function DetailView({
                   </div>
                 ) : null}
                 {preparedClip && card.stale && <p role="alert">This card changed after the clip was made. Decisions are disabled.</p>}
-                <div className="viewer clip">
+                <div className={preparedClip ? 'viewer clip prepared-clip' : 'viewer clip'}>
                   {paused && (
                     <button className="play-clip" type="button" aria-label="Play clip with sound" onClick={() => {
                       const video = videoRef.current
@@ -471,7 +472,7 @@ export function DetailView({
             </>}
           </figure>}
           <div className="card-copy">
-        <h2 id="title">{card.title}</h2>
+        <h2 id="title">{heading}</h2>
         {card.ownerNote ? (
           <div className="owner-note">
             {card.ownerNote.askedFor ? <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div> : null}
@@ -480,8 +481,10 @@ export function DetailView({
             {card.ownerNote.question ? <p className="owner-question">{card.ownerNote.question}</p> : null}
           </div>
         ) : gathering && !fromTopic ? <p className="notice">This card is still being prepared.</p> : null}
-        <details open={moreOpen} onToggle={event => setMoreOpen((event.target as HTMLDetailsElement).open)}>
-          <summary>more</summary>
+        <details open={moreOpen}>
+          <summary onClick={event => { event.preventDefault(); setMoreOpen(open => !open) }}>more</summary>
+        {moreOpen ? <>
+        {card.preparedTitle ? <p>{card.title}</p> : null}
         <div className="crumb">
           {showArea && <span className="area">{card.area}</span>}
           {card.workItem ? (
@@ -702,7 +705,7 @@ export function DetailView({
                         const src = sameOriginMediaUrl(item.src)
                         if (src) setEnlarge({ src, label: item.label })
                       }}>
-                        <img alt={(pictures[picture] ?? pictures[0])!.label} src={sameOriginMediaUrl((pictures[picture] ?? pictures[0])!.src) ?? undefined} />
+                        <img alt={(pictures[picture] ?? pictures[0])!.label} src={sameOriginMediaUrl((pictures[picture] ?? pictures[0])!.src) ?? undefined} loading="lazy" />
                       </button>
                     </div>
                     <div className="ehead">
@@ -719,6 +722,8 @@ export function DetailView({
             ) : null}
           </div>
         ) : null}
+        {card.readAt ? <p>Last read {card.readAt}</p> : null}
+        </> : null}
         </details>
           </div>
         </div>
@@ -726,7 +731,7 @@ export function DetailView({
       <footer>
         <div className="wrap">
           <div className="transit">
-            {gathering && !fromTopic ? 'This card is still being prepared.' : !actionsEnabled ? (actionsNotice ? null : 'Live actions are switched off.') : card.destination ? (
+            {gathering && !fromTopic ? 'This card is still being prepared.' : !enabled ? (actionsNotice ? null : 'Live actions are switched off.') : card.destination ? (
               card.approvalText ?? <>Approval moves this card to <b>{card.destination}</b></>
             ) : (
               fromTopic ? 'No destination recorded.' : card.approvalBlocker ?? (card.finding.questionIncomplete ? 'Approve is off until Inspector asks again.' : 'No destination recorded.')

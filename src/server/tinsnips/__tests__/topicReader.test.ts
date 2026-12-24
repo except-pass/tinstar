@@ -255,7 +255,7 @@ it('keeps the topics when the board could not be listed completely', async () =>
   await finished()
   await tick()
   listing.answer = () => { throw new Error('Sample fault') }
-  expect(await shown(true)).toMatchObject({ cards: keys, reading: undefined, answer: { coverage: { complete: false, read: 0 } } })
+  expect(await shown(true)).toMatchObject({ cards: keys, reading: undefined, answer: { coverage: { complete: false, reason: 'Queue search failed' } } })
   expect(reads).toEqual(keys)
 })
 

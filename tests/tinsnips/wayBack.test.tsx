@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
@@ -102,6 +102,7 @@ it('keeps the reading place when the owner comes back from a link', async () => 
   fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
   const dialog = await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
   const body = dialog.querySelector('.body')!
+  fireEvent.click(within(dialog).getByText('more'))
   body.scrollTop = 300
   fireEvent.click(dialog.querySelector('a[target="_blank"]')!)
   expect(loadReturnState()?.cardId).toBe('DEMO-201')
@@ -180,6 +181,7 @@ it('opens a thrown-away page again at the reading place, with the same parts ope
   fireEvent.click(await screen.findByRole('heading', { level: 3, name: title }))
   const dialog = await screen.findByRole('dialog', { name: title })
   const parts = () => [...screen.getByRole('dialog', { name: title }).querySelectorAll('details')].map(item => item.open)
+  fireEvent.click(within(dialog).getByText('more'))
   expect(parts().length).toBeGreaterThan(1)
   dialog.querySelectorAll('details').forEach((item, index) => { item.open = index < 2 })
   const before = parts()

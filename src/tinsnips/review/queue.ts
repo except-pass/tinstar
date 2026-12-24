@@ -10,7 +10,7 @@ export function recommended(cards: QueueCard[]): QueueCard[] {
 
 function matchesSearch(card: QueueCard, term: string): boolean {
   if (!term) return true
-  return [card.id, card.area, card.title].join(' ').toLowerCase().includes(term)
+  return [card.id, card.area, card.title, card.preparedTitle].join(' ').toLowerCase().includes(term)
 }
 
 export function visibleCards(

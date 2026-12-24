@@ -97,7 +97,7 @@ async function readOk<T>(response: Response, parse: (value: unknown) => T): Prom
       body && typeof body === 'object' && 'error' in body
         ? String((body as { error?: { message?: string } }).error?.message ?? response.statusText)
         : response.statusText
-    throw new Error(message || 'TinSnips request failed')
+    throw Object.assign(new Error(message || 'TinSnips request failed'), { status: response.status })
   }
   try {
     return parse(body)
@@ -175,9 +175,9 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     })
   }
 
-  async loadCard(cardId: string): Promise<CardAnswer> {
+  async loadCard(cardId: string, fresh = false): Promise<CardAnswer> {
     return readWithRetry(async () => {
-      const response = await apiFetch(`${TINSNIPS_API_BASE}/card/${encodeURIComponent(cardId)}?scope=${this.scope}`, { headers: UI_HEADERS })
+      const response = await apiFetch(`${TINSNIPS_API_BASE}/card/${encodeURIComponent(cardId)}?scope=${this.scope}${fresh ? '&wait=1' : ''}`, { headers: UI_HEADERS })
       const parsed = await readOk(response, (value) => tinsnipsCardOkSchema.parse(value))
       if (parsed.data.record_kind !== this.scope) throw new Error('This card belongs to a different record set.')
       return mapCardAnswer(parsed.data)
@@ -194,7 +194,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return readOk(response, (value) => tinsnipsReviewOkSchema.parse(value))
     }
     await writeWithReadBack(operationId, post, async () => null)
-    return this.loadCard(cardId)
+    return this.loadCard(cardId, true)
   }
 
   async skip(input: SkipInput, onProgress?: (progress: ApproveProgress) => void): Promise<CardReceipt> {

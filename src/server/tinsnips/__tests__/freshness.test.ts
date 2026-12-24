@@ -79,7 +79,7 @@ it('treats a result as outdated after a comment is added or edited, but not afte
   expect(packet().packet_version).toBe(version)
   const stale = { verdict_currency: 'stale', eligible: false, verdict_stale_reason: COMMENT_ADDED_MESSAGE }
   expect((await buildQueueAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false })).cards[0]).toMatchObject(stale)
-  expect(await buildCardAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })).toMatchObject(stale)
+  expect((await buildCardAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })).answer).toMatchObject(stale)
 
   comments.pop()
   comments[1]!.body = 'Tested on the phone. It froze.'
@@ -170,7 +170,7 @@ it('links opened files through TinSnips and keeps the internal address out of th
   verdict.opened_evidence[0]!.media = [{ kind: 'text_attachment', url, caption: 'Log' }]
   store.saveVerdict('DEMO-51', { ...verdict, proof_links: [{ label: 'Log', url, kind: 'attachment' },
     { label: 'Log', url: new URL(url).pathname + new URL(url).search, kind: 'attachment' }] })
-  const answer = await buildCardAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })
+  const answer = (await buildCardAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })).answer
   expect(JSON.stringify(answer)).not.toMatch(/backend\.invalid|api\/reconciliation/)
   expect(answer.packet.evidence.find(item => item.evidence_id === 'opened')?.media[0]?.url).toBe('/api/tinsnips/media/DEMO-51/4')
 })
@@ -178,7 +178,7 @@ it('links opened files through TinSnips and keeps the internal address out of th
 it('keeps every unresolved hold even when its comment is not proof', async () => {
   const { source, store, comments, packet } = await setup()
   store.saveVerdict('DEMO-51', positive(packet()))
-  const card = () => buildCardAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })
+  const card = async () => (await buildCardAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })).answer
   comments.push({ id: '2', created_at: checked, body: 'Blocked by DEMO-91.' },
     { id: '3', created_at: later, body: 'Blocked by DEMO-92.' },
     { id: '4', created_at: later, body: 'DEMO-92 is unblocked.' })
