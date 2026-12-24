@@ -55,7 +55,7 @@ export class SampleTinSnipsClient implements TinSnipsClient {
       title: this.queue.cards.find((card) => card.card_key === input.cardId)?.card_title ?? input.cardId,
       destination: null,
       result: 'skipped',
-      reason: null,
+      reason: input.path === 'request_changes' ? input.note : null,
       receipt: `sample-skip-${input.operationId}`,
     }
   }
