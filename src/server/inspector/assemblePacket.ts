@@ -258,7 +258,8 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
         sectionDepth = heading
       }
     } else {
-      let rest = line.replace(/^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?(?:criterion\s*:?\s+)?/i, '')
+      const prefix = /^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?(criterion\s*:?\s+)?/i.exec(line)
+      let rest = line.slice(prefix?.[0].length ?? 0)
       const ids: string[] = []
       const mentioned = matchIds(rest)
       for (const id of mentioned) {
@@ -274,7 +275,7 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
         inSummary = false
         depth = 0
         foreignLabel = ids.length === 1 && sectionIds.length > 0 && !sectionIds.includes(ids[0]!)
-          && !rest.trim() && !/^\W*criterion\b/i.test(line)
+          && !rest.trim() && !prefix?.[1]
       } else if (ids.length && (/^\s*(?:[:–—(\[-]|(?:PASS(?:ED)?|OK)\b)/.test(rest) || /^\s*(?:fail(?:ed)?|not ok)\b/i.test(rest))) {
         inline = ids
         if (!depth || active.length > 1) {

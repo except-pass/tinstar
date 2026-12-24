@@ -880,6 +880,8 @@ describe('Inspector assembler', () => {
     ['[independent check] AC-01 PASS, AC-02 PASS', ['pass', 'pass']],
     ['AC-01: \nPASS\nAC-02: \nPASS', ['pass', 'pass']],
     ['## AC-01\nObserved A\nAC-02:\nPASS', ['unknown', 'pass']],
+    ...['Criterion AC-02', '- Criterion AC-02', '1. Criterion AC-02', '2) Criterion: AC-02', '- [x] Criterion AC-02'].map(label =>
+      [`## AC-01\nObserved A\n${label}\nPASS`, ['unknown', 'pass']] as const),
     ['## AC-01\n**Login works**\nPASS\n## AC-02\n**Depends on AC-01**\nPASS', ['pass', 'pass']],
     ['## AC-01 and AC-02\nAC-01\nPASS\nAC-02\nPASS', ['pass', 'pass']],
   ] as const)('keeps the clear reading of %s', (text, expected) => {
