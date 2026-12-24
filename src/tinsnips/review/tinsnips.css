@@ -243,7 +243,8 @@ body,button,dialog{overflow-wrap:anywhere}
 .topic-list{margin:18px 0 8px}
 .topic-list .line{padding:14px 0}
 .topic-reading{display:block;margin-top:4px;color:var(--dim);font-size:.82rem;font-weight:400;letter-spacing:0}
-.topic-list .btn{flex:none;width:96px;justify-content:center}
+.topic-list .line{flex-wrap:nowrap}
+.topic-list .line .btn{flex:none;width:96px;min-width:0;justify-content:center}
 .topic-run{display:grid;gap:8px;margin:14px 0}
 .topic-run .btn{justify-self:start}
 .taken-out{margin:18px 0 8px}

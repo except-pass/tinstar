@@ -21,6 +21,8 @@ interface TopicDialogProps {
   onToggle: (id: string) => void
   onCancel: () => void
   onConfirm: () => void
+  /** Takes all cards out of the topic. Nothing is accepted. */
+  onTakeAllOut: () => void
   onCloseReceipts: () => void
 }
 
@@ -60,6 +62,7 @@ export function TopicDialog({
   onToggle,
   onCancel,
   onConfirm,
+  onTakeAllOut,
   onCloseReceipts,
 }: TopicDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
@@ -149,7 +152,9 @@ export function TopicDialog({
         ) : (
           <>
             <p>{progress ? progressSentence(progress) : reading ? `${readingSentence(reading)}.` : n === 0 ? 'No card is ticked.' : (confirming ? 'Only these cards will be accepted.' : `${n} ${n === 1 ? 'card' : 'cards'} selected.`)}</p>
-            {progress ? <p className="notice">You can close this list. The cards are accepted in the meantime.</p> : reading || n === 0 ? null : !actionsEnabled ? (
+            {progress ? <p className="notice">You can close this list. The cards are accepted in the meantime.</p> : reading ? null : n === 0 ? (
+              <button className="btn" type="button" onClick={onTakeAllOut}>Show them one by one</button>
+            ) : !actionsEnabled ? (
               <p className="notice">{liveActionsNotice ?? 'Live actions are switched off.'}</p>
             ) : blocked.length ? (
               <p className="notice">{blocked.join(', ')} may not be accepted here. Take {blocked.length === 1 ? 'this card' : 'these cards'} out of the list.</p>
