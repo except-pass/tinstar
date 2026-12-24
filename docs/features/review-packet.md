@@ -84,6 +84,17 @@ Mentioning another ID in prose does not start a new section. A separate
 that names just one criterion applies to that criterion. A shared failure
 outside the sections can affect every named criterion.
 
+Two layouts do not say which criterion passed, so a pass that rests only on
+one of them becomes `unknown`:
+
+- a line with only an ID inside another criterion's section, followed by a
+  result that names no criterion
+- a general `PASS` under a heading or label that names several criteria
+
+A clear pass for the criterion in the same text still counts. Otherwise
+Inspector uses an earlier clear pass if no failure followed it, or shows the
+worker's clear pass as a worker report. Explicit outcomes are unaffected.
+
 For a regression check, keep both results on one line, for example
 ``FAILED (`2 !== 3`) before fix, PASSED (`11.6ms`)``. Inspector reads this
 as a pass for that check. A separate failure still counts, and the finding

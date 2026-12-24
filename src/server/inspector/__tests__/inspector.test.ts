@@ -843,6 +843,126 @@ describe('Inspector assembler', () => {
     expect(packet.recommendation.eligible).toBe(false)
   })
 
+  const threePlan = { ...basePlan, criteria: ['AC-01', 'AC-02', 'AC-03'].map(criterion_id => ({ ...basePlan.criteria[0]!, criterion_id })) }
+
+  function expectStates(text: string, expected: readonly string[], plan = basePlan) {
+    for (const packet of [logPacket(text, plan), commentPacket(text, plan)]) {
+      expect(packet.findings.map(f => f.state), text).toEqual([...expected])
+    }
+  }
+
+  it("does not prove a requirement from a bare label in another requirement's section", () => {
+    expectStates('## AC-01\nObserved A\nAC-02\nPASS', ['unknown', 'unknown'])
+    expectStates('## AC-01\nPASS\nDepends on:\n- AC-02\nOverall run: PASS', ['pass', 'unknown'])
+    expectStates('## AC-01\nObserved A\nAC-02\nPASS\n## AC-02\nPASS', ['unknown', 'pass'])
+  })
+
+  it('does not count a general pass under a heading that names several requirements', () => {
+    expectStates('## AC-01 and AC-02\nPASS', ['unknown', 'unknown'])
+    expectStates('## AC-01 and AC-02\nPASS\nAC-01: PASS', ['pass', 'unknown'])
+    expectStates('## AC-01 and AC-02\nPASS\n## AC-02\nPASS', ['unknown', 'pass'])
+  })
+
+  it.each([
+    ['## AC-01 and AC-02\nPASS\n## AC-02\nPASS using the AC-01 fixture', ['unknown', 'pass', 'missing']],
+    ['## AC-01 and AC-02\nPASS\n## AC-03\nPASS, same fixture as AC-01', ['unknown', 'unknown', 'pass']],
+    ['## AC-01\nObserved\nAC-02\nPASS\n## AC-02\nRerun PASS after AC-01', ['unknown', 'pass', 'missing']],
+    ['## AC-01 and AC-02\nPASS\nAC-01 should show PASS but was not run', ['unknown', 'unknown', 'missing']],
+  ] as const)('counts an own pass only for the requirement that receives the line in %s', (text, expected) => {
+    expectStates(text, expected, threePlan)
+  })
+
+  it.each([
+    ['## AC-01\nPASS\n## AC-02\nFAIL: broke after loading the AC-01 fixture', ['pass', 'fail']],
+    ...['1 test failed: AC-02', 'FAIL: AC-02 crashed', '- **AC-02**: 2 failed', '| AC-02 | 2 failed |'].map(line =>
+      [`## AC-01\nPASS\n## AC-02\nPASS\n## Summary\n${line}`, ['pass', 'fail']] as const),
+    ['## AC-01\nPASS\n## AC-02\nPASS\n## Summary\n3 failed', ['fail', 'fail']],
+    ['[independent check] AC-01 PASS, AC-02 PASS', ['pass', 'pass']],
+    ['AC-01: \nPASS\nAC-02: \nPASS', ['pass', 'pass']],
+    ['## AC-01\nObserved A\nAC-02:\nPASS', ['unknown', 'pass']],
+    ...['Criterion AC-02', '- Criterion AC-02', '1. Criterion AC-02', '2) Criterion: AC-02', '- [x] Criterion AC-02'].map(label =>
+      [`## AC-01\nObserved A\n${label}\nPASS`, ['unknown', 'pass']] as const),
+    ['## AC-01\n**Login works**\nPASS\n## AC-02\n**Depends on AC-01**\nPASS', ['pass', 'pass']],
+    ['## AC-01 and AC-02\nAC-01\nPASS\nAC-02\nPASS', ['pass', 'pass']],
+  ] as const)('keeps the clear reading of %s', (text, expected) => {
+    expectStates(text, expected)
+  })
+
+  it('keeps the clear reading of a bare label under a heading that names several requirements', () => {
+    expectStates('# Verification AC-01 to AC-03\nAC-01\nPASS\nAC-02\nPASS\nAC-03\nPASS', ['pass', 'pass', 'pass'], threePlan)
+    expectStates('## AC-01 and AC-03\nAC-02\nPASS', ['unknown', 'pass', 'unknown'], threePlan)
+  })
+
+  it('keeps the existing reading of a pass that lists three requirements', () => {
+    expectStates('[independent check] AC-01, AC-02, and AC-03 PASS', ['pass', 'pass', 'pass'], threePlan)
+    expectStates('AC-01, AC-02, and AC-03 PASS', ['missing', 'missing', 'missing'], threePlan)
+  })
+
+  it('never applies the unclear mark to an explicit outcome', () => {
+    const body = '## AC-01 and AC-02\nPASS'
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [{ id: 'check', created_at: recent, body, build_revision: 'rev-2', outcome: 'pass' }] },
+      attachments: { status: 'available', items: [] },
+    })
+    expect(packet.findings.map(f => f.state)).toEqual(['pass', 'pass'])
+  })
+
+  function passThenUnclear(kind: 'worker_report' | 'independent_check', failed: boolean) {
+    return assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [
+        { id: '1', created_at: old, body: 'AC-01: PASS\nAC-02: PASS', build_revision: 'rev-2', kind },
+        ...(failed ? [{ id: '2', created_at: recent, body: 'AC-01: FAIL timeout\nAC-02: FAIL timeout', build_revision: 'rev-2', kind }] : []),
+        { id: '3', created_at: '2026-12-22T13:30:00Z', body: '## AC-01 and AC-02\nPASS', build_revision: 'rev-2', kind },
+      ] },
+      attachments: { status: 'available', items: [] },
+    }).findings
+  }
+
+  it.each(['worker_report', 'independent_check'] as const)('keeps an earlier clear %s pass when no failure followed it', kind => {
+    for (const finding of passThenUnclear(kind, false)) {
+      expect(finding).toMatchObject({ state: 'pass', evidence_ids: ['comment-1'] })
+    }
+  })
+
+  it.each([
+    ['worker_report', 'fail'],
+    ['independent_check', 'unknown'],
+  ] as const)('does not revive an earlier clear %s pass after a failure', (kind, state) => {
+    expect(passThenUnclear(kind, true).map(f => f.state)).toEqual([state, state])
+  })
+
+  it.each([
+    ['before', ['worker pass', 'unclear check'], 'pass'],
+    ['after', ['unclear check', 'worker pass'], 'pass'],
+    ['before, with a worker failure in between', ['worker pass', 'worker fail', 'unclear check'], 'unknown'],
+    ['before, with an independent failure in between', ['worker pass', 'independent fail', 'unclear check'], 'unknown'],
+    ['after, with a later worker failure', ['unclear check', 'worker pass', 'worker fail'], 'fail'],
+  ] as const)('shows a clear worker pass %s an unclear independent pass as the worker report', (_, steps, state) => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: steps.map((step, i) => ({
+        id: step, created_at: `2026-12-22T12:0${i}:00Z`, build_revision: 'rev-2',
+        kind: step.startsWith('worker') ? 'worker_report' as const : 'independent_check' as const,
+        body: step === 'unclear check' ? '## AC-01 and AC-02\nPASS'
+          : step === 'worker pass' ? 'AC-01: PASS\nAC-02: PASS' : 'AC-01: FAIL\nAC-02: FAIL',
+      })) },
+      attachments: { status: 'available', items: [] },
+    })
+    for (const finding of packet.findings) {
+      expect(finding.state).toBe(state)
+      if (state === 'pass') {
+        expect(finding).toMatchObject({
+          basis: 'reported', evidence_ids: ['comment-worker pass'],
+          checked_at: `2026-12-22T12:0${steps.findIndex(step => step === 'worker pass')}:00.000Z`,
+        })
+        expect(finding.note).toContain('Worker reported pass (not yet independently verified): ')
+      }
+    }
+    expect(packet.recommendation.action).not.toBe('accept')
+  })
+
   it('narrows a group heading to each named section', () => {
     const plan = { ...basePlan, criteria: ['load', 'edit', 'sort', 'undo', 'save'].map(criterion_id =>
       ({ ...basePlan.criteria[0]!, criterion_id })) }
