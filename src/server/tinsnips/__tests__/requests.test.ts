@@ -13,7 +13,9 @@ import type { CardSource } from '../source'
 import { TinsnipsStore } from '../store'
 
 const verdictFor = (packet: ReviewPacket) => ({ packet_version: packet.packet_version, review_cycle_id: packet.review_cycle_id,
-  logged_at: new Date().toISOString(), recommendation: packet.recommendation, findings: packet.findings })
+  logged_at: new Date().toISOString(), recommendation: packet.recommendation, findings: packet.findings,
+  owner_note: { asked_for: 'Keep the sample checkout easy to finish.', got: 'The sample screen shows the requested change.',
+    not_perfect: null, question: packet.recommendation.remaining_question ?? 'Accept this?', more: 'Inspector recorded the sample proof for this card.' } })
 const unclear: Reviewer = async (_source, _target, packet) => verdictFor(packet)
 
 async function setup(liveActions = false) {
@@ -25,7 +27,7 @@ async function setup(liveActions = false) {
   const other = new IsolatedSource(join(root, 'control'), live, structuredClone(packets))
   for (const row of fixture.cards) if (row.verdict) for (const db of [store, live]) db.saveVerdict(row.packet.card_key, row.verdict)
   const switchLive = (on: boolean) => writeFile(join(root, 'config.json'),
-    JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) }, tinsnips: { liveActions: on, no_write_hosts: ['demo-computer'] } }))
+    JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) }, tinsnips: { liveActions: on, no_write_hosts: ['demo-computer'], live_action_cards: on ? ['DEMO-202'] : [] } }))
   await switchLive(liveActions)
   await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': live.latestVerdict('DEMO-202')!.logged_at }))
   const servers: Array<ReturnType<typeof createServer>> = []

@@ -7,6 +7,7 @@ import type {
   TinsnipsQueueCard,
 } from '../../shared/tinsnipsApi'
 import type { CheckDetailOverlay, PacketPresentationOverlay } from '../presentation'
+import { readOwnerNote } from '../../shared/ownerNote'
 import type {
   CardAnswer,
   CardDetail,
@@ -53,6 +54,7 @@ function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     packetVersion: card.packet_version,
     verdictAt: card.verdict_at ?? null,
     ownerQuestion: card.owner_question ?? null,
+    liveActionAllowed: card.live_action_allowed !== false,
   }
 }
 
@@ -77,6 +79,8 @@ export function mapQueueAnswer(answer: TinsnipsQueueAnswer): QueueAnswer {
     liveActionsEnabled: answer.live_actions_enabled,
     liveActionsNotice: answer.live_actions_notice,
     coverageReason: answer.coverage.complete ? null : answer.coverage.reason,
+    ageMs: answer.age_ms,
+    refreshing: answer.refreshing,
     counts: {
       needs: answer.counts.needs_input,
       recommended: answer.counts.recommended,
@@ -268,6 +272,10 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     })),
     problem: context?.problem === question || context?.problem === packet.recommendation.remaining_question ? 'Not recorded' : recorded(context?.problem, 'Not recorded'),
     askedFor: recorded(context?.original_design_intent, 'Not recorded'),
+    ownerNote: (() => {
+      const note = readOwnerNote(answer.owner_note ?? answer.verdict)
+      return note ? { askedFor: note.asked_for, got: note.got, notPerfect: note.not_perfect ?? null, question: note.question, more: note.more } : null
+    })(),
     environment: context?.site_or_env?.trim().toLowerCase() === 'unspecified' ? null : supplied(context?.site_or_env),
     recordings: answer.media.filter(item => item.current && item.access === 'available' && item.mime_type.startsWith('video/'))
       .map(item => ({ src: item.media_url, label: item.filename })),

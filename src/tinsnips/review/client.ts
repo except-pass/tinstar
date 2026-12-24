@@ -24,10 +24,11 @@ export interface ApproveItem {
 
 export interface TinSnipsClient {
   readonly sample: boolean
-  loadQueue(onCount?: (count: number) => void): Promise<QueueAnswer>
+  loadQueue(onCount?: (count: number) => void, wait?: boolean): Promise<QueueAnswer>
   loadCard(cardId: string): Promise<CardAnswer>
   refreshEvidence(cardId: string, operationId: string): Promise<CardAnswer>
   skip(input: SkipInput): Promise<CardReceipt>
+  restoreSkip(cardId: string): Promise<void>
   approve(
     items: ApproveItem[],
     snapshotId: string,

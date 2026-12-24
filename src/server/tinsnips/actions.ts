@@ -10,12 +10,13 @@ import {
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import type { JiraWork } from '../reconciliation/jiraWork'
 import type { JiraTransition } from '../reconciliation/jiraWorkRules'
-import { releasedResults, loadTinsnipsConfig } from './config'
+import { releasedResults, loadTinsnipsConfig, liveActionAllowed } from './config'
 import type { TestIdentity } from './config'
 import { testActor, writeAs } from './testIdentity'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed } from './identity'
 import { approvalDestination } from './hold'
 import { cardHold, rankCard, resolveCardTarget, reviewedPacket, staleReason } from './queue'
+import { cardReady } from './ready'
 import { Reviews, type Reviewer } from './review'
 import { readReleases } from './openPoints'
 import { IsolatedSource } from './isolated'
@@ -75,10 +76,27 @@ export class Actions {
 
   private async authorize(scope: Scope, req: IncomingMessage, login: string) {
     await this.authorizeOwner(req, login)
-    if (scope.source.kind === 'live' && (!(await loadTinsnipsConfig(this.root)).liveActions || !scope.target))
-      throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
+    if (scope.source.kind === 'live') {
+      const config = await loadTinsnipsConfig(this.root)
+      if (!config.liveActions || !config.liveActionCards.length || !scope.target)
+        throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
+    }
     const refused = await scope.refuseWrite(req)
     if (refused) throw new Refused(refused)
+  }
+
+  /** Rechecked immediately before a write so a card taken off the list cannot move. */
+  private async assertLiveCard(scope: Scope, cardKey: string) {
+    if (scope.source.kind !== 'live') return
+    const config = await loadTinsnipsConfig(this.root)
+    if (!liveActionAllowed(config, cardKey) || !scope.target) throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
+  }
+
+  /** Puts a card that the owner skipped back on the list. The same rules as for the skip itself. */
+  async restoreSkip(scope: Scope, cardKey: string, login: string, req: IncomingMessage) {
+    await this.authorize(scope, req, login)
+    await this.assertLiveCard(scope, cardKey)
+    scope.store.clearSkip(cardKey)
   }
 
   async read(id: string, login: string, req: IncomingMessage) {
@@ -141,12 +159,15 @@ export class Actions {
     if (!target || target.id !== frozen.target_id) throw new Conflict(changed)
     const raw = await scope.source.readPacket(target)
     const hold = cardHold(raw, await scope.source.readHold?.(target))
-    const verdict = scope.store.latestVerdict(target.key, target.id, scope.source.kind === 'live' ? releasedResults(this.root) : undefined)
+    const live = scope.source.kind === 'live'
+    const released = live ? releasedResults(this.root) : undefined
+    const verdict = scope.store.latestVerdict(target.key, target.id, released)
+    if (!cardReady(target.key, verdict, released, live)) throw new Conflict(changed)
     // A result that was current when the owner chose the card must still be current.
     const stale = staleReason(raw, verdict)
     if (stale && frozen.verdict_currency === 'current') throw new Conflict(stale)
     const packet = reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id))
-    const release = scope.source.kind === 'live' ? readReleases(this.root).open[target.key] : undefined
+    const release = live ? readReleases(this.root).open[target.key] : undefined
     const rank = rankCard({ packet, verdict, readStatus: 'found', hold: hold?.text, release })
     if (rank.decision?.answerable === false) throw new Conflict(QUESTION_INCOMPLETE)
     const skip = scope.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
@@ -181,17 +202,20 @@ export class Actions {
       await this.authorize(scope, req, login)
       const snapshot = tinsnipsQueueAnswerSchema.safeParse(scope.store.snapshot(request.snapshot_id))
       if (!snapshot.success || snapshot.data.scope !== request.scope) throw new Conflict('Reload the queue before selecting cards.')
-      const items = request.items.map(ref => {
+      const items = []
+      for (const ref of request.items) {
         const row = snapshot.data.cards.find(row => row.card_key === ref.card_key)
         const destination = approvalDestination(row?.destination)
         if (row?.question_incomplete) throw new Conflict(QUESTION_INCOMPLETE)
+        if (scope.source.kind === 'live' && row && row.live_action_allowed === false) throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
+        if (row) await this.assertLiveCard(scope, row.card_key)
         if (!row || row.verdict_at !== ref.verdict_at || (row.owner_question ?? null) !== ref.question || row.packet_version !== ref.packet_version || !destination || row.hold || row.read_status !== 'found'
           || (!row.eligible && (request.purpose === 'batch' || row.bucket !== 'needs_input'))) throw new Conflict(changed)
-        return { card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at,
+        items.push({ card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at,
           approval_text: row.approval_text, open_text: row.open_text ?? null, question: row.owner_question ?? null, review_cycle_id: row.review_cycle_id, packet_version: row.packet_version, contract_version: row.contract_version,
           build_revision: row.build_revision, verdict_currency: row.verdict_currency, destination, skip_path: row.skip_path,
-          verb: destination === 'Done' ? 'Accept Final' : 'Accept Review' }
-      })
+          verb: destination === 'Done' ? 'Accept Final' : 'Accept Review' })
+      }
       const selection = tinsnipsSelectionAnswerSchema.parse({
         selection_id: randomUUID(), snapshot_id: request.snapshot_id, scope: request.scope, owner: login,
         purpose: request.purpose, filter: request.filter, items, destinations: items.map(({ card_key, verb, destination }) => ({ card_key, verb, destination })),
@@ -207,6 +231,7 @@ export class Actions {
       const request = tinsnipsSkipRequestSchema.parse(input)
       const scope = this.scopes[request.scope]
       await this.authorize(scope, req, login)
+      await this.assertLiveCard(scope, request.card_key)
       return this.skip(scope, request, entry, req)
     }
     const request = tinsnipsApproveRequestSchema.parse(input)
@@ -227,6 +252,7 @@ export class Actions {
       const check = async () => {
         await this.checkApproval(scope, frozen, selection.purpose)
         await this.authorize(scope, req, login)
+        await this.assertLiveCard(scope, frozen.card_key)
       }
       try {
         await check()
@@ -256,11 +282,13 @@ export class Actions {
       if (packet.packet_version !== request.packet_version || packet.review_cycle_id !== request.review_cycle_id
         || packet.card_key !== request.card_key) throw new Conflict(changed)
       await this.authorize(scope, req, entry.login)
+      await this.assertLiveCard(scope, request.card_key)
       return packet
     }
     const packet = await check()
+    const laterReceipt = `${target.key} stays in Ready for Review. Show it again to put it back on your list.`
     const item: Item = { card_key: target.key, card_title: packet.card_title, result: request.path === 'more_evidence' ? 'uncertain' : 'skipped',
-      reason: request.reason ?? request.path, receipt: request.operation_id, destination: null, read_back_at: now() }
+      reason: request.reason ?? request.path, receipt: request.path === 'later' ? laterReceipt : request.operation_id, destination: null, read_back_at: now() }
     answer.items = [item]
     answer.skip = { ...item, path: request.path, evidence_request: request.path !== 'more_evidence' ? null : {
       request_id: request.operation_id, card_key: target.key, review_cycle_id: packet.review_cycle_id,
@@ -278,6 +306,12 @@ export class Actions {
       await this.reviews.run(scope, target, packet, answer.review, answer.skip.evidence_request, () => this.save(scope, entry), true)
       item.result = 'skipped'
       item.reason = answer.skip.evidence_request.result?.blocker ?? answer.review.review_run.message
+      item.receipt = `${target.key} stays in Ready for Review while more evidence is gathered.`
+      answer.skip = { ...answer.skip, ...item, path: request.path, evidence_request: answer.skip.evidence_request }
+    }
+    if (request.path === 'request_changes' && item.result === 'skipped') {
+      item.receipt = `${target.key} moved to Queued in Jira with your reason. If this was a mistake, move it back to Ready for Review in Jira.`
+      answer.skip = { ...answer.skip!, ...item, path: request.path, evidence_request: null }
     }
     this.save(scope, entry)
     return tinsnipsOperationAnswerSchema.parse(answer)
@@ -311,6 +345,9 @@ export class Actions {
         }
         item.result = write.verb === 'Reject Review' ? 'skipped' : 'accepted'
         item.reason = typeof item.approval_text === 'string' ? item.approval_text : write.reason ?? null
+        item.receipt = write.verb === 'Reject Review'
+          ? `${item.card_key} moved to Queued in Jira with your reason. If this was a mistake, move it back to Ready for Review in Jira.`
+          : `${item.card_key} moved to ${item.destination ?? 'the next status'} in Jira. If this was a mistake, move it back to Ready for Review in Jira.`
       } else if (result.outcome === 'not-saved') {
         // A skipped approval leaves the card alone. A refused return is a failure: the owner asked for it.
         item.result = stale && write.verb !== 'Reject Review' ? 'skipped' : 'failed'

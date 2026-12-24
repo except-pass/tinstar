@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
 import { inspectorChecks } from '../../src/server/tinsnips/findings'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
@@ -22,6 +22,7 @@ it('lists what Inspector found, with its proof links, on a card without a list o
   render(<DetailView card={mapCardAnswer(answer).card} gathering={false} sample actionsEnabled position={1} total={1} changedMeanwhile={false} stagedApproval={false}
     restore={null} busy={false} actionError={null} receiptMessage={null} refreshing={false} remainingApprovals={0} onClose={none} onSkip={none}
     onApprove={none} onStageApproval={none} onRefreshEvidence={none} onLeaveForEvidence={none} onRestoreUsed={none} onApproveRest={none} />)
+  fireEvent.click(screen.getByText('more'))
   expect(screen.getByText('2 checks')).toBeInTheDocument()
   expect(screen.queryByText(/OMITTED|no-criteria|Named nowhere/)).not.toBeInTheDocument()
   const row = (name: string) => within(screen.getByText(name).closest('.check') as HTMLElement)

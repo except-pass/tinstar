@@ -33,6 +33,8 @@ const speak: Speak = async (text, path) => {
 const verdict = (question: string | null) => reviewerVerdictRefSchema.parse({
   packet_version: packet.packet_version, review_cycle_id: packet.review_cycle_id, logged_at: '2026-01-05T13:00:00Z',
   recommendation: { ...packet.recommendation, remaining_question: question },
+  owner_note: { asked_for: 'Keep the lamp easy to dim.', got: 'The lamp dims as asked.', not_perfect: null,
+    question: question ?? 'Accept this?', more: 'Inspector recorded the sample proof for this card.' },
 })
 
 beforeEach(() => {

@@ -1,3 +1,4 @@
+import { apiFetch } from '../../apiClient'
 import { SelectionChanged } from './client'
 import {
   TINSNIPS_API_BASE,
@@ -23,6 +24,32 @@ class LostAnswerError extends Error {
 
 function isLostAnswer(err: unknown): boolean {
   return err instanceof LostAnswerError || err instanceof TypeError
+}
+
+function isRetryableRead(err: unknown): boolean {
+  return isLostAnswer(err) || (err instanceof Error && /could not be read|BACKEND_UNAVAILABLE|Failed to fetch|NetworkError/i.test(err.message))
+}
+
+function readFailure(err: unknown): Error {
+  if (err instanceof Error && err.message && err.message !== 'The server answer was lost.'
+    && err.message !== 'The server answer could not be read.') return err
+  return new Error('The review page could not read the server. Try again.')
+}
+
+async function readWithRetry<T>(read: () => Promise<T>): Promise<T> {
+  const started = Date.now()
+  let last: unknown
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      return await read()
+    } catch (err) {
+      last = err
+      if (!isRetryableRead(err) || attempt === 3 || Date.now() - started >= 10_000) break
+      const pause = Math.min(2500, 800 * (attempt + 1), Math.max(0, 10_000 - (Date.now() - started)))
+      if (pause) await new Promise(resolve => setTimeout(resolve, pause))
+    }
+  }
+  throw readFailure(last)
 }
 
 async function readJson(response: Response): Promise<unknown> {
@@ -70,7 +97,7 @@ function skipReceiptFrom(operation: TinsnipsOperationAnswer, cardId: string): Ca
   if (skip) {
     return {
       id: skip.card_key,
-      title: skip.card_key,
+      title: operation.items.find(entry => entry.card_key === skip.card_key)?.card_title ?? skip.card_key,
       destination: null,
       result: asResult(skip.result),
       reason: skip.reason,
@@ -96,31 +123,35 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     return this.scope === 'isolated'
   }
 
-  async loadQueue(onCount?: (count: number) => void): Promise<QueueAnswer> {
-    const url = `${TINSNIPS_API_BASE}/queue?scope=${this.scope}`
-    if (onCount) {
-      // Progress is optional. A proxy that drops HEAD must not prevent reading the queue.
-      const progress = await fetch(`${url}&progress=1`, { method: 'HEAD', headers: UI_HEADERS }).catch(() => null)
-      const count = progress?.ok && progress.headers.get('X-TinSnips-Count')
-      if (count && /^\d+$/.test(count)) onCount(Number(count))
-    }
-    const response = await fetch(url, { headers: UI_HEADERS })
-    const parsed = await readOk(response, (value) => tinsnipsQueueOkSchema.parse(value))
-    // A mismatched response could show test records on the live page or vice versa.
-    if (parsed.data.scope !== this.scope) throw new Error('The queue returned the wrong record set. Reload the page.')
-    return mapQueueAnswer(parsed.data)
+  async loadQueue(onCount?: (count: number) => void, wait = false): Promise<QueueAnswer> {
+    return readWithRetry(async () => {
+      const url = `${TINSNIPS_API_BASE}/queue?scope=${this.scope}${wait ? '&wait=1' : ''}`
+      if (onCount) {
+        // Progress is optional. A proxy that drops HEAD must not prevent reading the queue.
+        const progress = await apiFetch(`${TINSNIPS_API_BASE}/queue?scope=${this.scope}&progress=1`, { method: 'HEAD', headers: UI_HEADERS }).catch(() => null)
+        const count = progress?.ok && progress.headers.get('X-TinSnips-Count')
+        if (count && /^\d+$/.test(count)) onCount(Number(count))
+      }
+      const response = await apiFetch(url, { headers: UI_HEADERS })
+      const parsed = await readOk(response, (value) => tinsnipsQueueOkSchema.parse(value))
+      // A mismatched response could show test records on the live page or vice versa.
+      if (parsed.data.scope !== this.scope) throw new Error('The queue returned the wrong record set. Reload the page.')
+      return mapQueueAnswer(parsed.data)
+    })
   }
 
   async loadCard(cardId: string): Promise<CardAnswer> {
-    const response = await fetch(`${TINSNIPS_API_BASE}/card/${encodeURIComponent(cardId)}?scope=${this.scope}`, { headers: UI_HEADERS })
-    const parsed = await readOk(response, (value) => tinsnipsCardOkSchema.parse(value))
-    if (parsed.data.record_kind !== this.scope) throw new Error('This card belongs to a different record set.')
-    return mapCardAnswer(parsed.data)
+    return readWithRetry(async () => {
+      const response = await apiFetch(`${TINSNIPS_API_BASE}/card/${encodeURIComponent(cardId)}?scope=${this.scope}`, { headers: UI_HEADERS })
+      const parsed = await readOk(response, (value) => tinsnipsCardOkSchema.parse(value))
+      if (parsed.data.record_kind !== this.scope) throw new Error('This card belongs to a different record set.')
+      return mapCardAnswer(parsed.data)
+    })
   }
 
   async refreshEvidence(cardId: string, operationId: string): Promise<CardAnswer> {
     const post = async () => {
-      const response = await fetch(`${TINSNIPS_API_BASE}/review/${encodeURIComponent(cardId)}`, {
+      const response = await apiFetch(`${TINSNIPS_API_BASE}/review/${encodeURIComponent(cardId)}`, {
         method: 'POST',
         headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
         body: JSON.stringify({ scope: this.scope, operation_id: operationId, kind: 'refresh' }),
@@ -138,7 +169,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
 
   async skip(input: SkipInput): Promise<CardReceipt> {
     const post = async () => {
-      const response = await fetch(`${TINSNIPS_API_BASE}/skip`, {
+      const response = await apiFetch(`${TINSNIPS_API_BASE}/skip`, {
         method: 'POST',
         headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -159,8 +190,19 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return await post()
     } catch (err) {
       if (!isLostAnswer(err)) throw err
+      const found = await this.readOperation(input.operationId)
+      if (found) return skipReceiptFrom(found, input.cardId)
       return post()
     }
+  }
+
+  async restoreSkip(cardId: string): Promise<void> {
+    const response = await apiFetch(`${TINSNIPS_API_BASE}/restore-skip`, {
+      method: 'POST',
+      headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: this.scope, card_key: cardId }),
+    })
+    await readOk(response, (value) => value)
   }
 
   async approve(
@@ -170,7 +212,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     purpose: 'single' | 'batch',
   ): Promise<CardReceipt[]> {
     const select = async () => {
-      const selectionResponse = await fetch(`${TINSNIPS_API_BASE}/selection`, {
+      const selectionResponse = await apiFetch(`${TINSNIPS_API_BASE}/selection`, {
         method: 'POST',
         headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -205,7 +247,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     }
 
     const postApprove = async () => {
-      const approveResponse = await fetch(`${TINSNIPS_API_BASE}/approve`, {
+      const approveResponse = await apiFetch(`${TINSNIPS_API_BASE}/approve`, {
         method: 'POST',
         headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -223,7 +265,19 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return await postApprove()
     } catch (err) {
       if (!isLostAnswer(err)) throw err
+      const found = await this.readOperation(intent.approveOperationId)
+      if (found) return receiptsFrom(found)
       return postApprove()
+    }
+  }
+
+  private async readOperation(id: string): Promise<TinsnipsOperationAnswer | null> {
+    try {
+      const response = await apiFetch(`${TINSNIPS_API_BASE}/operation/${encodeURIComponent(id)}`, { headers: UI_HEADERS })
+      if (response.status === 404) return null
+      return (await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))).data
+    } catch {
+      return null
     }
   }
 }

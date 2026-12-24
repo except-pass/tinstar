@@ -15,7 +15,7 @@ describe('TinSnips queue screen', () => {
     expect(screen.getByRole('button', { name: 'All' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: 'Needs input' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Recommended' })).toBeInTheDocument()
-    expect(screen.getByText('4 cards still gathering evidence')).toBeInTheDocument()
+    expect(screen.getByText(/ready for you, .* being prepared/)).toBeInTheDocument()
     expect(screen.getByText('TEST RECORDS')).toBeInTheDocument()
     expect(screen.queryByText('Live actions are switched off.')).not.toBeInTheDocument()
     expect(screen.queryByText('Prototype')).not.toBeInTheDocument()
@@ -29,7 +29,7 @@ describe('TinSnips queue screen', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Needs input' }))
     expect(screen.getByText('Confirm sample cart footer spacing')).toBeInTheDocument()
     expect(screen.queryByText('Keep sample export jobs idempotent')).not.toBeInTheDocument()
-    expect(screen.queryByText('4 cards still gathering evidence')).not.toBeInTheDocument()
+    expect(screen.queryByText(/being prepared/)).not.toBeInTheDocument()
   })
 
   it('searches by title or card id', async () => {
@@ -65,8 +65,8 @@ it('finds a gathering card by exact key or number under every filter, with read-
   }
   fireEvent.click(screen.getByRole('button', { name: /Collect missing sample reconnect proof/ }))
   const dialog = within(await screen.findByRole('dialog', { name: 'Collect missing sample reconnect proof' }))
-  expect(dialog.getByText('Still gathering evidence')).toBeVisible()
-  expect(dialog.getByRole('button', { name: 'Skip' })).toBeDisabled()
-  expect(dialog.getByRole('button', { name: 'Approve' })).toBeDisabled()
+  expect(dialog.getByText('This card is still being prepared.')).toBeVisible()
+  expect(dialog.queryByRole('button', { name: 'Skip' })).toBeNull()
+  expect(dialog.queryByRole('button', { name: 'Approve' })).toBeNull()
   expect(dialog.queryByText('Refresh evidence')).toBeNull()
 })

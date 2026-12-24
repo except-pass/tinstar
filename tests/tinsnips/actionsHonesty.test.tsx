@@ -84,6 +84,8 @@ class FakeClient implements TinSnipsClient {
     return this.skipImpl(input)
   }
 
+  async restoreSkip(): Promise<void> {}
+
   approve(
     items: ApproveItem[],
     snapshotId: string,
@@ -229,7 +231,7 @@ describe('TinSnips action honesty', () => {
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     expect(await screen.findByText('No destination recorded.')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
     expect(screen.queryByText('Done')).not.toBeInTheDocument()
   })
 
@@ -241,17 +243,16 @@ describe('TinSnips action honesty', () => {
     const client = new FakeClient(queue, detailsFromQueue(queue))
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
-    expect(await screen.findByRole('button', { name: 'Approve' })).toBeDisabled()
-    const detail = screen.getByRole('dialog', { name: 'Keep sample export jobs idempotent' })
+    const detail = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })
+    expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Skip' })).not.toBeInTheDocument()
     fireEvent.pointerDown(detail, { pointerType: 'touch', clientX: 200, clientY: 100 })
     fireEvent.pointerUp(detail, { pointerType: 'touch', clientX: 10, clientY: 100 })
     expect(screen.queryByText('Skip DEMO-202?')).not.toBeInTheDocument()
-    expect(within(detail).getByText('Read only. Live actions are off.')).toBeInTheDocument()
+    expect(within(detail).getByText('Live actions are switched off.')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /Queue/ }))
-    fireEvent.click(screen.getByRole('button', { name: /Approve 2/ }))
-    const batch = screen.getByRole('dialog', { name: 'Approve 2 cards?' })
-    expect(within(batch).getByText('Live actions are switched off.')).toBeInTheDocument()
-    expect(within(batch).getByRole('button', { name: /Approve 2/ })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: /Approve 2/ })).not.toBeInTheDocument()
+    expect(screen.getByText('Live actions are switched off.')).toBeInTheDocument()
   })
 
   it('shows why this device may not decide in place of the buttons', async () => {
@@ -312,7 +313,7 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
     fireEvent.click(screen.getByText('Review later'))
     await screen.findByText('Lost answer')
-    fireEvent.click(screen.getByText('Request changes'))
+    fireEvent.click(screen.getByText('Send back'))
     fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Fix the button' } })
     fireEvent.click(screen.getByText('Save and continue'))
     await waitFor(() => expect(client.skipCalls).toHaveLength(2))
@@ -328,7 +329,7 @@ describe('TinSnips action honesty', () => {
     client.loadQueue = async () => { throw new Error('Queue offline') }
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     await screen.findByText(/Queue offline/)
-    expect(screen.getByRole('status')).toHaveTextContent('DEMO-203 · Approved · Waiting for Prod Release')
+    expect(screen.getByRole('status')).toHaveTextContent('DEMO-203 moved to Waiting for Prod Release in Jira.')
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 

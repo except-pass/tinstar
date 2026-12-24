@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { BrandMark, Icon } from './icons'
 import { needsInput, recommended, visibleCards } from './queue'
 import { CardThumb } from './thumb'
@@ -19,6 +20,14 @@ interface QueueViewProps {
   onOpenCard: (card: QueueCard) => void
 }
 
+function ageLabel(ageMs?: number): string | null {
+  if (ageMs == null || ageMs < 1000) return null
+  const seconds = Math.round(ageMs / 1000)
+  if (seconds < 60) return `Updated ${seconds} seconds ago`
+  const minutes = Math.round(seconds / 60)
+  return `Updated ${minutes} ${minutes === 1 ? 'minute' : 'minutes'} ago`
+}
+
 export function QueueView({
   answer,
   selectedCount,
@@ -37,9 +46,15 @@ export function QueueView({
   const counts = answer.counts
   const needs = needsInput(answer.cards)
   const rec = recommended(answer.cards)
-  const visible = visibleCards(answer, filter, search)
+  const [preparedOpen, setPreparedOpen] = useState(false)
   const term = search.trim()
-  const showGathering = filter === 'all' && !term && counts.gathering > 0
+  const ready = visibleCards(answer, filter, search)
+  const prepared = answer.cards.filter((card) => card.group === 'gathering' && !ready.includes(card)
+    && [card.id, card.area, card.title].join(' ').toLowerCase().includes(term.toLowerCase()))
+  const visible = filter === 'all' && preparedOpen ? [...ready, ...prepared] : ready
+  const showGathering = filter === 'all' && prepared.length > 0
+  const readyCount = needs.length + rec.length
+  const age = ageLabel(answer.ageMs)
 
   return (
     <main>
@@ -73,14 +88,18 @@ export function QueueView({
               <Icon id="play" size={17} />
               Spot-check
             </button>
-            <button className="btn green" type="button" onClick={onApproveBatch} disabled={selectedCount === 0}>
-              <Icon id="yes" size={17} />
-              Approve {selectedCount}
-            </button>
+            {(answer.sample || answer.liveActionsEnabled) ? (
+              <button className="btn green" type="button" onClick={onApproveBatch} disabled={selectedCount === 0}>
+                <Icon id="yes" size={17} />
+                Approve {selectedCount}
+              </button>
+            ) : (
+              <span className="notice">{answer.liveActionsNotice ?? 'Live actions are switched off.'}</span>
+            )}
           </div>
         </div>
       </section>
-      {selectedCount < rec.length && <button className="mint" type="button" onClick={onResetSelection}>
+      {(answer.sample || answer.liveActionsEnabled) && selectedCount < rec.length && <button className="mint" type="button" onClick={onResetSelection}>
         Select all {rec.length} recommended cards
       </button>}
       <div className="headline">
@@ -89,6 +108,7 @@ export function QueueView({
           <Icon id={searchOpen ? 'close' : 'search'} />
         </button>
       </div>
+      {age && <p className="notice">{age}</p>}
       <div className="searchbox" hidden={!searchOpen}>
         <input
           type="search"
@@ -119,8 +139,15 @@ export function QueueView({
       </div>
       {answer.coverageReason && <p className="notice">Incomplete queue · {answer.coverageReason}</p>}
       <section aria-label="Review cards">
+        {showGathering && (
+          <button className="foot prepared" type="button" aria-expanded={preparedOpen} onClick={() => setPreparedOpen(!preparedOpen)}>
+            <Icon id="clock" size={17} />
+            <span>{readyCount} ready for you, {prepared.length} being prepared</span>
+            <strong>{preparedOpen ? 'Hide list' : 'Show list'}</strong>
+          </button>
+        )}
         {visible.length === 0 ? (
-          <p className="empty">{term ? 'No matching cards.' : 'No cards left in this view.'}</p>
+          showGathering ? null : <p className="empty">{term ? 'No matching cards.' : 'No cards left in this view.'}</p>
         ) : (
           visible.map((card) => {
             const ask = needs.includes(card)
@@ -128,32 +155,24 @@ export function QueueView({
             const tone = gathering ? 'dim' : ask ? 'gold' : 'mint'
             return (
               <button key={card.id} className="row" type="button" onClick={() => onOpenCard(card)}>
-                <CardThumb card={card} sample={answer.sample} />
+                {gathering ? null : <CardThumb card={card} sample={answer.sample} />}
                 <span>
                   <span className="meta">
                     <span className={`card-key ${tone}`}>{card.id}</span>
-                    {card.area && card.area !== 'Not recorded' && <span className="area">· {card.area}</span>}
-                    {card.evidenceRequested ? ' · Evidence requested' : card.held ? ' · Held' : ''}
+                    {!gathering && card.area && card.area !== 'Not recorded' && <span className="area">· {card.area}</span>}
+                    {!gathering && (card.evidenceRequested ? ' · Evidence requested' : card.held ? ' · Held' : '')}
                   </span>
                   <h3>{card.title}</h3>
                 </span>
                 <span className={`status ${tone}`}>
                   <Icon id={gathering ? 'clock' : ask ? 'ask' : 'yes'} size={16} />
-                  {gathering ? 'Still gathering evidence' : ask ? 'Needs input' : 'Recommended'}
+                  {gathering ? 'Being prepared' : ask ? 'Needs input' : 'Recommended'}
                 </span>
               </button>
             )
           })
         )}
       </section>
-      <div>
-        {showGathering ? (
-          <div className="foot">
-            <Icon id="clock" size={17} />
-            {counts.gathering} {counts.gathering === 1 ? 'card' : 'cards'} still gathering evidence
-          </div>
-        ) : null}
-      </div>
     </main>
   )
 }

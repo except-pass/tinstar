@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
 import { ownerDecision, QUESTION_INCOMPLETE } from '../../src/shared/ownerDecision'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
@@ -16,6 +16,7 @@ function show(question: string, extra: object = {}, change: Partial<(typeof TINS
   render(<DetailView card={card} gathering={false} sample actionsEnabled position={1} total={1} changedMeanwhile={false} stagedApproval={false}
     restore={null} busy={false} actionError={null} receiptMessage={null} refreshing={false} remainingApprovals={0} onClose={none} onSkip={none}
     onApprove={none} onStageApproval={none} onRefreshEvidence={none} onLeaveForEvidence={none} onRestoreUsed={none} onApproveRest={none} />)
+  fireEvent.click(screen.getByText('more'))
   return screen.queryByRole('heading', { name: 'Your decision' })?.parentElement ?? null
 }
 
@@ -44,7 +45,7 @@ it('shows no decision box and keeps Approve off when the question names nothing'
   expect(show('Do you approve the action shown below?')).toBeNull()
   expect(screen.getByText(QUESTION_INCOMPLETE)).toBeInTheDocument()
   expect(screen.getByText('Approve is off until Inspector asks again.')).toBeInTheDocument()
-  expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+  expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
 })
 
 it('shows the work for the worker on a returned card, not as a question to the owner', () => {
@@ -52,7 +53,7 @@ it('shows the work for the worker on a returned card, not as a question to the o
   const block = screen.getByRole('heading', { name: 'What has to be fixed' }).parentElement!
   expect(block).toHaveTextContent('Repaint the red lamp and show a photo.')
   expect(block).not.toHaveTextContent('?')
-  expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+  expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Skip' })).toBeEnabled()
 })
 

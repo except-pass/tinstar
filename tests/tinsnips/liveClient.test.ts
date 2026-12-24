@@ -41,11 +41,14 @@ describe('TinSnips live client', () => {
       }
       if (url.includes('/approve')) {
         expect(JSON.parse(String(init?.body)).operation_id).toBe('op-approve-1')
-        if (calls.length === 2) return Response.json({ ok: true, data: {} })
+        if (calls.filter(call => call.includes('/approve')).length === 1) return Response.json({ ok: true, data: {} })
         return new Response(JSON.stringify({ ok: true, data: TINSNIPS_API_FIXTURE_V1.operation }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         })
+      }
+      if (url.includes('/operation/op-approve-1')) {
+        return new Response(JSON.stringify({ ok: false, error: { message: 'Operation not found' } }), { status: 404 })
       }
       throw new Error(`unexpected ${url}`)
     })
@@ -59,8 +62,9 @@ describe('TinSnips live client', () => {
       },
       'single',
     )
-    expect(calls).toHaveLength(3)
+    expect(calls).toHaveLength(4)
     expect(calls.filter((call) => call.includes('/approve')).length).toBe(2)
+    expect(calls.some((call) => call.includes('/operation/op-approve-1'))).toBe(true)
     expect(receipts[0]?.result).toBe('accepted')
     expect(receipts[0]?.destination).toBe('Done')
   })
@@ -101,6 +105,19 @@ describe('TinSnips live client', () => {
     await expect(client.loadCard('DEMO-201')).rejects.toThrow('different record set')
     expect(client.sample).toBe(false)
   })
+})
+
+it('retries a lost queue read and never says the server answer was lost', async () => {
+  let calls = 0
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    calls++
+    if (calls < 3) throw new TypeError('Failed to fetch')
+    return Response.json({ ok: true, data: { ...TINSNIPS_API_FIXTURE_V1.queue, scope: 'live',
+      cards: TINSNIPS_API_FIXTURE_V1.queue.cards.map(card => ({ ...card, record_kind: 'live', record_label: null })) } })
+  }))
+  const queue = await new LiveTinSnipsClient().loadQueue()
+  expect(queue.cards.length).toBeGreaterThan(0)
+  expect(calls).toBe(3)
 })
 
 it('treats a selection conflict as a changed card without confirming', async () => {

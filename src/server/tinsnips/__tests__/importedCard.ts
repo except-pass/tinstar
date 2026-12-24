@@ -72,13 +72,13 @@ export async function importedCard() {
   const isolated = new TinsnipsStore(join(root, 'isolated.sqlite'))
   const released = (entry: unknown) => writeFile(join(root, 'released.json'), JSON.stringify(entry ? { 'DEMO-51': entry === true ? checkedAt : entry } : {}))
   await released(true)
-  await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'] },
-    tinsnips: { liveActions: true, live_action_cards: ['DEMO-51'], no_write_hosts: ['demo-computer'] } }))
-
   const folder = join(root, 'saved')
+  await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'] },
+    tinsnips: { liveActions: true, live_action_cards: ['DEMO-51'], no_write_hosts: ['demo-computer'], results: folder } }))
+
   await mkdir(join(folder, 'cards'), { recursive: true })
   /** What Inspector does: read the card over the other route, judge it, and save both. */
-  const check = async (patch: Record<string, unknown> = {}) => {
+  const check = async (patch: Record<string, unknown> = {}, load = true) => {
     const copy = { ...jiraWorkReadback(await work.get(id, true)), attachments: await work.listAttachments(id),
       implementation_contract: { outcome: 'unavailable', reason: 'No completed contract with that version', versions: [] } }
     const packet = packetFromCopy(JSON.parse(JSON.stringify(copy)))
@@ -91,13 +91,18 @@ export async function importedCard() {
     await writeFile(join(folder, 'cards', 'DEMO-51.json'), JSON.stringify(copy))
     await writeFile(join(folder, 'results.jsonl'), JSON.stringify({ card_key: 'DEMO-51', review_cycle_id: packet.review_cycle_id,
       build_revision: packet.build.revision, logged_at: checkedAt, verdict }))
-    return importVerdicts(folder, store)
+    return load ? importVerdicts(folder, store) : null
   }
 
+  /** The computer at the second address may only read. */
+  const device = { address: '192.0.2.10' }
   const source = new JiraCardSource(work, async () => ({ expected: jira.status === 'Ready for Review' ? 1 : 0, complete: true, reason: null,
     targets: jira.status === 'Ready for Review' ? [{ id, key: 'DEMO-51', title: jira.title }] : [] }))
   const api = new TinsnipsApi(source, new MemoryCardSource('isolated', []), store, root, isolated, undefined,
-    { whois: async () => ({ Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } }) })
+    { whois: async address => {
+      const name = address.startsWith('192.0.2.10') ? 'demo-phone' : 'demo-computer'
+      return { Node: { ComputedName: name, Name: name + '.sample.example.' } }
+    } })
   const server = createServer((req, res) => void api.handle(req, res))
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   onTestFinished(async () => {
@@ -109,10 +114,10 @@ export async function importedCard() {
   })
   const base = 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/api/tinsnips/'
   const call = async (route: string, body?: unknown) => (await fetch(base + route, { method: body ? 'POST' : 'GET', body: JSON.stringify(body),
-    headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1', 'X-Forwarded-For': '192.0.2.10' } })).json()
+    headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1', 'X-Forwarded-For': device.address } })).json()
   const queue = async () => {
     api['snapshots'].live.invalidate('live')
-    return tinsnipsQueueOkSchema.parse(await call('queue?scope=live')).data
+    return tinsnipsQueueOkSchema.parse(await call('queue?scope=live&wait=1')).data
   }
   const row = async () => (await queue()).cards[0]!
   const card = async () => tinsnipsCardOkSchema.parse(await call('card/DEMO-51?scope=live')).data
@@ -127,5 +132,5 @@ export async function importedCard() {
     const answer = await call('approve', { operation_id: 'approve-' + operation, selection_id: chosen.data.selection_id, confirmed: true })
     return answer.ok ? answer.data.items[0].result : answer.error.code
   }
-  return { jira, store, check, released, row, card, accept, folder }
+  return { root, call, device, jira, store, check, released, row, card, accept, folder }
 }

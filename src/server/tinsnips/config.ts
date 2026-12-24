@@ -23,15 +23,18 @@ export type TestIdentity = z.infer<typeof testIdentitySchema>
 
 export const tinsnipsConfigSchema = z.object({
   liveActions: z.boolean().default(false),
+  live_action_cards: z.array(z.string().trim().min(1)).default([]),
   source: z.enum(['jira', 'remote', 'isolated']).default('jira'),
   remote: remoteSourceSchema.optional().catch(undefined),
   no_write_hosts: z.array(z.string()).catch([]),
   test_identity: testIdentitySchema.optional().catch(undefined),
+  results: z.string().trim().min(1).optional(),
 }).passthrough()
 export type TinsnipsConfig = z.infer<typeof tinsnipsConfigSchema>
 
 export interface LoadedTinsnipsConfig {
   liveActions: boolean
+  liveActionCards: string[]
   source: TinsnipsConfig['source']
   remote: z.infer<typeof remoteSourceSchema> | null
   ownerLogins: string[]
@@ -39,6 +42,13 @@ export interface LoadedTinsnipsConfig {
   noWriteHosts: string[]
   /** Only the test copy (pilot.ts) uses it. */
   testIdentity: TestIdentity | null
+  results: string | null
+}
+
+/** Live writes need the switch and a named card. An empty list keeps every card off. */
+export function liveActionAllowed(config: LoadedTinsnipsConfig, cardKey: string, isolated = false): boolean {
+  if (isolated) return true
+  return config.liveActions === true && config.liveActionCards.includes(cardKey)
 }
 
 function parseLoadedConfig(raw: Record<string, unknown>): LoadedTinsnipsConfig {
@@ -51,11 +61,13 @@ function parseLoadedConfig(raw: Record<string, unknown>): LoadedTinsnipsConfig {
   }
   return {
     liveActions: parsed.liveActions === true,
+    liveActionCards: parsed.live_action_cards,
     source: parsed.source,
     remote: parsed.remote ?? null,
     ownerLogins,
     noWriteHosts: parsed.no_write_hosts,
     testIdentity: parsed.test_identity ?? null,
+    results: parsed.results ?? null,
   }
 }
 

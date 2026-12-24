@@ -84,6 +84,7 @@ it('shows the initial count and preserves full source history without an empty a
   fireEvent.click(await screen.findByText('Spot-check'))
   const dialog = await screen.findByRole('dialog', { name: answer.card.title })
   expect(dialog.querySelector('.crumb')?.textContent?.trim()).toBe('DEMO-202')
+  fireEvent.click(screen.getByText('more'))
   fireEvent.click(screen.getByText('Implementation and sources'))
   fireEvent.click(screen.getByText('Source history'))
   expect(screen.getByText(description)).toBeVisible()
@@ -135,6 +136,7 @@ it.each([true, false])('marks only isolated records on the queue and opened card
   const client = new SampleTinSnipsClient()
   const queue = await client.loadQueue()
   queue.sample = isolated
+  queue.liveActionsEnabled = true
   vi.spyOn(client, 'loadQueue').mockResolvedValue(queue)
   render(<TinSnipsApp client={client} />)
   const review = await screen.findByText('Review')
@@ -166,6 +168,7 @@ it('shows one plain card introduction and chapter notes without placeholders or 
   fireEvent.click(await screen.findByText('Review'))
   const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
   expect(dialog).not.toHaveTextContent(/Not recorded|no-criteria|What the tester saw|The problem|What we asked for/)
+  fireEvent.click(within(dialog).getByText('more'))
   expect(within(dialog).getByText('From the card')).toBeVisible()
   expect(within(dialog).getByText(summary)).toBeVisible()
   expect(dialog.querySelector('#visual')?.textContent).toBe('No recording or picture on this card.')
@@ -195,6 +198,7 @@ it.each([
   const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
   expect(dialog.querySelector('#visual')?.textContent).toBe(message)
   expect(dialog.querySelector('#visual video')).toBeNull()
+  fireEvent.click(within(dialog).getByText('more'))
   expect(within(dialog).getByText(/Acceptance criteria and evidence/)).toBeVisible()
 })
 
@@ -206,6 +210,7 @@ it('shows only the first two sentences of the Inspector short reason until expan
   render(<TinSnipsApp client={client} />)
   fireEvent.click(await screen.findByText('Spot-check'))
   const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
+  fireEvent.click(within(dialog).getByText('more'))
   const finding = within(dialog.querySelector<HTMLElement>('.finding')!)
   expect(finding.getByText('The export finished. It ran once.')).toBeVisible()
   expect(finding.queryByText(/The log confirms it/)).toBeNull()
@@ -224,6 +229,7 @@ it('shows no artificial decision or internal criterion id for an unchecked card'
   render(<TinSnipsApp client={client} />)
   fireEvent.click(await screen.findByText('Review'))
   const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
+  fireEvent.click(within(dialog).getByText('more'))
   expect(within(dialog).getByText('Not checked yet.')).toBeVisible()
   expect(dialog).not.toHaveTextContent(/no-criteria|Your decision|What the tester saw/)
 })
@@ -287,6 +293,7 @@ it.each(['video', 'image'] as const)('shows the original %s inline when an older
   const visual = dialog.querySelector<HTMLElement>('#visual')!
   expect(visual.firstElementChild).toHaveTextContent('The saved clip needs to be refreshed.')
   expect(visual.querySelector(kind === 'video' ? 'video' : 'img')).toHaveAttribute('src', raw.media[0]!.media_url)
+  fireEvent.click(within(dialog).getByText('more'))
   expect(within(dialog).getByText(/Acceptance criteria and evidence/)).toBeVisible()
   expect(dialog).not.toHaveTextContent('The card could not be read.')
 })
@@ -303,6 +310,7 @@ it('shows the submitted result without form labels or a repeated pull request la
   render(<TinSnipsApp client={client} />)
   fireEvent.click(await screen.findByText('Review'))
   const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
+  fireEvent.click(within(dialog).getByText('more'))
   expect(dialog.querySelector('.finding-text')).toHaveTextContent(/^The timer stayed visible\. Pull request 17$/)
 })
 
@@ -316,6 +324,7 @@ it('explains a stale check once under Inspector without showing the old recommen
   render(<TinSnipsApp client={client} />)
   fireEvent.click(await screen.findByText('Review'))
   const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
+  fireEvent.click(within(dialog).getByText('more'))
   expect(dialog.querySelector('.review-note')).toHaveTextContent(raw.verdict_stale_reason)
   expect(within(dialog).getAllByText(raw.verdict_stale_reason)).toHaveLength(1)
   expect(dialog).not.toHaveTextContent(/Not checked yet|An older result/)

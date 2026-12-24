@@ -1,5 +1,8 @@
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { mapCardAnswer } from '../../../tinsnips/review/mapAnswer'
+import { readReleases } from '../openPoints'
 import { checkedAt, importedCard, pass, point } from './importedCard'
 
 const gap = 'The timer stops when the phone is locked. DEMO-52 repairs it.'
@@ -50,7 +53,7 @@ it.each<[string, Record<string, unknown>, unknown]>([
   ['a point is kept for the owner', { plan: [point('P-01'), { ...point('P-02'), owner_reserved: 'Look at it yourself.' }] }, release],
 ])('does not accept the card when %s', async (_name, patch, entry) => {
   const { jira, row, card, accept } = await gapCard(patch, entry)
-  expect((await row()).open_text).toBeNull()
+  expect((await row()).open_text ?? null).toBeNull()
   expect((await card()).eligible).toBe(false)
   expect(await accept()).not.toBe('accepted')
   expect(jira.moved).toEqual([])
@@ -70,11 +73,43 @@ it.each<[string, (made: Awaited<ReturnType<typeof importedCard>>) => unknown]>([
 it('does not accept the card when its result is outdated or it is on hold', async () => {
   const { jira, row, accept } = await gapCard()
   jira.comments.push({ ...jira.comments[0], id: '2', body: 'On hold until DEMO-9 is done.', created: '2026-01-01T09:00:00.000Z' })
-  expect((await row()).open_text).toBeNull()
+  expect((await row()).open_text ?? null).toBeNull()
   expect(await accept()).toBe('CONFLICT')
   jira.comments.splice(1)
   expect((await row()).open_text).toBe(gap)
   jira.comments.push({ ...jira.comments[0], id: '3', body: 'The timer is blue now.', created: '2026-01-03T00:00:00.000Z', updated: '2026-01-03T00:00:00.000Z' })
-  expect((await row()).open_text).toBeNull()
+  expect((await row()).open_text ?? null).toBeNull()
   expect(await accept()).toBe('CONFLICT')
+})
+
+it('loads such a result from the configured folder, with its prepared clip', async () => {
+  const { root, check, released, row, card, accept } = await importedCard()
+  await check(result, false)
+  await released(release)
+  await mkdir(join(root, 'prepared-clips'))
+  await writeFile(join(root, 'prepared-clips', 'DEMO-51.json'), JSON.stringify({ result_at: checkedAt, video: 'DEMO-51.mp4', captions: 'DEMO-51.vtt' }))
+  await writeFile(join(root, 'prepared-clips', 'DEMO-51.mp4'), 'sample')
+  await writeFile(join(root, 'prepared-clips', 'DEMO-51.vtt'), 'WEBVTT\n\n00:00.000 --> 00:02.000\nThe timer.')
+  expect(await row()).toMatchObject({ bucket: 'needs_input', open_text: gap, live_action_allowed: true })
+  expect((await card()).chapters.map(item => item.chapter_id)).toEqual(['prepared'])
+  expect(await accept()).toBe('accepted')
+})
+
+it('shows a skipped card again only from a device that may decide', async () => {
+  const { device, call, row } = await gapCard()
+  const { review_cycle_id, packet_version } = await row()
+  expect(await call('skip', { operation_id: 'later-1', scope: 'live', card_key: 'DEMO-51', review_cycle_id, packet_version, path: 'later' })).toMatchObject({ ok: true })
+  device.address = '192.0.2.20'
+  expect(await call('restore-skip', { scope: 'live', card_key: 'DEMO-51' })).toMatchObject({ error: { code: 'FORBIDDEN' } })
+  expect((await row()).skip_path).toBe('later')
+  device.address = '192.0.2.10'
+  expect(await call('restore-skip', { scope: 'live', card_key: 'DEMO-51' })).toMatchObject({ ok: true })
+  expect((await row()).skip_path).toBeNull()
+})
+
+it('leaves out only the entry of released.json that is not valid', async () => {
+  const { root } = await importedCard()
+  await writeFile(join(root, 'released.json'), JSON.stringify({
+    'DEMO-1': checkedAt, 'DEMO-2': { ...release, open_points: [] }, 'DEMO-3': 7, 'DEMO-4': null, 'DEMO-5': { ...release, note: 'x' }, 'DEMO-51': release }))
+  expect(readReleases(root)).toEqual({ results: { 'DEMO-1': checkedAt, 'DEMO-51': checkedAt }, open: { 'DEMO-51': release } })
 })

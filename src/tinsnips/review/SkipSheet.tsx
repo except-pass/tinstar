@@ -39,7 +39,7 @@ export function SkipSheet({ cardId, busy, error, onCancel, onLater, onNote }: Sk
             ? `Skip ${cardId}?`
             : mode === 'more_evidence'
               ? 'What proof is missing?'
-              : 'What should change?'}
+              : 'What should the team change?'}
         </h2>
         <button className="icon" type="button" aria-label="Close panel" onClick={onCancel} disabled={busy}>
           <Icon id="close" />
@@ -57,8 +57,8 @@ export function SkipSheet({ cardId, busy, error, onCancel, onLater, onNote }: Sk
             <small>Identify the missing check.</small>
           </button>
           <button className="option" type="button" onClick={() => setMode('request_changes')} disabled={busy}>
-            Request changes
-            <small>Describe what needs fixing.</small>
+            Send back
+            <small>Send this card back to the team with your words.</small>
           </button>
         </>
       ) : (
@@ -80,7 +80,7 @@ export function SkipSheet({ cardId, busy, error, onCancel, onLater, onNote }: Sk
               className="btn green"
               type="button"
               disabled={!note.trim() || busy}
-              onClick={() => onNote(mode, note.trim())}
+              onClick={() => onNote(mode, note)}
             >
               Save and continue
             </button>

@@ -13,6 +13,7 @@ import { AskApi } from './ask/routes'
 import { ReconciliationSources, handleReconciliationRequest } from './reconciliation'
 import { DecisionDeskApi } from './reconciliation/decisionDeskApi'
 import { JiraCardSource, MemoryCardSource, configuredSource, TinsnipsApi, TinsnipsStore, loadTinsnipsConfigSync } from './tinsnips'
+import { refreshSavedResults } from './tinsnips/savedResults'
 import { listLiveReviewCards } from './tinsnips/liveList'
 import { FirstmateUpdates } from './reconciliation/firstmateUpdates'
 import { WaitingOnMain, mainWaitNotifier } from './reconciliation/waitingOnMain'
@@ -155,6 +156,7 @@ export function startServer(opts: ServerOptions) {
   const tinsnipsConfig = loadTinsnipsConfigSync(configDir)
   if (tinsnipsConfig.testIdentity) log.warn('tinsnips', 'tinsnips.test_identity is ignored here. Only the test copy uses it.')
   const tinsnipsStore = new TinsnipsStore()
+  void refreshSavedResults(tinsnipsStore, configDir).catch(() => {})
   const liveTinsnipsSource = configuredSource(tinsnipsConfig, reconciliation.jiraWork
     ? () => new JiraCardSource(reconciliation.jiraWork!, () => listLiveReviewCards(reconciliation), reconciliation.workflow)
     : undefined)

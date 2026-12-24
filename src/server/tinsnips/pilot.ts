@@ -14,6 +14,7 @@ import { TinsnipsStore, tinsnipsStorePath } from './store'
 import { configuredSource, RemoteTinStarSource } from './source'
 import { importVerdicts } from './import'
 import { openTestCopy, testPage } from './testCopy'
+import { refreshSavedResults } from './savedResults'
 
 export async function startPilot(page: string, port: number, results?: string, root = getConfigRoot(), fetcher?: typeof fetch) {
   if (!existsSync(join(page, 'tinsnips.html'))) throw new Error('Point --page at the built folder containing tinsnips.html.')
@@ -63,6 +64,7 @@ export async function startPilot(page: string, port: number, results?: string, r
   // Serve the page immediately. Only API requests need the local records to be ready.
   ready = (async () => {
     if (results && savedReviews) console.info('Saved reviews', await importVerdicts(results, live))
+    else await refreshSavedResults(live, root).catch(() => {})
     const sample = createSamples(root, isolated)
     const api = new TinsnipsApi(source, sample, live, root, isolated, undefined, { test: copy?.identity })
     if (savedReviews && live.db.prepare('SELECT 1 FROM verdicts LIMIT 1').get()) {

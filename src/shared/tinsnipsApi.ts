@@ -112,6 +112,7 @@ export const tinsnipsQueueCardSchema = z.object({
   /** Why the result is outdated, when the card version itself did not change. */
   verdict_stale_reason: nullableText.optional(),
   read_status: z.enum(['found', 'inaccessible', 'incomplete', 'stale', 'failed']),
+  live_action_allowed: z.boolean().optional(),
 }).passthrough().superRefine((card, ctx) => {
   if (card.eligible && card.bucket !== 'recommended') {
     ctx.addIssue({ code: 'custom', path: ['eligible'], message: 'Only recommended cards can be eligible' })
@@ -149,6 +150,8 @@ export const tinsnipsQueueAnswerSchema = z.object({
   live_actions_enabled: z.boolean(),
   live_actions_notice: nullableText,
   cards: z.array(tinsnipsQueueCardSchema),
+  age_ms: nonNegInt.optional(),
+  refreshing: z.boolean().optional(),
 }).passthrough().superRefine((queue, ctx) => {
   const needs = queue.cards.filter(card => card.bucket === 'needs_input').length
   const recommended = queue.cards.filter(card => card.bucket === 'recommended').length
@@ -343,6 +346,7 @@ export const tinsnipsCardAnswerSchema = z.object({
   live_actions_enabled: z.boolean(),
   voice_available: z.boolean(),
   voice_notice: nullableText,
+  owner_note: z.unknown().optional(),
 }).passthrough().superRefine((card, ctx) => {
   if (card.record_kind === 'isolated' && !card.record_label) {
     ctx.addIssue({ code: 'custom', path: ['record_label'], message: 'Isolated records need a visible label' })
@@ -436,7 +440,7 @@ export const tinsnipsSkipRequestSchema = z.object({
   review_cycle_id: shortLabel,
   packet_version: shortLabel,
   path: skipPathSchema,
-  reason: nullableText.optional().default(null),
+  reason: z.string().min(1).max(12000).nullable().optional().default(null),
   request_text: nullableText.optional().default(null),
 }).passthrough().superRefine((skip, ctx) => {
   if (skip.path === 'more_evidence' && !skip.request_text) {
@@ -452,7 +456,7 @@ export const tinsnipsSkipReceiptSchema = z.object({
   card_key: shortLabel,
   path: skipPathSchema,
   result: approvalItemResultSchema,
-  reason: nullableText,
+  reason: z.string().max(12000).nullable(),
   receipt: nullableText,
   evidence_request: evidenceRequestSchema.nullable(),
   read_back_at: isoDateTime.nullable(),
@@ -478,7 +482,7 @@ export const tinsnipsOperationAnswerSchema = z.object({
     card_key: shortLabel,
     card_title: nonEmptyText,
     result: approvalItemResultSchema,
-    reason: nullableText,
+    reason: z.string().max(12000).nullable(),
     receipt: nullableText,
     destination: nullableText,
     read_back_at: isoDateTime.nullable(),
