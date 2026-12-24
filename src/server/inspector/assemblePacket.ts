@@ -274,7 +274,7 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
         active = ids
         inSummary = false
         depth = 0
-        foreignLabel = ids.length === 1 && sectionIds.length > 0 && !sectionIds.includes(ids[0]!)
+        foreignLabel = ids.length === 1 && sectionIds.length === 1 && !sectionIds.includes(ids[0]!)
           && !rest.trim() && !prefix?.[1]
       } else if (ids.length && (/^\s*(?:[:–—(\[-]|(?:PASS(?:ED)?|OK)\b)/.test(rest) || /^\s*(?:fail(?:ed)?|not ok)\b/i.test(rest))) {
         inline = ids

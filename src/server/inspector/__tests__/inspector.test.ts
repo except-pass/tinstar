@@ -888,6 +888,11 @@ describe('Inspector assembler', () => {
     expectStates(text, expected)
   })
 
+  it('keeps the clear reading of a bare label under a heading that names several requirements', () => {
+    expectStates('# Verification AC-01 to AC-03\nAC-01\nPASS\nAC-02\nPASS\nAC-03\nPASS', ['pass', 'pass', 'pass'], threePlan)
+    expectStates('## AC-01 and AC-03\nAC-02\nPASS', ['unknown', 'pass', 'unknown'], threePlan)
+  })
+
   it('keeps the existing reading of a pass that lists three requirements', () => {
     expectStates('[independent check] AC-01, AC-02, and AC-03 PASS', ['pass', 'pass', 'pass'], threePlan)
     expectStates('AC-01, AC-02, and AC-03 PASS', ['missing', 'missing', 'missing'], threePlan)
