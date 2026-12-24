@@ -40,8 +40,9 @@ export interface TinSnipsClient {
     items: ApproveItem[],
     snapshotId: string,
     intent: ApproveIntent,
-    purpose: 'single' | 'batch',
+    purpose: 'single' | 'batch' | 'topic',
   ): Promise<CardReceipt[]>
+  readOperation?(operationId: string): Promise<CardReceipt[] | null>
 }
 
 export class SelectionChanged extends Error {

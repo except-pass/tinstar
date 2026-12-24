@@ -1,0 +1,60 @@
+import { fireEvent, render, screen, within } from '@testing-library/react'
+import { describe, expect, it } from 'vitest'
+import { SampleTinSnipsClient } from './sampleClient'
+import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
+import type { QueueAnswer } from '../../src/tinsnips/review/types'
+
+function withTopics(client: SampleTinSnipsClient, queue: QueueAnswer) {
+  queue.topics = [
+    { name: 'Checkout', cards: [
+      { id: 'DEMO-241', title: 'Sample finished card 1', line: 'The receipt total stays on screen.', destination: 'Done',
+        cardUrl: 'https://example.test/browse/DEMO-241', liveActionAllowed: true, packetVersion: 'version-DEMO-241',
+        textVersion: 'Sample finished card 1', commentMarks: [], verdictAt: null, ownerQuestion: null },
+      { id: 'DEMO-242', title: 'Sample finished card 2', line: 'The pay button stays reachable.', destination: 'Done',
+        cardUrl: 'https://example.test/browse/DEMO-242', liveActionAllowed: true, packetVersion: 'version-DEMO-242',
+        textVersion: 'Sample finished card 2', commentMarks: [], verdictAt: null, ownerQuestion: null },
+    ] },
+    { name: 'Export', cards: [
+      { id: 'DEMO-243', title: 'Sample finished card 3', line: 'The export clock keeps running.', destination: 'Waiting for Prod Release',
+        cardUrl: 'https://example.test/browse/DEMO-243', liveActionAllowed: true, packetVersion: 'version-DEMO-243',
+        textVersion: 'Sample finished card 3', commentMarks: [], verdictAt: null, ownerQuestion: null },
+      { id: 'DEMO-244', title: 'Sample finished card 4', line: 'The export summary stays readable.', destination: 'Waiting for Prod Release',
+        cardUrl: 'https://example.test/browse/DEMO-244', liveActionAllowed: true, packetVersion: 'version-DEMO-244',
+        textVersion: 'Sample finished card 4', commentMarks: [], verdictAt: null, ownerQuestion: null },
+    ] },
+  ]
+  client.loadQueue = async () => queue
+}
+
+describe('TinSnips topic lists', () => {
+  it('shows topic rows and accepts only the cards that stay ticked', async () => {
+    const client = new SampleTinSnipsClient()
+    const queue = await client.loadQueue()
+    withTopics(client, queue)
+    render(<TinSnipsApp client={client} />)
+    expect(await screen.findByText('Checkout')).toBeInTheDocument()
+    expect(screen.getByText('Export')).toBeInTheDocument()
+    fireEvent.click(screen.getAllByRole('button', { name: 'Look' })[0]!)
+    const dialog = screen.getByRole('dialog', { name: 'Checkout' })
+    expect(within(dialog).getByText('The receipt total stays on screen.')).toBeInTheDocument()
+    expect(within(dialog).getByRole('link', { name: 'DEMO-241' })).toHaveAttribute('href', 'https://example.test/browse/DEMO-241')
+    expect(within(dialog).queryByText('Inspector’s recommendations')).toBeNull()
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: /DEMO-242/ }))
+    expect(within(dialog).getByRole('button', { name: 'Accept 1' })).toBeEnabled()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Accept 1' }))
+    expect(await screen.findByText('1 accepted')).toBeInTheDocument()
+  })
+
+  it('keeps the ticks when the list is closed and opened again', async () => {
+    const client = new SampleTinSnipsClient()
+    const queue = await client.loadQueue()
+    withTopics(client, queue)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Look' }))[0]!)
+    fireEvent.click(screen.getByRole('checkbox', { name: /DEMO-241/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    fireEvent.click(screen.getAllByRole('button', { name: 'Look' })[0]!)
+    expect(screen.getByRole('checkbox', { name: /DEMO-241/ })).toHaveAttribute('aria-checked', 'false')
+    expect(screen.getByRole('button', { name: 'Accept 1' })).toBeEnabled()
+  })
+})

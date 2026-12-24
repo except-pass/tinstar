@@ -136,7 +136,31 @@ export function createSamples(root: string, store: TinsnipsStore) {
     if (template.verdict) store.saveVerdict(packet.card_key, { ...template.verdict, review_cycle_id: packet.review_cycle_id })
     packets.push(packet)
   }
+  const topicCards = [
+    ['DEMO-241', 'Keep the sample receipt total visible', 'Checkout', 'The receipt total stays on screen.', 'Done'],
+    ['DEMO-242', 'Keep the sample pay button reachable', 'Checkout', 'The pay button stays reachable.', 'Done'],
+    ['DEMO-243', 'Keep the sample export clock running', 'Export', 'The export clock keeps running.', 'Waiting for Prod Release'],
+    ['DEMO-244', 'Keep the sample export summary readable', 'Export', 'The export summary stays readable.', 'Waiting for Prod Release'],
+  ] as const
+  const sampleTopics: Record<string, { topic: string; line: string; destination: 'Done' | 'Waiting for Prod Release'; text_version: string; comment_marks: [] }> = {}
+  for (const [key, title, topic, line, destination] of topicCards) {
+    const packet = structuredClone(templates[1]!.packet)
+    packet.card_key = key
+    packet.card_title = title
+    packet.review_cycle_id = 'review-' + key
+    packet.packet_version = 'version-' + key
+    packet.comment_marks = []
+    packet.recommendation.remaining_question = null
+    packet.owner_choice = null
+    for (const evidence of packet.evidence) {
+      evidence.source.url = null
+      evidence.media = []
+    }
+    packets.push(packet)
+    sampleTopics[key] = { topic, line, destination, text_version: title, comment_marks: [] }
+  }
   const source = new IsolatedSource(root, store, packets, bytes, types)
+  source.sampleTopics = sampleTopics
   let ready: Promise<void> | undefined
   const prepare = () => ready ??= sampleFiles(root).then(media => {
     for (const [key, index] of indices) bytes[key] = media[index]!
