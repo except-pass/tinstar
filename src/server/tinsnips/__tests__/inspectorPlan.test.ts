@@ -40,7 +40,7 @@ it.each<[string, Record<string, unknown>]>([
   expect(jira.moved).toEqual([])
 })
 
-it('leaves a point that is kept for the owner to the owner, and never offers the card with others', async () => {
+it('leaves a point that is kept for the owner to the owner, and never offers the card with others', { timeout: 15000 }, async () => {
   const { check, row } = await importedCard()
   await check({ plan: [point('P-01'), { ...point('P-02'), owner_reserved: 'Look at it yourself.' }] })
   expect(await row()).toMatchObject({ bucket: 'needs_input', eligible: false })

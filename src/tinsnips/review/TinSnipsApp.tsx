@@ -8,10 +8,11 @@ import { errorMessage, newOperationId } from './operationId'
 import { ContextAnchor } from './links'
 import { QueueView } from './QueueView'
 import { needsInput, recommended } from './queue'
+import { loadSavedCards, saveSavedCard } from './cardStore'
 import { clearReturnState, loadReturnState, saveReturnState } from './returnState'
 import { TestRecordsBand } from './TestRecordsBand'
 import { SkipSheet } from './SkipSheet'
-import type { CardDetail, CardReceipt, QueueAnswer, QueueCard, QueueFilter } from './types'
+import type { CardAnswer, CardDetail, CardReceipt, QueueAnswer, QueueCard, QueueFilter } from './types'
 import './tinsnips.css'
 
 function intentFor<T>(ref: { current: { key: string; value: T } | null }, input: unknown, create: () => T) {
@@ -85,7 +86,18 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const returning = useRef<ReturnType<typeof loadReturnState>>(null)
   const onRestoreUsed = useCallback(() => setRestore(null), [])
   const detailCache = useRef(new Map<string, CardDetail>())
+  const cardLoads = useRef(new Map<string, Promise<CardAnswer>>())
   const prefetched = useRef(false)
+
+  const fetchCard = (cardId: string) => {
+    const running = cardLoads.current.get(cardId)
+    if (running) return running
+    const pending = client.loadCard(cardId).finally(() => {
+      if (cardLoads.current.get(cardId) === pending) cardLoads.current.delete(cardId)
+    })
+    cardLoads.current.set(cardId, pending)
+    return pending
+  }
 
   const applyQueue = (next: QueueAnswer) => {
     setQueue(next)
@@ -121,10 +133,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
 
   const rememberCard = (card: CardDetail) => {
     detailCache.current.set(card.id, card)
+    saveSavedCard(card)
   }
 
   const reloadCard = async (cardId: string) => {
-    const answer = await client.loadCard(cardId)
+    const answer = await fetchCard(cardId)
     rememberCard(answer.card)
     if (currentRef.current?.id === cardId) setDetail(answer.card)
     return answer.card
@@ -156,23 +169,32 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }, [client])
 
   useEffect(() => {
-    detailCache.current = new Map()
+    detailCache.current = new Map(loadSavedCards().map(card => [card.id, card]))
+    cardLoads.current = new Map()
     prefetched.current = false
   }, [client])
 
   useEffect(() => {
-    if (!queue || prefetched.current) return
+    if (!queue) return
     const ready = [...needsInput(queue.cards), ...recommended(queue.cards)]
       .filter((card, index, all) => all.findIndex(item => item.id === card.id) === index)
-      .slice(0, 5)
-    if (ready.length === 0) return
+    const pair = current
+      ? [current, flow[pos + 1]].filter((card): card is QueueCard => Boolean(card))
+      : ready.slice(0, 2)
+    if (pair.length === 0) return
     prefetched.current = true
-    for (const card of ready) {
-      void client.loadCard(card.id).then((answer) => {
-        rememberCard(answer.card)
-      }).catch(() => {})
+    for (const card of pair) {
+      if (!detailCache.current.has(card.id)) {
+        void fetchCard(card.id).then((answer) => {
+          rememberCard(answer.card)
+        }).catch(() => {})
+      }
+      if (card.poster) {
+        const picture = new Image()
+        picture.src = card.poster
+      }
     }
-  }, [client, queue])
+  }, [client, queue, current?.id, pos])
 
   useEffect(() => {
     if (!queue || restored.current) return
@@ -309,7 +331,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       if (queued && versionsDiffer(queued, cached)) setChangedMeanwhile(true)
       setDetail(cached)
     }
-    void client.loadCard(cardId).then(async (answer) => {
+    void fetchCard(cardId).then(async (answer) => {
       if (cancelled) return
       rememberCard(answer.card)
       const saved = returning.current
@@ -329,7 +351,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       }
       setDetail(answer.card)
     }).catch((err: unknown) => {
-      if (!cancelled && !detailCache.current.get(cardId)) setCardError(errorMessage(err, 'Could not load this card.'))
+      if (cancelled) return
+      const kept = detailCache.current.get(cardId)
+      if (kept) setDetail(kept)
+      else setCardError(errorMessage(err, 'Could not load this card.'))
     })
     return () => {
       cancelled = true

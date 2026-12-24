@@ -48,6 +48,7 @@ const sameComments = (current: unknown, displayed: unknown) => isDeepStrictEqual
 const changed = 'The card changed or is no longer eligible. Review it again.'
 const reasonMissing = 'The card was returned, but your reason is not on it yet. Try again to add it.'
 /** These errors are written for the owner. Any other error keeps its text out of the answer. */
+const unread = 'The card could not be checked just now. Nothing was changed.'
 const refusal = (error: unknown) => error instanceof Conflict || error instanceof Refused ? error.message : changed
 /** The Jira note the owner reads after a decision on the review page. */
 function reviewPageNote(actor: string, version: string, verb: string, lines: string[]) {
@@ -168,7 +169,7 @@ export class Actions {
   private async checkApproval(scope: Scope, frozen: Selection['items'][number], purpose: Selection['purpose']) {
     const target = await resolveCardTarget(scope.source, frozen.card_key)
     if (!target || target.id !== frozen.target_id) throw new Conflict(changed)
-    const raw = await scope.source.readPacket(target)
+    const raw = await scope.source.readPacket(target).catch(() => { throw new Refused(unread) })
     const hold = cardHold(raw, await scope.source.readHold?.(target))
     const live = scope.source.kind === 'live'
     const released = live ? releasedResults(this.root) : undefined
@@ -302,7 +303,7 @@ export class Actions {
     const target = await resolveCardTarget(scope.source, request.card_key)
     if (!target) throw new Conflict(changed)
     const check = async () => {
-      const packet = await scope.source.readPacket(target)
+      const packet = await scope.source.readPacket(target).catch(() => { throw new Refused(unread) })
       if (packet.packet_version !== request.packet_version || packet.review_cycle_id !== request.review_cycle_id
         || packet.card_key !== request.card_key || (request.text_version !== undefined && textVersion(packet) !== request.text_version)) throw new Conflict(changed)
       if (request.path !== 'later') {

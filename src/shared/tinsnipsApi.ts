@@ -356,6 +356,7 @@ export const tinsnipsCardAnswerSchema = z.object({
   voice_notice: nullableText,
   owner_note: z.unknown().optional(),
   prepared_title: nullableText.optional(),
+  read_at: nullableText.optional(),
 }).passthrough().superRefine((card, ctx) => {
   if (card.record_kind === 'isolated' && !card.record_label) {
     ctx.addIssue({ code: 'custom', path: ['record_label'], message: 'Isolated records need a visible label' })

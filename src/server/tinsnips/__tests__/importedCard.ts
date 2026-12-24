@@ -38,7 +38,7 @@ export async function importedCard() {
   }, root, (async (raw: string, init?: RequestInit) => {
     const url = new URL(raw)
     const path = url.pathname.split('/rest/api/3/')[1]!
-    if (jira.fails && path.includes(jira.fails)) return Response.json({}, { status: 503 })
+    if (jira.fails && path.includes(jira.fails)) return Response.json({}, { status: 503, headers: { 'Retry-After': '0' } })
     if (path === 'myself') return Response.json({ accountId: 'demo-service' })
     if (path === 'serverInfo') return Response.json({ serverTime: new Date().toISOString() })
     if (path.startsWith('attachment/content/')) return new Response('All fine.')

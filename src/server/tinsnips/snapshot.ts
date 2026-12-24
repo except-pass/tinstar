@@ -1,4 +1,4 @@
-import { readdirSync, statSync } from 'node:fs'
+import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { releasedResults } from './config'
 import { readReleases } from './openPoints'
@@ -10,6 +10,8 @@ import type { TinsnipsStore } from './store'
 import { buildCardAnswer, buildQueueAnswer, resultVersion, type QueueCopy } from './queue'
 import { loadTinsnipsConfig, loadTinsnipsConfigSync } from './config'
 import { getConfigRoot } from '../configRoot'
+import { runWithConcurrency } from '../inspector/reader'
+import { tinsnipsCardAnswerSchema } from '../../shared/tinsnipsApi'
 
 function fileStamp(path: string): string {
   try {
@@ -101,6 +103,11 @@ export class SnapshotKeeper {
     return this.memory.get(scope)?.answer.snapshot_id ?? this.store.latestSnapshot(scope)?.snapshot_id ?? null
   }
 
+  listedCard(scope: TinsnipsScope, cardKey: string) {
+    this.restore(scope)
+    return this.memory.get(scope)?.answer.cards.find(card => card.card_key === cardKey)
+  }
+
   private restore(scope: TinsnipsScope): CachedSnapshot | null {
     const cached = this.memory.get(scope)
     if (cached) return cached
@@ -166,12 +173,30 @@ export class SnapshotKeeper {
   }
 }
 
+const RETRY_MS = [2000, 5000, 10000, 20000]
+
+function readStatus(error: unknown): number {
+  if (error && typeof error === 'object' && 'status' in error && typeof (error as { status: unknown }).status === 'number')
+    return (error as { status: number }).status
+  return 0
+}
+
+function retryWait(error: unknown, attempt: number): number | null {
+  const status = readStatus(error)
+  if (status !== 429 && status !== 503) return null
+  const named = error && typeof error === 'object' && 'retryAfterMs' in error ? (error as { retryAfterMs?: number }).retryAfterMs : undefined
+  if (typeof named === 'number' && Number.isFinite(named)) return Math.max(0, named)
+  return RETRY_MS[Math.min(attempt, RETRY_MS.length - 1)]!
+}
+
 /** Last built card answers. Flags that depend on the visitor are applied per request. */
 export class CardKeeper {
   private readonly memory = new Map<string, { answer: TinsnipsCardAnswer; verdict: string }>()
-  private readonly inflight = new Map<string, Promise<TinsnipsCardAnswer>>()
+  private readonly inflight = new Map<string, { pending: Promise<TinsnipsCardAnswer>; retry: boolean }>()
   private readonly born = new Map<string, number>()
   private stamp = ''
+  private running = 0
+  private readonly waiting: Array<() => void> = []
 
   private verdictStamp(cardKey: string, live: boolean) {
     return JSON.stringify(this.store.latestVerdict(cardKey, undefined, live ? releasedResults(this.root) : undefined))
@@ -181,7 +206,37 @@ export class CardKeeper {
     private readonly store: TinsnipsStore,
     private readonly clips?: ChapterService,
     private readonly root?: string,
-  ) {}
+  ) {
+    this.restore()
+  }
+
+  private file() {
+    return join(this.root ?? getConfigRoot(), 'tinsnips', 'card-answers.json')
+  }
+
+  private restore() {
+    try {
+      const saved = JSON.parse(readFileSync(this.file(), 'utf8')) as Record<string, { answer: unknown; verdict: string }>
+      for (const [id, row] of Object.entries(saved)) {
+        const parsed = tinsnipsCardAnswerSchema.safeParse(row.answer)
+        if (parsed.success) this.memory.set(id, { answer: parsed.data, verdict: row.verdict })
+      }
+    } catch { /* first start or unreadable file: rebuild on the next read */ }
+  }
+
+  private persist() {
+    const dir = join(this.root ?? getConfigRoot(), 'tinsnips')
+    const target = this.file()
+    const tmp = join(dir, `.card-answers.${process.pid}.tmp`)
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.memory)), { mode: 0o600 })
+      chmodSync(tmp, 0o600)
+      renameSync(tmp, target)
+    } catch {
+      try { unlinkSync(tmp) } catch { /* a missing write still leaves the in-memory answer */ }
+    }
+  }
 
   private id(scope: TinsnipsScope, cardKey: string) {
     return `${scope}\0${cardKey}`
@@ -196,6 +251,7 @@ export class CardKeeper {
       this.memory.delete(id)
       this.inflight.delete(id)
     }
+    this.persist()
   }
 
   syncFiles() {
@@ -216,43 +272,89 @@ export class CardKeeper {
     if (kept && kept.verdict !== this.verdictStamp(cardKey, scope === 'live')) this.drop(scope, [cardKey])
     const current = this.memory.get(id)
     if (current && !options.refresh) {
-      void this.build(source, cardKey, snapshotId).catch(() => {})
+      void this.build(source, cardKey, snapshotId, true).catch(() => {})
       return current.answer
     }
-    return this.build(source, cardKey, snapshotId)
-  }
-
-  async warm(source: CardSource, cards: Array<{ card_key: string; bucket: string }>, snapshotId: string) {
-    const ready = cards.filter(card => card.bucket === 'needs_input' || card.bucket === 'recommended').slice(0, 5)
-    for (const card of ready) {
-      if (this.kept(source.kind, card.card_key)) continue
-      await this.answer(source, card.card_key, snapshotId, { refresh: true }).catch(() => {})
+    const retry = Boolean(options.refresh)
+    try {
+      return await this.build(source, cardKey, snapshotId, retry)
+    } catch (error) {
+      const last = this.memory.get(id)?.answer
+      if (last) {
+        void this.build(source, cardKey, snapshotId, true).catch(() => {})
+        return last
+      }
+      if (!retry) void this.build(source, cardKey, snapshotId, true).catch(() => {})
+      throw error
     }
   }
 
-  private build(source: CardSource, cardKey: string, snapshotId: string): Promise<TinsnipsCardAnswer> {
+  async warm(source: CardSource, cards: Array<{ card_key: string }>, snapshotId: string) {
+    await runWithConcurrency(cards, 2, async card => {
+      if (this.kept(source.kind, card.card_key)) return
+      await this.answer(source, card.card_key, snapshotId, { refresh: true }).catch(() => {})
+    })
+  }
+
+  private async slot() {
+    while (this.running >= 2) await new Promise<void>(resolve => this.waiting.push(resolve))
+    this.running++
+  }
+
+  private free() {
+    this.running--
+    this.waiting.shift()?.()
+  }
+
+  private async readOnce(source: CardSource, cardKey: string, snapshotId: string, retry: boolean) {
+    for (let attempt = 0; ; attempt++) {
+      await this.slot()
+      let wait: number | null = null
+      try {
+        return await buildCardAnswer({
+          source,
+          store: this.store,
+          liveActions: false,
+          cardKey,
+          snapshotId,
+          released: source.kind === 'live' ? releasedResults(this.root) : undefined,
+          open: source.kind === 'live' ? readReleases(this.root).open : undefined,
+          clips: source.kind === 'live' ? this.clips : undefined,
+          root: this.root ?? getConfigRoot(),
+        })
+      } catch (error) {
+        wait = retry ? retryWait(error, attempt) : null
+        if (wait == null || attempt >= RETRY_MS.length) throw error
+      } finally {
+        this.free()
+      }
+      await new Promise(resolve => setTimeout(resolve, wait))
+    }
+  }
+
+  private remember(id: string, born: number, pending: Promise<TinsnipsCardAnswer> | null, cardKey: string, live: boolean, answer: TinsnipsCardAnswer) {
+    if ((this.born.get(id) ?? 0) === born && (pending == null || this.inflight.get(id)?.pending === pending)) {
+      this.memory.set(id, { answer, verdict: this.verdictStamp(cardKey, live) })
+      this.persist()
+    }
+    return answer
+  }
+
+  private build(source: CardSource, cardKey: string, snapshotId: string, retry = false): Promise<TinsnipsCardAnswer> {
     const id = this.id(source.kind, cardKey)
     const running = this.inflight.get(id)
-    if (running) return running
+    if (running && (retry || !running.retry)) return running.pending
     const born = this.born.get(id) ?? 0
-    const pending = buildCardAnswer({
-      source,
-      store: this.store,
-      liveActions: false,
-      cardKey,
-      snapshotId,
-      released: source.kind === 'live' ? releasedResults(this.root) : undefined,
-      open: source.kind === 'live' ? readReleases(this.root).open : undefined,
-      clips: source.kind === 'live' ? this.clips : undefined,
-      root: this.root ?? getConfigRoot(),
-    }).then(answer => {
-      if ((this.born.get(id) ?? 0) === born && this.inflight.get(id) === pending)
-        this.memory.set(id, { answer, verdict: this.verdictStamp(cardKey, source.kind === 'live') })
-      return answer
-    }).finally(() => {
-      if (this.inflight.get(id) === pending) this.inflight.delete(id)
+    if (!retry && running?.retry) {
+      return this.readOnce(source, cardKey, snapshotId, false).then(answer =>
+        this.remember(id, born, null, cardKey, source.kind === 'live', answer))
+    }
+    const pending: Promise<TinsnipsCardAnswer> = this.readOnce(source, cardKey, snapshotId, retry).then(answer =>
+      this.remember(id, born, pending, cardKey, source.kind === 'live', answer)
+    ).finally(() => {
+      if (this.inflight.get(id)?.pending === pending) this.inflight.delete(id)
     })
-    this.inflight.set(id, pending)
+    this.inflight.set(id, { pending, retry })
     return pending
   }
 }

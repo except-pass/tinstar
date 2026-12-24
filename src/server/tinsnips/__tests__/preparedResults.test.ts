@@ -130,7 +130,13 @@ it('serves a matching prepared clip with ranges and skips clip generation', asyn
   expect(await part.text()).toBe('234')
   const captions = await call('media/DEMO-202/prepared-captions')
   expect(await captions.text()).toContain('Sample clip.')
+  const reads = { packet: 0, list: 0 }
+  const readPacket = source.readPacket.bind(source)
+  const listReviewCards = source.listReviewCards.bind(source)
+  source.readPacket = async target => { reads.packet++; return readPacket(target) }
+  source.listReviewCards = async () => { reads.list++; return listReviewCards() }
   const poster = await call('media/DEMO-202/prepared-poster', undefined, { ...ownerHeaders, Range: 'bytes=0-3' })
+  expect(reads).toEqual({ packet: 0, list: 0 })
   expect(poster.status).toBe(206)
   expect(poster.headers.get('content-type')).toMatch(/image\/jpeg/)
   expect(await poster.text()).toBe('jpeg')
@@ -147,6 +153,7 @@ it('serves a matching prepared clip with ranges and skips clip generation', asyn
   expect(stale).toMatchObject({ verdict_currency: 'stale', destination: null, eligible: false, owner_note: null,
     chapters: [{ chapter_id: 'prepared' }] })
   source.replace([])
+  await call('queue?wait=1')
   for (const file of ['prepared', 'prepared-poster', 'prepared-captions'])
     expect((await call('media/DEMO-202/' + file)).status).toBe(404)
   source.replace([packet])

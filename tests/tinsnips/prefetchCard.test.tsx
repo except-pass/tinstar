@@ -7,9 +7,9 @@ import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 it('loads ready card details once after the queue and opens the clip from that copy', async () => {
   const client = new SampleTinSnipsClient()
   const queue = await client.loadQueue()
-  const ready = [...needsInput(queue.cards), ...recommended(queue.cards)].slice(0, 5)
+  const ready = [...needsInput(queue.cards), ...recommended(queue.cards)].slice(0, 2)
   const gathering = queue.cards.find(card => card.group === 'gathering')
-  const opened = ready.find(card => card.group === 'recommended') ?? ready[0]!
+  const opened = ready[0]!
   const real = client.loadCard.bind(client)
   let holdRefresh = false
   let releaseRefresh: (() => void) | undefined

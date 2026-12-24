@@ -162,10 +162,9 @@ it('keeps a card open when its clips were stored by an earlier version, and make
     expect(await card()).toMatchObject({ chapters: [], packet: { card_key: 'DEMO-1' } })
     expect(log.mock.calls.flat().join(' ')).toMatch(/Clips could not be read for DEMO-1 SyntaxError at /)
 
-    // Any other fault still answers 503, and the log says where it happened.
+    // A later fault still serves the last good card, and the log stays free of private words.
     live.listMedia = async () => { throw new TypeError('Private words') }
-    expect((await read()).status).toBe(503)
-    expect(log.mock.calls.at(-1)!.join(' ')).toMatch(/TinSnips could not answer DEMO-1 TypeError at /)
+    expect(await read()).toMatchObject({ status: 200, body: { data: { packet: { card_key: 'DEMO-1' } } } })
     expect(log.mock.calls.flat().join(' ')).not.toContain('Private')
   } finally {
     log.mockRestore()

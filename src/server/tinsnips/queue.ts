@@ -449,6 +449,7 @@ export async function buildCardAnswer(input: {
     voice_available: voice.voice_available,
     voice_notice: voice.voice_notice,
     prepared_title: prepared?.title ?? null,
+    read_at: new Date().toISOString(),
   })
 }
 

@@ -262,6 +262,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     area: answer.area ?? recorded(context?.area, 'Not recorded'),
     title: packet.card_title,
     preparedTitle: answer.prepared_title ?? null,
+    readAt: answer.read_at ?? null,
     destination: approvalDestination(answer.destination),
     hold: answer.hold?.text ?? null,
     batchEligible: answer.eligible,

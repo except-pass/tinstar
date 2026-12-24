@@ -649,6 +649,7 @@ export function DetailView({
           </> : null}
         </details>
         {card.ownerNote?.more ? <p>{prose(card.ownerNote.more)}</p> : null}
+        {card.readAt ? <p>Last read {card.readAt}</p> : null}
         {extraMediaBehindMore ? (
           <div className="extra-media">
             {recordings.length > 1 ? (

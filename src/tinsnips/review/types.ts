@@ -135,6 +135,7 @@ export interface CardDetail {
   area: string
   title: string
   preparedTitle: string | null
+  readAt: string | null
   hold: string | null
   destination: string | null
   batchEligible: boolean

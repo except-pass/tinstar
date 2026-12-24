@@ -84,7 +84,13 @@ export class TinsnipsApi {
   private async serveCard(req: IncomingMessage, scope: 'live' | 'isolated', cardKey: string, snapshotId: string, fresh = false) {
     const source = this.sourceFor(scope)
     const config = await loadTinsnipsConfig(this.root)
-    const kept = await this.cards[scope].answer(source, cardKey, snapshotId, { refresh: fresh })
+    let kept
+    try {
+      kept = await this.cards[scope].answer(source, cardKey, snapshotId, { refresh: fresh })
+    } catch (error) {
+      kept = this.cards[scope].kept(scope, cardKey)
+      if (!kept) throw error
+    }
     const liveActions = Boolean(source.jiraTarget) && liveActionAllowed(config, cardKey, scope === 'isolated')
     const refused = scope === 'live' && liveActions ? await this.refuseWrite(req) : null
     return { ...kept, live_actions_enabled: liveActions && !refused }
@@ -196,12 +202,10 @@ export class TinsnipsApi {
         const source = this.sourceFor(scope)
         const cardKey = decodeURIComponent(mediaMatch[1]!)
         const mediaId = decodeURIComponent(mediaMatch[2]!)
-        const target = await resolveCardTarget(source, cardKey)
         if (scope === 'live' && (mediaId === 'prepared' || mediaId === 'prepared-captions' || mediaId === 'prepared-poster')) {
-          const packet = target && await source.readPacket(target).catch(() => null)
-          if (!target || !packet || packet.read_failed || packet.card_key !== cardKey)
-            return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
-          const saved = this.actions.scopes.live.store.latestVerdict(cardKey, target.id, releasedResults(this.root))
+          const listed = this.snapshots.live.listedCard('live', cardKey)
+          if (!listed?.target_id) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
+          const saved = this.actions.scopes.live.store.latestVerdict(cardKey, String(listed.target_id), releasedResults(this.root))
           const clip = preparedClip(cardKey, saved?.logged_at, this.root ?? getConfigRoot())
           if (!clip) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
           if (mediaId === 'prepared-poster' && !clip.posterPath) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
@@ -229,6 +233,7 @@ export class TinsnipsApi {
           else await pipeline(Readable.fromWeb(opened.body as import('node:stream/web').ReadableStream<Uint8Array>), res)
           return true
         }
+        const target = await resolveCardTarget(source, cardKey)
         if (!target || !source.openMedia) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
         const descriptors = source.playbackMedia ? await source.playbackMedia(target)
           : await source.listMedia?.(target, await source.readPacket(target)) ?? []
