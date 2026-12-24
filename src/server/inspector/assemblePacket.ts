@@ -220,15 +220,6 @@ function grantedWaiver(line: string) {
   return scope && !/\b(?:denied|rejected|revoked|not granted|not approved)\b/i.test(scope) ? scope.trim() : undefined
 }
 
-/** "3 failed" or "Failed: 3", but not "1 of 3 failed", "test 3 failed" or the number in an id. */
-function countsSeveralFailures(line: string) {
-  const counts = [
-    ...line.matchAll(/(?<![\w.#-]|\b(?:test|check|step|case|run|attempt)\s+)(\d+)(?:\s*(?:\/|(?:out )?of)\s*\d+)?\s+(?:(?:[a-z]+\s+)?(?:tests?|checks?|cases?|scenarios?)\s+)?fail(?:ed)?\b/gi),
-    ...line.matchAll(/\bfailed\s*[:=]\s*(\d+)(?=\s*(?:$|[,;(|]|including\b))/gi),
-  ]
-  return counts.some(match => Number(match[1]) > 1)
-}
-
 interface CriterionPart {
   criterionIds: string[]
   text: string
@@ -243,11 +234,10 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
   let active: string[] = []
   let depth = 0
   let inSummary = false
-  // unclearPass marks exactly three layouts: a bare label in another requirement's section, a general
-  // pass for a group, and a summary total naming one failure. Every other layout keeps its reading.
+  // unclearPass marks exactly two layouts: a bare label in another requirement's section, and a
+  // general pass for a group. Every other layout keeps its reading.
   const unclear = new Set<string>()
   const ownPass = new Set<string>()
-  const otherFailed = new Set<string>()
   let sectionIds: string[] = []
   let sectionDepth = 0
   let foreignLabel = false
@@ -293,26 +283,22 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
         }
       } else if (inSummary && mentioned.length === 1 && hasFailure(line)) {
         inline = mentioned
-        const start = line.replace(/^(?:[\s|*_+-]|\d+[.)]\s|\[[ xX]\])*(?:criterion\s*:?\s*)?/i, '')
-        if (!start.startsWith(mentioned[0]!) && countsSeveralFailures(line)) {
-          for (const id of criterionIds) if (id !== mentioned[0]) otherFailed.add(id)
-        }
       } else if (ids.length) {
         // Prose can describe a failure in this section, but a quoted PASS isn't proof.
         // Without a heading, don't extend a bare label across an ambiguous reference.
         inline = active
         if (!depth) active = []
-        if (textVerdict(line) === 'pass') {
-          for (const id of mentioned) ownPass.add(id)
-          continue
-        }
+        if (textVerdict(line) === 'pass') continue
       }
     }
     const targets = inline ?? active
     if (textVerdict(line) === 'pass') {
       const named = matchIds(line)
-      const general = !named.length && (targets.length > 1 || foreignLabel)
-      for (const id of named.length ? named : targets) (general ? unclear : ownPass).add(id)
+      const single = targets.length === 1 && (inline !== undefined || !foreignLabel)
+      for (const id of targets) {
+        if (single || named.includes(id)) ownPass.add(id)
+        else if (!named.length) unclear.add(id)
+      }
     }
     if (!targets.length) outside.push(line)
     for (const id of targets) sections.get(id)?.push(line)
@@ -327,7 +313,7 @@ function criterionParts(text: string, criterionIds: string[], matchIds: ReturnTy
     .map(([id, lines]) => ({
       criterionIds: [id],
       text: [...common, ...lines].join('\n'),
-      unclearPass: otherFailed.has(id) || (unclear.has(id) && !ownPass.has(id)),
+      unclearPass: unclear.has(id) && !ownPass.has(id),
     }))
 }
 
@@ -970,46 +956,31 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
       }
     }
 
-    // An unclear pass proves nothing. An earlier clear one still counts unless a failure followed it.
-    const decidedPass = (finding: ReviewFinding, deciding: ParsedSignal, allowed: ParsedSignal[], seen: ParsedSignal[], prefix = ''): ReviewFinding => {
-      if (!deciding.unclearPass) return finding
-      const clear = [...allowed].reverse().find(signal => !signal.unclearPass
-        && !seen.slice(seen.indexOf(signal) + 1).some(later => later.outcome === 'fail'))
-      if (!clear) return { ...finding, state: 'unknown', note: 'The text does not say clearly which requirement passed.' }
+    // An unclear pass proves nothing. A clear one still counts unless a failure followed it, and a
+    // worker's clear pass stays visible as the worker's report behind an unclear independent one.
+    const clearPass = (basis: FindingBasis) => [...available].reverse().find(s => s.basis === basis && s.outcome === 'pass'
+      && s.buildRevision !== 'unreported' && !s.unclearPass && !available.slice(available.indexOf(s) + 1).some(later => later.outcome === 'fail'))
+    const decidedPass = (deciding: ParsedSignal): ReviewFinding => {
+      const clear = deciding.unclearPass
+        ? (deciding.basis === 'independent' ? clearPass('independent') : undefined) ?? clearPass('reported')
+        : deciding
+      const shown = clear ?? deciding
       return {
-        ...finding,
-        verifier: clear.verifier,
-        checked_at: clear.capturedAt,
-        evidence_ids: [clear.evidenceId],
-        note: prefix + clear.note,
+        criterion_id: cid,
+        state: clear ? 'pass' : 'unknown',
+        basis: shown.basis,
+        verifier: shown.verifier,
+        checked_at: shown.capturedAt,
+        evidence_ids: [shown.evidenceId],
+        note: !clear ? 'The text does not say clearly which requirement passed.'
+          : shown.basis === 'reported' ? `Worker reported pass (not yet independently verified): ${shown.note}` : shown.note,
       }
     }
 
-    if (latestCheck?.outcome === 'pass') {
-      return decidedPass({
-        criterion_id: cid,
-        state: 'pass',
-        basis: 'independent',
-        verifier: latestCheck.verifier,
-        checked_at: latestCheck.capturedAt,
-        evidence_ids: [latestCheck.evidenceId],
-        note: latestCheck.note,
-      }, latestCheck, available.filter(s => s.basis === 'independent' && s.outcome === 'pass' && s.buildRevision !== 'unreported'), available)
-    }
+    if (latestCheck?.outcome === 'pass') return decidedPass(latestCheck)
 
     const reportedPass = [...currentAvailable].reverse().find(s => s.basis === 'reported' && s.outcome === 'pass' && s.buildRevision !== 'unreported')
-    if (reportedPass) {
-      const prefix = 'Worker reported pass (not yet independently verified): '
-      return decidedPass({
-        criterion_id: cid,
-        state: 'pass',
-        basis: 'reported',
-        verifier: reportedPass.verifier,
-        checked_at: reportedPass.capturedAt,
-        evidence_ids: [reportedPass.evidenceId],
-        note: prefix + reportedPass.note,
-      }, reportedPass, currentAvailable.filter(s => s.basis === 'reported' && s.outcome === 'pass' && s.buildRevision !== 'unreported'), currentAvailable, prefix)
-    }
+    if (reportedPass) return decidedPass(reportedPass)
 
     if (currentAvailable.length > 0) {
       const latest = currentAvailable.at(-1)!
