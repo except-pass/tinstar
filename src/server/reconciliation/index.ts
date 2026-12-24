@@ -666,7 +666,9 @@ export class ReconciliationSources {
           if (backlog) standalone.delete(backlog)
           collect(dispatchForTask(task, backlog))
         }
-        for (const row of standalone) if (typeof row.id === 'string' && orphans.has(row.id)) collect(dispatchForTask(row))
+        for (const row of standalone) {
+          if (row.state === 'in_flight' && typeof row.id === 'string' && orphans.has(row.id)) collect(dispatchForTask(row))
+        }
       }
       return [...keys]
     })

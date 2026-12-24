@@ -146,7 +146,7 @@ export class WorkReader {
     const [board, jira, exact, fullBoard, fullJira] = await Promise.all([
       boardRead,
       scoped.get(force),
-      declaredKeys.then(keys => keys.length ? native.readTswTargets(keys, force) : undefined),
+      declaredKeys.then(keys => keys.length ? native.readTswTargets(keys) : undefined),
       broaderDeclarations && (this.config || includePilot && this.jira) ? this.board({}, force, false, includePilot) : undefined,
       broaderDeclarations && scoped !== native.observation ? native.observation.get(force) : undefined,
     ])

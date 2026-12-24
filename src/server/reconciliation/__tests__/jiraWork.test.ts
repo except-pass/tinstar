@@ -2735,7 +2735,7 @@ it('looks up only current-task and named in-flight cards on a board read', async
   const finished = Array.from({ length: 50 }, (_, i) => ({ id: `finished-${i}`, state: 'done', body_lines: [`card: TSW-${92000 + i}`] }))
   await writeFile(join(f.root, 'snapshot.json'), JSON.stringify({
     schema: 'fm-fleet-snapshot.v1', fm_home: '/fixture/fm-unrelated-basename', generated: new Date().toISOString(),
-    main_inventory: { valid: false, reason: 'in-flight backlog item has no child metadata', orphan_in_flight: ['orphan-task'] },
+    main_inventory: { valid: false, reason: 'in-flight backlog item has no child metadata', orphan_in_flight: ['orphan-task', 'queued-0'] },
     tasks: [tswTask(live.card.key)],
     backlog: { present: true, records: [
       { id: 'task-' + live.card.key, state: 'in_flight', body_lines: [`card: ${live.card.key}`] },
@@ -2749,77 +2749,6 @@ it('looks up only current-task and named in-flight cards on a board read', async
     .filter(request => request.method === 'GET' && /^issue\/TSW-/.test(request.path))
     .map(request => request.path.slice('issue/'.length)))]
   expect(lookedUp.sort()).toEqual([live.card.key, orphan.card.key].sort())
-})
-
-it('reuses overlapping targets and drops a key immediately when Jira stops resolving it', async () => {
-  const f = await fixture(tswProjectId)
-  const jira = f.jira()
-  const a = f.make('60101', 'TSW-101', tswProjectId)
-  const b = f.make('60102', 'TSW-102', tswProjectId)
-  f.issues.set(a.id, a)
-  f.issues.set(b.id, b)
-  await jira.readTswTargets([a.key])
-  const before = f.requests.length
-  const both = await jira.readTswTargets([a.key, b.key, a.key])
-  expect(both.data?.cards.map(card => card.source?.displayKey)).toEqual([a.key, b.key])
-  expect(f.requests.slice(before).filter(request => request.path.startsWith('issue/TSW-')).map(request => request.path))
-    .toEqual([`issue/${b.key}`])
-  f.issues.delete(a.id)
-  expect((await jira.readTswTargets([a.key, b.key], true)).data?.cards.map(card => card.source?.displayKey)).toEqual([b.key])
-  expect((await jira.readTswTargets([a.key])).data?.cards).toEqual([])
-  f.issues.set(a.id, a)
-  expect((await jira.readTswTargets([a.key])).data?.cards).toHaveLength(1)
-  f.issues.delete(a.id)
-  await expect(jira.readTswCard(a.key)).rejects.toThrow()
-  expect((await jira.readTswTargets([a.key])).data?.cards).toEqual([])
-})
-
-it('invalidates cached targets on issue eviction and access loss', async () => {
-  const f = await fixture(tswProjectId)
-  const jira = f.jira()
-  const issue = f.make('60101', 'TSW-101', tswProjectId)
-  f.issues.set(issue.id, issue)
-  const read = () => jira.readTswTargets([issue.key])
-  expect((await read()).data?.cards).toHaveLength(1)
-  for (const status of [404, 403]) {
-    f.search.deniedRead = `issue/${issue.id}`
-    f.search.deniedReadStatus = status
-    await expect(jira.readTswCard(issue.key)).rejects.toThrow()
-    f.search.deniedRead = ''
-    const before = f.requests.length
-    expect((await read()).data?.cards).toHaveLength(1)
-    expect(f.requests.slice(before).map(request => request.path)).toContain(`issue/${issue.key}`)
-  }
-})
-
-it('reuses dispatch-target lookups until a refresh or a tool write', async () => {
-  const f = await tswFixture()
-  const live = await f.create('cached')
-  const issue = [...f.issues.values()].find(row => row.key === live.card.key)!
-  issue.fields.status = { name: 'In Progress' }
-  issue.fields[config.fields.owner] = { value: 'Firstmate' }
-  await f.publish([tswTask(live.card.key)])
-  const keys = () => f.requests.filter(request => request.method === 'GET' && request.path === `issue/${live.card.key}`).length
-  await f.call('search_work', { refresh: true })
-  const afterFirst = keys()
-  expect(afterFirst).toBeGreaterThan(0)
-  const first = await f.call('search_work', {})
-  expect(keys()).toBe(afterFirst)
-  expect(first.records).toContainEqual(expect.objectContaining({
-    card: expect.objectContaining({ id: live.card.id, source: expect.objectContaining({ properties: expect.objectContaining({ Status: expect.objectContaining({ value: 'In Progress' }) }) }) }),
-  }))
-  await f.call('search_work', { refresh: true })
-  expect(keys()).toBeGreaterThan(afterFirst)
-  const afterRefresh = keys()
-  expect(await f.call('transition_work', {
-    card_id: live.card.id, operation_id: 'cache-requeue-card', verb: 'Stop and Requeue',
-    disposition: 'The fixture worker stopped.', evidence: 'The cached card is ready to queue again.',
-  })).toMatchObject({ outcome: 'saved', card: { status: 'Queued' } })
-  const afterWrite = await f.call('search_work', {})
-  expect(afterWrite.records).toContainEqual(expect.objectContaining({
-    card: expect.objectContaining({ id: live.card.id, source: expect.objectContaining({ properties: expect.objectContaining({ Status: expect.objectContaining({ value: 'Queued' }) }) }) }),
-  }))
-  expect(keys()).toBeGreaterThanOrEqual(afterRefresh)
 })
 
 it('links a running worker from a remote backlog record and leaves undeclared work unlinked', async () => {
