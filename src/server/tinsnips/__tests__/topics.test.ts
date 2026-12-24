@@ -223,6 +223,43 @@ it('keeps a live card with a released result out of the topic and still names bo
   expect(hidden.comment_marks).toEqual(hidden.packet.comment_marks ?? [])
 })
 
+it('does not delay the list while a topic card is still being read', async () => {
+  const { root, cards, call, queue } = await liveApi()
+  const packet = structuredClone(fixture.cards[1]!.packet)
+  packet.card_key = 'DEMO-241'
+  packet.card_title = 'Sample finished card 1'
+  packet.comment_marks = []
+  packet.packet_version = 'version-DEMO-241'
+  packet.review_cycle_id = 'review-DEMO-241'
+  const other = structuredClone(fixture.cards[0]!.packet)
+  cards.replace([packet, other])
+  await writeFile(join(root, 'released.json'), '{}')
+  await writeFile(join(root, 'topics.json'), JSON.stringify({
+    'DEMO-241': { topic: 'Checkout', line: 'The sample result is complete.', destination: 'Done', text_version: packet.card_title, comment_marks: [] },
+  }))
+  const reads: string[] = []
+  const read = cards.readPacket.bind(cards)
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  cards.readPacket = async target => {
+    reads.push(target.key)
+    if (target.key === 'DEMO-241') await pending
+    return read(target)
+  }
+  try {
+    const started = Date.now()
+    const first = tinsnipsQueueOkSchema.parse(await call('192.0.2.10', 'queue?scope=live')).data
+    expect(Date.now() - started).toBeLessThan(1000)
+    expect(first.topics ?? []).toEqual([])
+    expect(first.cards.find(card => card.card_key === 'DEMO-241')?.topic ?? null).toBeNull()
+    expect(reads.filter(key => key !== 'DEMO-241')).toEqual([])
+    release()
+    const listed = await queue('192.0.2.10')
+    expect(listed.topics?.[0]?.cards[0]?.card_key).toBe('DEMO-241')
+    expect(reads.every(key => key === 'DEMO-241')).toBe(true)
+  } finally { release() }
+})
+
 it('writes nothing when this device may not decide', async () => {
   const phone = '192.0.2.10'
   const computer = '192.0.2.20'
