@@ -119,11 +119,11 @@ it('retries a lost queue read and never says the server answer was lost', async 
   expect(calls).toBe(3)
 })
 
-it('says there is no connection when a queue read never arrives', async () => {
+it('says there is no connection when a queue read never arrives, and nothing about an action', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => {
     throw new TypeError('Failed to fetch')
   }))
-  await expect(new LiveTinSnipsClient().loadQueue()).rejects.toThrow('No connection. Nothing was changed. Try again.')
+  await expect(new LiveTinSnipsClient().loadQueue()).rejects.toThrow('No connection. The review page could not be read. Try again.')
 }, 15_000)
 
 it('says it is checking a write that may have arrived', async () => {
@@ -156,4 +156,86 @@ it('treats a selection conflict as a changed card without confirming', async () 
     'snap-demo-1', { selectionOperationId: 'select-demo', approveOperationId: 'approve-demo' }, 'single',
   )).rejects.toThrow('selection changed')
   expect(request).toHaveBeenCalledTimes(1)
+})
+
+/** A server that accepts one card every eight seconds. `offline` cuts the connection in between. */
+function slowServer(count: number, lost: { answer: boolean; from?: number; to?: number; known?: boolean }) {
+  const keys = Array.from({ length: count }, (_, index) => `DEMO-${301 + index}`)
+  const posts: string[] = []
+  let begun = 0
+  const started = Date.now()
+  const operation = (done: number) => ({ ...TINSNIPS_API_FIXTURE_V1.operation, operation_id: 'op-long', approval: null, reconciled: done === count,
+    items: keys.map((key, index) => ({ card_key: key, card_title: 'Sample ' + key, result: index < done ? 'accepted' : 'uncertain',
+      reason: null, receipt: null, destination: 'Done', read_back_at: null })) })
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const at = Date.now() - started
+    if (url.includes('/selection')) return Response.json({ ok: true, data: { ...TINSNIPS_API_FIXTURE_V1.selection, scope: 'isolated', snapshot_id: 'snap',
+      items: keys.map(key => ({ ...TINSNIPS_API_FIXTURE_V1.selection.items[0], card_key: key, packet_version: 'v', verdict_at: null, question: null, destination: 'Done' })),
+      destinations: keys.map(key => ({ card_key: key, verb: 'Accept Final', destination: 'Done' })) } })
+    if (url.includes('/approve')) {
+      posts.push(String(init?.body))
+      begun = Date.now()
+      if (lost.answer) throw new TypeError('Failed to fetch')
+      return new Promise<Response>(() => {})
+    }
+    if (at >= (lost.from ?? Infinity) && at < (lost.to ?? Infinity)) throw new TypeError('Failed to fetch')
+    if (lost.known === false) return Response.json({ ok: false, error: { message: 'Operation not found' } }, { status: 404 })
+    return Response.json({ ok: true, data: operation(Math.min(count, Math.floor((Date.now() - begun) / 8000))) })
+  }))
+  const items = keys.map(id => ({ id, destination: 'Done', packetVersion: 'v', verdictAt: null, ownerQuestion: null }))
+  return { items, posts, intent: { selectionOperationId: 'op-long-select-' + Math.random(), approveOperationId: 'op-long' } }
+}
+
+describe('a long acceptance', () => {
+  afterEach(() => { vi.useRealTimers() })
+
+  it.each([
+    ['the answer is lost', { answer: true }],
+    ['the answer never comes', { answer: false }],
+    ['the connection is gone for 20 seconds', { answer: true, from: 30_000, to: 50_000 }],
+  ])('follows 11 cards for 90 seconds and sends one request when %s', async (_name, lost) => {
+    vi.useFakeTimers()
+    const { items, posts, intent } = slowServer(11, lost)
+    const seen: Array<{ done: number; lost: boolean }> = []
+    const result = new LiveTinSnipsClient('isolated').approve(items, 'snap', intent, 'topic', progress => seen.push(progress))
+    await vi.advanceTimersByTimeAsync(95_000)
+    expect((await result).map(item => item.result)).toEqual(Array(11).fill('accepted'))
+    expect(posts).toHaveLength(1)
+    expect(seen.map(item => item.done)).toEqual([...seen.map(item => item.done)].sort((a, b) => a - b))
+    // While the connection is gone some steps are not seen.
+    expect(new Set(seen.map(item => item.done)).size).toBeGreaterThanOrEqual('from' in lost ? 8 : 11)
+    expect(seen.some(item => item.lost)).toBe('from' in lost)
+  })
+
+  it('stops after a minute without a change, and never sends again without knowing', async () => {
+    vi.useFakeTimers()
+    const { items, posts, intent } = slowServer(2, { answer: true, from: 0 })
+    const result = new LiveTinSnipsClient('isolated').approve(items, 'snap', intent, 'topic', () => {})
+    const failed = expect(result).rejects.toThrow('No answer. It may have been saved.')
+    await vi.advanceTimersByTimeAsync(62_000)
+    await failed
+    expect(posts).toHaveLength(1)
+  })
+
+  it('answers null when the server does not know the stored acceptance', async () => {
+    slowServer(2, { answer: true, known: false })
+    expect(await new LiveTinSnipsClient('isolated').followOperation('op-long', () => {})).toBeNull()
+  })
+})
+
+it('says that nothing was changed only when the action was never sent', async () => {
+  const line = { online: false }
+  vi.stubGlobal('navigator', { get onLine() { return line.online } })
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input).includes('/operation/')) return Response.json({ ok: false, error: { message: 'Operation not found' } }, { status: 404 })
+    throw new TypeError('Failed to fetch')
+  }))
+  const input = { cardId: 'DEMO-201', reviewCycleId: 'rc', packetVersion: 'pkt', path: 'later' as const, note: null, operationId: 'op-never-sent' }
+  const client = new LiveTinSnipsClient('isolated')
+  await expect(client.skip(input)).rejects.toThrow('Nothing was changed.')
+  line.online = true
+  await expect(client.skip(input)).rejects.toThrow('It may have been saved.')
+  line.online = false
+  await expect(client.skip(input)).rejects.toThrow('It may have been saved.')
 })

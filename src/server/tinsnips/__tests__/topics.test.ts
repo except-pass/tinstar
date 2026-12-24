@@ -13,6 +13,8 @@ import { liveApi } from './liveApi'
 
 const keys = ['DEMO-241', 'DEMO-242', 'DEMO-243'] as const
 
+const phoneOnly = async () => ({ Node: { ComputedName: 'demo-phone', Name: 'sample.example.' } })
+
 function topicPackets() {
   return keys.map((key, index) => {
     const packet = structuredClone(fixture.cards[1]!.packet)
@@ -442,7 +444,7 @@ it('keeps a later skip on a topic card and refuses more evidence for that card',
 
 it('still needs the Inspector result to send back a live card that has a released result', async () => {
   const phone = '192.0.2.10'
-  const { root, cards, call, queue } = await liveApi()
+  const { root, cards, call, queue } = await liveApi({ whois: phoneOnly, tinsnips: { no_write_hosts: ['demo-computer'] } })
   const packet = await cards.readPacket({ id: 'DEMO-202', key: 'DEMO-202', title: 'x' })
   await writeFile(join(root, 'topics.json'), JSON.stringify({
     'DEMO-202': { topic: 'Checkout', line: 'Ready.', destination: 'Done', text_version: packet.card_title, comment_marks: packet.comment_marks ?? [] },
@@ -510,7 +512,7 @@ it('accepts 11 cards one after the other while a second acceptance waits its tur
 
 it('sends a finished live card back with a reason, and shows a skipped one again', async () => {
   const phone = '192.0.2.10'
-  const { root, cards, call, queue, notes } = await liveApi({ tinsnips: { live_action_cards: ['DEMO-241', 'DEMO-242'] } })
+  const { root, cards, call, queue, notes } = await liveApi({ whois: phoneOnly, tinsnips: { no_write_hosts: ['demo-computer'], live_action_cards: ['DEMO-241', 'DEMO-242'] } })
   const packets = topicPackets().slice(0, 2)
   cards.replace(packets)
   await writeFile(join(root, 'released.json'), '{}')

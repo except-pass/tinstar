@@ -65,6 +65,8 @@ export interface QueueAnswer {
   }
   cards: QueueCard[]
   topics: TopicGroup[]
+  /** The snapshot that the topics came from. Older topics stay on the page while newer ones are read. */
+  topicsSnapshotId?: string
   takenOut?: QueueCard[]
 }
 

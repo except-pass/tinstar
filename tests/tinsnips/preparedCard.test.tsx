@@ -54,7 +54,7 @@ it('warns above a stale prepared clip and prevents decisions', async () => {
   render(<TinSnipsApp client={client} />)
   fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
   const dialog = await screen.findByRole('dialog', { name: answer.card.title })
-  expect(dialog.querySelector('video')?.previousElementSibling).toHaveTextContent('This card changed after the clip was made.')
+  expect(dialog.querySelector('video')?.closest('.viewer')?.previousElementSibling).toHaveTextContent('This card changed after the clip was made.')
   expect(within(dialog).queryByRole('button', { name: /^(Approve|Skip)$/ })).toBeNull()
 })
 

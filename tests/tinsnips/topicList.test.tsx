@@ -1,10 +1,11 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
+import { SelectionChanged, type ApproveProgress, type TinSnipsClient } from '../../src/tinsnips/review/client'
 import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
-import type { QueueAnswer } from '../../src/tinsnips/review/types'
+import type { CardReceipt, QueueAnswer } from '../../src/tinsnips/review/types'
 
 function withTopics(client: SampleTinSnipsClient, queue: QueueAnswer) {
   queue.topics = [
@@ -38,12 +39,15 @@ function withTopics(client: SampleTinSnipsClient, queue: QueueAnswer) {
       answer.text_version = topic.textVersion
       answer.comment_marks = topic.commentMarks ?? []
       answer.destination = topic.destination
-      return mapCardAnswer(answer)
+      const mapped = mapCardAnswer(answer)
+      // A finished card has no Inspector result, on the list and in the card.
+      Object.assign(mapped.card, { resultVersion: topic.resultVersion, verdictAt: null, ownerQuestion: null })
+      return mapped
     }
   }
 }
 
-beforeEach(() => { localStorage.clear() })
+beforeEach(() => { localStorage.clear(); sessionStorage.clear() })
 
 describe('TinSnips topic lists', () => {
   it('shows topic rows and accepts only the cards that stay ticked', async () => {
@@ -56,7 +60,7 @@ describe('TinSnips topic lists', () => {
     fireEvent.click(screen.getAllByRole('button', { name: 'Look' })[0]!)
     const dialog = screen.getByRole('dialog', { name: 'Checkout' })
     expect(within(dialog).getByText('The receipt total stays on screen.')).toBeInTheDocument()
-    expect(within(dialog).getByRole('link', { name: 'DEMO-241' })).toHaveAttribute('href', 'https://example.test/browse/DEMO-241')
+    expect(within(dialog).getByRole('link', { name: 'DEMO-241 in Jira' })).toHaveAttribute('href', 'https://example.test/browse/DEMO-241')
     expect(within(dialog).queryByText('Inspector’s recommendations')).toBeNull()
     fireEvent.click(within(dialog).getByRole('checkbox', { name: /DEMO-242/ }))
     expect(within(dialog).getByRole('button', { name: 'Accept 1' })).toBeEnabled()
@@ -81,7 +85,7 @@ describe('TinSnips topic lists', () => {
     const dialog = screen.getByRole('dialog', { name: 'Checkout' })
     fireEvent.click(within(dialog).getByRole('checkbox', { name: /DEMO-242/ }))
     expect(within(dialog).getByRole('checkbox', { name: /DEMO-242/ })).toHaveAttribute('aria-checked', 'false')
-    const link = within(dialog).getByRole('link', { name: 'DEMO-242' })
+    const link = within(dialog).getByRole('link', { name: 'DEMO-242 in Jira' })
     fireEvent.click(link)
     fireEvent.keyDown(link, { key: 'Enter' })
     fireEvent.keyDown(link, { key: ' ' })
@@ -172,8 +176,9 @@ describe('TinSnips topic lists', () => {
     fireEvent.click(screen.getByRole('button', { name: /Send back/ }))
     fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Keep the pay button fully visible.' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send back' }))
-    expect(await screen.findByText(/Keep the pay button fully visible/)).toBeInTheDocument()
-    expect(sent).toBe('Keep the pay button fully visible.')
+    await waitFor(() => expect(sent).toBe('Keep the pay button fully visible.'))
+    expect(await screen.findByText(/DEMO-242 moved to Queued in Jira with your reason: Keep the pay button fully visible/)).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Taken out of a topic' })).toBeNull()
   })
 
   it('keeps the ticks when the list is closed and opened again', async () => {
@@ -231,5 +236,224 @@ describe('TinSnips topic lists', () => {
     fireEvent.click(within(screen.getByRole('dialog', { name: 'Checkout' })).getByText('Close'))
     await waitFor(() => expect(screen.queryByText('Checkout')).toBeNull())
     expect(screen.getByText('Export')).toBeInTheDocument()
+  })
+
+  /** An acceptance that the test ends itself. */
+  function heldAcceptance(client: SampleTinSnipsClient, queue: QueueAnswer) {
+    const calls: Array<{ ids: string[]; snapshotId: string; id: string; progress: (progress: ApproveProgress) => void
+      end: (result?: CardReceipt['result']) => void; fail: (error: Error) => void }> = []
+    const approve: TinSnipsClient['approve'] = (items, snapshotId, intent, _purpose, onProgress) => new Promise((resolve, reject) => calls.push({
+      ids: items.map(item => item.id), snapshotId, id: intent.approveOperationId, progress: onProgress!, fail: reject,
+      end: (result = 'accepted') => {
+        queue.topics = queue.topics.map(group => ({ ...group, cards: group.cards.filter(card => !items.some(item => item.id === card.id)) }))
+          .filter(group => group.cards.length)
+        resolve(items.map(item => ({ id: item.id, title: item.id, destination: item.destination, result, reason: null, receipt: null })))
+      },
+    }))
+    Object.assign(client, { approve })
+    return calls
+  }
+  const look = (index: number) => fireEvent.click(screen.getAllByRole('button', { name: 'Look' })[index]!)
+  const accept = (name: string) => {
+    const dialog = within(screen.getByRole('dialog', { name }))
+    fireEvent.click(dialog.getByRole('button', { name: /^Accept all/ }))
+    const button = dialog.getByRole('button', { name: /^Accept \d/ })
+    fireEvent.click(button)
+    fireEvent.click(button)
+  }
+  const close = (name: string) => fireEvent.click(within(screen.getByRole('dialog', { name })).getAllByRole('button', { name: 'Close' })[0]!)
+  async function page() {
+    const client = new SampleTinSnipsClient()
+    const queue = await client.loadQueue()
+    withTopics(client, queue)
+    return { client, queue }
+  }
+
+  it('says how far an acceptance is, and lets another topic be accepted meanwhile', async () => {
+    const { client, queue } = await page()
+    const calls = heldAcceptance(client, queue)
+    render(<TinSnipsApp client={client} />)
+    await screen.findByText('Checkout')
+    look(0)
+    accept('Checkout')
+    expect(calls).toHaveLength(1)
+    act(() => calls[0]!.progress({ done: 1, total: 2, lost: false }))
+    expect(screen.getByText('1 of 2 done.')).toBeInTheDocument()
+    act(() => calls[0]!.progress({ done: 1, total: 2, lost: true }))
+    expect(screen.getByText('No connection. Still checking what was done.')).toBeInTheDocument()
+    close('Checkout')
+    act(() => calls[0]!.progress({ done: 1, total: 2, lost: false }))
+    expect(screen.getByText('Accepting: 1 of 2 done')).toBeInTheDocument()
+    look(1)
+    accept('Export')
+    expect(calls.map(call => call.ids)).toEqual([['DEMO-241', 'DEMO-242'], ['DEMO-243', 'DEMO-244']])
+    // The first one ends while the second list is open. That list stays open and unchanged.
+    await act(async () => { calls[0]!.end() })
+    expect(screen.queryByRole('dialog', { name: 'Checkout' })).toBeNull()
+    expect(screen.getByRole('dialog', { name: 'Export' })).toBeInTheDocument()
+    expect(screen.getByText('2 accepted')).toBeInTheDocument()
+    await act(async () => { calls[1]!.end() })
+    close('Export')
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('takes accepted cards off the page before the next reading is back', async () => {
+    const { client, queue } = await page()
+    const calls = heldAcceptance(client, queue)
+    render(<TinSnipsApp client={client} />)
+    await screen.findByText('Checkout')
+    look(0)
+    accept('Checkout')
+    client.loadQueue = () => new Promise(() => {})
+    await act(async () => { calls[0]!.end() })
+    close('Checkout')
+    expect(screen.queryByText('Checkout')).toBeNull()
+    expect(screen.getByText('Export')).toBeInTheDocument()
+  })
+
+  it('shows an acceptance again after a reload, and forgets it when nothing is open', async () => {
+    const { client, queue } = await page()
+    const calls = heldAcceptance(client, queue)
+    const first = render(<TinSnipsApp client={client} />)
+    await screen.findByText('Checkout')
+    look(0)
+    accept('Checkout')
+    first.unmount()
+    let progress!: (value: ApproveProgress) => void
+    let end!: (value: CardReceipt[] | null) => void
+    const follow = vi.fn((_id: string, onProgress: typeof progress) => {
+      progress = onProgress
+      return new Promise<CardReceipt[] | null>(resolve => { end = resolve })
+    })
+    Object.assign(client, { followOperation: follow })
+    const second = render(<TinSnipsApp client={client} />)
+    expect(await screen.findByText('Accepting: 0 of 2 done')).toBeInTheDocument()
+    expect(follow.mock.calls[0]![0]).toBe(calls[0]!.id)
+    act(() => progress({ done: 1, total: 2, lost: false }))
+    expect(screen.getByText('Accepting: 1 of 2 done')).toBeInTheDocument()
+    const receipt = (id: string, result: CardReceipt['result']): CardReceipt => ({ id, title: id, destination: 'Done', result, reason: null, receipt: null })
+    await act(async () => { end([receipt('DEMO-241', 'accepted'), receipt('DEMO-242', 'uncertain')]) })
+    expect(await screen.findByText('1 accepted, 1 uncertain')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    expect(screen.queryByText('1 accepted, 1 uncertain')).toBeNull()
+    second.unmount()
+    // One card is still open, so the next reload looks once more.
+    const third = render(<TinSnipsApp client={client} />)
+    await screen.findByText('Accepting: 0 of 2 done')
+    await act(async () => { end([receipt('DEMO-241', 'accepted'), receipt('DEMO-242', 'accepted')]) })
+    expect(await screen.findByText('2 accepted')).toBeInTheDocument()
+    third.unmount()
+    render(<TinSnipsApp client={client} />)
+    await screen.findByText('Export')
+    expect(follow).toHaveBeenCalledTimes(2)
+  })
+
+  it('sends the lines and the snapshot that the list was opened with', async () => {
+    const { client, queue } = await page()
+    const calls = heldAcceptance(client, queue)
+    const old = queue.snapshotId
+    const later = { ...queue, snapshotId: 'snap-later', topics: [{ ...queue.topics[0]!, cards: [{ ...queue.topics[0]!.cards[0]!, line: 'A later line.' }] }] }
+    let answers = 0
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    client.loadQueue = async () => {
+      if (++answers === 1) return { ...queue, refreshing: true }
+      await held
+      return later
+    }
+    render(<TinSnipsApp client={client} />)
+    await screen.findByText('Checkout')
+    look(0)
+    release()
+    await waitFor(() => expect(screen.queryByText('Export')).toBeNull())
+    expect(screen.getByText('The receipt total stays on screen.')).toBeInTheDocument()
+    accept('Checkout')
+    expect(calls[0]).toMatchObject({ ids: ['DEMO-241', 'DEMO-242'], snapshotId: old })
+    await act(async () => { calls[0]!.fail(new SelectionChanged()) })
+    expect(await screen.findByText('The list is new. Please look again.')).toBeInTheDocument()
+    expect(screen.getByText('A later line.')).toBeInTheDocument()
+    accept('Checkout')
+    expect(calls[1]).toMatchObject({ ids: ['DEMO-241'], snapshotId: 'snap-later' })
+  })
+
+  it('clears the count when an acceptance ends in an error, and repeats it with the same id', async () => {
+    const { client, queue } = await page()
+    const calls = heldAcceptance(client, queue)
+    render(<TinSnipsApp client={client} />)
+    await screen.findByText('Checkout')
+    look(0)
+    accept('Checkout')
+    act(() => calls[0]!.progress({ done: 1, total: 2, lost: false }))
+    await act(async () => { calls[0]!.fail(new Error('Owner access changed.')) })
+    expect(screen.getByText('Owner access changed.')).toBeInTheDocument()
+    expect(screen.queryByText(/of 2 done/)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Accept 2' }))
+    expect(calls[1]!.id).toBe(calls[0]!.id)
+  })
+
+  it('follows the reading after every answer with one look at a time, also after a failed look', async () => {
+    const { client, queue } = await page()
+    let looks = 0
+    let open = 0
+    let most = 0
+    client.loadQueue = async () => {
+      looks += 1
+      open += 1
+      most = Math.max(most, open)
+      await new Promise(resolve => setTimeout(resolve, 50))
+      open -= 1
+      if (looks === 1) return { ...queue, topics: [], refreshing: true }
+      if (looks === 3) throw new Error('Sample fault')
+      return looks < 5 ? { ...queue, topics: [], topicsReading: { done: looks, total: 45 } } : queue
+    }
+    vi.useFakeTimers()
+    try {
+      render(<TinSnipsApp client={client} />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(200) })
+      expect(screen.getByText('Reading the finished cards: 2 of 45')).toBeInTheDocument()
+      await act(async () => { await vi.advanceTimersByTimeAsync(1100) })
+      expect(screen.getByText(/Could not refresh the list\./)).toBeInTheDocument()
+      for (let step = 0; step < 5; step++) await act(async () => { await vi.advanceTimersByTimeAsync(1100) })
+      expect(screen.getByText('Checkout')).toBeInTheDocument()
+      expect(screen.queryByText(/Could not refresh/)).toBeNull()
+      expect([looks, most]).toEqual([5, 1])
+    } finally { vi.useRealTimers() }
+  })
+
+  it('puts a taken-out card back into its topic when it changed, and keeps it while cards are read', async () => {
+    const { client, queue } = await page()
+    localStorage.setItem('tinsnips.takenOut.sample', JSON.stringify({
+      'DEMO-241': { textVersion: 'Sample finished card 1', line: 'The receipt total stays on screen.', destination: 'Done' } }))
+    const first = render(<TinSnipsApp client={client} />)
+    expect(await screen.findByRole('heading', { name: 'Taken out of a topic' })).toBeInTheDocument()
+    first.unmount()
+    const answer = client.loadQueue.bind(client)
+    client.loadQueue = async () => ({ ...queue, topics: [], topicsReading: { done: 0, total: 4 } })
+    const reading = render(<TinSnipsApp client={client} />)
+    await screen.findByText('Reading the finished cards: 0 of 4')
+    reading.unmount()
+    client.loadQueue = answer
+    const again = render(<TinSnipsApp client={client} />)
+    expect(await screen.findByRole('heading', { name: 'Taken out of a topic' })).toBeInTheDocument()
+    again.unmount()
+    queue.topics[0]!.cards[0]!.textVersion = 'A later sample text'
+    render(<TinSnipsApp client={client} />)
+    await screen.findByText('Checkout')
+    expect(screen.queryByRole('heading', { name: 'Taken out of a topic' })).toBeNull()
+  })
+
+  it('uses plain words for an empty queue, a search and a list without a tick', async () => {
+    const { client, queue } = await page()
+    queue.cards = []
+    render(<TinSnipsApp client={client} />)
+    expect(await screen.findByText('No single cards. The finished cards are in the topics above.')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Search cards' }))
+    fireEvent.change(screen.getByLabelText('Search by title or card ID'), { target: { value: 'receipt' } })
+    expect(screen.getByText('No matching single card. Search does not look inside the topics.')).toBeInTheDocument()
+    look(0)
+    expect(screen.getByText('Remove a tick to take a card out. It then shows as a single card, with Approve and Skip.')).toBeInTheDocument()
+    for (const box of screen.getAllByRole('checkbox')) fireEvent.click(box)
+    expect(screen.getByText('No card is ticked.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Accept/ })).toBeNull()
   })
 })

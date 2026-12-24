@@ -1,22 +1,36 @@
 import { useEffect, useRef, useState } from 'react'
 import { Icon } from './icons'
 import { ContextAnchor } from './links'
+import type { ApproveProgress } from './client'
 import type { CardReceipt, TopicGroup } from './types'
 
 interface TopicDialogProps {
   topic: TopicGroup
   ticked: Record<string, boolean>
   receipts: CardReceipt[] | null
-  progress: string | null
+  /** Set while these cards are being accepted. */
+  progress: ApproveProgress | null
   actionsEnabled: boolean
+  /** A card of this topic has no version yet, so it cannot be accepted. */
   reading: boolean
   liveActionsNotice: string | null
-  busy: boolean
   error: string | null
   onToggle: (id: string) => void
   onCancel: () => void
   onConfirm: () => void
   onCloseReceipts: () => void
+}
+
+export const progressSentence = ({ done, total, lost }: ApproveProgress) =>
+  lost ? 'No connection. Still checking what was done.' : `${done} of ${total} done.`
+
+export function ResultLines({ receipts }: { receipts: CardReceipt[] }) {
+  return <>
+    <p role="status">{resultSentence(receipts)}</p>
+    {receipts.filter(item => item.result !== 'accepted').map(item => (
+      <p key={item.id}>{item.id}: {item.reason ?? (item.result === 'uncertain' ? 'The result is not known yet.' : 'Left out.')}</p>
+    ))}
+  </>
 }
 
 function resultSentence(receipts: CardReceipt[]) {
@@ -36,7 +50,6 @@ export function TopicDialog({
   actionsEnabled,
   reading,
   liveActionsNotice,
-  busy,
   error,
   onToggle,
   onCancel,
@@ -64,32 +77,28 @@ export function TopicDialog({
       aria-labelledby="topic-title"
       onCancel={(event) => {
         event.preventDefault()
-        if (busy) return
         if (receipts) onCloseReceipts()
-        else if (confirming) setConfirming(false)
+        else if (confirming && !progress) setConfirming(false)
         else onCancel()
       }}
     >
       <div className="topic-body">
         <div className="space">
           <h2 id="topic-title">{topic.name}</h2>
-          <button className="icon" type="button" aria-label="Close" onClick={receipts ? onCloseReceipts : onCancel} disabled={busy && !receipts}>
+          <button className="icon" type="button" aria-label="Close" onClick={receipts ? onCloseReceipts : onCancel}>
             <Icon id="close" />
           </button>
         </div>
         {receipts ? (
-          <>
-            <p role="status">{resultSentence(receipts)}</p>
-            {receipts.filter(item => item.result !== 'accepted').map(item => (
-              <p key={item.id}>{item.id}: {item.reason ?? (item.result === 'uncertain' ? 'The result is not known yet.' : 'Left out.')}</p>
-            ))}
-          </>
-        ) : confirming ? chosen.map(card => (
+          <ResultLines receipts={receipts} />
+        ) : confirming || progress ? chosen.map(card => (
           <div key={card.id} className="topic-row">
             <span className="topic-line">{card.line}</span>
             <span className="topic-destination">{card.id} moves to {card.destination}.</span>
           </div>
-        )) : topic.cards.map(card => {
+        )) : <>
+        <p className="notice">Remove a tick to take a card out. It then shows as a single card, with Approve and Skip.</p>
+        {topic.cards.map(card => {
           const on = ticked[card.id] !== false
           const stopTick = (event: { stopPropagation: () => void }) => { event.stopPropagation() }
           return (
@@ -100,11 +109,11 @@ export function TopicDialog({
                 aria-checked={on}
                 aria-label={`${card.id} ${card.line}`}
                 tabIndex={0}
-                onClick={() => { if (!busy) onToggle(card.id) }}
+                onClick={() => onToggle(card.id)}
                 onKeyDown={(event) => {
                   if (event.key === ' ' || event.key === 'Enter') {
                     event.preventDefault()
-                    if (!busy) onToggle(card.id)
+                    onToggle(card.id)
                   }
                 }}
               >
@@ -118,11 +127,12 @@ export function TopicDialog({
                   if (event.key === ' ' || event.key === 'Enter') stopTick(event)
                 }}
               >
-                <ContextAnchor link={{ label: card.id, url: card.cardUrl, unavailableReason: null }} />
+                <ContextAnchor link={{ label: `${card.id} in Jira`, url: card.cardUrl, unavailableReason: null }} />
               </span>
             </div>
           )
         })}
+        </>}
         {error ? <p className="action-error">{error}</p> : null}
       </div>
       <footer className="topic-foot">
@@ -130,15 +140,15 @@ export function TopicDialog({
           <button className="btn green" type="button" onClick={onCloseReceipts}>Close</button>
         ) : (
           <>
-            <p>{progress ?? (reading ? 'These cards are still being read.' : confirming ? 'Only these cards will be accepted.' : `${n} ${n === 1 ? 'card' : 'cards'} selected.`)}</p>
-            {reading ? null : !actionsEnabled ? (
+            <p>{progress ? progressSentence(progress) : n === 0 ? 'No card is ticked.' : (reading ? 'These cards are still being read.' : confirming ? 'Only these cards will be accepted.' : `${n} ${n === 1 ? 'card' : 'cards'} selected.`)}</p>
+            {progress ? <p className="notice">You can close this list. The cards are accepted in the meantime.</p> : reading || n === 0 ? null : !actionsEnabled ? (
               <p className="notice">{liveActionsNotice ?? 'Live actions are switched off.'}</p>
             ) : confirming ? (
-              <button className="btn green" type="button" onClick={onConfirm} disabled={n === 0 || busy}>
+              <button className="btn green" type="button" onClick={onConfirm}>
                 Accept {n}
               </button>
             ) : (
-              <button className="btn green" type="button" onClick={() => setConfirming(true)} disabled={n === 0 || busy}>
+              <button className="btn green" type="button" onClick={() => setConfirming(true)}>
                 {acceptLabel}
               </button>
             )}

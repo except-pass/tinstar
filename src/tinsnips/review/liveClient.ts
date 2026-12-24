@@ -10,8 +10,8 @@ import {
   type TinsnipsOperationAnswer,
 } from '../../shared/tinsnipsApi'
 import { mapCardAnswer, mapQueueAnswer } from './mapAnswer'
-import type { ApproveIntent, ApproveItem, SkipInput, TinSnipsClient } from './client'
-import { MAY_HAVE_ARRIVED, NEVER_ARRIVED, neverArrived } from './operationId'
+import type { ApproveIntent, ApproveItem, ApproveProgress, SkipInput, TinSnipsClient } from './client'
+import { MAY_HAVE_ARRIVED, NEVER_ARRIVED, NOT_READ, neverArrived } from './operationId'
 import type { ActionResult, CardAnswer, CardReceipt, QueueAnswer } from './types'
 
 const UI_HEADERS = { 'X-Tinstar-UI': '1' }
@@ -50,7 +50,7 @@ async function readWithRetry<T>(read: () => Promise<T>): Promise<T> {
       if (pause) await new Promise(resolve => setTimeout(resolve, pause))
     }
   }
-  if (neverArrived(last)) throw new Error(NEVER_ARRIVED)
+  if (neverArrived(last)) throw new Error(NOT_READ)
   throw readFailure(last)
 }
 
@@ -58,8 +58,15 @@ function offlineNow(): boolean {
   return typeof navigator !== 'undefined' && navigator.onLine === false
 }
 
-async function writeWithReadBack<T>(post: () => Promise<T>, read: () => Promise<T | null>): Promise<T> {
-  if (offlineNow()) throw new Error(NEVER_ARRIVED)
+const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+/** How long an operation may stand still before the page stops waiting for it. */
+const QUIET_MS = 60_000
+/** Operations that were sent at least once. Of these the page never says that nothing was changed. */
+const sent = new Set<string>()
+
+async function writeWithReadBack<T>(id: string, post: () => Promise<T>, read: () => Promise<T | null>): Promise<T> {
+  if (offlineNow()) throw new Error(sent.has(id) ? MAY_HAVE_ARRIVED : NEVER_ARRIVED)
+  sent.add(id)
   try {
     return await post()
   } catch (err) {
@@ -116,6 +123,11 @@ function receiptsFrom(operation: TinsnipsOperationAnswer): CardReceipt[] {
     receipt: item.receipt,
   }))
 }
+
+const countDone = (operation: TinsnipsOperationAnswer) => operation.items.filter(item => item.result !== 'uncertain').length
+
+const settled = (operation: TinsnipsOperationAnswer) => operation.reconciled
+  && countDone(operation) === operation.items.length && operation.skip?.result !== 'uncertain'
 
 function skipReceiptFrom(operation: TinsnipsOperationAnswer, cardId: string): CardReceipt {
   const skip = operation.skip
@@ -181,10 +193,10 @@ export class LiveTinSnipsClient implements TinSnipsClient {
         headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
         body: JSON.stringify({ scope: this.scope, operation_id: operationId, kind: 'refresh' }),
       })
-      await readOk(response, (value) => tinsnipsReviewOkSchema.parse(value))
-      return this.loadCard(cardId)
+      return readOk(response, (value) => tinsnipsReviewOkSchema.parse(value))
     }
-    return writeWithReadBack(post, async () => null)
+    await writeWithReadBack(operationId, post, async () => null)
+    return this.loadCard(cardId)
   }
 
   async skip(input: SkipInput): Promise<CardReceipt> {
@@ -210,14 +222,15 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       const operation = await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))
       return skipReceiptFrom(operation.data, input.cardId)
     }
-    return writeWithReadBack(post, async () => {
-      const found = await this.readSettledOperation(input.operationId)
+    return writeWithReadBack(input.operationId, post, async () => {
+      const found = await this.waitForOperation(input.operationId)
       return found ? skipReceiptFrom(found, input.cardId) : null
     })
   }
 
   async restoreSkip(cardId: string, skipId: string): Promise<void> {
-    if (offlineNow()) throw new Error(NEVER_ARRIVED)
+    if (offlineNow()) throw new Error(sent.has('restore ' + skipId) ? MAY_HAVE_ARRIVED : NEVER_ARRIVED)
+    sent.add('restore ' + skipId)
     const post = async () => {
       const response = await apiFetch(`${TINSNIPS_API_BASE}/restore-skip`, {
         method: 'POST',
@@ -244,6 +257,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     snapshotId: string,
     intent: ApproveIntent,
     purpose: 'single' | 'batch' | 'topic',
+    onProgress?: (progress: ApproveProgress) => void,
   ): Promise<CardReceipt[]> {
     const select = async () => {
       const selectionResponse = await apiFetch(`${TINSNIPS_API_BASE}/selection`, {
@@ -264,12 +278,15 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return readOk(selectionResponse, (value) => tinsnipsSelectionOkSchema.parse(value))
     }
 
-    const selection = await writeWithReadBack(select, async () => null)
+    const selection = await writeWithReadBack(intent.selectionOperationId, select, async () => null)
 
     const frozen = selection.data
+    // The server names the cards of a topic that are gone or changed. They come back as left out.
+    const refused = new Set(purpose === 'topic' ? frozen.refused?.map(item => item.card_key) : [])
+    const kept = items.filter(item => !refused.has(item.id))
     if (frozen.scope !== this.scope || frozen.snapshot_id !== snapshotId ||
-        frozen.items.length !== items.length || frozen.destinations.length !== items.length ||
-        !items.every(({ id, packetVersion, destination, verdictAt, ownerQuestion, resultVersion, textVersion }) =>
+        frozen.items.length !== kept.length || frozen.destinations.length !== kept.length ||
+        !kept.every(({ id, packetVersion, destination, verdictAt, ownerQuestion, resultVersion, textVersion }) =>
           frozen.items.some(item => item.card_key === id && item.packet_version === packetVersion &&
             (resultVersion === undefined || item.result_version === resultVersion) &&
             (textVersion === undefined || item.text_version === textVersion) &&
@@ -278,55 +295,76 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       throw new SelectionChanged()
     }
 
-    const postApprove = async () => {
+    const id = intent.approveOperationId
+    const send = async () => {
       const approveResponse = await apiFetch(`${TINSNIPS_API_BASE}/approve`, {
         method: 'POST',
         headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           scope: this.scope,
-          operation_id: intent.approveOperationId,
+          operation_id: id,
           selection_id: selection.data.selection_id,
           confirmed: true,
         }),
       })
-      const operation = await readOk(approveResponse, (value) => tinsnipsOperationOkSchema.parse(value))
-      return receiptsFrom(operation.data)
+      return (await readOk(approveResponse, (value) => tinsnipsOperationOkSchema.parse(value))).data
     }
-
-    const receipts = await writeWithReadBack(postApprove, async () => {
-      const found = await this.readSettledOperation(intent.approveOperationId)
-      return found ? receiptsFrom(found) : null
-    })
-    if (receipts.some(item => item.result === 'uncertain')) {
-      const settled = await this.readSettledOperation(intent.approveOperationId)
-      if (settled) return receiptsFrom(settled)
+    // The answer comes only when the last card is done. Until then the page looks how far it is.
+    const post = async () => {
+      if (!onProgress) return send()
+      const watch = { sending: true }
+      try {
+        return await Promise.race([send(), this.waitForOperation(id, onProgress, watch)
+          .then(found => found ?? new Promise<never>(() => {}))])
+      } finally { watch.sending = false }
     }
-    return receipts
+    const answer = await writeWithReadBack(id, post, () => this.waitForOperation(id, onProgress))
+    return receiptsFrom(settled(answer) ? answer : await this.waitForOperation(id, onProgress) ?? answer)
   }
 
-  async readOperation(id: string): Promise<CardReceipt[] | null> {
-    const found = await this.readOperationAnswer(id)
+  async followOperation(id: string, onProgress: (progress: ApproveProgress) => void): Promise<CardReceipt[] | null> {
+    const found = await this.waitForOperation(id, onProgress)
     return found ? receiptsFrom(found) : null
   }
 
-  private async readSettledOperation(id: string): Promise<TinsnipsOperationAnswer | null> {
-    for (let attempt = 0; attempt < 40; attempt++) {
-      const found = await this.readOperationAnswer(id)
-      if (!found) return null
-      if (found.reconciled && found.items.every(item => item.result !== 'uncertain')
-        && (!found.skip || found.skip.result !== 'uncertain')) return found
-      await new Promise(resolve => setTimeout(resolve, 250))
+  /**
+   * Reads an operation until nothing in it is open, or until nothing has moved for a minute. A failed read
+   * only counts towards that minute. Null means that the server does not know the operation.
+   * With `watch` the request itself is still under way: then only its end stops the waiting.
+   */
+  private async waitForOperation(id: string, onProgress?: (progress: ApproveProgress) => void,
+    watch?: { sending: boolean }): Promise<TinsnipsOperationAnswer | null> {
+    let last: TinsnipsOperationAnswer | null = null
+    let most = -1
+    let moved = Date.now()
+    if (watch) await pause(1000)
+    while (!watch || watch.sending) {
+      const read = await this.readOperationAnswer(id)
+      if (watch && !watch.sending) return null
+      if (read === null && !watch) return null
+      if (read && read !== 'lost') {
+        last = read
+        const done = countDone(read)
+        if (done > most) { most = done; moved = Date.now() }
+        if (settled(read)) return read
+      }
+      if (last || read === 'lost') onProgress?.({ done: Math.max(0, most), total: last?.items.length ?? 0, lost: read === 'lost' })
+      if (!watch && Date.now() - moved >= QUIET_MS) {
+        if (last) return last
+        throw new Error(MAY_HAVE_ARRIVED)
+      }
+      await pause(1000)
     }
-    return this.readOperationAnswer(id)
+    return null
   }
 
-  private async readOperationAnswer(id: string): Promise<TinsnipsOperationAnswer | null> {
+  private async readOperationAnswer(id: string): Promise<TinsnipsOperationAnswer | null | 'lost'> {
     try {
       const response = await apiFetch(`${TINSNIPS_API_BASE}/operation/${encodeURIComponent(id)}`, { headers: UI_HEADERS })
       if (response.status === 404) return null
       return (await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))).data
     } catch {
-      return null
+      return 'lost'
     }
   }
 }
