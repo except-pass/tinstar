@@ -237,10 +237,10 @@ regardless of [direct Jira Owner delivery](#direct-jira-owner-delivery) and
 strips internal owner-routing metadata from published fact frames.
 Unblocks When facts identify the changed field and omit both text values.
 The tend consumer reads the current condition from Jira.
-A fact relay that publishes `ticket.comment.created` sends the notice only.
-It keeps the changed field, ticket subject, times, and source reference with the issue id, issue key and comment id.
-It omits the comment text, any previous comment value, and the author ids.
+A fact relay that publishes `ticket.comment.created` sends a notice with the event envelope, the changed field, times, ticket subject, source, observation, and a source reference with the interface, issue id, issue key, webhook event, comment id and issue status. When present, the notice also keeps `confidence_basis`.
+The notice leaves out the comment text, any previous comment value, and author ids.
 The journal keeps the original comment record.
+The shipped [Hulk config](deploy/hulk-jira-relay.json) leaves this type unselected.
 Adding an event type to the relay selection requires an approved
 publisher change that covers the event type and its audience. Fixture events
 always stay local. The relay name also sets the reply prefix

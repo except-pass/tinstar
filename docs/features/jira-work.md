@@ -239,7 +239,7 @@ With [Eventer configured](eventer-service.md#configuration-no-configuration-noth
 
 By default, a bare Event blocker is allowed with a warning that no listener is registered. Set `reconciliation.eventer.requireWaitRegistration` to `true` to require a listener or manual exception for new Event waits. With enforcement enabled, setting or changing an Event blocker via `update_work` (`jira_edit`) requires a manual exception and future check-in. Only Block can register a listener.
 
-For a registered wait, check the returned `wait`, `listener_id`, `target`, `lifetime`, `start` and `status`. Eventer confirms the Jira wait before arming, checks current state and replays events received during the write. A match can already have a `delivery`. For a pending or failed operation, follow the returned repair instructions. Retry interrupted writes with the same `operation_id` and inputs so Tin Star can resume the existing registration and write.
+For a registered wait, check the returned `wait`, `listener_id`, `target`, `lifetime`, `start` and `status`. A listener that names a type Eventer has not seen may also return a `warning`; see [unseen event types](eventer-service.md#unseen-event-types). Eventer confirms the Jira wait before arming, checks current state and replays events received during the write. A match can already have a `delivery`. For a pending or failed operation, follow the returned repair instructions. Retry interrupted writes with the same `operation_id` and inputs so Tin Star can resume the existing registration and write.
 
 Before delivery, Eventer rechecks the card, owner and exact wait generation. Clearing or replacing the wait, leaving and re-entering Waiting For, cancelling the card or changing its owner invalidates the old binding.
 
