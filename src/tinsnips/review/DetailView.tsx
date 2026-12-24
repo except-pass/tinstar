@@ -106,7 +106,6 @@ export function DetailView({
   const [recording, setRecording] = useState(restore?.recording ?? null)
   const [picture, setPicture] = useState(0)
   const [paused, setPaused] = useState(true)
-  const [captionsOn, setCaptionsOn] = useState(true)
   const [moreOpen, setMoreOpen] = useState(false)
   const [checksOpen, setChecksOpen] = useState(false)
   const [designOpen, setDesignOpen] = useState(false)
@@ -142,7 +141,7 @@ export function DetailView({
   const preparedClip = activeChapter?.id === 'prepared' || Boolean(clipSrc?.includes('/prepared'))
   const spoken = recording || (!inChapter && activeChapter)
     ? null : cue ?? caption ?? silent?.reason ?? (preparedClip ? null : activeChapter?.decisiveMoment ?? card.media.caption)
-  const subtitle = playHint ? 'Press Play to listen.' : captionsOn ? spoken : null
+  const subtitle = playHint ? 'Press Play to listen.' : spoken
   const formatBlocks = (activeChapter?.blocks ?? []).filter(
     (block) => block.format !== 'demonstration' || !(card.media.kind === 'video' && mediaSrc),
   )
@@ -369,12 +368,6 @@ export function DetailView({
                     ))}
                   </div>
                 ) : null}
-                <div className="ehead">
-                  <span />
-                  <button type="button" className="mint" aria-pressed={captionsOn} onClick={() => setCaptionsOn(on => !on)}>
-                    {captionsOn ? 'Captions on' : 'Captions off'}
-                  </button>
-                </div>
                 <div className={preparedClip ? 'viewer prepared-clip' : 'viewer'}>
                   {paused && (
                     <button className="play-clip" type="button" aria-label="Play clip with sound" onClick={() => {
@@ -453,7 +446,7 @@ export function DetailView({
                 </div>
               </>
             ) : null}
-            {card.media.kind === 'video' && mediaSrc && captionsOn
+            {card.media.kind === 'video' && mediaSrc
               ? <div className="subtitle caption-room">{subtitle}</div>
               : subtitle ? <div className="subtitle">{subtitle}</div> : null}
             {card.media.sourceNote && card.media.sourceNote !== subtitle && !sourceNotice && card.media.kind !== 'none' ? <div className="subtitle">{card.media.sourceNote}</div> : null}
