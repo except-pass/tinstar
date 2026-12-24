@@ -322,7 +322,8 @@ export async function buildQueueAnswer(input: {
   })
 
   const visible = input.source.kind === 'live'
-    ? cards.filter(card => !card.card_title.startsWith('TEST CARD'))
+    ? cards.filter(card => !card.card_title.startsWith('TEST CARD')
+      || Boolean(input.liveActionCards?.includes(card.card_key)))
     : cards
   const dropped = cards.length - visible.length
   const expected = listed.expected === null ? null : Math.max(0, listed.expected - dropped)

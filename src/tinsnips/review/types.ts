@@ -56,6 +56,8 @@ export interface QueueAnswer {
   coverageReason?: string | null
   ageMs?: number
   refreshing?: boolean
+  topicsReading?: { done: number; total: number }
+  topicUnread?: { id: string; title: string }[]
   counts: {
     needs: number
     recommended: number

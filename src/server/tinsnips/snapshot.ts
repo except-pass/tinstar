@@ -164,7 +164,8 @@ export class SnapshotKeeper {
     })
     const snapshot: CachedSnapshot = { valid: true, answer, packets, copies,
       topicsFile: JSON.stringify(topics) }
-    if (pendingTopics.length) snapshot.answer = { ...answer, refreshing: true }
+    if (pendingTopics.length) snapshot.answer = { ...answer, refreshing: true,
+      topics_reading: { done: 0, total: pendingTopics.length } }
     snapshot.pendingTopics = pendingTopics
     snapshot.liveActions = liveActions
     snapshot.liveActionCards = config.liveActionCards
@@ -176,6 +177,13 @@ export class SnapshotKeeper {
   /** Reads only the cards named in topics.json, three at a time, after the list is already served. */
   private async fillTopics(source: CardSource, snapshot: CachedSnapshot) {
     const pending = snapshot.pendingTopics ?? []
+    const failed = new Map<string, string>()
+    let done = 0
+    const publish = () => {
+      if (this.memory.get(source.kind) !== snapshot) return
+      snapshot.answer = { ...snapshot.answer, refreshing: true, topics_reading: { done, total: pending.length } }
+    }
+    publish()
     await runWithConcurrency(pending, 3, async target => {
       try {
         const packet = await source.readPacket(target)
@@ -184,7 +192,12 @@ export class SnapshotKeeper {
         snapshot.packets.set(target.key, packet)
         if (reusable(packet, hold, facts, Boolean(source.readFacts)))
           snapshot.copies.set(target.id, { lastEdited: target.lastEdited ?? '', packet, facts, hold })
-      } catch { /* The card stays out of its topic until a later read succeeds. */ }
+      } catch {
+        failed.set(target.key, target.title)
+      } finally {
+        done += 1
+        publish()
+      }
     })
     const packets = new Map<string, ReviewPacket>()
     const copies = new Map<string, QueueCopy>()
@@ -199,8 +212,16 @@ export class SnapshotKeeper {
     if (!snapshot.valid) return
     const current = this.memory.get(source.kind)
     if (current && current !== snapshot && current.answer.snapshot_id !== snapshot.answer.snapshot_id) return
-    const next = { valid: true, answer, packets, copies: copies.size ? copies : snapshot.copies, topicsFile: snapshot.topicsFile }
+    const listed = new Set((answer.topics ?? []).flatMap(group => group.cards.map(card => card.card_key)))
+    const unread = pending.flatMap(target => {
+      if (listed.has(target.key)) return []
+      const row = answer.cards.find(card => card.card_key === target.key)
+      if (!failed.has(target.key) && row?.packet_version && row.read_status === 'found') return []
+      return [{ card_key: target.key, title: failed.get(target.key) ?? target.title }]
+    })
+    const finished = unread.length ? { ...answer, topic_unread: unread } : answer
+    const next = { valid: true, answer: finished, packets, copies: copies.size ? copies : snapshot.copies, topicsFile: snapshot.topicsFile }
     this.memory.set(source.kind, next)
-    this.store.saveSnapshot(answer.snapshot_id, source.kind, answer)
+    this.store.saveSnapshot(finished.snapshot_id, source.kind, finished)
   }
 }

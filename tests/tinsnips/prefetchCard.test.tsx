@@ -28,7 +28,7 @@ it('loads ready card details once after the queue and opens the clip from that c
   holdRefresh = true
   fireEvent.click(screen.getByRole('heading', { level: 3, name: opened.title }))
   const dialog = await screen.findByRole('dialog', { name: opened.title })
-  expect(screen.queryByText('Loading the card')).toBeNull()
+  expect(screen.queryByText('Opening this card. It takes about ten seconds.')).toBeNull()
   expect(dialog.querySelector('video, img')).toBeTruthy()
   expect(read.mock.calls.filter(([id]) => id === opened.id).length).toBeGreaterThan(1)
   releaseRefresh?.()

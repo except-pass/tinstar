@@ -251,13 +251,35 @@ it('does not delay the list while a topic card is still being read', async () =>
     const first = tinsnipsQueueOkSchema.parse(await call('192.0.2.10', 'queue?scope=live')).data
     expect(Date.now() - started).toBeLessThan(1000)
     expect(first.topics ?? []).toEqual([])
+    expect(first.topics_reading).toEqual({ done: 0, total: 1 })
     expect(first.cards.find(card => card.card_key === 'DEMO-241')?.topic ?? null).toBeNull()
     expect(reads.filter(key => key !== 'DEMO-241')).toEqual([])
     release()
     const listed = await queue('192.0.2.10')
     expect(listed.topics?.[0]?.cards[0]?.card_key).toBe('DEMO-241')
+    expect(listed.topics_reading).toBeUndefined()
     expect(reads.every(key => key === 'DEMO-241')).toBe(true)
   } finally { release() }
+})
+
+it('names a topic card that could not be read', async () => {
+  const { root, cards, call, queue } = await liveApi()
+  const packet = structuredClone(fixture.cards[1]!.packet)
+  packet.card_key = 'DEMO-241'
+  packet.card_title = 'Sample finished card 1'
+  packet.comment_marks = []
+  packet.packet_version = 'version-DEMO-241'
+  packet.review_cycle_id = 'review-DEMO-241'
+  cards.replace([packet])
+  await writeFile(join(root, 'released.json'), '{}')
+  await writeFile(join(root, 'topics.json'), JSON.stringify({
+    'DEMO-241': { topic: 'Checkout', line: 'The sample result is complete.', destination: 'Done', text_version: packet.card_title, comment_marks: [] },
+  }))
+  cards.readPacket = async () => { throw new Error('unreadable') }
+  tinsnipsQueueOkSchema.parse(await call('192.0.2.10', 'queue?scope=live'))
+  const listed = await queue('192.0.2.10')
+  expect(listed.topics ?? []).toEqual([])
+  expect(listed.topic_unread).toEqual([{ card_key: 'DEMO-241', title: 'Sample finished card 1' }])
 })
 
 it('writes nothing when this device may not decide', async () => {

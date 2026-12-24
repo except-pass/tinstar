@@ -211,7 +211,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return skipReceiptFrom(operation.data, input.cardId)
     }
     return writeWithReadBack(post, async () => {
-      const found = await this.readOperation(input.operationId)
+      const found = await this.readOperationAnswer(input.operationId)
       return found ? skipReceiptFrom(found, input.cardId) : null
     })
   }
@@ -282,7 +282,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     }
 
     return writeWithReadBack(postApprove, async () => {
-      const found = await this.readOperation(intent.approveOperationId)
+      const found = await this.readOperationAnswer(intent.approveOperationId)
       return found ? receiptsFrom(found) : null
     })
   }
