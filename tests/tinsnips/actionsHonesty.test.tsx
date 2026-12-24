@@ -124,7 +124,7 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Skip' }))
     fireEvent.click(screen.getByRole('button', { name: /Get more evidence/ }))
     fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Need a receipt picture.' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save and continue' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Send back' }))
     expect(await screen.findByText('A reason is required.')).toBeInTheDocument()
     expect(screen.getByLabelText('Review note')).toHaveValue('Need a receipt picture.')
   })

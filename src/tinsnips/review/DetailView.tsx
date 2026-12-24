@@ -191,7 +191,9 @@ export function DetailView({
       setSeek({ time: restore.timeS, play: restore.playing })
       onRestoreUsed()
     }
-  }, [restore, onRestoreUsed])
+    const body = dialog?.querySelector('.body')
+    if (body) body.scrollTop = 0
+  }, [restore, onRestoreUsed, card.id])
 
   useEffect(() => {
     const video = videoRef.current

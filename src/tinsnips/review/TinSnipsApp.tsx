@@ -73,6 +73,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const current = flow[pos] ?? null
   const currentRef = useRef(current)
   currentRef.current = current
+  const leavingHistory = useRef(false)
   const liveQueue = queue
   const cardActions = (card: QueueCard | CardDetail | null) => {
     if (!liveQueue) return false
@@ -246,6 +247,64 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }, [queue, current, detail, flow, restore])
 
   useEffect(() => {
+    if (!current) return
+    if ((history.state as { tinsnips?: string } | null)?.tinsnips !== current.id) {
+      history.pushState({ tinsnips: current.id }, '')
+    }
+  }, [current?.id])
+
+  useEffect(() => {
+    const mark = (history.state as { tinsnips?: string } | null)?.tinsnips
+    if (skipOpen) {
+      if (mark !== 'sheet') history.pushState({ tinsnips: 'sheet' }, '')
+      return
+    }
+    if (batch) {
+      if (mark !== 'batch') history.pushState({ tinsnips: 'batch' }, '')
+      return
+    }
+    if (leavingHistory.current) {
+      leavingHistory.current = false
+      if (mark === 'sheet' || mark === 'batch') return
+    }
+    if (mark === 'sheet' || mark === 'batch') {
+      history.replaceState(current ? { tinsnips: current.id } : {}, '')
+    }
+  }, [skipOpen, batch, current?.id])
+
+  useEffect(() => {
+    const onBack = () => {
+      const mark = (history.state as { tinsnips?: string } | null)?.tinsnips
+      if (skipOpen && mark !== 'sheet') {
+        if (!busy) setSkipOpen(false)
+        return
+      }
+      if (batch && mark !== 'batch') {
+        if (busy) return
+        setBatch(null)
+        setReceipts(null)
+        setBatchError(null)
+        batchIntent.current = null
+        return
+      }
+      if (current && mark !== current.id) closeDetail()
+    }
+    window.addEventListener('popstate', onBack)
+    return () => window.removeEventListener('popstate', onBack)
+  }, [skipOpen, batch, current, busy])
+
+  const leaveOverlay = () => {
+    if ((history.state as { tinsnips?: string } | null)?.tinsnips) {
+      leavingHistory.current = true
+      history.back()
+    }
+  }
+
+  const dropCardHistory = () => {
+    if ((history.state as { tinsnips?: string } | null)?.tinsnips) history.replaceState({}, '')
+  }
+
+  useEffect(() => {
     if (!message || finished) return
     const timer = setTimeout(() => setMessage(null), 4500)
     return () => clearTimeout(timer)
@@ -359,8 +418,12 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     }
   }, [client, current?.id])
 
+  const listScroll = useRef(0)
+
   const openFlow = (cards: QueueCard[], index = 0) => {
     if (cards.length === 0) return
+    listScroll.current = window.scrollY
+    try { window.scrollTo(0, 0) } catch { /* jsdom has no scroll */ }
     setFlow(cards)
     setPos(Math.min(Math.max(index, 0), cards.length - 1))
     setStagedApproval(false)
@@ -379,6 +442,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     setRestore(null)
     setFinished(null)
     clearReturnState()
+    try { window.scrollTo(0, listScroll.current) } catch { /* jsdom has no scroll */ }
   }
 
   const advance = () => {
@@ -395,6 +459,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       setPos(0)
       setDetail(null)
       clearReturnState()
+      dropCardHistory()
       return
     }
     setPos(pos + 1)
@@ -464,7 +529,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const runSkip = async (path: 'later' | 'more_evidence' | 'request_changes', note: string | null) => {
     if (!actionsEnabled || busy || !detail || detail.stale || !current) return
     if (!(await guardSend())) return
-    const operationId = intentFor(skipIntent, [detail.id, detail.reviewCycleId, revision(detail), path, note], newOperationId)
+    const sendBack = path === 'more_evidence' || path === 'request_changes'
+    const reason = path === 'more_evidence' && note ? `Proof missing: ${note}` : note
+    const writePath = sendBack ? 'request_changes' : path
+    const operationId = intentFor(skipIntent, [detail.id, detail.reviewCycleId, revision(detail), writePath, reason], newOperationId)
     setBusy(true)
     setSkipError(null)
     try {
@@ -476,8 +544,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         verdictAt: detail.verdictAt,
         commentMarks: detail.commentMarks,
         packetVersion: detail.packetVersion,
-        path,
-        note,
+        path: writePath,
+        note: reason,
         operationId,
       })
       if (receipt.result === 'failed' || receipt.result === 'uncertain') {
@@ -490,8 +558,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       }
       skipIntent.current = null
       markHandled([detail.id])
-      const text = path === 'request_changes'
-        ? `${detail.id} moved to Queued in Jira with your reason${receipt.reason ? `: ${receipt.reason}` : ''}. If this was a mistake, move it back to Ready for Review in Jira.`
+      const savedReason = (receipt.reason ?? reason)?.trim().replace(/\.+$/, '')
+      const text = sendBack
+        ? `${detail.id} moved to Queued in Jira with your reason${savedReason ? `: ${savedReason}` : ''}. If this was a mistake, move it back to Ready for Review in Jira.`
         : path === 'later'
           ? `${detail.id} stays in Ready for Review. Show it again to put it back on your list.`
           : receipt.receipt ?? receipt.reason ?? 'Evidence check status unavailable.'
@@ -612,12 +681,18 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       />
       {current && !detailReady ? (
         <dialog className="reading" ref={node => { if (node && !node.open) node.showModal() }}
-          aria-label={cardError ? current.title : 'Loading card'} onCancel={closeDetail}>
+          aria-label={cardError ? current.title : 'Loading card'} onCancel={() => {
+            closeDetail()
+            dropCardHistory()
+          }}>
           {message && <div className="toast" role="status">{message}</div>}
           <nav>
             {liveQueue.sample && <TestRecordsBand />}
             <div className="wrap">
-              <button type="button" onClick={closeDetail}>
+              <button type="button" onClick={() => {
+                closeDetail()
+                dropCardHistory()
+              }}>
                 Queue
               </button>
               <span className="progress">
@@ -658,7 +733,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           actionError={cardError}
           receiptMessage={message}
           refreshing={refreshing}
-          onClose={closeDetail}
+          onClose={() => {
+            closeDetail()
+            dropCardHistory()
+          }}
           onSkip={() => { if (actionsEnabled && !busy) setSkipOpen(true) }}
           onStageApproval={() => setStagedApproval(true)}
           onApprove={() => {
@@ -714,7 +792,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           busy={busy}
           error={skipError}
           onCancel={() => {
-            if (!busy) setSkipOpen(false)
+            if (busy) return
+            setSkipOpen(false)
+            leaveOverlay()
           }}
           onLater={() => {
             void runSkip('later', null)
@@ -740,6 +820,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           onCancel={() => {
             if (busy) return
             setBatch(null)
+            leaveOverlay()
             setReceipts(null)
             setBatchError(null)
             batchIntent.current = null
