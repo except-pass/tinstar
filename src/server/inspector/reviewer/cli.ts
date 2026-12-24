@@ -41,6 +41,7 @@ import type {
   ReviewEpisode,
   UnavailableSourceNotice,
 } from './types'
+import { runOwnerNoteCli, type WriteOwnerNoteOptions } from './ownerNote'
 
 const execFileAsync = promisify(execFile)
 const MAX_CONTRACT_PAGES = 200
@@ -246,7 +247,12 @@ function loadPacketsFromDir(dirPath: string): Map<string, ReviewPacket> {
 export async function runInspectorCli(
   args: string[],
   stdout: (text: string) => void = text => process.stdout.write(text),
+  noteOptions: WriteOwnerNoteOptions = {},
 ): Promise<void> {
+  if (args[0] === 'note') {
+    await runOwnerNoteCli(args.slice(1), stdout, noteOptions)
+    return
+  }
   const { values } = parseArgs({
     args,
     options: {
@@ -272,6 +278,7 @@ export async function runInspectorCli(
     stdout(
       [
         'Usage: tsx src/server/inspector/reviewer/cli.ts --mode <replay|queue> --cards <dir> [--packets <dir>] [--mcp-tool <path>] [--server <url>] [--only KEY1,KEY2] [--resume] [--out <file>] [--log <jsonl>] [--model gpt-6.3-astra] [--timeout-ms 300000]',
+        '       tsx src/server/inspector/reviewer/cli.ts note --log <results.jsonl> --queue <mate-list or packets> --cards <keys> --out <file>',
         'Read-only dry-run Inspector runner. Always invokes a fresh headless model per card; never writes to Jira.',
       ].join('\n') + '\n',
     )
