@@ -42,8 +42,7 @@ it('shows a prepared clip without empty labels, with its poster and no chapter b
   expect(dialog.querySelector('.card-copy')).toHaveTextContent('You asked for')
   expect(within(dialog).queryByText('1 of 1')).toBeNull()
   expect(dialog.querySelector('.caption-room')).toBeTruthy()
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Captions on' }))
-  expect(dialog.querySelector('.caption-room')).toBeNull()
+  expect(within(dialog).queryByRole('button', { name: /Captions/ })).toBeNull()
 })
 
 it('warns above a stale prepared clip and prevents decisions', async () => {
