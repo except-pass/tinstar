@@ -45,6 +45,32 @@ describe('TinSnips topic lists', () => {
     expect(await screen.findByText('1 accepted')).toBeInTheDocument()
   })
 
+  it('opening a card link leaves an unticked card out of the accepted list', async () => {
+    const client = new SampleTinSnipsClient()
+    const queue = await client.loadQueue()
+    withTopics(client, queue)
+    const approved: string[][] = []
+    const approve = client.approve.bind(client)
+    client.approve = async (items, snapshotId, intent, purpose) => {
+      approved.push(items.map(item => item.id))
+      return approve(items, snapshotId, intent, purpose)
+    }
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Look' }))[0]!)
+    const dialog = screen.getByRole('dialog', { name: 'Checkout' })
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: /DEMO-242/ }))
+    expect(within(dialog).getByRole('checkbox', { name: /DEMO-242/ })).toHaveAttribute('aria-checked', 'false')
+    const link = within(dialog).getByRole('link', { name: 'DEMO-242' })
+    fireEvent.click(link)
+    fireEvent.keyDown(link, { key: 'Enter' })
+    fireEvent.keyDown(link, { key: ' ' })
+    expect(within(dialog).getByRole('checkbox', { name: /DEMO-242/ })).toHaveAttribute('aria-checked', 'false')
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Accept 1' }))
+    expect(await screen.findByText('1 accepted')).toBeInTheDocument()
+    expect(approved).toEqual([['DEMO-241']])
+    expect(screen.queryByText(/DEMO-242/)).toBeNull()
+  })
+
   it('keeps the ticks when the list is closed and opened again', async () => {
     const client = new SampleTinSnipsClient()
     const queue = await client.loadQueue()

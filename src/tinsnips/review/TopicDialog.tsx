@@ -88,24 +88,33 @@ export function TopicDialog({
           </>
         ) : topic.cards.map(card => {
           const on = ticked[card.id] !== false
+          const stopTick = (event: { stopPropagation: () => void }) => { event.stopPropagation() }
           return (
-            <div
-              key={card.id}
-              className="topic-row"
-              role="checkbox"
-              aria-checked={on}
-              tabIndex={0}
-              onClick={() => { if (!busy) onToggle(card.id) }}
-              onKeyDown={(event) => {
-                if (event.key === ' ' || event.key === 'Enter') {
-                  event.preventDefault()
-                  if (!busy) onToggle(card.id)
-                }
-              }}
-            >
-              <input type="checkbox" checked={on} readOnly tabIndex={-1} aria-hidden="true" />
-              <span>
+            <div key={card.id} className="topic-row">
+              <div
+                className="topic-tick"
+                role="checkbox"
+                aria-checked={on}
+                aria-label={`${card.id} ${card.line}`}
+                tabIndex={0}
+                onClick={() => { if (!busy) onToggle(card.id) }}
+                onKeyDown={(event) => {
+                  if (event.key === ' ' || event.key === 'Enter') {
+                    event.preventDefault()
+                    if (!busy) onToggle(card.id)
+                  }
+                }}
+              >
+                <input type="checkbox" checked={on} readOnly tabIndex={-1} aria-hidden="true" />
                 <span className="topic-line">{card.line}</span>
+              </div>
+              <span
+                className="topic-card-link"
+                onClick={stopTick}
+                onKeyDown={(event) => {
+                  if (event.key === ' ' || event.key === 'Enter') stopTick(event)
+                }}
+              >
                 <ContextAnchor link={{ label: card.id, url: card.cardUrl, unavailableReason: null }} />
               </span>
             </div>
