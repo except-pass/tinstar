@@ -41,12 +41,19 @@ test('comment facts publish the notice without text or author ids', async t => {
   const commentText = 'example comment text'
   const authorId = 'author-account-1'
   const actorId = 'actor-account-1'
+  const unknownTop = 'made-up top text'
+  const unknownChange = 'made-up change text'
+  const unknownRef = 'made-up reference text'
   record(journal, 'note', 'ticket.comment.created', {
-    change: { field: 'comment', before: 'earlier draft', after: commentText },
+    extra_top: unknownTop,
+    change: { field: 'comment', before: 'earlier draft', after: commentText, extra_change: unknownChange },
     evidence: {
+      confidence_basis: 'signed Jira delivery',
       source_reference: {
-        issue_id: '456', issue_key: 'WORK-456', comment_id: 'c-9',
-        comment_author_id: authorId, account_id: actorId,
+        interface: 'Jira Cloud admin webhook', issue_id: '456', issue_key: 'WORK-456',
+        webhook_event: 'comment_created', comment_id: 'c-9', issue_status: 'Queued',
+        comment_author_id: authorId, account_id: actorId, comment_author_is_owner: true,
+        extra_ref: unknownRef,
       },
     },
   })
@@ -61,9 +68,22 @@ test('comment facts publish the notice without text or author ids', async t => {
     },
   }, journal.registerRelay(selected), signal)
   equal(frames.length, 2)
-  equal(published.some(bytes => bytes.includes(commentText) || bytes.includes(authorId) || bytes.includes(actorId)), false)
+  equal(published.some(bytes =>
+    bytes.includes(commentText) || bytes.includes(authorId) || bytes.includes(actorId) ||
+    bytes.includes(unknownTop) || bytes.includes(unknownChange) || bytes.includes(unknownRef) ||
+    bytes.includes('comment_author_is_owner')), false)
   deepEqual(frames[0].change, { field: 'comment' })
-  deepEqual(frames[0].evidence.source_reference, { issue_id: '456', issue_key: 'WORK-456', comment_id: 'c-9' })
+  deepEqual(frames[0].evidence, {
+    confidence_basis: 'signed Jira delivery',
+    source_reference: {
+      interface: 'Jira Cloud admin webhook', issue_id: '456', issue_key: 'WORK-456',
+      webhook_event: 'comment_created', comment_id: 'c-9', issue_status: 'Queued',
+    },
+  })
+  deepEqual(Object.keys(frames[0]).sort(), [
+    'change', 'event_id', 'event_type', 'evidence', 'kind', 'observed_at', 'occurred_at',
+    'schema', 'source', 'subject', 'topic',
+  ])
   equal(frames[0].subject.id, subject.id)
   equal(frames[0].observed_at, observedAt)
   equal(frames[0].occurred_at, observedAt)
