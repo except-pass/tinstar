@@ -242,9 +242,11 @@ body,button,dialog{overflow-wrap:anywhere}
 dialog.topic{width:min(560px,95%);padding:0;display:flex;flex-direction:column;max-height:94dvh}
 dialog.topic .topic-body{padding:22px;overflow:auto;flex:1}
 dialog.topic .topic-foot{position:sticky;bottom:0;padding:14px 22px calc(14px + env(safe-area-inset-bottom));border-top:1px solid var(--line);background:#191d24;display:grid;gap:10px}
-.topic-row{display:flex;align-items:flex-start;gap:12px;min-height:44px;padding:10px 0;border-bottom:1px solid var(--line);cursor:pointer}
+.topic-row{display:grid;grid-template-columns:1fr;gap:4px;min-height:44px;padding:10px 0;border-bottom:1px solid var(--line)}
+.topic-tick{display:flex;align-items:flex-start;gap:12px;cursor:pointer}
 .topic-row input{width:20px;height:20px;margin-top:3px;flex:none}
 .topic-line{display:block;font-size:1rem;line-height:1.4;color:var(--ink);font-weight:500}
+.topic-card-link{margin-left:32px}
 .topic-row a{font-size:.86rem}
 @media(max-width:620px){
 dialog.topic{width:100%;max-width:none;max-height:none;height:100dvh;margin:0;border-radius:0;border:0}
