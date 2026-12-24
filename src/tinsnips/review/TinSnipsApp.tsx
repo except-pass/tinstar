@@ -76,6 +76,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const [busy, setBusy] = useState(false)
   const [finished, setFinished] = useState<{ text: string; later?: { cardId: string; skipId: string } } | null>(null)
   const [restoring, setRestoring] = useState<string[]>([])
+  /** Restored on the server, but not yet seen in a new list. */
+  const awaitingList = useRef(new Set<string>())
   const current = flow[pos] ?? null
   const currentRef = useRef(current)
   currentRef.current = current
@@ -84,8 +86,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const fromTopic = Boolean(current && taken[current.id])
   const currentTopicCard = fromTopic ? topicCard(queue, current?.id) : undefined
   // What the server says about a card in a topic is put over it here, at each showing, and kept nowhere.
-  const detail = useMemo(() => loaded && currentTopicCard?.id === loaded.id ? takenOutDetail(loaded, currentTopicCard) : loaded,
-    [loaded, currentTopicCard])
+  const savedLine = current ? taken[current.id]?.line : undefined
+  const detail = useMemo(() => loaded && currentTopicCard?.id === loaded.id ? takenOutDetail(loaded, currentTopicCard)
+    : loaded && savedLine && loaded.id === current?.id ? { ...loaded, title: savedLine } : loaded, [loaded, currentTopicCard, savedLine, current?.id])
   const rereadNotice = !fromTopic || currentTopicCard ? null
     : queue?.topicUnread?.some(card => card.id === current?.id) ? 'This card could not be read just now. The page tries again.'
     : 'This card is being read again.'
@@ -135,8 +138,15 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
 
   /** The list on the page came from the board for this request, not from the server's memory. */
   const listIsFresh = useRef(false)
+  const endRestoring = (done: string[]) => {
+    for (const id of done) awaitingList.current.delete(id)
+    setRestoring(ids => ids.filter(id => !done.includes(id)))
+  }
   const applyQueue = (next: QueueAnswer, fresh = false) => {
     listIsFresh.current = fresh
+    const shown = [...awaitingList.current].filter(id => !next.cards.some(card => card.skipId === id))
+    endRestoring(shown)
+    setFinished(now => now?.later && shown.includes(now.later.skipId) ? null : now)
     updateTaken(saved => stillTakenOut(saved, next))
     setQueue(next)
     const single = withTakenOut(next, takenRef.current).takenOut ?? []
@@ -146,7 +156,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const queueRead = useRef(0)
   const reloadQueue = async (onCount?: (count: number) => void) => {
     const read = ++queueRead.current
-    const next = await client.loadQueue(onCount, true)
+    let next: QueueAnswer
+    try { next = await client.loadQueue(onCount, true) } catch (err) {
+      if (read === queueRead.current) endRestoring([...awaitingList.current])
+      throw err
+    }
     if (read !== queueRead.current) return next
     setQueueError(null)
     applyQueue(next, true)
@@ -822,12 +836,13 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     setRestoring(ids => [...ids, skipId])
     void client.restoreSkip(cardId, skipId).then(async () => {
       setMessage(null)
+      awaitingList.current.add(skipId)
       await refreshQueue()
-      setFinished(now => now?.later?.skipId === skipId ? null : now)
     }).catch(async (err: unknown) => {
+      endRestoring([skipId])
       await refreshQueue()
       setQueueError(errorMessage(err, 'The card could not be shown again.'))
-    }).finally(() => setRestoring(ids => ids.filter(id => id !== skipId)))
+    })
   }
   const selected = recommended(liveQueue.cards).filter(card =>
     (!selection || selection[card.id] === selectionVersion(card)) &&
@@ -854,7 +869,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       {queueError && <p role="alert">{queueError} <button onClick={() => void refreshQueue()}>Try again</button></p>}
       <QueueView
         answer={liveQueue}
-        onRestore={restoreSkip}
+        onRestore={(cardId, skipId) => { if (behindListTap.counts()) restoreSkip(cardId, skipId) }}
         restoring={restoring}
         selectedCount={selected.length}
         onResetSelection={() => setSelection(null)}
@@ -869,8 +884,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           })
         }}
         onSearch={setSearch}
-        onReview={() => openFlow(needsInput(liveQueue.cards))}
+        onReview={() => { if (behindListTap.counts()) openFlow(needsInput(liveQueue.cards)) }}
         onApproveBatch={() => {
+          if (!behindListTap.counts()) return
           setReceipts(null)
           setBatchError(null)
           batchIntent.current = null
@@ -879,6 +895,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         topicRuns={topicRuns.filter(run => run.id !== topic?.runId)}
         onCloseRun={id => setTopicRuns(runs => runs.filter(run => run.id !== id))}
         onLookTopic={(group) => {
+          if (!behindListTap.counts()) return
           setTopic({ group, snapshotId: liveQueue.snapshotId, view: liveQueue.snapshotId,
             runId: topicRuns.find(run => run.topic === group.name && runActive(run))?.id })
         }}
@@ -893,7 +910,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       />
       {current && !detailReady ? (
         <dialog className="reading" ref={node => { if (node && !node.open) node.showModal() }}
-          aria-label={cardError ? current.title : 'Loading card'} onCancel={() => {
+          aria-label={cardError ? savedLine ?? current.title : 'Loading card'} onCancel={() => {
             closeDetail()
             dropCardHistory()
           }}>
@@ -913,7 +930,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             </div>
           </nav>
           <section className="wrap body">
-            <h2>{current.title}</h2>
+            <h2>{savedLine ?? current.title}</h2>
             {cardError ? <>
               <p role="alert">{current.readReason ?? cardError}</p>
               <div className="cite">

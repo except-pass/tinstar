@@ -713,7 +713,7 @@ describe('TinSnips topic lists', () => {
       expect(screen.getByRole('button', { name: 'Approve' })).toBeInTheDocument()
       now = { ...now, ...state, topics: queue.topics.map(group => ({ ...group, cards: group.cards.filter(card => card.id !== 'DEMO-242') })) }
       await act(async () => { await vi.advanceTimersByTimeAsync(1100) })
-      const dialog = within(screen.getByRole('dialog'))
+      const dialog = within(screen.getByRole('dialog', { name: 'The pay button stays reachable.' }))
       expect(dialog.getByText(words)).toBeInTheDocument()
       expect(dialog.queryByText('Live actions are switched off.')).toBeNull()
       expect(dialog.queryByRole('button', { name: 'Approve' })).toBeNull()
@@ -741,6 +741,8 @@ describe('TinSnips topic lists', () => {
     expect(screen.getByRole('button', { name: 'Take out 2 cards' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('checkbox', { name: /DEMO-241/ }))
     fireEvent.click(screen.getByRole('button', { name: 'Take out' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
+    expect(screen.queryByText('Only these cards will be accepted.')).toBeNull()
     // The ticked card stays in the open list.
     expect(screen.getAllByRole('checkbox')).toHaveLength(1)
     expect(screen.getByRole('button', { name: 'Accept 1 card' })).toBeInTheDocument()
@@ -752,6 +754,7 @@ describe('TinSnips topic lists', () => {
     // The second half of a double click lands on the card behind the list.
     const behind = within(screen.getByRole('region', { name: 'Taken out of a topic' })).getAllByRole('button')[0]!
     fireEvent.click(behind)
+    look(0)
     expect(screen.queryByRole('dialog')).toBeNull()
     afterDoubleTap()
     fireEvent.click(behind)

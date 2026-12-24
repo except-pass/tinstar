@@ -98,7 +98,7 @@ export function DetailView({
   const [playback, setPlayback] = useState<'original' | 'clip'>(restore?.playback ?? defaultFile)
   const initialTime = restore?.timeS ?? (first?.clipSrc ? first.startS : first?.originalStartS ?? 0)
   const [timeS, setTimeS] = useState(initialTime)
-  const [seek, setSeek] = useState<{ time: number; play: boolean } | null>(
+  const [seek, setSeek] = useState<{ time: number; play: boolean; scroll?: boolean } | null>(
     restore ? null : { time: initialTime, play: false },
   )
   const [playHint, setPlayHint] = useState(false)
@@ -149,8 +149,9 @@ export function DetailView({
   const extraMediaBehindMore = preparedClip && (pictures.length > 0 || recordings.length > 1)
   const leadPictures = extraMediaBehindMore ? [] : pictures
   const clipLabel = activeChapter?.narrated ? 'Narrated clip' : 'Clip'
-  const noClip = activeChapter?.fallbackText
-  const chapterNotes = card.chapterNotes.filter(note => note !== subtitle && note !== card.media.sourceNote &&
+  const noClipWords = fromTopic && !clipSrc
+  const noClip = noClipWords ? null : activeChapter?.fallbackText
+  const chapterNotes = noClipWords ? [] : card.chapterNotes.filter(note => note !== subtitle && note !== card.media.sourceNote &&
     !formatBlocks.some(block => block.summary === note) && note !== card.finding.remainingQuestion)
   const mediaLabel = preparedClip ? null
     : pictures.length > 6 && card.media.kind === 'image' ? null
@@ -204,8 +205,8 @@ export function DetailView({
     const video = videoRef.current
     if (!video || !seek) return
     video.currentTime = seek.time
+    if (seek.scroll) video.closest('figure')?.scrollIntoView?.({ block: 'nearest' })
     if (seek.play) {
-      video.closest('figure')?.scrollIntoView?.({ block: 'nearest' })
       void video.play()?.catch(() => setPlayHint(true))
     }
     setSeek(null)
@@ -220,13 +221,13 @@ export function DetailView({
     if (match) setChapterId(match.id)
   }
 
-  const jump = (startS: number, id: string, file = playback, play = true) => {
+  const jump = (startS: number, id: string, file = playback, play = true, scroll = play) => {
     setFailure(null)
     setRecording(null)
     setPlayback(file)
     setChapterId(id)
     setTimeS(startS)
-    setSeek({ time: startS, play })
+    setSeek({ time: startS, play, scroll })
   }
 
   const switchFile = (file: 'clip' | 'original') => {
@@ -237,7 +238,7 @@ export function DetailView({
     const end = activeChapter.originalEndS ?? start + activeChapter.durationS
     const elapsed = Math.min(end - start, Math.max(0, at - (file === 'original' ? offset : start)))
     const target = (file === 'original' ? start : offset) + elapsed
-    jump(Math.max(0, target), activeChapter.id, file, !paused)
+    jump(Math.max(0, target), activeChapter.id, file, !paused, false)
   }
 
   const skip = () => {
@@ -334,13 +335,13 @@ export function DetailView({
                   onClick={leaveForEvidence}>Open original</a></>}
               </p>
             ) : <>
-            {(card.media.chapterUnavailable || (clipSrc && failure?.src === clipSrc)) &&
+            {((card.media.chapterUnavailable && !noClipWords) || (clipSrc && failure?.src === clipSrc)) &&
               <p className="subtitle">The saved clip needs to be refreshed.</p>}
             {(mediaLabel || card.environment) && <div className="ehead">
               {mediaLabel && <span>{mediaLabel}</span>}
               {card.environment && <span>{card.environment}</span>}
             </div>}
-            {card.voiceNotice && card.media.kind === 'video' && mediaSrc ? <p className="source-state">{card.voiceNotice}</p> : null}
+            {card.voiceNotice && !noClipWords && card.media.kind === 'video' && mediaSrc ? <p className="source-state">{card.voiceNotice}</p> : null}
             {card.media.kind === 'video' && mediaSrc ? (
               <>
                 {!extraMediaBehindMore && recordings.length > 1 && (
@@ -452,7 +453,7 @@ export function DetailView({
             {card.media.kind === 'video' && mediaSrc
               ? <div className="subtitle caption-room">{subtitle}</div>
               : subtitle ? <div className="subtitle">{subtitle}</div> : null}
-            {card.media.sourceNote && card.media.sourceNote !== subtitle && !sourceNotice && card.media.kind !== 'none' ? <div className="subtitle">{card.media.sourceNote}</div> : null}
+            {card.media.sourceNote && !noClipWords && card.media.sourceNote !== subtitle && !sourceNotice && card.media.kind !== 'none' ? <div className="subtitle">{card.media.sourceNote}</div> : null}
             {formats}
             {chapterNotes.map(note => <p className="subtitle" key={note}>{prose(note)}</p>)}
             </>}

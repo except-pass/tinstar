@@ -76,15 +76,22 @@ it('says One moment on Show it again until the new list is there', async () => {
   let release!: () => void
   const held = new Promise<void>(resolve => { release = resolve })
   let reads = 0
+  let fail!: (error: Error) => void
   client.loadQueue = async () => {
-    if (++reads > 1) await held
-    return queue
+    if (++reads === 1) return queue
+    if (reads === 2) return new Promise<never>((_, reject) => { fail = reject })
+    await held
+    return { ...queue, cards: queue.cards.slice(1) }
   }
   client.restoreSkip = async () => {}
   render(<TinSnipsApp client={client} />)
   fireEvent.click(await screen.findByRole('button', { name: 'Show it again' }))
   expect(screen.getByRole('button', { name: 'One moment' })).toBeDisabled()
   await waitFor(() => expect(reads).toBe(2))
+  expect(screen.getByRole('button', { name: 'One moment' })).toBeDisabled()
+  fail(new Error('Sample fault'))
+  fireEvent.click(await screen.findByRole('button', { name: 'Show it again' }))
+  await waitFor(() => expect(reads).toBe(3))
   expect(screen.getByRole('button', { name: 'One moment' })).toBeDisabled()
   release()
   await waitFor(() => expect(screen.queryByRole('button', { name: 'One moment' })).toBeNull())

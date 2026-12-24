@@ -68,6 +68,7 @@ export function TopicDialog({
   const dialogRef = useRef<HTMLDialogElement>(null)
   const [confirming, setConfirming] = useState(false)
   const confirmTap = useTapGuard()
+  const acceptTap = useTapGuard()
   const chosen = topic.cards.filter(card => ticked[card.id] !== false)
   const n = chosen.length
   const unticked = topic.cards.length - n
@@ -153,7 +154,7 @@ export function TopicDialog({
         ) : (
           <>
             {unticked && !confirming && !progress ? (
-              <button className="btn" type="button" onClick={onTakeOut}>{unticked === 1 ? 'Take out' : `Take out ${unticked} cards`}</button>
+              <button className="btn" type="button" onClick={() => { acceptTap.changed(); onTakeOut() }}>{unticked === 1 ? 'Take out' : `Take out ${unticked} cards`}</button>
             ) : null}
             <p>{progress ? progressSentence(progress) : reading ? `${readingSentence(reading)}.` : n === 0 ? 'No card is ticked.' : (confirming ? 'Only these cards will be accepted.' : `${n} ${n === 1 ? 'card' : 'cards'} selected.`)}</p>
             {progress ? <p className="notice">You can close this list. The cards are accepted in the meantime.</p> : reading ? null : n === 0 ? (
@@ -168,7 +169,7 @@ export function TopicDialog({
                 {confirmLabel}
               </button>
             ) : (
-              <button className="btn green" type="button" onClick={() => { confirmTap.changed(); setConfirming(true) }}>
+              <button className="btn green" type="button" onClick={() => { if (acceptTap.counts()) { confirmTap.changed(); setConfirming(true) } }}>
                 {acceptLabel}
               </button>
             )}

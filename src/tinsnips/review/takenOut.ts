@@ -2,7 +2,7 @@ import type { CardDetail, QueueAnswer, QueueCard, TopicCard } from './types'
 
 /**
  * Cards that the owner took out of a topic, with what they were shown with then. Only this browser knows
- * them. These values only say whether the card is still the same. The page shows and sends the server's.
+ * them. They say whether the card is still the same. Only the line is shown, as the title, and nothing is sent.
  */
 export type TakenOut = Record<string, { textVersion: string; line: string; destination: TopicCard['destination'] }>
 
@@ -54,7 +54,8 @@ export function withTakenOut(answer: QueueAnswer, taken: TakenOut): QueueAnswer 
     })
     return false
   }) })).filter(group => group.cards.length || group.reading)
-  return { ...answer, topics, takenOut }
+  const cards = answer.cards.map(card => taken[card.id] ? { ...card, title: taken[card.id]!.line } : card)
+  return { ...answer, cards, topics, takenOut }
 }
 
 /** The card as the owner knows it from the topic: the approved line, and no words about an Inspector result. */
