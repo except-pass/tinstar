@@ -300,8 +300,13 @@ export async function buildQueueAnswer(input: {
     }
   })
 
-  const read = cards.filter(card => card.read_status === 'found').length
-  const complete = listed.complete && read === cards.length && (listed.expected === null || read === listed.expected)
+  const visible = input.source.kind === 'live'
+    ? cards.filter(card => !card.card_title.startsWith('TEST CARD'))
+    : cards
+  const dropped = cards.length - visible.length
+  const expected = listed.expected === null ? null : Math.max(0, listed.expected - dropped)
+  const read = visible.filter(card => card.read_status === 'found').length
+  const complete = listed.complete && read === visible.length && (expected === null || read === expected)
   const takenAt = now()
   const answer: TinsnipsQueueAnswer = {
     schema: TINSNIPS_API_SCHEMA,
@@ -310,20 +315,20 @@ export async function buildQueueAnswer(input: {
     scope: input.source.kind,
     coverage: {
       complete,
-      expected: listed.expected,
+      expected,
       read,
       reason: complete ? null : (listed.reason ?? 'Queue coverage is incomplete'),
     },
     counts: {
-      needs_input: cards.filter(card => card.bucket === 'needs_input').length,
-      recommended: cards.filter(card => card.bucket === 'recommended').length,
-      gathering: cards.filter(card => card.bucket === 'gathering').length,
+      needs_input: visible.filter(card => card.bucket === 'needs_input').length,
+      recommended: visible.filter(card => card.bucket === 'recommended').length,
+      gathering: visible.filter(card => card.bucket === 'gathering').length,
     },
     live_actions_enabled: input.source.kind === 'isolated' ? input.liveActions
       : input.liveActions && Boolean(input.liveActionCards?.length),
     live_actions_notice: (input.source.kind === 'isolated' ? input.liveActions
       : input.liveActions && Boolean(input.liveActionCards?.length)) ? null : LIVE_ACTIONS_OFF_MESSAGE,
-    cards: cards.sort((a, b) => Number(a.bucket === 'skipped') - Number(b.bucket === 'skipped')),
+    cards: visible.sort((a, b) => Number(a.bucket === 'skipped') - Number(b.bucket === 'skipped')),
   }
   return tinsnipsQueueAnswerSchema.parse(answer)
 }

@@ -468,7 +468,7 @@ export function DetailView({
             <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div>
             <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div>
             {card.ownerNote.notPerfect ? <div><strong>Still open</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
-            <div className="question"><strong>{card.ownerNote.question}</strong></div>
+            <p className="owner-question">{card.ownerNote.question}</p>
           </div>
         ) : gathering ? <p className="notice">This card is still being prepared.</p> : null}
         <details open={moreOpen}>
@@ -727,7 +727,7 @@ export function DetailView({
       <footer>
         <div className="wrap">
           <div className="transit">
-            {gathering ? 'This card is still being prepared.' : !actionsEnabled && !actionsNotice ? 'Live actions are switched off.' : card.destination ? (
+            {gathering ? 'This card is still being prepared.' : !actionsEnabled ? (actionsNotice ? null : 'Live actions are switched off.') : card.destination ? (
               card.approvalText ?? <>Approval moves this card to <b>{card.destination}</b></>
             ) : (
               card.approvalBlocker ?? (card.finding.questionIncomplete ? 'Approve is off until Inspector asks again.' : 'No destination recorded.')

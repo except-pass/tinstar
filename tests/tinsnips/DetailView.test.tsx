@@ -12,6 +12,8 @@ describe('TinSnips detail screen', () => {
     expect(within(opened).getByRole('button', { name: /Queue/ })).toBeInTheDocument()
     expect(screen.getByText('You asked for')).toBeVisible()
     expect(screen.getByText('You got')).toBeVisible()
+    expect(opened.querySelector('.owner-question')).toBeTruthy()
+    expect(opened.querySelector('.owner-question')?.closest('.question')).toBeNull()
     expect(screen.queryByText('The problem')).toBeNull()
     expect(screen.queryByText('What we asked for')).toBeNull()
     expect(screen.queryByRole('heading', { name: /Inspector/ })).toBeNull()

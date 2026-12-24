@@ -366,6 +366,27 @@ it('shows only the released live result even across cached queue reads', async (
   expect(card.data).toMatchObject({ bucket: 'gathering', verdict: null, decision: null, hold: null, chapters: [] })
 })
 
+it('leaves TEST CARD titles out of the live list and its counts', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tinsnips-queue-test-card-'))
+  roots.push(root)
+  process.env.TINSTAR_CONFIG_HOME = root
+  const store = new TinsnipsStore(':memory:')
+  stores.push(store)
+  const packets = structuredClone(TINSNIPS_API_FIXTURE_V1.cards.map(card => card.packet))
+  packets[0]!.card_title = 'TEST CARD hide from the live list'
+  const { buildQueueAnswer } = await import('../queue')
+  const live = await buildQueueAnswer({
+    source: new MemoryCardSource('live', packets), store, liveActions: false, root,
+  })
+  expect(live.cards.some(card => card.card_title.startsWith('TEST CARD'))).toBe(false)
+  expect(live.cards).toHaveLength(packets.length - 1)
+  expect(live.counts.needs_input + live.counts.recommended + live.counts.gathering).toBe(live.cards.length)
+  const isolated = await buildQueueAnswer({
+    source: new MemoryCardSource('isolated', packets), store, liveActions: false, root,
+  })
+  expect(isolated.cards.some(card => card.card_title.startsWith('TEST CARD'))).toBe(true)
+})
+
 it('uses the card media address for a worker attachment in checks and history', () => {
   const media = demoMedia('5001', 'lamp.mp4')
   const evidence = demoComment('1', 'Lamp on.', { source: { id: '5001', kind: 'jira_attachment', url: null } })

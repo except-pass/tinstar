@@ -120,6 +120,35 @@ it('retries a lost queue read and never says the server answer was lost', async 
   expect(calls).toBe(3)
 })
 
+it('says there is no connection when a queue read never arrives', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    throw new TypeError('Failed to fetch')
+  }))
+  await expect(new LiveTinSnipsClient().loadQueue()).rejects.toThrow('No connection. Nothing was changed. Try again.')
+}, 15_000)
+
+it('says it is checking a write that may have arrived', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('/operation/')) {
+      return new Response(JSON.stringify({ ok: false, error: { message: 'Operation not found' } }), { status: 404 })
+    }
+    throw new TypeError('Failed to fetch')
+  }))
+  await expect(new LiveTinSnipsClient('isolated').skip({
+    cardId: 'DEMO-201',
+    reviewCycleId: 'rc-demo-201',
+    textVersion: 'text-1',
+    resultVersion: 'result-1',
+    verdictAt: '2026-12-22T14:50:00Z',
+    commentMarks: [],
+    packetVersion: 'pkt-demo-201-1',
+    path: 'later',
+    note: null,
+    operationId: 'op-skip-lost',
+  })).rejects.toThrow('No answer. Checking whether it was saved.')
+})
+
 it('treats a selection conflict as a changed card without confirming', async () => {
   const request = vi.fn(async () => new Response(null, { status: 409 }))
   vi.stubGlobal('fetch', request)

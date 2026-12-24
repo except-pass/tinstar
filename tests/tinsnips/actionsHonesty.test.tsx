@@ -289,6 +289,7 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     const detail = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })
     expect(within(detail).getByText(notice)).toBeInTheDocument()
+    expect(within(detail).queryByText(/Approval moves this card/)).toBeNull()
     expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Skip' })).not.toBeInTheDocument()
   })
