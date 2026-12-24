@@ -934,6 +934,142 @@ describe('Inspector recording still retry and picture share', () => {
   })
 })
 
+function completePassDraft(evidenceId: string, overrides: Partial<ModelVerdictDraftInput> = {}): ModelVerdictDraftInput {
+  return makeDraft({
+    falsifying_tests: [{
+      criterion_id: 'AC-01',
+      hypothesis: 'The behaviour is missing',
+      check_attempted: 'Opened the cited evidence',
+      result: 'confirmed_true',
+      evidence_ids: [evidenceId],
+      note: 'Opened evidence shows the behaviour',
+    }],
+    findings: [{
+      criterion_id: 'AC-01',
+      state: 'pass',
+      basis: 'independent',
+      evidence_ids: [evidenceId],
+      opened_proof: 'opened evidence',
+      needs_browser: true,
+      disclosed: 'none',
+      waiver_source: null,
+      follow_up_card: null,
+      follow_up_status: null,
+      remaining_gap: null,
+      note: 'Opened evidence shows the behaviour',
+    }],
+    proposed_action: 'accept',
+    doubt: false,
+    open_question: null,
+    key_question: null,
+    ...overrides,
+  })
+}
+
+describe('Inspector needs_browser with opened recording proof', () => {
+  it('keeps a complete pass when a recording is cited even if needs_browser is true', async () => {
+    const dir = makeTempDir()
+    const clipPath = join(dir, 'session.mp4')
+    writeColorRecording(clipPath, [{ color: 'red', seconds: 2 }, { color: 'blue', seconds: 2 }])
+    const clipBytes = statSync(clipPath).size
+
+    const verdict = await reviewSinglePacket(
+      { packet: makePacket({ card_key: 'DEMO-640' }), cardId: 'jira:demo:1:640' },
+      {
+        independentCheck: createReadOnlyEvidenceOpener({
+          attachmentReader: {
+            list: async () => [{ id: '90', filename: 'session.mp4', mime_type: 'video/mp4', size: clipBytes, created_at: '2026-12-22T10:00:00Z' }],
+            download: async () => VALID_PNG,
+            downloadToFile: async (_cardId, _attachmentId, _maxBytes, destPath) => {
+              copyFileSync(clipPath, destPath)
+              return clipBytes
+            },
+          },
+          recordingRead: { ...recordingRead(dir), speechCommand: null },
+        }),
+        invokeModel: async ({ images }) => {
+          const opened = (images ?? []).find(image => image.filename.startsWith('recording session.mp4, at '))
+          return completePassDraft(opened?.evidenceId ?? 'missing-recording')
+        },
+      },
+    )
+
+    expect(verdict.findings[0]?.state).toBe('pass')
+    expect(verdict.findings[0]?.basis).toBe('independent')
+  })
+
+  it('still marks inaccessible when only a pull request is cited and needs_browser is true', async () => {
+    const verdict = await reviewSinglePacket(
+      {
+        packet: makePacket({
+          card_key: 'DEMO-641',
+          evidence: [{
+            evidence_id: 'opened-pr-demo-1',
+            criterion_ids: ['AC-01'],
+            source: { kind: 'pull_request', id: 'demo/repo#1', url: 'https://demo.example.com/pr/1' },
+            captured_at: '2026-12-20T12:00:00Z',
+            environment: 'github',
+            role: 'inspector-pr-reader',
+            build_revision: 'rev-100-a',
+            reported_by: 'inspector:pull-reader',
+            access: { status: 'available', reason: null },
+            media: [],
+            opened_scope: 'pr_full_readback',
+          }],
+        }),
+      },
+      {
+        invokeModel: async () => completePassDraft('opened-pr-demo-1'),
+      },
+    )
+
+    expect(verdict.findings[0]?.state).toBe('inaccessible')
+    expect(verdict.findings[0]?.note).toMatch(/not checked: no browser allowed on this machine today/i)
+  })
+
+  it('still stops a pass that names a remaining gap', async () => {
+    const dir = makeTempDir()
+    const clipPath = join(dir, 'session.mp4')
+    writeColorRecording(clipPath, [{ color: 'red', seconds: 2 }, { color: 'blue', seconds: 2 }])
+    const clipBytes = statSync(clipPath).size
+
+    const verdict = await reviewSinglePacket(
+      { packet: makePacket({ card_key: 'DEMO-642' }), cardId: 'jira:demo:1:642' },
+      {
+        independentCheck: createReadOnlyEvidenceOpener({
+          attachmentReader: {
+            list: async () => [{ id: '90', filename: 'session.mp4', mime_type: 'video/mp4', size: clipBytes, created_at: '2026-12-22T10:00:00Z' }],
+            download: async () => VALID_PNG,
+            downloadToFile: async (_cardId, _attachmentId, _maxBytes, destPath) => {
+              copyFileSync(clipPath, destPath)
+              return clipBytes
+            },
+          },
+          recordingRead: { ...recordingRead(dir), speechCommand: null },
+        }),
+        invokeModel: async ({ images }) => {
+          const opened = (images ?? []).find(image => image.filename.startsWith('recording session.mp4, at '))
+          const draft = completePassDraft(opened?.evidenceId ?? 'missing-recording')
+          return {
+            ...draft,
+            findings: [{
+              ...draft.findings[0]!,
+              needs_browser: false,
+              remaining_gap: 'The last second of the answer is not shown',
+            }],
+            doubt: true,
+            proposed_action: 'gathering',
+            open_question: 'Need the missing second',
+          }
+        },
+      },
+    )
+
+    expect(verdict.findings[0]?.state).not.toBe('pass')
+    expect(verdict.findings[0]?.note).toMatch(/pass stopped|remaining_gap/i)
+  })
+})
+
 describe('recording time labels', () => {
   it('formats seconds as m:ss', () => {
     expect(formatRecordingTime(0)).toBe('0:00')
