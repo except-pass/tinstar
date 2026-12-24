@@ -17,6 +17,8 @@ export interface QueueCard {
   destination: string | null
   batchEligible: boolean
   poster: string | null
+  clipUrl: string | null
+  ownerNote: { askedFor: string; got: string; notPerfect: string | null; question: string; more: string } | null
   verdictAt?: string | null
   ownerQuestion?: string | null
   packetVersion: string | null

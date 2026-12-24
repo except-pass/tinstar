@@ -75,7 +75,7 @@ it('refuses to approve a card whose question names nothing, also when the questi
   expect(queue.cards.find(item => item.card_key === 'DEMO-202')).toMatchObject({ destination: null, question_incomplete: true, remaining_question: QUESTION_INCOMPLETE })
   expect(await call('selection', { ...fixture.requests.selection, operation_id: 'op-incomplete', snapshot_id: queue.snapshot_id }))
     .toMatchObject({ error: { message: QUESTION_INCOMPLETE } })
-  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=isolated')).data
+  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=isolated&wait=1')).data
   expect(card).toMatchObject({ destination: null, decision: { answerable: false } })
 })
 
@@ -141,7 +141,7 @@ it('persists the requested revision with no automatic reviews or duplicate taps'
   expect(result.review_run.state).toBe('succeeded')
   expect(result.review_run.revision_id).toBeTruthy()
   await call(route, fixture.requests.review)
-  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=isolated')).data
+  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=isolated&wait=1')).data
   expect(card.review_run).toEqual(result.review_run)
   expect(card.presentation?.context.takeaway_observed).toBe('Fresh review')
   expect(checks).toBe(1)
@@ -152,7 +152,7 @@ it('records an evidence blocker, leaves review open and keeps the card out of a 
   const request = fixture.requests.skip_more_evidence
   const result = tinsnipsOperationOkSchema.parse(await call('skip', request)).data
   expect(result.skip?.evidence_request?.state).toBe('blocked')
-  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-204?scope=isolated')).data
+  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-204?scope=isolated&wait=1')).data
   expect(card.evidence_requests.at(-1)).toEqual(result.skip?.evidence_request)
   expect(card.bucket).toBe('needs_input')
   expect(source.writes).toEqual([])
@@ -179,7 +179,7 @@ it('shows a pending evidence request and permits only one review at a time', asy
   const first = call('skip', fixture.requests.skip_more_evidence)
   await reviewing
   try {
-    const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-204?scope=isolated')).data
+    const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-204?scope=isolated&wait=1')).data
     expect(card.review_run.state).toBe('running')
     expect(card.evidence_requests.at(-1)?.state).toBe('open')
     const second = tinsnipsReviewOkSchema.parse(await call('review/DEMO-202', fixture.requests.review))

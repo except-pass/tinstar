@@ -204,8 +204,8 @@ describe('TinSnips action honesty', () => {
     expect(client.approveCalls).toHaveLength(1)
     await waitFor(() => expect(releaseSecond).toBeDefined())
     releaseSecond?.()
-    expect(await screen.findByRole('dialog', { name: 'Hold sample checkout until production verification' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled()
+    expect(await screen.findByRole('button', { name: 'Approve' })).toBeEnabled()
+    expect(screen.getByRole('dialog', { name: 'Hold sample checkout until production verification' })).toBeInTheDocument()
   })
 
   it('refuses to send when the card version differs from the queue snapshot', async () => {

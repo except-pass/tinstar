@@ -1,13 +1,42 @@
+import { readdirSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 import { releasedResults } from './config'
 import { readReleases } from './openPoints'
 import type { ReviewPacket } from '../../shared/reviewPacket'
-import { tinsnipsQueueAnswerSchema, type TinsnipsQueueAnswer, type TinsnipsScope } from '../../shared/tinsnipsApi'
+import { tinsnipsQueueAnswerSchema, type TinsnipsCardAnswer, type TinsnipsQueueAnswer, type TinsnipsScope } from '../../shared/tinsnipsApi'
 import type { ChapterService } from './chapters/service'
 import type { CardSource } from './source'
 import type { TinsnipsStore } from './store'
-import { buildQueueAnswer, type QueueCopy } from './queue'
-import { loadTinsnipsConfig } from './config'
+import { buildCardAnswer, buildQueueAnswer, type QueueCopy } from './queue'
+import { loadTinsnipsConfig, loadTinsnipsConfigSync } from './config'
 import { getConfigRoot } from '../configRoot'
+
+function fileStamp(path: string): string {
+  try {
+    return String(statSync(path).mtimeMs)
+  } catch {
+    return 'missing'
+  }
+}
+
+function folderStamp(dir: string): string {
+  try {
+    return readdirSync(dir).sort().map(name => `${name}:${fileStamp(join(dir, name))}`).join(',')
+  } catch {
+    return 'missing'
+  }
+}
+
+/** Changes when a released result, a saved Inspector log, a prepared clip, or a made clip changes. */
+export function cardFilesStamp(root = getConfigRoot()): string {
+  const folder = loadTinsnipsConfigSync(root).results
+  return [
+    fileStamp(join(root, 'released.json')),
+    folder ? fileStamp(join(folder, 'results.jsonl')) : 'none',
+    folderStamp(join(root, 'prepared-clips')),
+    folderStamp(join(root, 'tinsnips', 'chapters', 'cards')),
+  ].join('\0')
+}
 
 interface CachedSnapshot {
   expiresAt: number
@@ -134,5 +163,96 @@ export class SnapshotKeeper {
     })
     this.store.saveSnapshot(answer.snapshot_id, source.kind, answer)
     return { expiresAt: Date.now(), answer, packets, copies }
+  }
+}
+
+/** Last built card answers. Flags that depend on the visitor are applied per request. */
+export class CardKeeper {
+  private readonly memory = new Map<string, { answer: TinsnipsCardAnswer; verdict: string }>()
+  private readonly inflight = new Map<string, Promise<TinsnipsCardAnswer>>()
+  private readonly born = new Map<string, number>()
+  private stamp = ''
+
+  private verdictStamp(cardKey: string, live: boolean) {
+    return JSON.stringify(this.store.latestVerdict(cardKey, undefined, live ? releasedResults(this.root) : undefined))
+  }
+
+  constructor(
+    private readonly store: TinsnipsStore,
+    private readonly clips?: ChapterService,
+    private readonly root?: string,
+  ) {}
+
+  private id(scope: TinsnipsScope, cardKey: string) {
+    return `${scope}\0${cardKey}`
+  }
+
+  drop(scope: TinsnipsScope, keys: string[] = []) {
+    const ids = keys.length
+      ? keys.map(cardKey => this.id(scope, cardKey))
+      : [...new Set([...this.memory.keys(), ...this.inflight.keys(), ...this.born.keys()])].filter(key => key.startsWith(`${scope}\0`))
+    for (const id of ids) {
+      this.born.set(id, (this.born.get(id) ?? 0) + 1)
+      this.memory.delete(id)
+      this.inflight.delete(id)
+    }
+  }
+
+  syncFiles() {
+    const next = cardFilesStamp(this.root ?? getConfigRoot())
+    if (this.stamp && this.stamp !== next) this.drop('live')
+    this.stamp = next
+  }
+
+  kept(scope: TinsnipsScope, cardKey: string): TinsnipsCardAnswer | undefined {
+    return this.memory.get(this.id(scope, cardKey))?.answer
+  }
+
+  async answer(source: CardSource, cardKey: string, snapshotId: string, options: { refresh?: boolean } = {}): Promise<TinsnipsCardAnswer> {
+    const scope = source.kind
+    if (scope === 'live') this.syncFiles()
+    const id = this.id(scope, cardKey)
+    const kept = this.memory.get(id)
+    if (kept && kept.verdict !== this.verdictStamp(cardKey, scope === 'live')) this.drop(scope, [cardKey])
+    const current = this.memory.get(id)
+    if (current && !options.refresh) {
+      void this.build(source, cardKey, snapshotId).catch(() => {})
+      return current.answer
+    }
+    return this.build(source, cardKey, snapshotId)
+  }
+
+  async warm(source: CardSource, cards: Array<{ card_key: string; bucket: string }>, snapshotId: string) {
+    const ready = cards.filter(card => card.bucket === 'needs_input' || card.bucket === 'recommended').slice(0, 5)
+    for (const card of ready) {
+      if (this.kept(source.kind, card.card_key)) continue
+      await this.answer(source, card.card_key, snapshotId, { refresh: true }).catch(() => {})
+    }
+  }
+
+  private build(source: CardSource, cardKey: string, snapshotId: string): Promise<TinsnipsCardAnswer> {
+    const id = this.id(source.kind, cardKey)
+    const running = this.inflight.get(id)
+    if (running) return running
+    const born = this.born.get(id) ?? 0
+    const pending = buildCardAnswer({
+      source,
+      store: this.store,
+      liveActions: false,
+      cardKey,
+      snapshotId,
+      released: source.kind === 'live' ? releasedResults(this.root) : undefined,
+      open: source.kind === 'live' ? readReleases(this.root).open : undefined,
+      clips: source.kind === 'live' ? this.clips : undefined,
+      root: this.root ?? getConfigRoot(),
+    }).then(answer => {
+      if ((this.born.get(id) ?? 0) === born && this.inflight.get(id) === pending)
+        this.memory.set(id, { answer, verdict: this.verdictStamp(cardKey, source.kind === 'live') })
+      return answer
+    }).finally(() => {
+      if (this.inflight.get(id) === pending) this.inflight.delete(id)
+    })
+    this.inflight.set(id, pending)
+    return pending
   }
 }

@@ -53,7 +53,7 @@ async function setup(liveActions = false) {
   return { start, switchLive, source, other, store, packets }
 }
 type Call = Awaited<ReturnType<Awaited<ReturnType<typeof setup>>['start']>>
-const cardOf = async (call: Call, key: string) => tinsnipsCardOkSchema.parse(await call('card/' + key + '?scope=isolated')).data
+const cardOf = async (call: Call, key: string) => tinsnipsCardOkSchema.parse(await call('card/' + key + '?scope=isolated&wait=1')).data
 async function select(call: Call, scope: TinsnipsScope, key: string) {
   const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=' + scope)).data
   return tinsnipsSelectionOkSchema.parse(await call('selection', { operation_id: 'select', scope, snapshot_id: queue.snapshot_id, purpose: 'batch',

@@ -36,7 +36,7 @@ import { cardVoiceState } from './voice'
 import { getConfigRoot } from '../configRoot'
 import { cardReady, releasedNote } from './ready'
 import { loadTinsnipsConfigSync, liveActionAllowed } from './config'
-import { preparedChapter, preparedClip } from './prepared'
+import { preparedChapter, preparedClip, preparedPosterUrl } from './prepared'
 
 /** Clips help to read a card. Without them the card stays open. */
 function readClips<T>(cardKey: string, read: () => T): T | undefined {
@@ -270,17 +270,23 @@ export async function buildQueueAnswer(input: {
     const latest = input.store.latestVerdict(target.key, target.id, released)
     const verdict = packet ? await matchSavedInput(input.source, input.store, target, packet, latest) : latest
     const hidden = released && !verdict
+    const note = releasedNote(target.key, verdict, released, live)
     const revision = packet?.build.revision
     const picture = packet?.evidence.find(item => item.source.kind === 'jira_attachment'
       && item.access.status === 'available' && item.media.some(media => media.kind === 'image')
       && (item.build_revision === 'unreported' || revision === 'unreported' || item.build_revision === revision))
-    const clipMedia = !picture && packet && verdict && input.clips && input.source.listMedia
+    const prepared = live ? preparedClip(target.key, verdict?.logged_at, root) : null
+    const clipMedia = !picture && !prepared && packet && verdict && input.clips && input.source.listMedia
       ? await input.source.listMedia(target, packet).catch(() => []) : []
-    const poster = picture
+    const chapters = !prepared && packet && verdict ? readClips(target.key, () =>
+      input.clips?.chapters(target.key, packet!.packet_version, clipMedia, clipResult(packet!, verdict))) : undefined
+    const poster = prepared?.posterPath ? preparedPosterUrl(target.key)
+      : picture
       ? `/api/tinsnips/media/${encodeURIComponent(target.key)}/${encodeURIComponent(picture.source.id)}?poster=1`
-      : packet && verdict && readClips(target.key, () =>
-        input.clips?.chapters(target.key, packet!.packet_version, clipMedia, clipResult(packet!, verdict)))
-        ?.find(item => item.current && item.poster_url)?.poster_url
+      : chapters?.find(item => item.current && item.poster_url)?.poster_url
+    const clipUrl = prepared
+      ? `/api/tinsnips/media/${encodeURIComponent(target.key)}/prepared`
+      : chapters?.find(item => item.current && item.media_url)?.media_url ?? null
     if (packet) packet = reviewedPacket(packet, verdict, input.store.requests(target.key, packet.review_cycle_id))
     const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null, release: input.open?.[target.key] })
     const skip = packet && input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
@@ -293,6 +299,8 @@ export async function buildQueueAnswer(input: {
       verdict_at: verdict?.logged_at ?? null,
       area: facts?.area ? cardArea(facts.area) : '',
       poster_url: input.source.kind === 'live' ? poster ?? null : null,
+      clip_url: input.source.kind === 'live' ? clipUrl : null,
+      owner_note: note,
       card_url: facts?.card_url ?? null,
       review_cycle_id: packet?.review_cycle_id ?? null,
       packet_version: packet?.packet_version ?? null,

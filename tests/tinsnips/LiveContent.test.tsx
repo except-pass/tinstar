@@ -236,14 +236,17 @@ it('shows no artificial decision or internal criterion id for an unchecked card'
   expect(dialog).not.toHaveTextContent(/no-criteria|Your decision|What the tester saw/)
 })
 
-it('shows the queue title and loading line before the detail response arrives', async () => {
+it('shows the queue title, clip and owner text before the detail response arrives', async () => {
   const client = new SampleTinSnipsClient()
   vi.spyOn(client, 'loadCard').mockReturnValue(new Promise(() => {}))
   render(<TinSnipsApp client={client} />)
   fireEvent.click(await screen.findByText('Spot-check'))
-  const pending = within(screen.getByRole('dialog'))
+  const pending = within(screen.getByRole('dialog', { name: 'Keep sample export jobs idempotent' }))
   expect(pending.getByRole('heading')).toHaveTextContent('Keep sample export jobs idempotent')
-  expect(pending.getByRole('status')).toHaveTextContent('Loading the card')
+  expect(pending.getByText('You asked for')).toBeVisible()
+  expect(pending.getByText('You got')).toBeVisible()
+  expect(pending.queryByText('Loading the card')).toBeNull()
+  expect(pending.getByRole('button', { name: /Queue/ }).querySelector('svg')).toBeTruthy()
   expect(pending.queryByText('Approve')).toBeNull()
 })
 

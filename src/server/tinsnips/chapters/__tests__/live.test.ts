@@ -91,7 +91,7 @@ it('serves the clips through the card answer and the media route', async () => {
   const get = (path: string, headers = {}) => fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}${path}`,
     { headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1', ...headers } })
   try {
-    const card = tinsnipsCardOkSchema.parse(await (await get('/api/tinsnips/card/DEMO-1')).json()).data
+    const card = tinsnipsCardOkSchema.parse(await (await get('/api/tinsnips/card/DEMO-1?wait=1')).json()).data
     expect(card.chapters.map(item => item.title)).toEqual(['Menu', 'Lamp'])
     expect(card.chapters[0]).toMatchObject({ current: true, original_start_s: 40, original_end_s: 60, voice_available: true })
     expect(card.chapters[0]!.original_offset_s).toBeGreaterThan(0)
@@ -141,7 +141,7 @@ it('keeps a card open when its clips were stored by an earlier version, and make
   try {
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
     const read = async (key = 'DEMO-1') => {
-      const response = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/api/tinsnips/card/${key}`,
+      const response = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/api/tinsnips/card/${key}?wait=1`,
         { headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1' } })
       return { status: response.status, body: await response.json() }
     }

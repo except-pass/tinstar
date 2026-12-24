@@ -5,7 +5,8 @@ import { BatchDialog } from './BatchDialog'
 import { SelectionChanged, type ApproveIntent, type TinSnipsClient } from './client'
 import { DetailView, type PlaybackSnapshot } from './DetailView'
 import { errorMessage, newOperationId } from './operationId'
-import { ContextAnchor } from './links'
+import { ContextAnchor, sameOriginMediaUrl } from './links'
+import { Icon } from './icons'
 import { QueueView } from './QueueView'
 import { needsInput, recommended } from './queue'
 import { clearReturnState, loadReturnState, saveReturnState } from './returnState'
@@ -560,27 +561,54 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       />
       {current && !detailReady ? (
         <dialog className="reading" ref={node => { if (node && !node.open) node.showModal() }}
-          aria-label={cardError ? current.title : 'Loading card'} onCancel={closeDetail}>
+          aria-label={current.title} onCancel={closeDetail}>
           {message && <div className="toast" role="status">{message}</div>}
           <nav>
             {liveQueue.sample && <TestRecordsBand />}
             <div className="wrap">
               <button type="button" onClick={closeDetail}>
-                Queue
+                <Icon id="close" size={18} /> Queue
               </button>
-              <span className="progress">
+              {flow.length > 1 ? <span className="progress">
                 {pos + 1} of {flow.length}
-              </span>
+              </span> : <span />}
+              <small />
             </div>
           </nav>
           <section className="wrap body">
+            {current.group === 'gathering' ? null : (() => {
+              const clipSrc = sameOriginMediaUrl(current.clipUrl)
+                ?? (liveQueue.sample ? null : sameOriginMediaUrl(`/api/tinsnips/media/${encodeURIComponent(current.id)}/prepared`))
+              const poster = sameOriginMediaUrl(current.poster)
+                ?? (liveQueue.sample ? null : sameOriginMediaUrl(`/api/tinsnips/media/${encodeURIComponent(current.id)}/prepared-poster`))
+              if (!clipSrc && !poster) return null
+              return (
+                <figure className="jump" id="visual">
+                  <div className="viewer">
+                    {clipSrc ? (
+                      <video playsInline controls muted={false} preload="metadata" src={clipSrc} poster={poster ?? undefined} aria-label="Clip" />
+                    ) : (
+                      <img alt="" src={poster!} />
+                    )}
+                  </div>
+                </figure>
+              )
+            })()}
             <h2>{current.title}</h2>
+            {current.group === 'gathering' ? <p className="notice">This card is still being prepared.</p> : current.ownerNote ? (
+              <div className="owner-note">
+                <div><strong>You asked for</strong><p>{current.ownerNote.askedFor}</p></div>
+                <div><strong>You got</strong><p>{current.ownerNote.got}</p></div>
+                {current.ownerNote.notPerfect ? <div><strong>Still open</strong><p>{current.ownerNote.notPerfect}</p></div> : null}
+                <div className="question"><strong>{current.ownerNote.question}</strong></div>
+              </div>
+            ) : null}
             {cardError ? <>
               <p role="alert">{current.readReason ?? cardError}</p>
               <div className="cite">
                 <ContextAnchor link={{ label: 'Open in Jira', url: current.cardUrl, unavailableReason: 'Link unavailable' }} />
               </div>
-            </> : <p className="subtitle" role="status">Loading the card</p>}
+            </> : null}
           </section>
           {cardError && <footer><div className="wrap">
             <button type="button" className="btn" onClick={advance}>

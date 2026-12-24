@@ -114,7 +114,7 @@ it('serves a matching prepared clip with ranges and skips clip generation', asyn
   }))
   const source = new MemoryCardSource('live', [packet])
   const { api, call } = await startLive(root, source, store, isolated)
-  const card = tinsnipsCardOkSchema.parse(await (await call('card/DEMO-202')).json()).data
+  const card = tinsnipsCardOkSchema.parse(await (await call('card/DEMO-202?wait=1')).json()).data
   expect(card.chapters[0]).toMatchObject({
     chapter_id: 'prepared', media_url: '/api/tinsnips/media/DEMO-202/prepared',
     poster_url: '/api/tinsnips/media/DEMO-202/prepared-poster',
@@ -200,6 +200,6 @@ it('accepts, sends back and skips isolated cards, keeps the reason, and restores
   })).data
   expect(later.skip?.receipt).toContain('Show it again')
   expect(await call('restore-skip', { scope: 'isolated', card_key: 'DEMO-203' })).toMatchObject({ data: { restored: true } })
-  const restored = tinsnipsCardOkSchema.parse(await call('card/DEMO-203?scope=isolated')).data
+  const restored = tinsnipsCardOkSchema.parse(await call('card/DEMO-203?scope=isolated&wait=1')).data
   expect(restored.skip_path).toBeNull()
 })

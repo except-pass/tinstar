@@ -120,7 +120,7 @@ export async function importedCard() {
     return tinsnipsQueueOkSchema.parse(await call('queue?scope=live&wait=1')).data
   }
   const row = async () => (await queue()).cards[0]!
-  const card = async () => tinsnipsCardOkSchema.parse(await call('card/DEMO-51?scope=live')).data
+  const card = async () => tinsnipsCardOkSchema.parse(await call('card/DEMO-51?scope=live&wait=1')).data
   let operation = 0
   /** The owner taps Approve on the open card. Returns the result, or the refusal. */
   const accept = async (purpose = 'single', beforeConfirm?: () => unknown): Promise<string> => {

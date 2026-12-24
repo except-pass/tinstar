@@ -51,6 +51,11 @@ function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     destination: approvalDestination(card.destination),
     batchEligible: card.eligible && !card.hold && Boolean(approvalDestination(card.destination)),
     poster: card.poster_url ?? null,
+    clipUrl: card.clip_url ?? null,
+    ownerNote: (() => {
+      const note = readOwnerNote(card.owner_note)
+      return note ? { askedFor: note.asked_for, got: note.got, notPerfect: note.not_perfect ?? null, question: note.question, more: note.more } : null
+    })(),
     packetVersion: card.packet_version,
     verdictAt: card.verdict_at ?? null,
     ownerQuestion: card.owner_question ?? null,

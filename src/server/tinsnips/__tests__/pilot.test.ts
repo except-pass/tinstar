@@ -26,7 +26,7 @@ it('serves six isolated formats with generated media and an owner-only page', as
     expect(queue.live_actions_enabled).toBe(true)
     const formats = new Set<string>()
     for (const row of queue.cards) {
-      const response = await fetch(url + '/api/tinsnips/card/' + row.card_key + '?scope=isolated', { headers })
+      const response = await fetch(url + '/api/tinsnips/card/' + row.card_key + '?scope=isolated&wait=1', { headers })
       const card = tinsnipsCardOkSchema.parse(await response.json()).data
       for (const chapter of card.presentation!.chapters) for (const block of chapter.blocks) formats.add(block.format)
       if (row === queue.cards[0]) {

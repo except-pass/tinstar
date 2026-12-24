@@ -6,16 +6,15 @@ import { ok, fail } from '../api/envelope'
 import { tinsnipsQueueQuerySchema } from '../../shared/tinsnipsApi'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders } from './identity'
 import { faultLine, TinsnipsNotFoundError, TinsnipsReadError } from './errors'
-import { buildCardAnswer, clipResult, resolveCardTarget } from './queue'
+import { clipResult, resolveCardTarget } from './queue'
 import type { CardSource } from './source'
 import { IsolatedSource } from './isolated'
-import { SnapshotKeeper } from './snapshot'
+import { CardKeeper, SnapshotKeeper } from './snapshot'
 import { TinsnipsStore } from './store'
 import { loadTinsnipsConfig, liveActionAllowed, releasedResults } from './config'
 import type { TestIdentity } from './config'
 import { WriteGate, type Whois } from './writeGate'
 import { join } from 'node:path'
-import { readReleases } from './openPoints'
 import { getConfigRoot } from '../configRoot'
 import { readBody } from '../api/readBody'
 import type { Reviewer } from './review'
@@ -30,6 +29,8 @@ const BASE = '/api/tinsnips'
 
 export class TinsnipsApi {
   private readonly snapshots: Record<'live' | 'isolated', SnapshotKeeper>
+  private readonly cards: Record<'live' | 'isolated', CardKeeper>
+  private readonly warming = new Map<'live' | 'isolated', Promise<void>>()
   private readonly actions: Actions
   readonly clips: LiveClips
   private readonly posters: Posters
@@ -54,16 +55,45 @@ export class TinsnipsApi {
       live: new SnapshotKeeper(store, async () => Boolean(liveSource.jiraTarget) && (await loadTinsnipsConfig(this.root)).liveActions, this.clips.service, root),
       isolated: new SnapshotKeeper(isolatedStore, () => Boolean(isolatedSource.jiraTarget), undefined, root),
     }
+    this.cards = {
+      live: new CardKeeper(store, this.clips.service, root),
+      isolated: new CardKeeper(isolatedStore, undefined, root),
+    }
     this.actions = new Actions({
-      live: { source: liveSource, store, test: options.test, refuseWrite: this.refuseWrite, target: liveSource.jiraTarget, invalidate: keys => this.snapshots.live.invalidate('live', keys),
+      live: { source: liveSource, store, test: options.test, refuseWrite: this.refuseWrite, target: liveSource.jiraTarget, invalidate: keys => this.forget('live', keys),
         verdictSaved: key => void this.clips.request(key) },
-      isolated: { source: isolatedSource, store: isolatedStore, refuseWrite: async () => null, target: isolatedSource instanceof IsolatedSource ? isolatedSource.jiraTarget : undefined, invalidate: keys => this.snapshots.isolated.invalidate('isolated', keys) },
+      isolated: { source: isolatedSource, store: isolatedStore, refuseWrite: async () => null, target: isolatedSource instanceof IsolatedSource ? isolatedSource.jiraTarget : undefined, invalidate: keys => this.forget('isolated', keys) },
     }, root, reviewer)
+  }
+
+  private forget(scope: 'live' | 'isolated', keys: string[] = []) {
+    this.snapshots[scope].invalidate(scope, keys)
+    this.cards[scope].drop(scope, keys)
+  }
+
+  private warmReady(scope: 'live' | 'isolated', source: CardSource, cards: { card_key: string; bucket: string }[], snapshotId: string) {
+    const running = this.warming.get(scope)
+    if (running) return running
+    const pending = this.cards[scope].warm(source, cards, snapshotId).finally(() => {
+      if (this.warming.get(scope) === pending) this.warming.delete(scope)
+    })
+    this.warming.set(scope, pending)
+    return pending
+  }
+
+  private async serveCard(req: IncomingMessage, scope: 'live' | 'isolated', cardKey: string, snapshotId: string, fresh = false) {
+    const source = this.sourceFor(scope)
+    const config = await loadTinsnipsConfig(this.root)
+    const kept = await this.cards[scope].answer(source, cardKey, snapshotId, { refresh: fresh })
+    const liveActions = Boolean(source.jiraTarget) && liveActionAllowed(config, cardKey, scope === 'isolated')
+    const refused = scope === 'live' && liveActions ? await this.refuseWrite(req) : null
+    return { ...kept, live_actions_enabled: liveActions && !refused }
   }
 
   /** Share the first live read with the page, even if startup was interrupted last time. */
   async resumeClips() {
     const { answer, packets } = await this.snapshots.live.queue(this.liveSource)
+    await this.warmReady('live', this.liveSource, answer.cards, answer.snapshot_id)
     for (const row of answer.cards) {
       const packet = packets.get(row.card_key)
       if (packet && clipResult(packet, this.actions.scopes.live.store.latestVerdict(row.card_key, String(row.target_id))) !== 'stale') await this.clips.request(row.card_key, packet)
@@ -86,12 +116,12 @@ export class TinsnipsApi {
     const mediaRead = Boolean(mediaMatch) && (req.method === 'GET' || req.method === 'HEAD')
     if (!mediaRead && !hasUiHandshake(req)) return fail(res, 'FORBIDDEN', 'UI handshake required', { headers })
 
-    const config = await loadTinsnipsConfig(this.root)
     let responseKey: string | undefined
     try {
       if (await refreshSavedResults(this.actions.scopes.live.store, this.root ?? getConfigRoot())) {
-        this.snapshots.live.invalidate('live')
+        this.forget('live')
       }
+      this.cards.live.syncFiles()
       const route = url.pathname.slice(BASE.length + 1)
       if (req.method === 'POST' && /^review\/[^/]+$/.test(route)) {
         const body = JSON.parse(await readBody(req))
@@ -108,7 +138,7 @@ export class TinsnipsApi {
           return fail(res, 'BAD_REQUEST', 'The request is not valid', { headers })
         }
         await this.actions.restoreSkip(this.actions.scopes[scope], body.card_key, owner.login, req)
-        this.snapshots[scope].invalidate(scope, [body.card_key])
+        this.forget(scope, [body.card_key])
         return ok(res, { card_key: body.card_key, restored: true }, { headers })
       }
       if (req.method === 'GET' && route.startsWith('operation/')) {
@@ -135,6 +165,7 @@ export class TinsnipsApi {
         const snapshot = await this.snapshots[query.scope].queue(this.sourceFor(query.scope), {
           wait: url.searchParams.get('wait') === '1',
         })
+        if (query.scope === 'live') void this.warmReady(query.scope, this.sourceFor(query.scope), snapshot.answer.cards, snapshot.answer.snapshot_id)
         const search = query.search?.trim().toLowerCase()
         const cards = snapshot.answer.cards.filter(card => {
           if (query.filter !== 'all' && card.bucket !== query.filter) return false
@@ -251,18 +282,7 @@ export class TinsnipsApi {
         if (!snapshotId || !this.actions.scopes[scope].store.snapshot(snapshotId)) {
           snapshotId = (await this.snapshots[scope].queue(source)).answer.snapshot_id
         }
-        const card = await buildCardAnswer({
-          source,
-          store: this.actions.scopes[scope].store,
-          liveActions: Boolean(source.jiraTarget) && liveActionAllowed(config, cardKey, scope === 'isolated'),
-          cardKey,
-          snapshotId,
-          released: scope === 'live' ? releasedResults(this.root) : undefined,
-          open: scope === 'live' ? readReleases(this.root).open : undefined,
-          clips: scope === 'live' ? this.clips.service : undefined,
-          root: this.root ?? getConfigRoot(),
-        })
-        if (scope === 'live' && card.live_actions_enabled && await this.refuseWrite(req)) card.live_actions_enabled = false
+        const card = await this.serveCard(req, scope, cardKey, snapshotId, url.searchParams.get('wait') === '1')
         if (req.method === 'HEAD') {
           res.writeHead(200, { ...headers, 'Content-Type': 'application/json' })
           res.end()
