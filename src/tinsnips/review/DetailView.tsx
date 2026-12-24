@@ -106,6 +106,7 @@ export function DetailView({
   const [recording, setRecording] = useState(restore?.recording ?? null)
   const [picture, setPicture] = useState(0)
   const [paused, setPaused] = useState(true)
+  const [captionsOn, setCaptionsOn] = useState(true)
   const [moreOpen, setMoreOpen] = useState(false)
   const [checksOpen, setChecksOpen] = useState(false)
   const [designOpen, setDesignOpen] = useState(false)
@@ -139,8 +140,9 @@ export function DetailView({
   const cue = !silent ? activeChapter?.narrationCues.find(atTime)?.text : null
   const inChapter = activeChapter && containsTime(activeChapter, timeS)
   const preparedClip = activeChapter?.id === 'prepared' || Boolean(clipSrc?.includes('/prepared'))
-  const subtitle = playHint ? 'Press Play to listen.' : recording || (!inChapter && activeChapter)
+  const spoken = recording || (!inChapter && activeChapter)
     ? null : cue ?? caption ?? silent?.reason ?? (preparedClip ? null : activeChapter?.decisiveMoment ?? card.media.caption)
+  const subtitle = playHint ? 'Press Play to listen.' : captionsOn ? spoken : null
   const formatBlocks = (activeChapter?.blocks ?? []).filter(
     (block) => block.format !== 'demonstration' || !(card.media.kind === 'video' && mediaSrc),
   )
@@ -193,7 +195,9 @@ export function DetailView({
       setSeek({ time: restore.timeS, play: restore.playing })
       onRestoreUsed()
     }
-  }, [restore, onRestoreUsed])
+    const body = dialog?.querySelector('.body')
+    if (body) body.scrollTop = 0
+  }, [restore, onRestoreUsed, card.id])
 
   useEffect(() => {
     const video = videoRef.current
@@ -365,6 +369,12 @@ export function DetailView({
                     ))}
                   </div>
                 ) : null}
+                <div className="ehead">
+                  <span />
+                  <button type="button" className="mint" aria-pressed={captionsOn} onClick={() => setCaptionsOn(on => !on)}>
+                    {captionsOn ? 'Captions on' : 'Captions off'}
+                  </button>
+                </div>
                 <div className={preparedClip ? 'viewer prepared-clip' : 'viewer'}>
                   {paused && (
                     <button className="play-clip" type="button" aria-label="Play clip with sound" onClick={() => {
@@ -443,7 +453,9 @@ export function DetailView({
                 </div>
               </>
             ) : null}
-            {subtitle ? <div className="subtitle">{subtitle}</div> : null}
+            {card.media.kind === 'video' && mediaSrc && captionsOn
+              ? <div className="subtitle caption-room">{subtitle}</div>
+              : subtitle ? <div className="subtitle">{subtitle}</div> : null}
             {card.media.sourceNote && card.media.sourceNote !== subtitle && !sourceNotice && card.media.kind !== 'none' ? <div className="subtitle">{card.media.sourceNote}</div> : null}
             {formats}
             {chapterNotes.map(note => <p className="subtitle" key={note}>{prose(note)}</p>)}
@@ -456,7 +468,7 @@ export function DetailView({
             <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div>
             <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div>
             {card.ownerNote.notPerfect ? <div><strong>Still open</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
-            <div className="question"><strong>{card.ownerNote.question}</strong></div>
+            <p className="owner-question">{card.ownerNote.question}</p>
           </div>
         ) : gathering ? <p className="notice">This card is still being prepared.</p> : null}
         <details open={moreOpen}>
@@ -715,7 +727,7 @@ export function DetailView({
       <footer>
         <div className="wrap">
           <div className="transit">
-            {gathering ? 'This card is still being prepared.' : !actionsEnabled && !actionsNotice ? 'Live actions are switched off.' : card.destination ? (
+            {gathering ? 'This card is still being prepared.' : !actionsEnabled ? (actionsNotice ? null : 'Live actions are switched off.') : card.destination ? (
               card.approvalText ?? <>Approval moves this card to <b>{card.destination}</b></>
             ) : (
               card.approvalBlocker ?? (card.finding.questionIncomplete ? 'Approve is off until Inspector asks again.' : 'No destination recorded.')

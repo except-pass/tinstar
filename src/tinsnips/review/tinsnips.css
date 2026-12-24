@@ -106,7 +106,7 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 .reading .crumb{font-size:.89rem;color:#adb8c9;display:flex;gap:8px;align-items:center}
 .reading a{color:var(--mint);text-decoration:none}
 .reading a:hover{text-decoration:underline}
-.reading .body{margin-block:0;padding-block:23px 24px;flex:1;overflow:auto}
+.reading .body{margin-block:0;padding-block:23px calc(24px + 8.5rem + env(safe-area-inset-bottom));flex:1;overflow:auto}
 .reading .card-layout{display:grid;grid-template-columns:1fr;gap:16px;align-items:start}
 .reading .card-copy{min-width:0}
 .reading h2{font-size:clamp(1.45rem,3.1vw,2rem);letter-spacing:-.04em;margin:7px 0 17px;line-height:1.14}
@@ -116,13 +116,14 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 .reading .story{margin:0 0 21px}
 .reading .demo{grid-template-columns:minmax(0,1.44fr) minmax(0,1fr);align-items:start;gap:24px;margin-bottom:23px}
 .reading figure{margin:0;min-width:0}
-.reading .viewer{background:#080a0f;border-radius:13px;overflow:hidden;position:relative;border:1px solid #323a46}
-.reading video{display:block;width:100%;height:auto;max-height:50dvh;object-fit:contain;background:black;margin-inline:auto}
+.reading .viewer{background:#080a0f;border-radius:13px;overflow:hidden;position:relative;border:1px solid #323a46;aspect-ratio:16/9}
+.reading video{display:block;width:100%;height:100%;max-height:50dvh;object-fit:contain;background:black;margin-inline:auto}
 .reading .chapters{gap:5px;margin-top:9px}
 .reading .chapters button{font-size:.82rem;color:var(--dim);font-weight:550;flex:1;padding:6px 4px;min-height:36px;gap:6px}
 .reading .chapters button.active,.reading .choices button.active{background:#233830;color:var(--mint)}
 .reading .chapters b{font-size:.78rem;letter-spacing:.01em;font-variant-numeric:tabular-nums}
 .reading .subtitle{font-size:.87rem;line-height:1.35;color:#b9c4d1;margin-top:7px}
+.reading .caption-room{min-height:calc(2 * 1.35em)}
 .reading .review-note{margin:17px 0;padding-top:17px;border-top:1px solid var(--line)}
 .reading .question{padding:16px 17px;background:#2a241a;border:1px solid #57472e;border-radius:13px}
 .reading .question p{font-weight:550;color:#fff5df;line-height:1.38}
@@ -255,5 +256,6 @@ dialog.topic{width:100%;max-width:none;max-height:none;height:100dvh;margin:0;bo
 }
 .owner-note{display:grid;gap:12px;margin:16px 0}
 .owner-note strong{display:block;margin-bottom:4px}
+.reading .owner-question{margin:4px 0 0;padding:0;border:0;background:none;color:var(--ink);font-weight:550}
 .play-clip{position:absolute;inset:0;margin:auto;width:72px;height:72px;border-radius:50%;background:#101216cc;color:var(--ink);z-index:2}
 .viewer{position:relative}

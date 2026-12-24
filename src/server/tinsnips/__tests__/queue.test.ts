@@ -366,6 +366,75 @@ it('shows only the released live result even across cached queue reads', async (
   expect(card.data).toMatchObject({ bucket: 'gathering', verdict: null, decision: null, hold: null, chapters: [] })
 })
 
+it('leaves TEST CARD titles out of the live list and its counts', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tinsnips-queue-test-card-'))
+  roots.push(root)
+  process.env.TINSTAR_CONFIG_HOME = root
+  const store = new TinsnipsStore(':memory:')
+  stores.push(store)
+  const packets = structuredClone(TINSNIPS_API_FIXTURE_V1.cards.map(card => card.packet))
+  packets[0]!.card_title = 'TEST CARD hide from the live list'
+  const { buildQueueAnswer } = await import('../queue')
+  const live = await buildQueueAnswer({
+    source: new MemoryCardSource('live', packets), store, liveActions: false, root,
+  })
+  expect(live.cards.some(card => card.card_title.startsWith('TEST CARD'))).toBe(false)
+  expect(live.cards).toHaveLength(packets.length - 1)
+  expect(live.counts.needs_input + live.counts.recommended + live.counts.gathering).toBe(live.cards.length)
+  const isolated = await buildQueueAnswer({
+    source: new MemoryCardSource('isolated', packets), store, liveActions: false, root,
+  })
+  expect(isolated.cards.some(card => card.card_title.startsWith('TEST CARD'))).toBe(true)
+})
+
+it('keeps a named TEST CARD on the live list and drops one that is not named', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tinsnips-queue-named-test-card-'))
+  roots.push(root)
+  process.env.TINSTAR_CONFIG_HOME = root
+  const store = new TinsnipsStore(':memory:')
+  stores.push(store)
+  const packets = structuredClone(TINSNIPS_API_FIXTURE_V1.cards.map(card => card.packet))
+  const kept = packets[0]!
+  const dropped = packets[1]!
+  kept.card_title = 'TEST CARD keep on the named list'
+  dropped.card_title = 'TEST CARD hide unless named'
+  kept.text_version = kept.card_title
+  dropped.text_version = dropped.card_title
+  kept.comment_marks = []
+  dropped.comment_marks = []
+  kept.owner_choice = null
+  dropped.owner_choice = null
+  const { buildQueueAnswer } = await import('../queue')
+  const topics = {
+    [kept.card_key]: { topic: 'Checkout', line: 'The named sample stays on the list.', destination: 'Done' as const,
+      text_version: kept.card_title, comment_marks: [] },
+    [dropped.card_key]: { topic: 'Checkout', line: 'The unnamed sample stays off the list.', destination: 'Done' as const,
+      text_version: dropped.card_title, comment_marks: [] },
+  }
+  const hidden = await buildQueueAnswer({
+    source: new MemoryCardSource('live', packets), store, liveActions: true, liveActionCards: ['DEMO-999'], root, topics,
+  })
+  expect(hidden.cards.map(card => card.card_key)).not.toContain(kept.card_key)
+  expect(hidden.cards.map(card => card.card_key)).not.toContain(dropped.card_key)
+  expect(hidden.cards).toHaveLength(packets.length - 2)
+  expect(hidden.counts.needs_input + hidden.counts.recommended + hidden.counts.gathering)
+    .toBe(hidden.cards.filter(card => !card.topic).length)
+  expect(hidden.coverage.expected).toBe(packets.length - 2)
+  expect(hidden.coverage.read).toBe(hidden.cards.length)
+  expect(hidden.topics?.flatMap(group => group.cards.map(card => card.card_key)) ?? []).toEqual([])
+  const named = await buildQueueAnswer({
+    source: new MemoryCardSource('live', packets), store, liveActions: true, liveActionCards: [kept.card_key], root, topics,
+  })
+  expect(named.cards.map(card => card.card_key)).toContain(kept.card_key)
+  expect(named.cards.map(card => card.card_key)).not.toContain(dropped.card_key)
+  expect(named.cards).toHaveLength(packets.length - 1)
+  expect(named.counts.needs_input + named.counts.recommended + named.counts.gathering)
+    .toBe(named.cards.filter(card => !card.topic).length)
+  expect(named.coverage.expected).toBe(packets.length - 1)
+  expect(named.coverage.read).toBe(named.cards.length)
+  expect(named.topics?.flatMap(group => group.cards.map(card => card.card_key)) ?? []).toEqual([kept.card_key])
+})
+
 it('uses the card media address for a worker attachment in checks and history', () => {
   const media = demoMedia('5001', 'lamp.mp4')
   const evidence = demoComment('1', 'Lamp on.', { source: { id: '5001', kind: 'jira_attachment', url: null } })

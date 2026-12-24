@@ -45,7 +45,6 @@ export function SkipSheet({ cardId, busy, error, onCancel, onLater, onNote }: Sk
           <Icon id="close" />
         </button>
       </div>
-      {busy && mode === 'more_evidence' && <p role="status">Checking the requested evidence.</p>}
       {error ? <p className="action-error">{error}</p> : null}
       {mode === 'menu' ? (
         <>
@@ -55,7 +54,7 @@ export function SkipSheet({ cardId, busy, error, onCancel, onLater, onNote }: Sk
           </button>
           <button className="option" type="button" onClick={() => setMode('more_evidence')} disabled={busy}>
             Get more evidence
-            <small>Identify the missing check.</small>
+            <small>Send the card back and say which proof is missing.</small>
           </button>
           <button className="option" type="button" onClick={() => setMode('request_changes')} disabled={busy}>
             Send back
@@ -83,7 +82,7 @@ export function SkipSheet({ cardId, busy, error, onCancel, onLater, onNote }: Sk
               disabled={!note.trim() || busy}
               onClick={() => onNote(mode, note)}
             >
-              Save and continue
+              Send back
             </button>
           </div>
         </>

@@ -5,13 +5,15 @@ import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 
 describe('TinSnips detail screen', () => {
-  it('opens the same detail view from a row, Review and Spot-check', async () => {
+  it('opens the same detail view from a row and from Review', async () => {
     render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
     fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
     const opened = await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
     expect(within(opened).getByRole('button', { name: /Queue/ })).toBeInTheDocument()
     expect(screen.getByText('You asked for')).toBeVisible()
     expect(screen.getByText('You got')).toBeVisible()
+    expect(opened.querySelector('.owner-question')).toBeTruthy()
+    expect(opened.querySelector('.owner-question')?.closest('.question')).toBeNull()
     expect(screen.queryByText('The problem')).toBeNull()
     expect(screen.queryByText('What we asked for')).toBeNull()
     expect(screen.queryByRole('heading', { name: /Inspector/ })).toBeNull()
@@ -31,7 +33,7 @@ describe('TinSnips detail screen', () => {
     expect(within(reviewCard).getByText('1 of 3')).toBeInTheDocument()
     fireEvent.click(within(reviewCard).getByRole('button', { name: /Queue/ }))
 
-    fireEvent.click(within(options).getByRole('button', { name: 'Spot-check' }))
+    fireEvent.click(screen.getByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     const detail = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })
     expect(within(detail).getByText('1 of 2')).toBeInTheDocument()
     expect(within(detail).getByRole('heading', { level: 2, name: 'Keep sample export jobs idempotent' })).toBeInTheDocument()
