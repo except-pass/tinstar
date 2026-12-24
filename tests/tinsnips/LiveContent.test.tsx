@@ -136,6 +136,7 @@ it.each([true, false])('marks only isolated records on the queue and opened card
   const client = new SampleTinSnipsClient()
   const queue = await client.loadQueue()
   queue.sample = isolated
+  queue.liveActionsEnabled = true
   vi.spyOn(client, 'loadQueue').mockResolvedValue(queue)
   render(<TinSnipsApp client={client} />)
   const review = await screen.findByText('Review')

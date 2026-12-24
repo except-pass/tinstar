@@ -88,14 +88,18 @@ export function QueueView({
               <Icon id="play" size={17} />
               Spot-check
             </button>
-            <button className="btn green" type="button" onClick={onApproveBatch} disabled={selectedCount === 0}>
-              <Icon id="yes" size={17} />
-              Approve {selectedCount}
-            </button>
+            {(answer.sample || answer.liveActionsEnabled) ? (
+              <button className="btn green" type="button" onClick={onApproveBatch} disabled={selectedCount === 0}>
+                <Icon id="yes" size={17} />
+                Approve {selectedCount}
+              </button>
+            ) : (
+              <span className="notice">Live actions are switched off.</span>
+            )}
           </div>
         </div>
       </section>
-      {selectedCount < rec.length && <button className="mint" type="button" onClick={onResetSelection}>
+      {(answer.sample || answer.liveActionsEnabled) && selectedCount < rec.length && <button className="mint" type="button" onClick={onResetSelection}>
         Select all {rec.length} recommended cards
       </button>}
       <div className="headline">

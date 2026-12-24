@@ -121,6 +121,10 @@ export class TinsnipsStore {
     `).run(cardKey, JSON.stringify(payload))
   }
 
+  clearSkip(cardKey: string) {
+    this.db.prepare('DELETE FROM skips WHERE card_key = ?').run(cardKey)
+  }
+
   skip(cardKey: string, cycle: string, version: string): TinsnipsSkipRequest | null {
     const row = this.db.prepare('SELECT payload FROM skips WHERE card_key = ?').get(cardKey) as { payload: string } | undefined
     const skip = row ? JSON.parse(row.payload) as TinsnipsSkipRequest : null

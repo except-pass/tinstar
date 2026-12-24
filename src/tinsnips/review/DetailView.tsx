@@ -640,22 +640,25 @@ export function DetailView({
             ) : (
               card.approvalBlocker ?? (card.finding.questionIncomplete ? 'Approve is off until Inspector asks again.' : 'No destination recorded.')
             )}
-            {!enabled && <> <span>Read only. Live actions are off.</span></>}
             {stagedApproval ? ' · Approval staged. Tap Approve to confirm.' : ''}
           </div>
           <div className="rc">
-            {remainingApprovals > 0 ? (
-              <button className="approveRest" type="button" onClick={onApproveRest} disabled={busy || !actionsEnabled}>
+            {actionsEnabled && remainingApprovals > 0 ? (
+              <button className="approveRest" type="button" onClick={onApproveRest} disabled={busy}>
                 Approve all {remainingApprovals}
               </button>
             ) : null}
-            <button className="btn" type="button" onClick={skip} disabled={busy || !actionsEnabled}>
-              Skip
-            </button>
-            <button className="btn green" type="button" onClick={onApprove} disabled={!canApprove}>
-              <Icon id="yes" size={18} />
-              Approve
-            </button>
+            {actionsEnabled ? (
+              <button className="btn" type="button" onClick={skip} disabled={busy}>
+                Skip
+              </button>
+            ) : null}
+            {actionsEnabled && !card.hold && (Boolean(card.destination) || busy) ? (
+              <button className="btn green" type="button" onClick={onApprove} disabled={!canApprove}>
+                <Icon id="yes" size={18} />
+                Approve
+              </button>
+            ) : null}
           </div>
         </div>
       </footer>

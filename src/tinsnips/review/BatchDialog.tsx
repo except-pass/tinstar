@@ -130,15 +130,17 @@ export function BatchDialog({
             <button className="btn" type="button" onClick={onCancel} disabled={busy}>
               Cancel
             </button>
-            <button
-              className="btn green"
-              type="button"
-              onClick={onConfirm}
-              disabled={n === 0 || busy || !actionsEnabled}
-            >
-              <Icon id="yes" size={17} />
-              Approve {n}
-            </button>
+            {actionsEnabled ? (
+              <button
+                className="btn green"
+                type="button"
+                onClick={onConfirm}
+                disabled={n === 0 || busy}
+              >
+                <Icon id="yes" size={17} />
+                Approve {n}
+              </button>
+            ) : null}
           </div>
         </>
       )}

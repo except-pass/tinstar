@@ -33,6 +33,7 @@ import { cardVoiceState } from './voice'
 import { getConfigRoot } from '../configRoot'
 import { cardReady, releasedNote } from './ready'
 import { loadTinsnipsConfigSync, liveActionAllowed } from './config'
+import { preparedChapter, preparedClip } from './prepared'
 
 /** Clips help to read a card. Without them the card stays open. */
 function readClips<T>(cardKey: string, read: () => T): T | undefined {
@@ -370,6 +371,10 @@ export async function buildCardAnswer(input: {
   const run = input.store.reviewRun(target.key)
   const clips = readClips(target.key, () => {
     if (hidden) return { chapters: [], notes: [], unavailable_reason: undefined }
+    const prepared = live ? preparedClip(target.key, verdict?.logged_at, input.root ?? getConfigRoot()) : null
+    if (prepared) {
+      return { chapters: [preparedChapter(target.key, prepared)], notes: [], unavailable_reason: undefined }
+    }
     if (input.clips) {
       const made = input.clips.read(target.key, packet.packet_version, media, clipResult(packet, verdict))
       tinsnipsChapterSchema.array().parse(made.chapters)

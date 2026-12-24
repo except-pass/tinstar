@@ -15,7 +15,6 @@ import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed } from './identit
 import { approvalDestination } from './hold'
 import { cardHold, rankCard, resolveCardTarget, reviewedPacket, staleReason } from './queue'
 import { cardReady } from './ready'
-import { getConfigRoot } from '../configRoot'
 import { Reviews, type Reviewer } from './review'
 import { IsolatedSource } from './isolated'
 import type { CardSource } from './source'
@@ -269,8 +268,9 @@ export class Actions {
       return packet
     }
     const packet = await check()
+    const laterReceipt = `${target.key} stays in Ready for Review. Show it again to put it back on your list.`
     const item: Item = { card_key: target.key, card_title: packet.card_title, result: request.path === 'more_evidence' ? 'uncertain' : 'skipped',
-      reason: request.reason ?? request.path, receipt: request.operation_id, destination: null, read_back_at: now() }
+      reason: request.reason ?? request.path, receipt: request.path === 'later' ? laterReceipt : request.operation_id, destination: null, read_back_at: now() }
     answer.items = [item]
     answer.skip = { ...item, path: request.path, evidence_request: request.path !== 'more_evidence' ? null : {
       request_id: request.operation_id, card_key: target.key, review_cycle_id: packet.review_cycle_id,
@@ -288,6 +288,12 @@ export class Actions {
       await this.reviews.run(scope, target, packet, answer.review, answer.skip.evidence_request, () => this.save(scope, entry), true)
       item.result = 'skipped'
       item.reason = answer.skip.evidence_request.result?.blocker ?? answer.review.review_run.message
+      item.receipt = `${target.key} stays in Ready for Review while more evidence is gathered.`
+      answer.skip = { ...answer.skip, ...item, path: request.path, evidence_request: answer.skip.evidence_request }
+    }
+    if (request.path === 'request_changes' && item.result === 'skipped') {
+      item.receipt = `${target.key} moved to Queued in Jira with your reason. If this was a mistake, move it back to Ready for Review in Jira.`
+      answer.skip = { ...answer.skip!, ...item, path: request.path, evidence_request: null }
     }
     this.save(scope, entry)
     return tinsnipsOperationAnswerSchema.parse(answer)
@@ -321,6 +327,9 @@ export class Actions {
         }
         item.result = write.verb === 'Reject Review' ? 'skipped' : 'accepted'
         item.reason = typeof item.approval_text === 'string' ? item.approval_text : write.reason ?? null
+        item.receipt = write.verb === 'Reject Review'
+          ? `${item.card_key} moved to Queued in Jira with your reason. If this was a mistake, move it back to Ready for Review in Jira.`
+          : `${item.card_key} moved to ${item.destination ?? 'the next status'} in Jira. If this was a mistake, move it back to Ready for Review in Jira.`
       } else if (result.outcome === 'not-saved') {
         // A skipped approval leaves the card alone. A refused return is a failure: the owner asked for it.
         item.result = stale && write.verb !== 'Reject Review' ? 'skipped' : 'failed'

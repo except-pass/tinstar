@@ -28,6 +28,7 @@ export interface TinSnipsClient {
   loadCard(cardId: string): Promise<CardAnswer>
   refreshEvidence(cardId: string, operationId: string): Promise<CardAnswer>
   skip(input: SkipInput): Promise<CardReceipt>
+  restoreSkip(cardId: string): Promise<void>
   approve(
     items: ApproveItem[],
     snapshotId: string,

@@ -83,7 +83,8 @@ it('allows live accept, send back and skip only for named cards and rechecks the
     packet_version: send.packet.packet_version, path: 'request_changes', reason,
   })).data
   expect(sent.skip?.result).toBe('skipped')
-  expect(sent.skip?.reason === reason || sent.items[0]?.reason === reason || source.writes.includes('DEMO-201')).toBe(true)
+  expect(sent.skip?.reason).toBe(reason)
+  expect(JSON.stringify((source as unknown as { notes: Map<string, unknown> }).notes.get('DEMO-201'))).toContain(reason)
   expect(source.status('DEMO-201')).toBe('Queued')
   expect(source.writes).toContain('DEMO-201')
 })

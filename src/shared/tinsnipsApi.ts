@@ -438,7 +438,7 @@ export const tinsnipsSkipRequestSchema = z.object({
   review_cycle_id: shortLabel,
   packet_version: shortLabel,
   path: skipPathSchema,
-  reason: nullableText.optional().default(null),
+  reason: z.string().min(1).max(12000).nullable().optional().default(null),
   request_text: nullableText.optional().default(null),
 }).passthrough().superRefine((skip, ctx) => {
   if (skip.path === 'more_evidence' && !skip.request_text) {
@@ -454,7 +454,7 @@ export const tinsnipsSkipReceiptSchema = z.object({
   card_key: shortLabel,
   path: skipPathSchema,
   result: approvalItemResultSchema,
-  reason: nullableText,
+  reason: z.string().max(12000).nullable(),
   receipt: nullableText,
   evidence_request: evidenceRequestSchema.nullable(),
   read_back_at: isoDateTime.nullable(),
@@ -480,7 +480,7 @@ export const tinsnipsOperationAnswerSchema = z.object({
     card_key: shortLabel,
     card_title: nonEmptyText,
     result: approvalItemResultSchema,
-    reason: nullableText,
+    reason: z.string().max(12000).nullable(),
     receipt: nullableText,
     destination: nullableText,
     read_back_at: isoDateTime.nullable(),

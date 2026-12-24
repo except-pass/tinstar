@@ -18,6 +18,7 @@ export const tinsnipsConfigSchema = z.object({
   live_action_cards: z.array(z.string().trim().min(1)).default([]),
   source: z.enum(['jira', 'remote', 'isolated']).default('jira'),
   remote: remoteSourceSchema.optional().catch(undefined),
+  results: z.string().trim().min(1).optional(),
 }).passthrough()
 export type TinsnipsConfig = z.infer<typeof tinsnipsConfigSchema>
 
@@ -27,6 +28,7 @@ export interface LoadedTinsnipsConfig {
   source: TinsnipsConfig['source']
   remote: z.infer<typeof remoteSourceSchema> | null
   ownerLogins: string[]
+  results: string | null
 }
 
 /** Live writes need the switch and a named card. An empty list keeps every card off. */
@@ -49,6 +51,7 @@ function parseLoadedConfig(raw: Record<string, unknown>): LoadedTinsnipsConfig {
     source: parsed.source,
     remote: parsed.remote ?? null,
     ownerLogins,
+    results: parsed.results ?? null,
   }
 }
 

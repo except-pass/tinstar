@@ -190,8 +190,19 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return await post()
     } catch (err) {
       if (!isLostAnswer(err)) throw err
+      const found = await this.readOperation(input.operationId)
+      if (found) return skipReceiptFrom(found, input.cardId)
       return post()
     }
+  }
+
+  async restoreSkip(cardId: string): Promise<void> {
+    const response = await apiFetch(`${TINSNIPS_API_BASE}/restore-skip`, {
+      method: 'POST',
+      headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: this.scope, card_key: cardId }),
+    })
+    await readOk(response, (value) => value)
   }
 
   async approve(
@@ -254,7 +265,19 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return await postApprove()
     } catch (err) {
       if (!isLostAnswer(err)) throw err
+      const found = await this.readOperation(intent.approveOperationId)
+      if (found) return receiptsFrom(found)
       return postApprove()
+    }
+  }
+
+  private async readOperation(id: string): Promise<TinsnipsOperationAnswer | null> {
+    try {
+      const response = await apiFetch(`${TINSNIPS_API_BASE}/operation/${encodeURIComponent(id)}`, { headers: UI_HEADERS })
+      if (response.status === 404) return null
+      return (await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))).data
+    } catch {
+      return null
     }
   }
 }

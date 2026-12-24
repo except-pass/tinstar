@@ -60,6 +60,18 @@ export class SampleTinSnipsClient implements TinSnipsClient {
     }
   }
 
+  async restoreSkip(cardId: string): Promise<void> {
+    this.queue.cards = this.queue.cards.map((card) =>
+      card.card_key === cardId ? { ...card, skip_path: null, bucket: 'needs_input', eligible: true } : card,
+    )
+    const detail = this.cards.find(item => item.packet.card_key === cardId)
+    if (detail) {
+      detail.skip_path = null
+      detail.eligible = true
+    }
+    this.recount()
+  }
+
   async approve(items: ApproveItem[], _snapshotId: string, _intent: ApproveIntent, _purpose: 'single' | 'batch'): Promise<CardReceipt[]> {
     const cardIds = items.map((item) => item.id)
     const receipts = cardIds.map((id) => {

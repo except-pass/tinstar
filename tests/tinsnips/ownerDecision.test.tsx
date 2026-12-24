@@ -45,7 +45,7 @@ it('shows no decision box and keeps Approve off when the question names nothing'
   expect(show('Do you approve the action shown below?')).toBeNull()
   expect(screen.getByText(QUESTION_INCOMPLETE)).toBeInTheDocument()
   expect(screen.getByText('Approve is off until Inspector asks again.')).toBeInTheDocument()
-  expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+  expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
 })
 
 it('shows the work for the worker on a returned card, not as a question to the owner', () => {
@@ -53,7 +53,7 @@ it('shows the work for the worker on a returned card, not as a question to the o
   const block = screen.getByRole('heading', { name: 'What has to be fixed' }).parentElement!
   expect(block).toHaveTextContent('Repaint the red lamp and show a photo.')
   expect(block).not.toHaveTextContent('?')
-  expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled()
+  expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Skip' })).toBeEnabled()
 })
 
