@@ -162,6 +162,18 @@ export interface QueueCopy {
   hold: TinsnipsHold | null
 }
 
+export const listCards = (source: CardSource): Promise<CardListResult> => source.listReviewCards().catch(() => ({
+  targets: [], complete: false, expected: null, reason: 'Queue search failed',
+}))
+
+/** A live card that is on the page only because topics.json names it. Its copy comes from the topic reader. */
+export const onlyInTopic = (source: CardSource, key: string, topics: Record<string, TopicEntry>, released?: Record<string, string>) =>
+  source.kind === 'live' && Boolean(topics[key]) && !released?.[key]
+
+/** Test cards are left out quietly unless they are named in live_action_cards. */
+export const hiddenTestCard = (title: string, key: string, liveActionCards?: string[] | null) =>
+  title.startsWith('TEST CARD') && !liveActionCards?.includes(key)
+
 export async function buildQueueAnswer(input: {
   source: CardSource
   store: TinsnipsStore
@@ -179,22 +191,27 @@ export async function buildQueueAnswer(input: {
   root?: string
   liveActionCards?: string[] | null
   topics?: Record<string, TopicEntry>
-  /** Live topic cards without a kept copy are left unread so the list is not delayed. */
-  deferTopicReads?: boolean
-  pendingTopics?: CardListResult['targets']
-  filled?: Map<string, QueueCopy>
-  unreadTopics?: Array<{ card_key: string; title: string }>
+  /** The kept copy of a card that is only in a topic. Such a card is never read here. */
+  topicCopy?: (target: CardListResult['targets'][number]) => QueueCopy | undefined
+  /** The board as it was listed before. Without it the board is listed now. */
+  listed?: CardListResult
+  /** Topic cards that an incomplete listing did not return. They stay on the page. */
+  carried?: CardListResult['targets']
+  /** Rows of an earlier answer for the same listing. Only cards in topics are built again. */
+  keptRows?: Map<string, TinsnipsQueueCard>
+  rows?: Map<string, TinsnipsQueueCard>
 }): Promise<TinsnipsQueueAnswer> {
   const root = input.root ?? getConfigRoot()
   const released = input.source.kind === 'live' ? input.released ?? releasedResults(root) : undefined
   const topicFile = input.topics ?? topicsForScope(input.source.kind, root,
     input.source instanceof IsolatedSource ? input.source.sampleTopics : undefined)
   const now = input.now ?? (() => new Date().toISOString())
-  const listed = await input.source.listReviewCards().catch(() => ({
-    targets: [], complete: false, expected: null, reason: 'Queue search failed',
-  }))
+  const listed = input.listed ?? await listCards(input.source)
   input.onListed?.(listed.targets.length)
-  const cards = await runWithConcurrency(listed.targets, 6, async (target): Promise<TinsnipsQueueCard> => {
+  const cards = await runWithConcurrency([...listed.targets, ...input.carried ?? []], 6, async (target): Promise<TinsnipsQueueCard> => {
+    const topicOnly = onlyInTopic(input.source, target.key, topicFile, released)
+    const kept = topicOnly ? undefined : input.keptRows?.get(target.key)
+    if (kept) return kept
     const live = input.source.kind === 'live'
     const saved = input.store.latestVerdict(target.key, target.id, released)
     const ready = cardReady(target.key, saved, released, live)
@@ -203,19 +220,8 @@ export async function buildQueueAnswer(input: {
       : input.liveActions && input.liveActionCards.includes(target.key))
     const topicEntry = topicFile[target.key]
     const releasedResult = Boolean(live && released?.[target.key])
-    const topicOnly = live && Boolean(topicEntry) && !releasedResult && !ready
-    const previousCopy = input.previous?.get(target.id)
-    const filledCopy = input.filled?.get(target.id)
-    const haveFilled = filledCopy?.packet.card_key === target.key
-    const keptCopy = Boolean(listed.complete && previousCopy?.packet.card_key === target.key && (
-      (target.lastEdited && previousCopy.lastEdited === target.lastEdited) || (topicOnly && !target.lastEdited)
-    ))
-    const previouslyUnread = Boolean(input.unreadTopics?.some(card => card.card_key === target.key))
-    if (!ready && (!topicOnly || previouslyUnread || (input.deferTopicReads && !keptCopy && !haveFilled))) {
-      if (topicOnly && !previouslyUnread && input.deferTopicReads && !keptCopy && !haveFilled) {
-        const hidden = live && target.title.startsWith('TEST CARD') && !input.liveActionCards?.includes(target.key)
-        if (!hidden) input.pendingTopics?.push(target)
-      }
+    const topicCopy = topicOnly ? input.topicCopy?.(target) : undefined
+    if (!ready && !topicCopy) {
       return {
         card_key: target.key,
         card_title: target.title,
@@ -253,10 +259,10 @@ export async function buildQueueAnswer(input: {
     let facts: CardFacts | null = null
     const previous = input.previous?.get(target.id)
     try {
-      if (haveFilled && filledCopy) {
-        packet = filledCopy.packet
-        facts = filledCopy.facts
-        hold = filledCopy.hold
+      if (topicCopy) {
+        packet = topicCopy.packet
+        facts = topicCopy.facts
+        hold = topicCopy.hold
       } else if (listed.complete && target.lastEdited && previous?.lastEdited === target.lastEdited && previous.packet.card_key === target.key) {
         packet = previous.packet
         facts = previous.facts
@@ -266,7 +272,7 @@ export async function buildQueueAnswer(input: {
         hold = cardHold(packet, await input.source.readHold?.(target))
         facts = await input.source.readFacts?.(target).catch(() => null) ?? null
       }
-      if (target.lastEdited && reusable(packet, hold, facts, Boolean(input.source.readFacts)))
+      if (!topicCopy && target.lastEdited && reusable(packet, hold, facts, Boolean(input.source.readFacts)))
         input.copies?.set(target.id, { lastEdited: target.lastEdited, packet, facts, hold })
       input.packets?.set(target.key, packet)
     } catch {
@@ -333,13 +339,15 @@ export async function buildQueueAnswer(input: {
     }
   })
 
+  for (const card of cards) input.rows?.set(card.card_key, card)
+
   const visible = input.source.kind === 'live'
-    ? cards.filter(card => !card.card_title.startsWith('TEST CARD')
-      || Boolean(input.liveActionCards?.includes(card.card_key)))
+    ? cards.filter(card => !hiddenTestCard(card.card_title, card.card_key, input.liveActionCards))
     : cards
   const dropped = cards.length - visible.length
   const expected = listed.expected === null ? null : Math.max(0, listed.expected - dropped)
-  const read = visible.filter(card => card.read_status === 'found').length
+  const carried = new Set(input.carried?.map(target => target.key))
+  const read = visible.filter(card => card.read_status === 'found' && !carried.has(card.card_key)).length
   const complete = listed.complete && read === visible.length && (expected === null || read === expected)
   const takenAt = now()
   const answer: TinsnipsQueueAnswer = {
@@ -359,8 +367,6 @@ export async function buildQueueAnswer(input: {
       gathering: visible.filter(card => !card.topic && card.bucket === 'gathering').length,
     },
     topics: topicAnswer(topicFile, visible),
-    ...(input.unreadTopics?.length ? { topic_unread: input.unreadTopics.filter(card =>
-      listed.targets.some(target => target.key === card.card_key)) } : {}),
     live_actions_enabled: input.source.kind === 'isolated' ? input.liveActions
       : input.liveActions && Boolean(input.liveActionCards?.length),
     live_actions_notice: (input.source.kind === 'isolated' ? input.liveActions
