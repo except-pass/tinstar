@@ -383,7 +383,7 @@ function inferPlanFromCard(card: AssembleReviewPacketInput['card'], contract?: I
   const effective = history?.amendments.at(-1)?.revision ?? history?.original
   const lines = (effective?.acceptance_criteria.length ? effective.acceptance_criteria : statedCriteria(card.description ?? ''))
     .map(text => withoutReviewerCommands(text).trim()).filter(Boolean)
-  const rawCriteria = lines.length ? lines : ['The card states no criteria.']
+  const rawCriteria = lines.length ? lines : ['The card states no checks.']
   const reviewer = clampLabel(card.assignee ? `owner:${card.assignee}` : 'owner:review')
   const reserved = new Set<string>()
   const parsed = rawCriteria.map(text => {
@@ -427,22 +427,29 @@ function inferPlanFromCard(card: AssembleReviewPacketInput['card'], contract?: I
   })
 }
 
-function resolveReviewCycleId(input: AssembleReviewPacketInput, fallbackTimestamp: string): string {
+function resolveReviewCycle(input: AssembleReviewPacketInput, fallbackTimestamp: string) {
   const reviewEntries = (input.status_history ?? [])
     .filter(change => change.to === 'Ready for Review' || change.to === 'Review')
     .sort((a, b) => Date.parse(a.occurred_at) - Date.parse(b.occurred_at))
   const latest = reviewEntries.at(-1)
   if (latest) {
     const suffix = latest.entry_id ? latest.entry_id : normalizeIsoDateTime(latest.occurred_at, fallbackTimestamp)
-    return clampLabel(`rc-${input.card.key}-${suffix}`)
+    return {
+      id: clampLabel(`rc-${input.card.key}-${suffix}`),
+      submitted: Date.parse(latest.occurred_at),
+      previous: reviewEntries.length > 1 ? Date.parse(reviewEntries.at(-2)!.occurred_at) : -Infinity,
+    }
   }
-  const submitComment = [...input.comments.items]
-    .reverse()
-    .find(comment => /\bSubmit for Review\b/i.test(comment.body))
+  const submissions = input.comments.items.filter(comment => /\bSubmit for Review\b/i.test(comment.body))
+  const submitComment = submissions.at(-1)
   if (submitComment) {
-    return clampLabel(`rc-${input.card.key}-c${submitComment.id}`)
+    return {
+      id: clampLabel(`rc-${input.card.key}-c${submitComment.id}`),
+      submitted: Date.parse(submitComment.created_at),
+      previous: submissions.length > 1 ? Date.parse(submissions.at(-2)!.created_at) : -Infinity,
+    }
   }
-  return clampLabel(`rc-${input.card.key}-current`)
+  return { id: clampLabel(`rc-${input.card.key}-current`), submitted: null }
 }
 
 function resolveBuild(
@@ -526,7 +533,7 @@ function isGap(signal: ParsedSignal): signal is ParsedSignal & { outcome: 'missi
  * paginated comments, and attachments. Pure over already-read data; never mutates
  * cards or approves reviews.
  */
-export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPacket {
+export function assembleReviewPacket(input: AssembleReviewPacketInput, options: { trustIndependentComments?: boolean } = {}): ReviewPacket {
   const assembledAt = normalizeIsoDateTime(input.assembled_at, new Date().toISOString())
   const fallbackTime = normalizeIsoDateTime(input.card.updated_at, assembledAt)
   input = { ...input, comments: { ...input.comments, items: input.comments.items
@@ -548,7 +555,8 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
   const extractCriterionIds = criterionMatcher(validCriteria)
   const singleCriterionId = validCriteria.size === 1 ? plan[0]!.criterion_id : null
   const build = resolveBuild(input)
-  const reviewCycleId = resolveReviewCycleId(input, fallbackTime)
+  const cycle = resolveReviewCycle(input, fallbackTime)
+  let submissionEvidenceId: string | undefined
 
   const relatedMap = new Map<string, RelatedCard>()
   for (const link of input.card.links ?? []) {
@@ -588,7 +596,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
 
     const parts = criterionParts(comment.body, candidates, extractCriterionIds, comment.criterion_ids != null)
     const criterionIds = parts.flatMap(part => part.criterionIds)
-    const independent = isIndependentComment(comment)
+    const independent = options.trustIndependentComments !== false && isIndependentComment(comment)
     const basis: FindingBasis = independent ? 'independent' : 'reported'
     const urls = extractUrls(comment.body)
     const commentBuild = clampLabel(comment.build_revision ?? inferBuildFromText(comment.body).revision ?? 'unreported')
@@ -625,6 +633,17 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     }
 
     const evidenceId = clampLabel(`comment-${comment.id}`)
+    // Comments are chronological. A later progress note or PR link alone
+    // must not displace the worker's last result for this submission.
+    const at = Date.parse(capturedAt)
+    if (cycle.submitted !== null && at <= cycle.submitted && at > cycle.previous
+      && role === 'worker' && !isIndependentComment(comment) && !accessInaccessible && comment.body.trim()
+      && !/^inspector:/i.test(reportedBy)
+      && (attachment || media.some(item => item.url && /\.(?:mp4|webm|mov|png|jpe?g|pdf|log)(?:[?#]|$)/i.test(item.url)) || comment.outcome
+        || verdict === 'pass' || verdict === 'fail'
+        || /\b(?:passed|failed|verified|observed|tested|results?\s*:|proof\s*:|evidence\s*:)/i.test(comment.body))) {
+      submissionEvidenceId = evidenceId
+    }
     const cardUrl = safeHttpOrRelativeUrl(input.card.url)
     pushEvidence({
       evidence_id: evidenceId,
@@ -980,7 +999,8 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     schema: REVIEW_PACKET_SCHEMA,
     card_key: clampLabel(input.card.key),
     card_title: input.card.title.trim() || input.card.key,
-    review_cycle_id: reviewCycleId,
+    review_cycle_id: cycle.id,
+    ...(submissionEvidenceId && { submission_evidence_id: submissionEvidenceId }),
     contract_version: input.contract?.hash ?? input.contract?.version ?? null,
     build,
     packet_version: 'pkt-pending',
@@ -1019,15 +1039,30 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput): ReviewPa
     // A legacy card can change its requirements without a contract hash.
     inferred_design: draftPacket.design_context?.original.inferred ? draftPacket.design_context : undefined,
     build_revision: draftPacket.build.revision,
-    findings: draftPacket.findings.map(f => [f.criterion_id, f.state, f.basis, f.evidence_ids]),
-    evidence: draftPacket.evidence.map(e => [e.evidence_id, e.access.status, e.build_revision]),
+    plan: draftPacket.plan,
+    status: input.card.status,
+    comments_complete: input.comments.complete,
+    attachment_status: input.attachments.status,
+    findings: draftPacket.findings.map(f => [f.criterion_id, f.state, f.basis, f.evidence_ids, f.note]),
+    evidence: draftPacket.evidence.map(e => [e.evidence_id, e.access.status, e.build_revision, e.observation, e.media]),
   })
   draftPacket.packet_version = `pkt-${createHash('sha256').update(digestInput).digest('hex').slice(0, 12)}`
+
+  // Outside the version: a new comment makes a result outdated, not the packet a different one.
+  // Notes written for an owner action in TinSnips are not new information.
+  const comment_marks = input.comments.items
+    .filter(comment => !/^(?:Accept Final|Accept Review|Reject Review) via Tin Star \(tinsnips-owner:/.test(comment.body)
+      && !/\nvia Tin Star \(tinsnips-owner:[^)]+\)\s*$/.test(comment.body.trim()))
+    .map(comment => ({ id: comment.id, at: comment.created_at,
+      hash: createHash('sha256').update(comment.body.replace(/[\s*_`]+/g, '')).digest('hex').slice(0, 12) }))
 
   // Annotate non-schema diagnostic coverage so downstream readers and reports
   // can tell why attachments or comments were incomplete without changing ReviewPacket.
   const enriched = {
     ...draftPacket,
+    comment_marks,
+    hold_comments: input.comments.items.filter(item => /\b(?:blocked|blocker|hold|unblocked)\b/i.test(item.body))
+      .map(item => ({ captured_at: item.created_at, observation: item.body })),
     coverage_notes: {
       comments_complete: input.comments.complete,
       ...(input.comments.truncated_reason ? { comments_reason: input.comments.truncated_reason } : {}),

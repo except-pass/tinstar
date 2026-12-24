@@ -14,6 +14,22 @@ function devTitle(): import('vite').Plugin {
   }
 }
 
+function tinsnipsPage(): import('vite').Plugin {
+  return {
+    name: 'tinsnips-page',
+    configureServer(server) {
+      server.middlewares.use((req, _res, next) => {
+        const raw = req.url ?? '/'
+        const path = raw.split('?')[0]
+        if (path === '/tinsnips' || path === '/tinsnips/') {
+          req.url = '/tinsnips.html' + (raw.includes('?') ? raw.slice(raw.indexOf('?')) : '')
+        }
+        next()
+      })
+    },
+  }
+}
+
 const backendPort = process.env.TINSTAR_BACKEND_PORT ?? '5281'
 const frontendPort = parseInt(process.env.TINSTAR_FRONTEND_PORT ?? '5280')
 
@@ -45,7 +61,7 @@ export default defineConfig(({ command }) => ({
   // the root vite 6 UserConfig. Spreading skips the excess-property check
   // (TS2769); `satisfies InlineConfig` above keeps the test config typed.
   ...{ test: testConfig },
-  plugins: [react(), devTitle()],
+  plugins: [react(), devTitle(), tinsnipsPage()],
   resolve: {
     alias: {
       '@tinstar/plugin-api': fileURLToPath(new URL('./packages/plugin-api/src/index.ts', import.meta.url)),
@@ -53,6 +69,12 @@ export default defineConfig(({ command }) => ({
   },
   build: {
     outDir: 'dist/client',
+    rollupOptions: {
+      input: {
+        main: fileURLToPath(new URL('./index.html', import.meta.url)),
+        tinsnips: fileURLToPath(new URL('./tinsnips.html', import.meta.url)),
+      },
+    },
   },
   define: {
     __TINSTAR_BUILD_SHA__: JSON.stringify(command === 'build' ? buildSha() : null),
@@ -68,6 +90,10 @@ export default defineConfig(({ command }) => ({
       '/api/': {
         target: `http://localhost:${backendPort}`,
         configure: proxy => proxy.on('proxyReq', (proxyReq, req) => {
+          // A forwarded identity would make a remote dev client look like the local owner.
+          for (const header of Object.keys(req.headers)) {
+            if (header.startsWith('tailscale-')) proxyReq.removeHeader(header)
+          }
           const { origin, host } = req.headers
           if (host && (origin === `http://${host}` || origin === `https://${host}`)) {
             proxyReq.setHeader('origin', `http://localhost:${backendPort}`)

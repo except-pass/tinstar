@@ -1,0 +1,559 @@
+import { z } from 'zod'
+import { packetPresentationOverlaySchema } from '../tinsnips/presentation'
+import { ownerDecisionSchema } from './ownerDecision'
+import {
+  commentMarkSchema,
+  approvalItemResultSchema,
+  approvalRecordSchema,
+  batchSelectionItemSchema,
+  batchSelectionSchema,
+  evidenceRequestSchema,
+  findingStateSchema,
+  queueCoverageSchema,
+  reviewPacketSchema,
+  reviewFindingSchema,
+  reviewQueueBucketSchema,
+  reviewRecordKindSchema,
+  reviewerVerdictCurrencySchema,
+  reviewerVerdictRefSchema,
+  reviewVerbSchema,
+  skipPathSchema,
+  tinSnipCaptionSchema,
+  type ApprovalRecord,
+  type BatchSelection,
+  type ReviewPacket,
+} from './reviewPacket'
+
+export const TINSNIPS_API_SCHEMA = 'tinstar.tinsnips-api.v1' as const
+export const TINSNIPS_API_BASE = '/api/tinsnips' as const
+export const LIVE_ACTIONS_OFF_MESSAGE = 'Live actions are switched off.'
+export const REVIEWER_QUOTA_MESSAGE = 'The model allowance is used up. Try again later.'
+export const VOICE_UNAVAILABLE_MESSAGE = 'Spoken narration is unavailable. Captions remain.'
+
+const shortLabel = z.string().trim().min(1).max(256)
+const nonEmptyText = z.string().trim().min(1).max(12000)
+const nullableText = z.string().trim().min(1).max(12000).nullable()
+const isoDateTime = z.string().datetime({ offset: true })
+const nonNegSeconds = z.number().finite().min(0)
+const nonNegInt = z.number().int().min(0)
+const operationIdSchema = z.string().trim().min(1).max(128)
+
+export const tinsnipsErrorSchema = z.object({
+  ok: z.literal(false),
+  error: z.object({
+    code: z.string().trim().min(1).max(64),
+    message: nonEmptyText,
+    details: z.unknown().optional(),
+  }).passthrough(),
+}).passthrough()
+export type TinsnipsError = z.infer<typeof tinsnipsErrorSchema>
+
+export function tinsnipsOkSchema<T extends z.ZodTypeAny>(data: T) {
+  return z.object({
+    ok: z.literal(true),
+    data,
+    warnings: z.record(z.unknown()).optional(),
+  }).passthrough()
+}
+
+export const tinsnipsScopeSchema = reviewRecordKindSchema
+export type TinsnipsScope = z.infer<typeof tinsnipsScopeSchema>
+
+export const tinsnipsHoldKindSchema = z.enum(['decision', 'blocker', 'waiting', 'unreadable', 'other'])
+export type TinsnipsHoldKind = z.infer<typeof tinsnipsHoldKindSchema>
+
+export const tinsnipsHoldSchema = z.object({
+  kind: tinsnipsHoldKindSchema,
+  text: nonEmptyText,
+}).passthrough()
+export type TinsnipsHold = z.infer<typeof tinsnipsHoldSchema>
+
+export const tinsnipsQueueQuerySchema = z.object({
+  scope: tinsnipsScopeSchema.default('live'),
+  search: z.string().trim().max(256).optional(),
+  filter: z.enum(['all', 'needs_input', 'recommended']).default('all'),
+}).passthrough()
+export type TinsnipsQueueQuery = z.infer<typeof tinsnipsQueueQuerySchema>
+
+export const tinsnipsMediaStatusSchema = z.enum([
+  'available',
+  'failed',
+  'inaccessible',
+  'stale',
+  'missing',
+])
+export type TinsnipsMediaStatus = z.infer<typeof tinsnipsMediaStatusSchema>
+
+export const tinsnipsQueueCardSchema = z.object({
+  card_key: shortLabel,
+  card_title: nonEmptyText,
+  area: z.string().trim().max(256),
+  poster_url: nullableText.optional(),
+  card_url: nullableText,
+  review_cycle_id: shortLabel.nullable(),
+  packet_version: shortLabel.nullable(),
+  build_revision: shortLabel.nullable(),
+  bucket: reviewQueueBucketSchema.or(z.literal('skipped')),
+  eligible: z.boolean(),
+  destination: nullableText,
+  remaining_question: nullableText,
+  /** True when the question does not show what it is about. Such a card cannot be approved. */
+  question_incomplete: z.boolean().optional(),
+  verdict_at: nullableText.optional(),
+  text_version: nonEmptyText.optional(),
+  result_version: shortLabel.optional(),
+  owner_question: nullableText.optional(),
+  approval_text: nullableText.optional(),
+  /** What stays open when the owner accepts this card. */
+  open_text: nullableText.optional(),
+  hold: tinsnipsHoldSchema.nullable(),
+  skip_path: skipPathSchema.nullable(),
+  skip_id: shortLabel.optional(),
+  comment_marks: z.array(commentMarkSchema).optional(),
+  media_status: tinsnipsMediaStatusSchema,
+  record_kind: reviewRecordKindSchema,
+  record_label: nullableText,
+  verdict_currency: reviewerVerdictCurrencySchema,
+  /** Why the result is outdated, when the card version itself did not change. */
+  verdict_stale_reason: nullableText.optional(),
+  read_status: z.enum(['found', 'inaccessible', 'incomplete', 'stale', 'failed']),
+  live_action_allowed: z.boolean().optional(),
+}).passthrough().superRefine((card, ctx) => {
+  if (card.eligible && card.bucket !== 'recommended') {
+    ctx.addIssue({ code: 'custom', path: ['eligible'], message: 'Only recommended cards can be eligible' })
+  }
+  if (card.eligible && !card.destination) {
+    ctx.addIssue({ code: 'custom', path: ['destination'], message: 'Eligible cards need a destination' })
+  }
+  if (card.record_kind === 'isolated' && !card.record_label) {
+    ctx.addIssue({ code: 'custom', path: ['record_label'], message: 'Isolated records need a visible label' })
+  }
+  if (card.bucket === 'recommended' && card.verdict_currency !== 'current') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['verdict_currency'],
+      message: 'Recommended cards need a current independent verdict',
+    })
+  }
+})
+export type TinsnipsQueueCard = z.infer<typeof tinsnipsQueueCardSchema>
+
+export const tinsnipsQueueCountsSchema = z.object({
+  needs_input: nonNegInt,
+  recommended: nonNegInt,
+  gathering: nonNegInt,
+}).passthrough()
+export type TinsnipsQueueCounts = z.infer<typeof tinsnipsQueueCountsSchema>
+
+export const tinsnipsQueueAnswerSchema = z.object({
+  schema: z.literal(TINSNIPS_API_SCHEMA),
+  snapshot_id: shortLabel,
+  taken_at: isoDateTime,
+  scope: tinsnipsScopeSchema,
+  coverage: queueCoverageSchema,
+  counts: tinsnipsQueueCountsSchema,
+  live_actions_enabled: z.boolean(),
+  live_actions_notice: nullableText,
+  cards: z.array(tinsnipsQueueCardSchema),
+  age_ms: nonNegInt.optional(),
+  refreshing: z.boolean().optional(),
+}).passthrough().superRefine((queue, ctx) => {
+  const needs = queue.cards.filter(card => card.bucket === 'needs_input').length
+  const recommended = queue.cards.filter(card => card.bucket === 'recommended').length
+  const gathering = queue.cards.filter(card => card.bucket === 'gathering').length
+  const unfiltered = queue.counts.needs_input + queue.counts.recommended + queue.counts.gathering === needs + recommended + gathering
+  if (unfiltered && (queue.counts.needs_input !== needs || queue.counts.recommended !== recommended || queue.counts.gathering !== gathering)) {
+    ctx.addIssue({ code: 'custom', path: ['counts'], message: 'Queue counts must match the same card list' })
+  }
+  if (queue.cards.some(card => card.record_kind !== queue.scope)) {
+    ctx.addIssue({ code: 'custom', path: ['cards'], message: 'Simulated and real records cannot share a list' })
+  }
+  if (!queue.live_actions_enabled && queue.scope === 'live' && !queue.live_actions_notice) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['live_actions_notice'],
+      message: 'Queue must say when live actions are switched off',
+    })
+  }
+})
+export type TinsnipsQueueAnswer = z.infer<typeof tinsnipsQueueAnswerSchema>
+
+export const tinsnipsNarrationCueSchema = z.object({
+  cue_id: shortLabel,
+  start_s: nonNegSeconds,
+  end_s: nonNegSeconds,
+  text: nonEmptyText,
+}).passthrough().superRefine((cue, ctx) => {
+  if (cue.end_s < cue.start_s) {
+    ctx.addIssue({ code: 'custom', path: ['end_s'], message: 'Cue end_s must be >= start_s' })
+  }
+})
+export type TinsnipsNarrationCue = z.infer<typeof tinsnipsNarrationCueSchema>
+
+export const tinsnipsSilentStretchSchema = z.object({
+  start_s: nonNegSeconds,
+  end_s: nonNegSeconds,
+  reason: nonEmptyText,
+}).passthrough()
+export type TinsnipsSilentStretch = z.infer<typeof tinsnipsSilentStretchSchema>
+
+export const tinsnipsChapterSchema = z.object({
+  chapter_id: shortLabel,
+  card_key: shortLabel,
+  title: nonEmptyText,
+  start_s: nonNegSeconds,
+  end_s: nonNegSeconds,
+  duration_s: nonNegSeconds,
+  criterion_ids: z.array(shortLabel),
+  open_question: nullableText,
+  proposed_action: nullableText,
+  request: nonEmptyText,
+  decisive_moment: nonEmptyText,
+  media_url: nullableText,
+  original_url: nullableText,
+  original_start_s: nonNegSeconds.nullable(),
+  original_end_s: nonNegSeconds.nullable().optional(),
+  /** Seconds into the clip where the original starts: original time = clip time - offset + original_start_s. */
+  original_offset_s: nonNegSeconds.optional(),
+  decisive_s: nonNegSeconds.nullable().optional(),
+  decisive_origin: z.enum(['moments_file', 'inspector', 'independent', 'worker', 'none']).optional(),
+  decisive_source: nullableText.optional(),
+  media_id: nullableText.optional(),
+  poster_url: nullableText.optional(),
+  source_media_id: nullableText.optional(),
+  source_media_ids: z.array(shortLabel).optional(),
+  source_card_key: nullableText.optional(),
+  source_label: nullableText.optional(),
+  source_build_revision: nullableText.optional(),
+  build_revision: nullableText.optional(),
+  review_cycle_id: nullableText.optional(),
+  packet_version: nullableText.optional(),
+  moment_id: nullableText.optional(),
+  /** Why there is no clip, in plain words. */
+  fallback_text: nullableText.optional(),
+  captions: z.array(tinSnipCaptionSchema),
+  narration_cues: z.array(tinsnipsNarrationCueSchema),
+  silent_stretches: z.array(tinsnipsSilentStretchSchema),
+  voice_available: z.boolean(),
+  current: z.boolean(),
+  fallback_reason: z.enum(['missing_media', 'render_failed', 'access_denied', 'stale_build']).nullable(),
+}).passthrough().superRefine((chapter, ctx) => {
+  if (chapter.end_s < chapter.start_s) {
+    ctx.addIssue({ code: 'custom', path: ['end_s'], message: 'Chapter end_s must be >= start_s' })
+  }
+  if (!chapter.current && !chapter.fallback_reason) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['fallback_reason'],
+      message: 'A chapter that is not current must name why',
+    })
+  }
+})
+export type TinsnipsChapter = z.infer<typeof tinsnipsChapterSchema>
+
+export const tinsnipsMediaDescriptorSchema = z.object({
+  media_id: shortLabel,
+  card_key: shortLabel,
+  filename: shortLabel,
+  mime_type: shortLabel,
+  size_bytes: nonNegInt.nullable(),
+  duration_s: nonNegSeconds.nullable(),
+  access: z.enum(['available', 'inaccessible']),
+  access_reason: nullableText,
+  current: z.boolean(),
+  media_url: shortLabel,
+}).passthrough().superRefine((media, ctx) => {
+  if (media.access === 'inaccessible' && !media.access_reason) {
+    ctx.addIssue({ code: 'custom', path: ['access_reason'], message: 'Inaccessible media must record a reason' })
+  }
+})
+export type TinsnipsMediaDescriptor = z.infer<typeof tinsnipsMediaDescriptorSchema>
+
+export const tinsnipsHistoryEntrySchema = z.object({
+  entry_id: shortLabel,
+  at: isoDateTime,
+  kind: z.enum(['assembled', 'reviewed', 'skipped', 'approved', 'evidence', 'media']),
+  summary: nonEmptyText,
+}).passthrough()
+export type TinsnipsHistoryEntry = z.infer<typeof tinsnipsHistoryEntrySchema>
+
+export const tinsnipsReviewRunStateSchema = z.enum([
+  'idle',
+  'running',
+  'succeeded',
+  'failed',
+  'quota_exhausted',
+])
+export type TinsnipsReviewRunState = z.infer<typeof tinsnipsReviewRunStateSchema>
+
+export const tinsnipsReviewRunSchema = z.object({
+  card_key: shortLabel,
+  state: tinsnipsReviewRunStateSchema,
+  kind: z.enum(['start', 'refresh']).nullable(),
+  message: nullableText,
+  started_at: isoDateTime.nullable(),
+  finished_at: isoDateTime.nullable(),
+  packet_version: shortLabel.nullable(),
+}).passthrough().superRefine((run, ctx) => {
+  if (run.state === 'quota_exhausted' && !run.message) {
+    ctx.addIssue({ code: 'custom', path: ['message'], message: 'Quota exhaustion must include a plain message' })
+  }
+})
+export type TinsnipsReviewRun = z.infer<typeof tinsnipsReviewRunSchema>
+
+/** One finding of the current Inspector result, with the proof it names. */
+export const tinsnipsCheckSchema = z.object({
+  criterion_id: shortLabel,
+  /** False for a requirement that Inspector found in the text of the card. */
+  on_card: z.boolean(),
+  expected: nullableText,
+  state: findingStateSchema,
+  /** False when only Inspector's draft holds the finding. A pass there is not confirmed by the fixed rules. */
+  confirmed: z.boolean(),
+  note: nullableText,
+  gap: nullableText,
+  links: z.array(z.object({ label: nonEmptyText, url: nullableText })),
+})
+export type TinsnipsCheck = z.infer<typeof tinsnipsCheckSchema>
+
+export const tinsnipsCardAnswerSchema = z.object({
+  text_version: nonEmptyText.optional(),
+  result_version: shortLabel.optional(),
+  area: z.string().trim().max(256).optional(),
+  schema: z.literal(TINSNIPS_API_SCHEMA),
+  snapshot_id: shortLabel,
+  record_kind: reviewRecordKindSchema,
+  record_label: nullableText,
+  packet: reviewPacketSchema,
+  presentation: packetPresentationOverlaySchema.nullable(),
+  verdict: reviewerVerdictRefSchema.nullable(),
+  verdict_currency: reviewerVerdictCurrencySchema,
+  verdict_stale_reason: nullableText.optional(),
+  bucket: reviewQueueBucketSchema.or(z.literal('skipped')),
+  eligible: z.boolean(),
+  destination: nullableText,
+  hold: tinsnipsHoldSchema.nullable(),
+  /** What the current result asks, and what it is about. */
+  decision: ownerDecisionSchema.nullable(),
+  approval_blocker: nullableText.optional(),
+  approval_text: nullableText.optional(),
+  open_text: nullableText.optional(),
+  worker_findings: z.array(reviewFindingSchema).optional(),
+  /** The findings of the current result. */
+  checks: z.array(tinsnipsCheckSchema).optional(),
+  coverage: queueCoverageSchema,
+  chapters: z.array(tinsnipsChapterSchema),
+  /** Why a recording has no clip, and other remarks about the clips. */
+  chapter_notes: z.array(nonEmptyText).optional(),
+  media: z.array(tinsnipsMediaDescriptorSchema),
+  history: z.array(tinsnipsHistoryEntrySchema),
+  review_run: tinsnipsReviewRunSchema,
+  evidence_requests: z.array(evidenceRequestSchema),
+  skip_path: skipPathSchema.nullable(),
+  live_actions_enabled: z.boolean(),
+  voice_available: z.boolean(),
+  voice_notice: nullableText,
+  owner_note: z.unknown().optional(),
+}).passthrough().superRefine((card, ctx) => {
+  if (card.record_kind === 'isolated' && !card.record_label) {
+    ctx.addIssue({ code: 'custom', path: ['record_label'], message: 'Isolated records need a visible label' })
+  }
+  if (!card.voice_available && !card.voice_notice) {
+    ctx.addIssue({ code: 'custom', path: ['voice_notice'], message: 'Missing voice must be named on the card' })
+  }
+  if (card.eligible && card.bucket !== 'recommended') {
+    ctx.addIssue({ code: 'custom', path: ['eligible'], message: 'Only recommended cards can be eligible' })
+  }
+  if (card.hold && card.eligible) {
+    ctx.addIssue({ code: 'custom', path: ['hold'], message: 'A held card cannot be eligible' })
+  }
+})
+export type TinsnipsCardAnswer = z.infer<typeof tinsnipsCardAnswerSchema>
+
+export const tinsnipsMediaRequestSchema = z.object({
+  card_key: shortLabel,
+  media_id: shortLabel,
+  range: z.string().trim().min(1).max(128).optional(),
+}).passthrough()
+export type TinsnipsMediaRequest = z.infer<typeof tinsnipsMediaRequestSchema>
+
+export const tinsnipsReviewRequestSchema = z.object({
+  operation_id: operationIdSchema,
+  scope: tinsnipsScopeSchema,
+  kind: z.enum(['start', 'refresh']),
+}).passthrough()
+export type TinsnipsReviewRequest = z.infer<typeof tinsnipsReviewRequestSchema>
+
+export const tinsnipsReviewAnswerSchema = z.object({
+  operation_id: operationIdSchema,
+  review_run: tinsnipsReviewRunSchema,
+  packet_version: shortLabel.nullable(),
+}).passthrough()
+export type TinsnipsReviewAnswer = z.infer<typeof tinsnipsReviewAnswerSchema>
+
+export const tinsnipsSelectionPurposeSchema = z.enum(['single', 'batch'])
+export type TinsnipsSelectionPurpose = z.infer<typeof tinsnipsSelectionPurposeSchema>
+
+export const tinsnipsSelectionItemRefSchema = z.object({
+  result_version: shortLabel.optional(),
+  text_version: nonEmptyText.optional(),
+  comment_marks: z.array(commentMarkSchema).optional(),
+  verdict_at: shortLabel,
+  question: nullableText,
+  card_key: shortLabel,
+  packet_version: shortLabel,
+}).passthrough()
+export type TinsnipsSelectionItemRef = z.infer<typeof tinsnipsSelectionItemRefSchema>
+
+export const tinsnipsSelectionRequestSchema = z.object({
+  operation_id: operationIdSchema,
+  scope: tinsnipsScopeSchema,
+  snapshot_id: shortLabel,
+  purpose: tinsnipsSelectionPurposeSchema,
+  items: z.array(tinsnipsSelectionItemRefSchema).min(1),
+  filter: z.record(z.unknown()).nullable().default(null),
+}).passthrough().superRefine((selection, ctx) => {
+  const keys = new Set<string>()
+  for (const [index, item] of selection.items.entries()) {
+    if (keys.has(item.card_key)) {
+      ctx.addIssue({ code: 'custom', path: ['items', index, 'card_key'], message: `Duplicate card_key: ${item.card_key}` })
+    }
+    keys.add(item.card_key)
+  }
+  if (selection.purpose === 'single' && selection.items.length !== 1) {
+    ctx.addIssue({ code: 'custom', path: ['items'], message: 'A single selection names exactly one card and the version the owner saw' })
+  }
+})
+export type TinsnipsSelectionRequest = z.infer<typeof tinsnipsSelectionRequestSchema>
+
+export const tinsnipsSelectionAnswerSchema = batchSelectionSchema.extend({
+  scope: tinsnipsScopeSchema,
+  destinations: z.array(z.object({
+    card_key: shortLabel,
+    verb: reviewVerbSchema,
+    destination: shortLabel,
+  }).passthrough()),
+}).passthrough()
+export type TinsnipsSelectionAnswer = z.infer<typeof tinsnipsSelectionAnswerSchema>
+
+export const tinsnipsApproveRequestSchema = z.object({
+  operation_id: operationIdSchema,
+  selection_id: shortLabel,
+  confirmed: z.literal(true),
+}).passthrough()
+export type TinsnipsApproveRequest = z.infer<typeof tinsnipsApproveRequestSchema>
+
+export const tinsnipsSkipRequestSchema = z.object({
+  operation_id: operationIdSchema,
+  scope: tinsnipsScopeSchema,
+  card_key: shortLabel,
+  review_cycle_id: shortLabel,
+  packet_version: shortLabel,
+  path: skipPathSchema,
+  text_version: nonEmptyText.optional(),
+  verdict_at: shortLabel.optional(),
+  result_version: shortLabel.optional(),
+  comment_marks: z.array(commentMarkSchema).optional(),
+  reason: z.string().min(1).max(12000).nullable().optional().default(null),
+  request_text: nullableText.optional().default(null),
+}).passthrough().superRefine((skip, ctx) => {
+  if (skip.path === 'more_evidence' && !skip.request_text) {
+    ctx.addIssue({ code: 'custom', path: ['request_text'], message: 'Get more evidence needs a note' })
+  }
+  if (skip.path === 'request_changes' && !skip.reason?.trim()) {
+    ctx.addIssue({ code: 'custom', path: ['reason'], message: 'Request changes needs a reason' })
+  }
+})
+export type TinsnipsSkipRequest = z.infer<typeof tinsnipsSkipRequestSchema>
+
+export const tinsnipsSkipReceiptSchema = z.object({
+  card_key: shortLabel,
+  path: skipPathSchema,
+  result: approvalItemResultSchema,
+  reason: z.string().max(12000).nullable(),
+  receipt: nullableText,
+  evidence_request: evidenceRequestSchema.nullable(),
+  read_back_at: isoDateTime.nullable(),
+}).passthrough()
+export type TinsnipsSkipReceipt = z.infer<typeof tinsnipsSkipReceiptSchema>
+
+export const tinsnipsOperationKindSchema = z.enum(['review', 'selection', 'approve', 'skip'])
+export type TinsnipsOperationKind = z.infer<typeof tinsnipsOperationKindSchema>
+
+export const tinsnipsOperationAnswerSchema = z.object({
+  operation_id: operationIdSchema,
+  kind: tinsnipsOperationKindSchema,
+  selection_id: shortLabel.nullable(),
+  approved_by: shortLabel.nullable(),
+  recommended_by: shortLabel.nullable(),
+  recorded_at: isoDateTime,
+  reconciled: z.boolean(),
+  live_write: z.boolean(),
+  approval: approvalRecordSchema.nullable(),
+  skip: tinsnipsSkipReceiptSchema.nullable(),
+  review: tinsnipsReviewAnswerSchema.nullable(),
+  items: z.array(z.object({
+    card_key: shortLabel,
+    card_title: nonEmptyText,
+    result: approvalItemResultSchema,
+    reason: z.string().max(12000).nullable(),
+    receipt: nullableText,
+    destination: nullableText,
+    read_back_at: isoDateTime.nullable(),
+  }).passthrough()),
+}).passthrough().superRefine((operation, ctx) => {
+  if (operation.kind === 'approve' && operation.approved_by && operation.recommended_by
+    && operation.approved_by === operation.recommended_by) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['approved_by'],
+      message: 'Owner and reviewer must be recorded as different actors',
+    })
+  }
+})
+export type TinsnipsOperationAnswer = z.infer<typeof tinsnipsOperationAnswerSchema>
+
+export const tinsnipsReelAnswerSchema = z.object({
+  reel_id: shortLabel,
+  title: nonEmptyText,
+  generated_at: isoDateTime,
+  private_only: z.literal(true),
+  outbound_notifications_enabled: z.literal(false),
+  mutates_cards: z.literal(false),
+  total_duration_s: nonNegSeconds,
+  card_keys: z.array(shortLabel),
+  chapters: z.array(tinsnipsChapterSchema),
+  voice_available: z.boolean(),
+  voice_notice: nullableText,
+}).passthrough()
+export type TinsnipsReelAnswer = z.infer<typeof tinsnipsReelAnswerSchema>
+
+export const tinsnipsQueueOkSchema = tinsnipsOkSchema(tinsnipsQueueAnswerSchema)
+export const tinsnipsCardOkSchema = tinsnipsOkSchema(tinsnipsCardAnswerSchema)
+export const tinsnipsReviewOkSchema = tinsnipsOkSchema(tinsnipsReviewAnswerSchema)
+export const tinsnipsSelectionOkSchema = tinsnipsOkSchema(tinsnipsSelectionAnswerSchema)
+export const tinsnipsOperationOkSchema = tinsnipsOkSchema(tinsnipsOperationAnswerSchema)
+export const tinsnipsReelOkSchema = tinsnipsOkSchema(tinsnipsReelAnswerSchema)
+
+export const tinsnipsApiFixtureSchema = z.object({
+  schema: z.literal(TINSNIPS_API_SCHEMA),
+  queue: tinsnipsQueueAnswerSchema,
+  cards: z.array(tinsnipsCardAnswerSchema).min(1),
+  selection: tinsnipsSelectionAnswerSchema,
+  operation: tinsnipsOperationAnswerSchema,
+  requests: z.object({
+    queue: tinsnipsQueueQuerySchema,
+    review: tinsnipsReviewRequestSchema,
+    selection: tinsnipsSelectionRequestSchema,
+    approve: tinsnipsApproveRequestSchema,
+    skip_later: tinsnipsSkipRequestSchema,
+    skip_more_evidence: tinsnipsSkipRequestSchema,
+    skip_request_changes: tinsnipsSkipRequestSchema,
+    media: tinsnipsMediaRequestSchema,
+  }).passthrough(),
+  reel: tinsnipsReelAnswerSchema,
+}).passthrough()
+export type TinsnipsApiFixture = z.infer<typeof tinsnipsApiFixtureSchema>
+
+export type { ApprovalRecord, BatchSelection, ReviewPacket }
+export { batchSelectionItemSchema, packetPresentationOverlaySchema }

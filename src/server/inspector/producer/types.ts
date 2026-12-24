@@ -70,6 +70,24 @@ interface CardContext {
   proposed_action: string | null
 }
 
+/**
+ * Turns a cut into a spoken clip. The picture is held before and after the
+ * original, so narration never lies over original sound. Times are clip times.
+ */
+export interface NarratedClipSpec {
+  hold_before_s: number
+  hold_after_s: number
+  frame: { width: number; height: number }
+  /** False for a sound-only recording. */
+  has_video?: boolean
+  has_audio: boolean
+  mono_audio?: boolean
+  voice: Array<{ path: string; start_s: number }>
+  labels: Array<{ start_s: number; end_s: number; text: string }>
+  /** Pictures shown in order when the chapter has no recording. */
+  stills?: Array<{ evidence_id: string; duration_s: number }>
+}
+
 export interface ProducerChapterDirection extends Partial<CardContext> {
   chapter_id: string
   card_key: string
@@ -83,6 +101,7 @@ export interface ProducerChapterDirection extends Partial<CardContext> {
   /** When true, the producer cuts a separate MP4 instead of playing the original file with a range. */
   cut_required?: boolean
   keep_original_audio?: boolean
+  narrated?: NarratedClipSpec
   silent_stretches?: SilentStretch[]
   focus_area?: DemonstrationFocusArea | null
   before_after?: ProducerBeforeAfterSpec

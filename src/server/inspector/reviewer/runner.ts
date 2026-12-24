@@ -731,7 +731,8 @@ function formatBeyondWordsQuestion(
     && !/\b(?:[A-Z][A-Z0-9_]*-\d+|[Dd]\d+)\b/.test(action)
     && !/(?=[a-f\d]*\d)[a-f\d]{7,}/i.test(action)
   const quote = record && ('raw_quote' in record ? record.raw_quote : record.owner_words)
-  if (!record || !quote) return { question: fits ? named : 'Which action needs your approval?' }
+  if (!record || !quote) return fits ? { question: named }
+    : { question: 'Do you approve the action shown below?', comparison: { what_was_done: action } }
 
   return {
     question: fits ? named : 'Do you approve the action shown below?',

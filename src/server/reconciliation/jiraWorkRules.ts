@@ -270,6 +270,8 @@ export const returnToMateSchema = z.object({
 // Cap decoded attachment bytes to prevent unbounded memory allocation during
 // base64 decoding, multipart upload buffering, and MCP JSON body parsing.
 export const jiraAttachmentMaxBytes = 10 * 1024 * 1024
+/** Playback cap for the owner-only TinSnips stream. Does not raise the 10 MB buffered read. */
+export const tinsnipsMediaMaxBytes = 512 * 1024 * 1024
 
 const attachmentFilename = singleLine.max(255).refine(
   value => !/[/\\\0]/.test(value) && !/[\x00-\x1f\x7f]/.test(value) && value !== '.' && value !== '..',

@@ -285,7 +285,7 @@ export interface ClipJobRunOptions {
   jobTimeoutMs?: number
 }
 
-async function runAtomicFfmpegOutputJob(params: {
+export async function runAtomicFfmpegOutputJob(params: {
   outputPath: string
   buildArgs: (tempPath: string) => string[]
   failureLabel: string
@@ -318,7 +318,7 @@ async function runAtomicFfmpegOutputJob(params: {
     }
     if (res.exitCode !== 0) {
       throw new Error(
-        `${params.failureLabel} failed (exit ${res.exitCode}): ${res.stderr.slice(0, 400)}`,
+        `${params.failureLabel} failed (exit ${res.exitCode}): ${res.stderr.slice(-400)}`,
       )
     }
     if (!existsSync(tempPath) || statSync(tempPath).size === 0) {

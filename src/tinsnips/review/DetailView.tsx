@@ -1,0 +1,754 @@
+import { useEffect, useRef, useState } from 'react'
+import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
+import { TestRecordsBand } from './TestRecordsBand'
+import { FindingText } from './FindingText'
+import { FormatStage } from './FormatStage'
+import { readSwipe, swipeAllowed } from './gestures'
+import { Icon } from './icons'
+import { ContextAnchor, LinkedText, isSafeHttpUrl, sameOriginMediaUrl, sourceStateLabel } from './links'
+import type { CardDetail, ChapterView } from './types'
+
+export interface PlaybackSnapshot {
+  chapterId: string | null
+  playback?: 'original' | 'clip'
+  recording?: string | null
+  timeS: number
+  playing: boolean
+}
+
+interface DetailViewProps {
+  card: CardDetail
+  gathering: boolean
+  sample: boolean
+  actionsEnabled: boolean
+  /** Why this device may not decide. Shown in place of the buttons. */
+  actionsNotice?: string | null
+  position: number
+  total: number
+  changedMeanwhile: boolean
+  stagedApproval: boolean
+  restore: PlaybackSnapshot | null
+  busy: boolean
+  actionError: string | null
+  receiptMessage: string | null
+  refreshing: boolean
+  onClose: () => void
+  onSkip: () => void
+  onApprove: () => void
+  onStageApproval: () => void
+  onRefreshEvidence: () => void
+  onLeaveForEvidence: (snapshot: PlaybackSnapshot) => void
+  onRestoreUsed: () => void
+  remainingApprovals: number
+  onApproveRest: () => void
+}
+
+function stamp(t: number): string {
+  return `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`
+}
+
+function runLabel(card: CardDetail, busy: boolean): string | null {
+  if (busy || card.reviewRun.state === 'running') return 'Inspector is checking this card.'
+  if (card.reviewRun.state === 'failed') return card.reviewRun.message ?? 'The Inspector run failed.'
+  if (card.reviewRun.state === 'quota_exhausted') {
+    return card.reviewRun.message ?? 'The model allowance is used up. Try again later.'
+  }
+  return card.reviewRun.message
+}
+
+export function DetailView({
+  card,
+  gathering,
+  sample,
+  actionsEnabled: enabled,
+  actionsNotice = null,
+  position,
+  total,
+  changedMeanwhile,
+  stagedApproval,
+  restore,
+  busy,
+  actionError,
+  receiptMessage,
+  refreshing,
+  onClose,
+  onSkip,
+  onApprove,
+  onStageApproval,
+  onRefreshEvidence,
+  onLeaveForEvidence,
+  onRestoreUsed,
+  remainingApprovals,
+  onApproveRest,
+}: DetailViewProps) {
+  const actionsEnabled = enabled && !gathering && !card.stale
+  const showArea = card.area && card.area !== 'Not recorded' &&
+    card.area.trim().toLowerCase() !== card.workItem?.label.trim().toLowerCase()
+  const showProblem = card.problem && card.problem !== 'Not recorded'
+  const showRequest = card.askedFor && card.askedFor !== 'Not recorded'
+  const canApprove = actionsEnabled && !card.hold && Boolean(card.destination) && !busy
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const swipeStart = useRef<{ x: number; y: number } | null>(null)
+  const first = card.chapters.find(chapter => chapter.clipSrc) ?? card.chapters.find(chapter => chapter.originalSrc) ?? card.chapters[0]
+  const defaultFile = first?.clipSrc ? 'clip' : 'original'
+  const [chapterId, setChapterId] = useState(restore?.chapterId ?? first?.id ?? null)
+  const [playback, setPlayback] = useState<'original' | 'clip'>(restore?.playback ?? defaultFile)
+  const initialTime = restore?.timeS ?? (first?.clipSrc ? first.startS : first?.originalStartS ?? 0)
+  const [timeS, setTimeS] = useState(initialTime)
+  const [seek, setSeek] = useState<{ time: number; play: boolean } | null>(
+    restore ? null : { time: initialTime, play: false },
+  )
+  const [playHint, setPlayHint] = useState(false)
+  const [zoomed, setZoomed] = useState(false)
+  const [enlarge, setEnlarge] = useState<{ src: string; label: string } | null>(null)
+  const recordings = card.recordings.filter(item => sameOriginMediaUrl(item.src))
+  const [recording, setRecording] = useState(restore?.recording ?? null)
+  const [picture, setPicture] = useState(0)
+  const [paused, setPaused] = useState(true)
+  const [moreOpen, setMoreOpen] = useState(false)
+  const activeChapter = card.chapters.find(chapter => chapter.id === chapterId)
+  const stills = activeChapter?.stills ?? []
+  const still = !recording && playback === 'clip' ? stills[Math.min(stills.length - 1, Math.floor(timeS * stills.length / (activeChapter?.durationS || 1)))] : undefined
+  const originalSrc = sameOriginMediaUrl(recording ?? (still ? null : activeChapter ? activeChapter.originalSrc : card.media.originalSrc))
+  const recordingIndex = recordings.findIndex(item => sameOriginMediaUrl(item.src) === originalSrc)
+  const clipSrc = recording ? null : sameOriginMediaUrl(activeChapter ? activeChapter.clipSrc : card.media.clipSrc)
+  const mediaSrc = playback === 'clip' ? clipSrc ?? originalSrc : originalSrc ?? clipSrc
+  const [failure, setFailure] = useState<{ src: string; reason: string } | null>(null)
+  const failed = failure && failure.src === mediaSrc ? failure.reason : null
+  const sourceNotice = sourceStateLabel(card.media.sourceState)
+  const fileFor = (chapter: CardDetail['chapters'][number]) =>
+    (playback === 'clip' && chapter.clipSrc) || chapter.stills?.length || !chapter.originalSrc ? 'clip' : 'original'
+  const chapterTime = (chapter: CardDetail['chapters'][number]) =>
+    fileFor(chapter) === 'original' ? (chapter.originalStartS ?? chapter.startS) : chapter.startS
+  const containsTime = (chapter: ChapterView, time: number) => {
+    const start = chapterTime(chapter)
+    const end = fileFor(chapter) === 'original' && chapter.originalEndS !== null
+      ? chapter.originalEndS : start + chapter.durationS
+    return time >= start && time < end
+  }
+  const clipTime = activeChapter && playback === 'original'
+    ? timeS - (activeChapter.originalStartS ?? activeChapter.startS) + activeChapter.originalOffsetS : timeS
+  const atTime = (item: { startS: number; endS: number }) => clipTime >= item.startS && clipTime < item.endS
+  const silent = activeChapter?.silentStretches.find(atTime)
+  const caption = activeChapter?.captions.find(atTime)?.text
+  const cue = !silent ? activeChapter?.narrationCues.find(atTime)?.text : null
+  const inChapter = activeChapter && containsTime(activeChapter, timeS)
+  const preparedClip = activeChapter?.id === 'prepared' || Boolean(clipSrc?.includes('/prepared'))
+  const subtitle = playHint ? 'Press Play to listen.' : recording || (!inChapter && activeChapter)
+    ? null : cue ?? caption ?? silent?.reason ?? (preparedClip ? null : activeChapter?.decisiveMoment ?? card.media.caption)
+  const formatBlocks = (activeChapter?.blocks ?? []).filter(
+    (block) => block.format !== 'demonstration' || !(card.media.kind === 'video' && mediaSrc),
+  )
+  const localTime = Math.max(0, timeS - (activeChapter ? chapterTime(activeChapter) : 0))
+
+  const pictures = card.pictures.filter(item => sameOriginMediaUrl(item.src))
+  const extraMediaBehindMore = preparedClip && (pictures.length > 0 || recordings.length > 1)
+  const leadPictures = extraMediaBehindMore ? [] : pictures
+  const clipLabel = activeChapter?.narrated ? 'Narrated clip' : 'Clip'
+  const noClip = activeChapter?.fallbackText
+  const chapterNotes = card.chapterNotes.filter(note => note !== subtitle && note !== card.media.sourceNote &&
+    !formatBlocks.some(block => block.summary === note) && note !== card.finding.remainingQuestion)
+  const mediaLabel = preparedClip ? null
+    : pictures.length > 6 && card.media.kind === 'image' ? null
+    : playback === 'clip' && clipSrc ? clipLabel
+    : recordings.length > 1 ? 'Recording'
+    : pictures.length > 1 && card.media.kind === 'image' ? 'Picture' : card.media.label
+  const shot = still ?? leadPictures[picture] ?? leadPictures[0]
+  const shotSrc = sameOriginMediaUrl(shot?.src ?? null)
+  const hasVisual = mediaSrc || shotSrc || formatBlocks.some(block =>
+    block.format !== 'measurement' && block.format !== 'sequence')
+  const missing = 'No recording or picture on this card.'
+  const alternatives = recordings.filter(item => sameOriginMediaUrl(item.src) !== mediaSrc)
+  const mediaMessage = failed ?? noClip ?? (sourceNotice || !hasVisual
+    ? card.media.sourceNote ?? (card.media.sourceState === 'missing' ? missing : sourceNotice ?? missing)
+    : null)
+  const leaveForEvidence = () => {
+    const video = videoRef.current
+    onLeaveForEvidence({
+      chapterId,
+      recording,
+      playback,
+      timeS: video?.currentTime ?? timeS,
+      playing: video ? !video.paused : Boolean(restore?.playing),
+    })
+    video?.pause()
+  }
+
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (dialog && !dialog.open) {
+      if (typeof dialog.showModal === 'function') dialog.showModal()
+      else dialog.setAttribute('open', '')
+    }
+    if (restore) {
+      setRecording(restore.recording ?? null)
+      setChapterId(restore.recording ? null : restore.chapterId ?? first?.id ?? null)
+      setPlayback(restore.playback ?? defaultFile)
+      setTimeS(restore.timeS)
+      setSeek({ time: restore.timeS, play: restore.playing })
+      onRestoreUsed()
+    }
+  }, [restore, onRestoreUsed])
+
+  useEffect(() => {
+    const video = videoRef.current
+    if (!video || !seek) return
+    video.currentTime = seek.time
+    if (seek.play) {
+      video.closest('figure')?.scrollIntoView?.({ block: 'nearest' })
+      void video.play()?.catch(() => setPlayHint(true))
+    }
+    setSeek(null)
+  }, [seek, mediaSrc])
+
+  const sync = (next: number) => {
+    setTimeS(next)
+    const match = card.chapters.filter(chapter =>
+      sameOriginMediaUrl(playback === 'clip' ? chapter.clipSrc : chapter.originalSrc) === mediaSrc &&
+      containsTime(chapter, next),
+    ).sort((a, b) => chapterTime(b) - chapterTime(a))[0]
+    if (match) setChapterId(match.id)
+  }
+
+  const jump = (startS: number, id: string, file = playback, play = true) => {
+    setFailure(null)
+    setRecording(null)
+    setPlayback(file)
+    setChapterId(id)
+    setTimeS(startS)
+    setSeek({ time: startS, play })
+  }
+
+  const switchFile = (file: 'clip' | 'original') => {
+    if (!activeChapter || playback === file) return
+    const at = videoRef.current?.currentTime ?? timeS
+    const start = activeChapter.originalStartS ?? activeChapter.startS
+    const offset = activeChapter.originalOffsetS
+    const end = activeChapter.originalEndS ?? start + activeChapter.durationS
+    const elapsed = Math.min(end - start, Math.max(0, at - (file === 'original' ? offset : start)))
+    const target = (file === 'original' ? start : offset) + elapsed
+    jump(Math.max(0, target), activeChapter.id, file, !paused)
+  }
+
+  const skip = () => {
+    if (!actionsEnabled || busy) return
+    videoRef.current?.pause()
+    onSkip()
+  }
+
+  const prose = (text: string) => <LinkedText text={text} onLeave={leaveForEvidence} />
+  const formats = (
+    <FormatStage
+      blocks={formatBlocks}
+      currentTime={localTime}
+      paused={paused}
+      onTimeUpdate={(next) => {
+        const origin = activeChapter ? chapterTime(activeChapter) : 0
+        jump(origin + next, activeChapter?.id ?? '')
+      }}
+      onOpenOriginal={block => {
+        const source = block.format === 'measurement' ? block.rows.find(row => row.source_url)?.source_url :
+          still ? still.src :
+          block.format === 'before_after' ? block.after.media_url :
+          block.format === 'reference_actual' ? block.actual.media_url :
+          block.format === 'demonstration' ? block.jump_to_original_url : null
+        if (block.format === 'demonstration' && originalSrc) switchFile('original')
+        else if (source && isSafeHttpUrl(source)) {
+          leaveForEvidence()
+          window.open(source, '_blank', 'noopener,noreferrer')
+        } else if (originalSrc) switchFile('original')
+        else dialogRef.current?.querySelector('details')?.setAttribute('open', '')
+      }}
+      onEnlarge={(src, label) => {
+        const safe = sameOriginMediaUrl(src)
+        if (safe) setEnlarge({ src: safe, label })
+      }}
+    />
+  )
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="reading"
+      aria-labelledby="title"
+      onCancel={(event) => {
+        event.preventDefault()
+        if (!busy) onClose()
+      }}
+      onPointerDown={(event) => {
+        if (!swipeAllowed(event.target, event.pointerType)) {
+          swipeStart.current = null
+          return
+        }
+        swipeStart.current = { x: event.clientX, y: event.clientY }
+      }}
+      onPointerUp={(event) => {
+        const start = swipeStart.current
+        swipeStart.current = null
+        if (!start) return
+        if (!swipeAllowed(event.target, event.pointerType)) return
+        const swipe = readSwipe(start.x, start.y, event.clientX, event.clientY)
+        if (swipe === 'left') skip()
+        if (swipe === 'right' && canApprove) onStageApproval()
+      }}
+      onPointerCancel={() => {
+        swipeStart.current = null
+      }}
+    >
+      {receiptMessage && <div className="toast" role="status">{receiptMessage}</div>}
+      <nav>
+        {sample && <TestRecordsBand />}
+        <div className="wrap">
+          <button type="button" disabled={busy} onClick={onClose}>
+            <Icon id="close" size={18} /> Queue
+          </button>
+          {total > 1 ? <span className="progress">
+            {position} of {total}
+          </span> : <span />}
+          <small />
+        </div>
+      </nav>
+      <section className="wrap body">
+        {changedMeanwhile ? (
+          <p className="question">This card changed. Take a fresh look before you decide.</p>
+        ) : null}
+        {actionError ? <p className="action-error">{actionError}</p> : null}
+        <div className="card-layout">
+          <figure className="jump" id="visual">
+            {mediaMessage ? (
+              <p className="subtitle" role={failed ? 'alert' : undefined}>
+                {mediaMessage}
+                {failed && [...alternatives, ...pictures].map(item =>
+                  <a key={item.src} href={item.src} target="_blank" rel="noopener noreferrer" onClick={leaveForEvidence}>{item.label}</a>)}
+                {!sourceNotice && originalSrc && <> <a href={originalSrc} target="_blank" rel="noopener noreferrer"
+                  onClick={leaveForEvidence}>Open original</a></>}
+              </p>
+            ) : <>
+            {(card.media.chapterUnavailable || (clipSrc && failure?.src === clipSrc)) &&
+              <p className="subtitle">The saved clip needs to be refreshed.</p>}
+            {(mediaLabel || card.environment) && <div className="ehead">
+              {mediaLabel && <span>{mediaLabel}</span>}
+              {card.environment && <span>{card.environment}</span>}
+            </div>}
+            {card.voiceNotice && card.media.kind === 'video' && mediaSrc ? <p className="source-state">{card.voiceNotice}</p> : null}
+            {card.media.kind === 'video' && mediaSrc ? (
+              <>
+                {!extraMediaBehindMore && recordings.length > 1 && (
+                  <div className="choices numbered">
+                    {recordings.map((item, i) => (
+                      <button key={item.src} type="button" aria-pressed={i === recordingIndex}
+                        className={i === recordingIndex ? 'active' : ''} onClick={() => {
+                          const chapter = card.chapters.find(entry => entry.originalSrc === item.src)
+                          jump(chapter?.originalStartS ?? 0, chapter?.id ?? '', 'original', false)
+                          if (!chapter) setRecording(item.src)
+                        }}>
+                        {recordings.length > 2 ? `${i + 1} of ${recordings.length}` : item.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {still && shotSrc && <a href={shotSrc} target="_blank" rel="noopener noreferrer" onClick={leaveForEvidence}>
+                  Open original · {still.label}
+                </a>}
+                {originalSrc && clipSrc ? (
+                  <div className="choices">
+                    {(['clip', 'original'] as const).map(file => (
+                      <button key={file} type="button" aria-pressed={playback === file}
+                        className={playback === file ? 'active' : ''} onClick={() => switchFile(file)}>
+                        {file === 'clip' ? clipLabel : 'Original recording'}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+                <div className="viewer">
+                  {paused && (
+                    <button className="play-clip" type="button" aria-label="Play clip with sound" onClick={() => {
+                      const video = videoRef.current
+                      if (!video) return
+                      video.muted = false
+                      void video.play()?.catch(() => setPlayHint(true))
+                    }}>
+                      <Icon id="play" size={28} />
+                    </button>
+                  )}
+                  {preparedClip && card.stale && <p role="alert">This card changed after the clip was made. Decisions are disabled.</p>}
+                  <video
+                    onError={event => {
+                      if (mediaSrc === clipSrc && originalSrc && originalSrc !== clipSrc) switchFile('original')
+                      const code = event.currentTarget.error?.code
+                      const reason = code === 2 ? 'The recording could not be downloaded.' :
+                        code === 3 ? 'This device could not decode the recording.' : 'The recording is missing or cannot be opened.'
+                      setFailure({ src: mediaSrc, reason: card.media.sourceNote ?? reason })
+                    }}
+                    ref={videoRef}
+                    playsInline
+                    controls
+                    muted={false}
+                    preload="metadata"
+                    src={mediaSrc}
+                    poster={playback === 'clip' ? sameOriginMediaUrl(activeChapter?.poster ?? null) ?? undefined : undefined}
+                    aria-label={card.media.label}
+                    onTimeUpdate={event => sync(event.currentTarget.currentTime)}
+                    onPlay={() => { setPaused(false); setPlayHint(false) }}
+                    onPause={() => setPaused(true)}
+                  />
+                </div>
+                {recordingIndex >= 0 && <div className="subtitle">{recordings[recordingIndex]?.label}</div>}
+                {card.chapters.length > 1 ? (
+                  <div className="chapters">
+                    {card.chapters.map((chapter) => (
+                      <button
+                        key={chapter.id}
+                        type="button"
+                        className={inChapter && chapter.id === chapterId ? 'active' : ''}
+                        disabled={!chapter.originalSrc && !chapter.clipSrc}
+                        onClick={() => jump(chapterTime(chapter), chapter.id, fileFor(chapter))}
+                      >
+                        {chapter.originalStartS !== null && <b>{stamp(chapter.originalStartS)}</b>}
+                        {chapter.title}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </>
+            ) : null}
+            {shot && shotSrc && card.media.sourceState === 'available' ? (
+              <>
+                {still ? null : leadPictures.length > 6 ? (
+                  <div className="chapters picture-nav">
+                    <button type="button" disabled={picture === 0} onClick={() => setPicture(picture - 1)}>Previous</button>
+                    <span aria-live="polite">Picture {picture + 1} of {leadPictures.length}</span>
+                    <button type="button" disabled={picture === leadPictures.length - 1} onClick={() => setPicture(picture + 1)}>Next</button>
+                  </div>
+                ) : leadPictures.length > 1 && <div className="choices numbered">
+                  {leadPictures.map((item, i) => (
+                    <button key={item.src} type="button" aria-pressed={i === picture}
+                      className={i === picture ? 'active' : ''} onClick={() => setPicture(i)}>
+                      {leadPictures.length > 2 ? `${i + 1} of ${leadPictures.length}` : item.label}
+                    </button>
+                  ))}
+                </div>}
+                <div className="viewer">
+                  <button className="shot" type="button" aria-label="Enlarge evidence" onClick={() => setEnlarge({ src: shotSrc, label: shot.label })}>
+                    <img alt={shot.label} src={shotSrc} />
+                  </button>
+                </div>
+                <div className="ehead">
+                  <span>{shot.label}</span>
+                  <button type="button" className="mint" onClick={() => setEnlarge({ src: shotSrc, label: shot.label })}>Enlarge</button>
+                </div>
+              </>
+            ) : null}
+            {subtitle ? <div className="subtitle">{subtitle}</div> : null}
+            {card.media.sourceNote && card.media.sourceNote !== subtitle && !sourceNotice && card.media.kind !== 'none' ? <div className="subtitle">{card.media.sourceNote}</div> : null}
+            {formats}
+            {chapterNotes.map(note => <p className="subtitle" key={note}>{prose(note)}</p>)}
+            </>}
+          </figure>
+          <div className="card-copy">
+        <h2 id="title">{card.title}</h2>
+        {card.ownerNote ? (
+          <div className="owner-note">
+            <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div>
+            <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div>
+            {card.ownerNote.notPerfect ? <div><strong>Still open</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
+            <div className="question"><strong>{card.ownerNote.question}</strong></div>
+          </div>
+        ) : gathering ? <p className="notice">This card is still being prepared.</p> : null}
+        <details open={moreOpen} onToggle={event => setMoreOpen((event.target as HTMLDetailsElement).open)}>
+          <summary>more</summary>
+        <div className="crumb">
+          {showArea && <span className="area">{card.area}</span>}
+          {card.workItem ? (
+            <>
+              {showArea && <span> / </span>}
+              <span className="area"><ContextAnchor link={card.workItem} onLeave={leaveForEvidence} /></span>
+            </>
+          ) : null}
+          {(showArea || card.workItem) && <span> · </span>}
+          <span className="card-key"><ContextAnchor link={card.cardLink} onLeave={leaveForEvidence} /></span>
+        </div>
+        {(showProblem || showRequest || card.fromCard) && (
+          <div className="story">
+            {card.fromCard && <div><strong>From the card</strong><p>{prose(card.fromCard)}</p></div>}
+            {showProblem && <div>
+              <strong>The problem</strong>
+              <p>{prose(card.problem)}</p>
+            </div>}
+            {showRequest && <div>
+              <strong>What we asked for</strong>
+              <p>{prose(card.askedFor)}</p>
+            </div>}
+          </div>
+        )}
+        <div className="demo">
+          <aside className="finding">
+            {runLabel(card, refreshing) && <p className="source-state">{runLabel(card, refreshing)}</p>}
+            {card.finding.form === 'recommend' ? (
+              <>
+                <h3>
+                  Inspector <span className={card.finding.tone}>· {card.finding.recommendation}</span>
+                </h3>
+                {card.finding.observation && <FindingText onLeave={leaveForEvidence} text={card.finding.observation} />}
+              </>
+            ) : (
+              <>
+                {card.finding.observation && <>
+                  <h3>What the tester saw</h3>
+                  <FindingText onLeave={leaveForEvidence} tester text={card.finding.observation} />
+                </>}
+                <div className="review-note">
+                  <h3>
+                    Inspector <span className="gold">· Unverified</span>
+                  </h3>
+                  {card.finding.unverifiedNote && <FindingText onLeave={leaveForEvidence} text={card.finding.unverifiedNote} />}
+                </div>
+              </>
+            )}
+            {card.finding.remainingQuestion ? (
+              <div className="question">
+                <h3 className="gold">Your decision</h3>
+                <p>{prose(card.finding.remainingQuestion)}</p>
+                {([
+                  ['What was said', card.finding.questionDetails.join('\n')],
+                  ['What was done', card.finding.whatWasDone],
+                  [card.finding.approved?.day ? `What you approved on ${card.finding.approved.day}` : 'What you approved', card.finding.approved?.text],
+                  ['Also open', card.finding.openPoints.join('\n')],
+                ] as const).map(([title, text]) => text && (
+                  <div className="review-note" key={title}>
+                    <h3>{title}</h3>
+                    <FindingText onLeave={leaveForEvidence} tester text={text} />
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            {card.finding.toFix && (
+              <div className="review-note">
+                <h3>What has to be fixed</h3>
+                <p>{prose(card.finding.toFix)}</p>
+              </div>
+            )}
+            {card.finding.questionIncomplete && <p className="subtitle">{QUESTION_INCOMPLETE}</p>}
+            {card.finding.requestNote ? <p className="subtitle">Evidence requested · {prose(card.finding.requestNote)}</p> : null}
+            {card.finding.nextStep && <FindingText onLeave={leaveForEvidence} text={card.finding.nextStep} />}
+            {card.finding.testGap ? (
+              <div className="testnote">
+                <h3>
+                  Test gap <span>· Non-blocking</span>
+                </h3>
+                <p>{prose(card.finding.testGap)}</p>
+              </div>
+            ) : null}
+          </aside>
+        </div>
+        <details>
+          <summary>
+            Checks and evidence <small>{card.criteria.length} {card.criteria.length === 1 ? 'check' : 'checks'}</small>
+          </summary>
+          {!gathering && <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={!enabled || busy || refreshing || card.reviewRun.state === 'running'}>
+            Refresh evidence
+          </button>}
+          {!hasVisual && !sourceNotice && formats}
+          <p>{card.criteria.length ? card.criteriaIntro : 'The card states no checks.'}</p>
+          {card.criteria.map((item) => (
+            <div className="check" key={item.id}>
+              <small>{item.id}</small>
+              <div>
+                <b>{prose(item.expected)}</b>
+                {item.workerReport && item.independentResult ? (
+                  <>
+                    <p><small>Worker report</small><br />{prose(item.workerReport)}</p>
+                    <p><small>Independent result</small><br />{prose(item.independentResult)}</p>
+                  </>
+                ) : <p>{prose(item.workerReport || item.independentResult || 'No result is recorded.')}</p>}
+                <small className={item.statusLabel === 'Verified' ? 'mint' : 'gold'}>{item.statusLabel}</small>
+                {item.gap && item.gap !== item.workerReport && item.gap !== item.independentResult ? <p>{prose(item.gap)}</p> : null}
+                {sourceStateLabel(item.sourceState) ? (
+                  <p className="source-state">{sourceStateLabel(item.sourceState)}</p>
+                ) : null}
+                <div className="cite">
+                  {item.citedTimeS !== null && card.chapters.some(chapter => chapter.criterionIds.includes(item.id) && !chapter.stills?.length && chapter.originalSrc) ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const citing = card.chapters.find((chapter) => chapter.criterionIds.includes(item.id) && !chapter.stills?.length && chapter.originalSrc)
+                        jump(item.citedTimeS ?? 0, citing?.id ?? card.chapters[0]?.id ?? '', 'original')
+                      }}
+                    >
+                      Play at {stamp(item.citedTimeS)}
+                    </button>
+                  ) : null}
+                  {item.sourceUrl && item.sourceState === 'available' && isSafeHttpUrl(item.sourceUrl) ? (
+                    <a
+                      rel="noopener noreferrer"
+                      target="_blank"
+                      href={item.sourceUrl}
+                      onClick={leaveForEvidence}
+                    >
+                      View source
+                    </a>
+                  ) : (
+                    <span>
+                      {item.sourceLabel}
+                      {item.sourceUnavailableReason && (item.sourceLabel ? ' · ' : '') + item.sourceUnavailableReason}
+                    </span>
+                  )}
+                  {item.proof.filter(link => !link.url || link.url !== item.sourceUrl).map(link => (
+                    <ContextAnchor key={link.label + (link.url ?? '')} link={link} onLeave={leaveForEvidence} />
+                  ))}
+                </div>
+              </div>
+            </div>
+          ))}
+        </details>
+        <details>
+          <summary>Original design and background</summary>
+          {card.background.map((line, index) => (
+            <p key={`${index}-${line}`}>{prose(line)}</p>
+          ))}
+          <div className="cite">
+            {card.related.map((link, index) => (
+              <ContextAnchor key={`${index}-${link.label}-${link.url ?? ''}`} link={link} onLeave={leaveForEvidence} />
+            ))}
+            <ContextAnchor link={card.cardLink} onLeave={leaveForEvidence} />
+          </div>
+        </details>
+        <details>
+          <summary>Implementation and sources</summary>
+          {card.sourceLine && <p>{card.sourceLine}</p>}
+          {card.history.length > 0 && (
+            <details className="source-history">
+              <summary>Show all <small>Source history</small></summary>
+              {card.history.map(entry => (
+                <section key={entry.id}>
+                  <b>{entry.title}</b>
+                  {entry.description && <p>{prose(entry.description)}</p>}
+                  {entry.links.map((link, index) => (
+                    <ContextAnchor key={index} link={link} onLeave={leaveForEvidence} />
+                  ))}
+                </section>
+              ))}
+            </details>
+          )}
+          <div className="cite">
+            {card.sources.map((link, index) => (
+              <ContextAnchor key={`${index}-${link.label}-${link.url ?? ''}`} link={link} onLeave={leaveForEvidence} />
+            ))}
+          </div>
+        </details>
+        {card.ownerNote?.more ? <p>{prose(card.ownerNote.more)}</p> : null}
+        {extraMediaBehindMore ? (
+          <div className="extra-media">
+            {recordings.length > 1 ? (
+              <div className="choices numbered">
+                {recordings.map((item, i) => (
+                  <button key={item.src} type="button" aria-pressed={i === recordingIndex}
+                    className={i === recordingIndex ? 'active' : ''} onClick={() => {
+                      const chapter = card.chapters.find(entry => entry.originalSrc === item.src)
+                      jump(chapter?.originalStartS ?? 0, chapter?.id ?? '', 'original', false)
+                      if (!chapter) setRecording(item.src)
+                    }}>
+                    {recordings.length > 2 ? `${i + 1} of ${recordings.length}` : item.label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            {pictures.length > 0 && card.media.sourceState === 'available' ? (
+              <>
+                {pictures.length > 6 ? (
+                  <div className="chapters picture-nav">
+                    <button type="button" disabled={picture === 0} onClick={() => setPicture(picture - 1)}>Previous</button>
+                    <span aria-live="polite">Picture {picture + 1} of {pictures.length}</span>
+                    <button type="button" disabled={picture === pictures.length - 1} onClick={() => setPicture(picture + 1)}>Next</button>
+                  </div>
+                ) : pictures.length > 1 ? <div className="choices numbered">
+                  {pictures.map((item, i) => (
+                    <button key={item.src} type="button" aria-pressed={i === picture}
+                      className={i === picture ? 'active' : ''} onClick={() => setPicture(i)}>
+                      {pictures.length > 2 ? `${i + 1} of ${pictures.length}` : item.label}
+                    </button>
+                  ))}
+                </div> : null}
+                {pictures[picture] ?? pictures[0] ? (
+                  <>
+                    <div className="viewer">
+                      <button className="shot" type="button" aria-label="Enlarge evidence" onClick={() => {
+                        const item = pictures[picture] ?? pictures[0]!
+                        const src = sameOriginMediaUrl(item.src)
+                        if (src) setEnlarge({ src, label: item.label })
+                      }}>
+                        <img alt={(pictures[picture] ?? pictures[0])!.label} src={sameOriginMediaUrl((pictures[picture] ?? pictures[0])!.src) ?? undefined} />
+                      </button>
+                    </div>
+                    <div className="ehead">
+                      <span>{(pictures[picture] ?? pictures[0])!.label}</span>
+                      <button type="button" className="mint" onClick={() => {
+                        const item = pictures[picture] ?? pictures[0]!
+                        const src = sameOriginMediaUrl(item.src)
+                        if (src) setEnlarge({ src, label: item.label })
+                      }}>Enlarge</button>
+                    </div>
+                  </>
+                ) : null}
+              </>
+            ) : null}
+          </div>
+        ) : null}
+        </details>
+          </div>
+        </div>
+      </section>
+      <footer>
+        <div className="wrap">
+          <div className="transit">
+            {gathering ? 'This card is still being prepared.' : !actionsEnabled && !actionsNotice ? 'Live actions are switched off.' : card.destination ? (
+              card.approvalText ?? <>Approval moves this card to <b>{card.destination}</b></>
+            ) : (
+              card.approvalBlocker ?? (card.finding.questionIncomplete ? 'Approve is off until Inspector asks again.' : 'No destination recorded.')
+            )}
+            {stagedApproval ? ' · Approval staged. Tap Approve to confirm.' : ''}
+          </div>
+          {actionsNotice ? <p className="notice" role="status">{actionsNotice}</p> : <div className="rc">
+            {actionsEnabled && remainingApprovals > 0 ? (
+              <button className="approveRest" type="button" onClick={onApproveRest} disabled={busy}>
+                Approve all {remainingApprovals}
+              </button>
+            ) : null}
+            {actionsEnabled ? (
+              <button className="btn" type="button" onClick={skip} disabled={busy}>
+                Skip
+              </button>
+            ) : null}
+            {actionsEnabled && !card.hold && (Boolean(card.destination) || busy) ? (
+              <button className="btn green" type="button" onClick={onApprove} disabled={!canApprove}>
+                <Icon id="yes" size={18} />
+                Approve
+              </button>
+            ) : null}
+          </div>}
+        </div>
+      </footer>
+      {enlarge ? (
+        <dialog
+          id="sheet"
+          className="zoom"
+          ref={node => { if (node && !node.open) node.showModal() }}
+          aria-label={enlarge.label}
+          onCancel={(event) => {
+            event.preventDefault()
+            setEnlarge(null)
+          }}
+        >
+          <div className="space">
+            <h2>{enlarge.label}</h2>
+            <button className="icon" type="button" aria-label="Close panel" onClick={() => setEnlarge(null)}>
+              <Icon id="close" />
+            </button>
+          </div>
+          <img className={zoomed ? 'big' : ''} src={enlarge.src} alt={enlarge.label} onClick={() => setZoomed(!zoomed)} />
+        </dialog>
+      ) : null}
+    </dialog>
+  )
+}

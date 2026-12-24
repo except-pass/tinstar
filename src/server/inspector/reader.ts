@@ -90,7 +90,7 @@ export async function runWithConcurrency<T, R>(
   limit: number,
   fn: (item: T) => Promise<R>,
 ): Promise<R[]> {
-  const concurrency = Math.max(1, Math.min(4, Math.floor(limit)))
+  const concurrency = Math.max(1, Math.floor(limit))
   const results: R[] = new Array(items.length)
   let nextIndex = 0
   const worker = async () => {
@@ -104,7 +104,7 @@ export async function runWithConcurrency<T, R>(
   return results
 }
 
-function parseContractReadback(raw: unknown): InspectorContractInput | null {
+export function parseContractReadback(raw: unknown): InspectorContractInput | null {
   if (!raw || typeof raw !== 'object') throw new Error('Invalid contract response')
   const obj = raw as Record<string, unknown>
   if (obj.outcome === 'unavailable' && obj.reason === 'No completed contract with that version'
@@ -134,7 +134,9 @@ export class InspectorReader {
   async readCard(
     cardId: string,
     options: {
+      trustIndependentComments?: boolean
       readAttachmentPreviews?: boolean
+      onCard?: (card: AssembleReviewPacketInput['card']) => void
       now?: () => string
     } = {},
   ): Promise<ReviewPacket> {
@@ -193,7 +195,9 @@ export class InspectorReader {
       status_history: statusHistory,
       assembled_at: options.now?.(),
     }
-    return assembleReviewPacket(jiraWorkReadback(input))
+    const normalized = jiraWorkReadback(input)
+    options.onCard?.(normalized.card)
+    return assembleReviewPacket(normalized, options)
   }
 
   private async readAttachments(
@@ -242,7 +246,7 @@ export class InspectorReader {
     coverage: { expected: number | null; paging_complete: boolean; paging_reason?: string | null },
     options: InspectorQueueReadOptions,
   ): Promise<{ report: QueueReport; packets: ReviewPacket[] }> {
-    const results = await runWithConcurrency(targets, options.concurrency ?? 4, async target => {
+    const results = await runWithConcurrency(targets, Math.min(4, options.concurrency ?? 4), async target => {
       try {
         const packet = await this.readCard(target.id, {
           readAttachmentPreviews: options.read_attachment_previews,

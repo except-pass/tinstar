@@ -19,7 +19,7 @@ import { FIRST_MATE_TASKS, readWorkerLinks, type WorkerLinks } from './workerLin
 import { record } from './values'
 import {
   checkJiraTransition, decisionHeadingPattern, normalizedDecisionLines, decisionTrailingBlankLines, editJiraDecisions, extractDecisionRecommendation, formatJiraDecisions,
-  hasLeadingDecisionFormatChars, isOwnerReviewActor, leadingDecisionFormatChars, jiraAttachmentMaxBytes, jiraTransitionDestination, jiraTransitions, jiraWaitSchema,
+  hasLeadingDecisionFormatChars, isOwnerReviewActor, leadingDecisionFormatChars, jiraAttachmentMaxBytes, tinsnipsMediaMaxBytes, jiraTransitionDestination, jiraTransitions, jiraWaitSchema,
   jiraWorkIdentity, JiraWorkInputError, ownerOnlyAcceptRefusal, planDecisionOpenMarkerRepair, readJiraDecisions, unmonitoredEventWaitNotice, validateEventBlockerEditInput, verifyDecisionOpenMarkerRepair,
   type AnswerDecisionToolInput, type JiraAttach, type JiraCreate, type JiraEdit, type JiraExternalBlocker, type JiraLink, type JiraTransition,
   type JiraWaitManualException, type ReturnToMateInput,
@@ -305,6 +305,11 @@ export type JiraRemoval = { projectPrefix: string } | { cardId: string }
 
 /** Native Jira work records share Tin Star's MCP and Jira transport. This
  * adapter only calls issue APIs and has no dispatch or Jira admin capability. */
+// A caller label or JSON argument cannot supply this in-process authorization.
+export const tinsnipsOwnerGrant = Symbol('tinsnips-owner')
+/** Lets the test copy move its own listed cards, and only while their title starts with TEST CARD. */
+export const tinsnipsTestGrant = Symbol('tinsnips-test')
+
 export class JiraWork extends JiraClient {
   private readonly receipts: CreationReceipts
   private readonly site: string
@@ -1118,6 +1123,12 @@ export class JiraWork extends JiraClient {
     } catch (error) { return { outcome: 'unavailable', message: this.message(error) } }
   }
 
+  async readCardByKey(key: string) {
+    const target = await this.resolveLinkTarget(key)
+    if (target.key !== key || target.projectId !== this.config.projectId) throw new JiraWorkInputError('Jira key does not identify a card of this project')
+    return this.view(await this.read(target.id))
+  }
+
   async readTswCard(key: string) {
     const issue = await this.readTswIssue(key)
     // Status sync calls followOnPickup to verify this candidate before Start.
@@ -1718,8 +1729,9 @@ export class JiraWork extends JiraClient {
         if (!replaySaved) throw new JiraWorkInputError('Decision replay is unavailable for this operation')
         return await replaySaved(outcome.card_id, outcome.message)
       }
-      if (outcome) return outcome
       const dispatched = prior?.jiraWork?.dispatched === true
+      if (outcome && !(dispatched && outcome.outcome === 'partially-saved' && verb === 'transition'
+        && 'verb' in input && input.verb === 'Reject Review' && actor.startsWith('tinsnips-') && outcome.card_id === cardId)) return outcome
       let waitChangeReason = prior?.jiraWork?.waitChangeReason
       let destination = prior?.jiraWork?.destination
       let history = prior?.jiraWork?.history
@@ -1822,6 +1834,10 @@ export class JiraWork extends JiraClient {
   }
 
   private transitionAudit(input: JiraTransition, actor: string) {
+    if ((actor.startsWith('tinsnips-owner:') || actor.startsWith('tinsnips-test:')) && input.evidence
+      && (input.evidence.startsWith('Accepted on the review page.') || input.verb === 'Reject Review')) {
+      return input.evidence
+    }
     const details = [
       input.reason && `Reason: ${input.reason}`, input.evidence && `Evidence: ${input.evidence}`,
       'disposition' in input && input.disposition && `Disposition: ${input.disposition}`, 'live_revision' in input && input.live_revision && `Live revision: ${input.live_revision}`,
@@ -2552,7 +2568,8 @@ export class JiraWork extends JiraClient {
     return true
   }
 
-  async repairTransitionAudit(input: JiraTransition, actor: string) {
+  async repairTransitionAudit(input: JiraTransition, actor: string, beforeAudit?: BeforeWrite) {
+    if (actor.startsWith('tinsnips-') && !beforeAudit) throw new JiraWorkInputError('Review authorization required.')
     let dispatched = false
     const result = await this.mutate('transition', input, actor, async attempt => {
       const note = this.transitionAudit(input, actor)
@@ -2562,7 +2579,13 @@ export class JiraWork extends JiraClient {
         await this.checkComment(id, note)
       } catch (error) {
         if (!(error instanceof JiraWorkUnconfirmed)) throw error
-        if (!await this.postTransitionAudit(id, note, true, () => { dispatched = true })) return { outcome: 'card-canceled' }
+        if (!await this.postTransitionAudit(id, note, true, async () => {
+          if (beforeAudit) {
+            const current = await this.read(id)
+            await beforeAudit(this.view(current), current.decisions)
+          }
+          dispatched = true
+        })) return { outcome: 'card-canceled' }
       }
       return attempt.confirm(await this.read(id), false)
     })
@@ -2582,11 +2605,17 @@ export class JiraWork extends JiraClient {
     return move.entryId
   }
 
-  transition(input: JiraTransition, actor: string, beforeWrite?: BeforeWrite, deferAudit = false, handoffPreflight?: () => Promise<unknown>, preferredTransition?: { id?: string; name?: string }, options: { suppressWaitChangeHook?: boolean; blockSource?: string } = {}) {
+  transition(input: JiraTransition, actor: string, beforeWrite?: BeforeWrite, deferAudit = false, handoffPreflight?: () => Promise<unknown>, preferredTransition?: { id?: string; name?: string }, options: { suppressWaitChangeHook?: boolean; blockSource?: string; beforeAudit?: BeforeWrite; ownerGrant?: typeof tinsnipsOwnerGrant; testGrant?: { grant: typeof tinsnipsTestGrant; cards: readonly string[] } } = {}) {
+    const testCards = options.testGrant?.grant === tinsnipsTestGrant ? options.testGrant.cards : undefined
+    if (Boolean(testCards) !== actor.startsWith('tinsnips-test:')) {
+      return Promise.resolve({ outcome: 'not-saved' as const, code: 'invalid-work' as const, operation_id: input.operation_id,
+        card_id: input.card_id, message: 'The test identity works only in the test copy.' })
+    }
     // MCP review acceptance requires the owner-chatgpt caller name and the owner connection’s
     // credential proof. Without valid proof, MCP treats owner-chatgpt calls as unlabelled.
     // Other caller labels remain self-declared.
-    if ((input.verb === 'Accept Review' || input.verb === 'Accept Final') && !isOwnerReviewActor(actor)) {
+    if ((input.verb === 'Accept Review' || input.verb === 'Accept Final') && !isOwnerReviewActor(actor)
+      && !(options.ownerGrant === tinsnipsOwnerGrant && actor.startsWith('tinsnips-owner:')) && !testCards) {
       return Promise.resolve(ownerOnlyAcceptRefusal(input.operation_id, input.card_id))
     }
     if (input.verb === 'Block' && (input.listener || input.manual_exception) && !options.suppressWaitChangeHook) {
@@ -2683,6 +2712,12 @@ export class JiraWork extends JiraClient {
         const followOn = input.verb === 'Start' && current.followOn ? this.publicFollowOn(current.followOn) : undefined
         await beforeWrite(this.view(current, prerequisite, followOn), current.decisions, attempt.staged && waitMatches(current))
       }
+      if (testCards) {
+        const latest = await this.read(id)
+        if (!testCards.includes(latest.key) || !latest.name.startsWith('TEST CARD')) {
+          throw new JiraWorkInputError('The test copy may change only its listed cards named TEST CARD.')
+        }
+      }
       if (wait && !waitMatches(current)) {
         if (attempt.dispatched || (attempt.staged && writePolicy !== 'block')) throw new JiraWorkInputError('The staged wait no longer matches Jira. Check the blocker and next check-in before starting a new operation.')
         // A screenless Jira transition accepts only the transition ID. Commit
@@ -2710,8 +2745,17 @@ export class JiraWork extends JiraClient {
       })
       const saved = await readDestination(to, history)
       if (!note) return attempt.confirm(saved, unmonitoredWarning)
-      if (!await this.postTransitionAudit(id, note, deferAudit)) {
-        throw new JiraWorkUnconfirmed('Jira ticket was canceled before the audit comment could be posted')
+      try {
+        if (!await this.postTransitionAudit(id, note, deferAudit, options.beforeAudit && (async () => {
+          const latest = await this.read(id)
+          await options.beforeAudit!(this.view(latest), latest.decisions)
+        }))) {
+          throw new JiraWorkUnconfirmed('Jira ticket was canceled before the audit comment could be posted')
+        }
+      } catch (error) {
+        if (error instanceof JiraAuditRejected && input.verb === 'Reject Review' && options.beforeAudit)
+          return attempt.confirm(saved, error.message)
+        throw error
       }
       const verifiedSaved = await readDestination(to, history)
       return attempt.confirm(verifiedSaved, unmonitoredWarning)
@@ -3223,6 +3267,43 @@ export class JiraWork extends JiraClient {
       await reader.cancel().catch(() => {})
     }
     return { attachment, content: Buffer.concat(chunks) }
+  }
+
+  /**
+   * Owner-only streamed attachment read for TinSnips playback.
+   * Separate from the 10 MB buffered read so long recordings can play with Range requests.
+   */
+  async streamAttachmentContent(
+    cardId: string,
+    attachmentId: string,
+    options: { range?: string; maxBytes?: number; signal?: AbortSignal } = {},
+  ): Promise<{ attachment: JiraAttachmentSummary; status: number; headers: Record<string, string>; body: ReadableStream<Uint8Array> | null }> {
+    const id = this.id(cardId)
+    if (!nativeId(attachmentId)) throw new JiraWorkInputError('Invalid Jira attachment ID')
+    const limit = options.maxBytes ?? tinsnipsMediaMaxBytes
+    const attachments = await this.readAttachmentInventory(id, options.signal)
+    const attachment = attachments.find(item => item.id === attachmentId)
+    if (!attachment) throw new JiraAttachmentNotFoundError('Attachment does not belong to this Jira card')
+    if (attachment.size > limit) {
+      throw new JiraAttachmentTooLargeError(`Attachment exceeds the ${limit} byte playback limit (${attachment.size} bytes)`)
+    }
+    const headers: Record<string, string> = { Accept: '*/*' }
+    if (options.range) headers.Range = options.range
+    const response = await this.response(
+      `attachment/content/${attachmentId}?redirect=false`,
+      { method: 'GET', signal: options.signal, headers },
+      undefined,
+      300_000,
+    )
+    const out: Record<string, string> = {
+      'Accept-Ranges': 'bytes',
+      'Content-Type': attachment.mime_type || 'application/octet-stream',
+    }
+    const length = response.headers.get('content-length')
+    const contentRange = response.headers.get('content-range')
+    if (length) out['Content-Length'] = length
+    if (contentRange) out['Content-Range'] = contentRange
+    return { attachment, status: response.status, headers: out, body: response.body }
   }
 
   async allNotes(cardId: string, maxPages = 50, signal?: AbortSignal): Promise<{

@@ -5093,29 +5093,29 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     const words = 'Approved batch sizes 5000, 10000, 25000. Approve option #2 only.'
     const action = 'Ship PR #42 only on 2026-03-01.\r\nTested postal codes 94107, 10001.'
     const verdict = await reviewExtraAction(words, action)
-    expect(verdict.exception_record.comparison?.owner.text).toBe(words)
+    expect(verdict.exception_record.comparison?.owner?.text).toBe(words)
     expect(verdict.exception_record.comparison?.what_was_done).toBe(action)
     expect(verdict.open_question).toBe('Do you approve the action shown below?')
   })
 
-  it('never points below when there is no recorded quote', async () => {
+  it('keeps the action when there is no recorded quote', async () => {
     const verdict = await reviewSinglePacket({ packet: makePacket() }, {
       invokeModel: async () => makeDraft({
         findings: [{ ...makeDraft().findings[0]!, action_beyond_owner_words: 'Testing AC-01' }],
         proposed_action: 'needs_owner', question_for: 'owner', question_kind: 'new_decision',
       }),
     })
-    expect(verdict.exception_record.comparison).toBeUndefined()
-    expect(verdict.open_question).toBe('Which action needs your approval?')
+    expect(verdict.exception_record.comparison).toEqual({ what_was_done: 'Testing AC-01' })
+    expect(verdict.open_question).toBe('Do you approve the action shown below?')
     expect(verdict.proposed_verb).toBe('Hold / Needs Owner')
   })
 
-  it('accepts older exception records but requires both texts in a comparison', () => {
+  it('accepts older exception records but requires the action in a comparison', () => {
     const record = exceptionRecordSchema.parse({
       needed: true, key_question: 'Approve X?', relevant_evidence: [], proposed_next_action: null,
     })
     expect(record.comparison).toBeUndefined()
-    expect(exceptionRecordSchema.safeParse({ ...record, comparison: { what_was_done: 'Published X' } }).success).toBe(false)
+    expect(exceptionRecordSchema.safeParse({ ...record, comparison: { owner: { text: 'Publish Y', day: '2026-01-05', recorder: 'owner' } } }).success).toBe(false)
   })
 
   it.each([
@@ -5135,7 +5135,7 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     'Per decision D7, ship staging only.', 'Approved per D7.', 'Approved X., 87654. Then deployed Y.',
   ])('preserves the recorded words and asks neutrally for %s', async words => {
     const verdict = await reviewExtraAction(words, 'Deploying to production.', 'Do you also approve deploying to production?')
-    expect(verdict.exception_record.comparison?.owner.text).toBe(words)
+    expect(verdict.exception_record.comparison?.owner?.text).toBe(words)
     expect(verdict.open_question).toBe('Do you approve “Deploying to production.”?')
     expect(verdict.proposed_verb).toBe('Hold / Needs Owner')
     expect(verdict.recommendation.eligible).toBe(false)
@@ -5144,7 +5144,7 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
   it.each(['The bench is online\nApprove staging only', 'The bench is online\nChosen option: A'])(
     'uses only the words returned by the receipt reader for %s', async words => {
       const verdict = await reviewExtraAction(words, 'Deploying to staging')
-      expect(verdict.exception_record.comparison?.owner.text).toBe('The bench is online')
+      expect(verdict.exception_record.comparison?.owner?.text).toBe('The bench is online')
     },
   )
 
@@ -6009,7 +6009,7 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
       }),
     })
     expect(verdict.proposed_verb).toBe('Hold / Needs Owner')
-    expect(verdict.exception_record.comparison?.owner.text).toBe('Skip mobile check.')
+    expect(verdict.exception_record.comparison?.owner?.text).toBe('Skip mobile check.')
     expect(verdict.open_question).toContain('Skipped desktop too')
     expect(verdict.open_question).not.toContain('sandbox')
     expect(verdict.open_question).not.toContain('staging log')

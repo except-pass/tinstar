@@ -355,11 +355,16 @@ export const designHistorySchema = z.object({
 }).passthrough()
 export type DesignHistory = z.infer<typeof designHistorySchema>
 
+/** A comment as it was read. The text itself is not kept, only whether it changed. */
+export const commentMarkSchema = z.object({ id: z.string(), at: z.string(), hash: z.string() })
+export type CommentMark = z.infer<typeof commentMarkSchema>
+
 export const reviewPacketSchema = z.object({
   schema: z.literal(REVIEW_PACKET_SCHEMA),
   card_key: shortLabel,
   card_title: nonEmptyText,
   review_cycle_id: shortLabel,
+  submission_evidence_id: shortLabel.optional(),
   contract_version: nullableText,
   build: reviewBuildSchema,
   packet_version: shortLabel,
@@ -375,6 +380,8 @@ export const reviewPacketSchema = z.object({
   owner_choice: ownerChoiceSchema.nullable().default(null),
   playback_position_s: nonNegSeconds.default(0),
   evidence_requests: z.array(evidenceRequestSchema).superRefine(uniqueBy('request_id')).default([]),
+  hold_comments: z.array(z.object({ captured_at: isoDateTime, observation: z.string() })).optional(),
+  comment_marks: z.array(commentMarkSchema).optional(),
 }).passthrough().superRefine((packet, ctx) => {
   for (const [index, request] of packet.evidence_requests.entries()) {
     for (const key of ['card_key', 'review_cycle_id'] as const) {
@@ -574,4 +581,162 @@ export function isPacketEligibleForBatch(packet: ReviewPacket): boolean {
   }
   return packet.owner_choice === null ||
     (packet.owner_choice.kind === 'ship' && packet.owner_choice.destination === recommendation.destination)
+}
+
+export const reviewQueueBuckets = ['needs_input', 'recommended', 'gathering'] as const
+export const reviewQueueBucketSchema = z.enum(reviewQueueBuckets)
+export type ReviewQueueBucket = z.infer<typeof reviewQueueBucketSchema>
+
+export const skipPaths = ['later', 'more_evidence', 'request_changes'] as const
+export const skipPathSchema = z.enum(skipPaths)
+export type SkipPath = z.infer<typeof skipPathSchema>
+
+export const reviewRecordKinds = ['live', 'isolated'] as const
+export const reviewRecordKindSchema = z.enum(reviewRecordKinds)
+export type ReviewRecordKind = z.infer<typeof reviewRecordKindSchema>
+
+export const reviewerVerdictCurrencies = ['current', 'stale', 'missing'] as const
+export const reviewerVerdictCurrencySchema = z.enum(reviewerVerdictCurrencies)
+export type ReviewerVerdictCurrency = z.infer<typeof reviewerVerdictCurrencySchema>
+
+export const COMMENT_ADDED_MESSAGE = 'A comment was added after this check.'
+
+export const reviewerVerdictRefSchema = z.object({
+  /** The comments on the card when Inspector read it. */
+  comments_read: z.array(commentMarkSchema).optional(),
+  problem: z.string().trim().min(1).optional(),
+  asked_for: z.string().trim().min(1).optional(),
+  owner_note: z.unknown().optional(),
+  review_cycle_id: shortLabel,
+  packet_version: shortLabel,
+  recommendation: reviewRecommendationSchema,
+  logged_at: isoDateTime,
+}).passthrough()
+export type ReviewerVerdictRef = z.infer<typeof reviewerVerdictRefSchema>
+
+type CommentedPacket = Pick<ReviewPacket, 'review_cycle_id' | 'packet_version' | 'comment_marks'>
+type CommentedVerdict = Pick<ReviewerVerdictRef, 'review_cycle_id' | 'packet_version' | 'comments_read'> & { logged_at?: string }
+
+/** Whether a comment was added or edited after Inspector read the card for this result. */
+export function commentAddedSince(packet: CommentedPacket, verdict: CommentedVerdict): boolean {
+  const comments = packet.comment_marks ?? []
+  const read = verdict.comments_read
+  // Results saved before comments were recorded only have their own time.
+  if (!read) return comments.some(comment => Date.parse(comment.at) > Date.parse(verdict.logged_at ?? ''))
+  const newest = Math.max(-Infinity, ...read.map(comment => Date.parse(comment.at)))
+  return comments.some(comment => {
+    const seen = read.find(item => item.id === comment.id)
+    // An unknown older comment was outside the part of the history that was read.
+    return seen ? seen.hash !== comment.hash : Date.parse(comment.at) > newest
+  })
+}
+
+export function reviewerVerdictCurrency(
+  packet: CommentedPacket,
+  verdict: CommentedVerdict | null,
+): ReviewerVerdictCurrency {
+  if (!verdict) return 'missing'
+  if (verdict.review_cycle_id !== packet.review_cycle_id) return 'stale'
+  if (verdict.packet_version !== packet.packet_version || commentAddedSince(packet, verdict)) return 'stale'
+  return 'current'
+}
+
+const gatheringFindingStates = new Set<FindingState>([
+  'missing',
+  'not_generated',
+  'inaccessible',
+  'stale',
+  'blocked',
+  'unknown',
+])
+
+function packetNeedsOwnerInput(packet: ReviewPacket): boolean {
+  if (packet.recommendation.action === 'needs_owner' || packet.recommendation.action === 'return') {
+    return true
+  }
+  if (packet.plan.some(criterion => criterion.owner_reserved !== null)) return true
+  if (packet.findings.some(finding => finding.state === 'waived' || finding.state === 'substitute' || finding.state === 'fail')) {
+    return true
+  }
+  if (packet.evidence_requests.some(request => request.state === 'blocked')) return true
+  if (packet.owner_choice && packet.owner_choice.kind !== 'ship') return true
+  return false
+}
+
+function packetIsGathering(packet: ReviewPacket): boolean {
+  if (packet.recommendation.action === 'gathering') return true
+  if (packet.evidence_requests.some(request => request.state === 'open')) return true
+  if (packet.findings.some(finding => gatheringFindingStates.has(finding.state))) return true
+  if (packet.findings.some(finding => finding.state === 'pass' && finding.basis === 'reported')) return true
+  return unmetCriteria(packet).length > 0 && !packetNeedsOwnerInput(packet)
+}
+
+/**
+ * One ranking rule for list, counts and eligibility. A worker pass never
+ * qualifies. A verdict for another review cycle or packet version is stale
+ * and cannot land in recommended.
+ */
+export function rankReviewQueueCard(input: {
+  packet: ReviewPacket | null
+  readStatus: QueueReportCard['read_status']
+  verdict: ReviewerVerdictRef | null
+  hold?: string | null
+}): {
+  bucket: ReviewQueueBucket
+  eligible: boolean
+  destination: string | null
+  verdict_currency: ReviewerVerdictCurrency
+} {
+  const hold = input.hold?.trim() || null
+  if (!input.packet || input.readStatus !== 'found') {
+    return {
+      bucket: input.readStatus === 'incomplete' || input.readStatus === 'stale' ? 'gathering' : 'needs_input',
+      eligible: false,
+      destination: null,
+      verdict_currency: 'missing',
+    }
+  }
+
+  const packet = input.packet
+  const currency = reviewerVerdictCurrency(packet, input.verdict)
+  const currentPositive = currency === 'current'
+    && input.verdict?.recommendation.action === 'accept'
+    && input.verdict.recommendation.eligible === true
+    && Boolean(input.verdict.recommendation.destination)
+
+  if (hold || packetNeedsOwnerInput(packet)) {
+    return {
+      bucket: 'needs_input',
+      eligible: false,
+      destination: packet.recommendation.destination,
+      verdict_currency: currency,
+    }
+  }
+
+  if (currency !== 'current' || packetIsGathering(packet) || !currentPositive) {
+    const gathering = currency !== 'current' || packetIsGathering(packet) || packet.recommendation.action === 'gathering'
+    return {
+      bucket: gathering ? 'gathering' : 'needs_input',
+      eligible: false,
+      destination: packet.recommendation.destination,
+      verdict_currency: currency,
+    }
+  }
+
+  const eligible = isPacketEligibleForBatch(packet) && currentPositive
+  if (!eligible) {
+    return {
+      bucket: packetIsGathering(packet) ? 'gathering' : 'needs_input',
+      eligible: false,
+      destination: packet.recommendation.destination,
+      verdict_currency: currency,
+    }
+  }
+
+  return {
+    bucket: 'recommended',
+    eligible: true,
+    destination: packet.recommendation.destination,
+    verdict_currency: currency,
+  }
 }

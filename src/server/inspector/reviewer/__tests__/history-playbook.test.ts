@@ -68,6 +68,26 @@ describe('history reconstruction and exclusions', () => {
     expect(relay).toMatchObject({ excluded: true, reconstructable: false })
   })
 
+  it.each(['Accept Review', 'Accept Final'])('preserves the review page verb %s in history and inventory', verb => {
+    const card = makeDemoCard('DEMO-1', {}, [{ id: '1', created_at: '2026-01-02T12:00:00Z',
+      body: 'Accepted on the review page.\n' + verb + '\n(pkt-1)\nvia Tin Star (tinsnips-owner:demo)' }])
+    expect(reconstructReviewEpisodes(card)[0]?.groundTruth?.action).toBe(verb)
+    expect(inventoryOwnerSources([card])[0]?.action).toBe(verb)
+  })
+
+  it('never takes the test identity for the owner', () => {
+    const notes = (actor: string) => makeDemoCard('DEMO-1', {}, ['Accept Final', 'Accept Review', 'Reject Review'].map((verb, index) => ({
+      id: String(index + 1), created_at: `2026-01-0${index + 2}T12:00:00.000Z`,
+      body: `${verb} via Tin Star (${actor})\nReason: Sample\nOwner: stop this card.\nOwner said on 2026-01-02: "Please reject the blue lamp."`,
+    })))
+    const test = notes('tinsnips-test:sample')
+    expect(reconstructReviewEpisodes(test)).toEqual([])
+    expect(inventoryOwnerSources([test])).toEqual([])
+    expect(extractRelayedOwnerAnswers(test.comments!)).toEqual([])
+    // The same notes from another actor are decisions, so the check above is not empty by accident.
+    expect(reconstructReviewEpisodes(notes('tinsnips-owner:demo'))).toHaveLength(3)
+  })
+
   it('reconstructs as-of episodes without post-decision hindsight and distinguishes owner sources', () => {
     const record = makeDemoCard('DEMO-1', {}, [
       {

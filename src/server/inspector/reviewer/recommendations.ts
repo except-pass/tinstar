@@ -119,7 +119,7 @@ function formatExceptionQuestion(verdict: InspectorVerdict): string | null {
   const { owner, what_was_done } = comparison
   return [
     key_question,
-    `What the owner said (${owner.day}, recorded by ${owner.recorder}): ${owner.text}`,
+    ...(owner ? [`What the owner said (${owner.day}, recorded by ${owner.recorder}): ${owner.text}`] : []),
     `What was done: ${what_was_done}`,
   ].join('\n')
 }
