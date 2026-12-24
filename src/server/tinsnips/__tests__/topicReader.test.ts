@@ -250,13 +250,19 @@ it('reads a card without an edit time again after five minutes, but not during a
 })
 
 it('keeps the topics when the board could not be listed completely', async () => {
-  const { keys, listing, reads, shown, finished } = await board(3, { hold: false })
+  const { keys, listing, reads, source, keeper, shown, finished } = await board(3, { hold: false })
   await shown()
   await finished()
   await tick()
   listing.answer = () => { throw new Error('Sample fault') }
-  expect(await shown(true)).toMatchObject({ cards: keys, reading: undefined, answer: { coverage: { complete: false, read: 0 } } })
+  expect(await shown(true)).toMatchObject({ cards: keys, reading: undefined, answer: { coverage: { complete: false, reason: 'Queue search failed' } } })
   expect(reads).toEqual(keys)
+  source.readHold = async () => ({ kind: 'other', text: 'Card left review' })
+  keeper.invalidate('live', [keys[0]!])
+  await shown(true)
+  const { cards, answer } = await finished()
+  expect(cards).toEqual(keys.slice(1))
+  expect(answer.cards.find(card => card.card_key === keys[0])).toMatchObject({ eligible: false, destination: null, topic: null })
 })
 
 it('leaves out a test card that is not allowed without naming it', async () => {
@@ -410,4 +416,18 @@ it('removes an old stored list a day after a newer one took its place, but not o
   // The last one was the current list until now, so a page may still show it.
   const now = await take()
   expect([old, started, finished, last, now].map(id => Boolean(store.snapshot(id)))).toEqual([false, true, false, true, true])
+})
+
+it('still says that the list is incomplete after one more finished card arrives', async () => {
+  const { keys, listing, waiting, releaseAll, shown, finished } = await board(3)
+  await shown()
+  waiting.splice(0, 2).forEach(go => go())
+  await tick()
+  listing.answer = () => { throw new Error('Sample fault') }
+  const gap = { coverage: { complete: false, reason: 'Queue search failed' } }
+  expect(await shown(true)).toMatchObject({ cards: keys.slice(0, 2), answer: gap })
+  releaseAll()
+  const end = await finished()
+  expect(end).toMatchObject({ cards: keys, answer: gap })
+  expect(end.answer.cards).toHaveLength(3)
 })

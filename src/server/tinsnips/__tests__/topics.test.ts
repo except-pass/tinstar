@@ -283,12 +283,12 @@ it('does not delay the list while a topic card is still being read', async () =>
     expect(first.topics).toEqual([{ name: 'Checkout', cards: [], reading: { left: 1, total: 1 } }])
     expect(first.topics_reading).toEqual({ done: 0, total: 1 })
     expect(first.cards.find(card => card.card_key === 'DEMO-241')?.topic ?? null).toBeNull()
-    expect(reads.filter(key => key !== 'DEMO-241')).toEqual([])
     release()
     const listed = await queue('192.0.2.10')
     expect(listed.topics?.[0]?.cards[0]?.card_key).toBe('DEMO-241')
     expect(listed.topics_reading).toBeUndefined()
-    expect(reads.every(key => key === 'DEMO-241')).toBe(true)
+    // Reading the other cards ahead does not read this one a second time.
+    expect(reads.filter(key => key === 'DEMO-241')).toHaveLength(1)
   } finally { release() }
 })
 

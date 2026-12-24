@@ -59,6 +59,7 @@ export interface CardSource {
   resolveCard?(cardKey: string): Promise<InspectorCardTarget | null>
   readFacts?(target: InspectorCardTarget): Promise<CardFacts>
   readHold?(target: InspectorCardTarget): Promise<TinsnipsHold | null>
+  /** Throws when the attachments could not be listed. For playing, such a list is empty. */
   listMedia?(target: InspectorCardTarget, packet: ReviewPacket): Promise<TinsnipsMediaDescriptor[]>
   playbackMedia?(target: InspectorCardTarget): Promise<TinsnipsMediaDescriptor[]>
   openMedia?(target: InspectorCardTarget, mediaId: string, range?: string, signal?: AbortSignal): Promise<OpenedMedia>
@@ -213,10 +214,10 @@ export class JiraCardSource implements CardSource {
       has_blocker: Boolean(result.card.blocker || (result.card as { prerequisite?: unknown }).prerequisite) }
   }
 
-  playbackMedia(target: InspectorCardTarget) { return this.listMedia(target) }
+  playbackMedia(target: InspectorCardTarget) { return this.listMedia(target).catch(() => []) }
 
   async listMedia(target: InspectorCardTarget): Promise<TinsnipsMediaDescriptor[]> {
-    const attachments = await this.jiraTarget.listAttachments(target.id).catch(() => [])
+    const attachments = await this.jiraTarget.listAttachments(target.id)
     return attachments
       .filter(item => !/^tinstar-contract-[a-f0-9-]+\.json$/i.test(item.filename))
       .map(item => ({
@@ -380,10 +381,10 @@ export class RemoteTinStarSource implements CardSource {
     return result.data.attachments.filter(item => !/^tinstar-contract-[a-f0-9-]+\.json$/i.test(item.filename))
   }
 
-  playbackMedia(target: InspectorCardTarget) { return this.listMedia(target) }
+  playbackMedia(target: InspectorCardTarget) { return this.listMedia(target).catch(() => []) }
 
   async listMedia(target: InspectorCardTarget): Promise<TinsnipsMediaDescriptor[]> {
-    return (await this.attachments(target).catch(() => [])).map(item => ({
+    return (await this.attachments(target)).map(item => ({
       media_id: item.id, card_key: target.key, filename: item.filename, mime_type: item.mime_type,
       size_bytes: item.size, duration_s: null, access: 'available', access_reason: null, current: true,
       media_url: `/api/tinsnips/media/${encodeURIComponent(target.key)}/${item.id}`,

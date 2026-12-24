@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { flushSync } from 'react-dom'
 import { afterEach, expect, it, vi } from 'vitest'
 import { SampleTinSnipsClient } from './sampleClient'
@@ -103,6 +103,7 @@ it('keeps the reading place when the owner comes back from a link', async () => 
   fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
   const dialog = await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
   const body = dialog.querySelector('.body')!
+  fireEvent.click(within(dialog).getByText('more'))
   body.scrollTop = 300
   fireEvent.click(dialog.querySelector('a[target="_blank"]')!)
   expect(loadReturnState()?.cardId).toBe('DEMO-201')
@@ -181,6 +182,7 @@ it('opens a thrown-away page again at the reading place, with the same parts ope
   fireEvent.click(await screen.findByRole('heading', { level: 3, name: title }))
   const dialog = await screen.findByRole('dialog', { name: title })
   const parts = () => [...screen.getByRole('dialog', { name: title }).querySelectorAll('details')].map(item => item.open)
+  fireEvent.click(within(dialog).getByText('more'))
   expect(parts().length).toBeGreaterThan(1)
   dialog.querySelectorAll('details').forEach((item, index) => { item.open = index < 2 })
   const before = parts()
@@ -206,7 +208,7 @@ it('opens a thrown-away page again at the reading place, with the same parts ope
   expect(body.scrollTop).toBe(120)
 })
 
-it('keeps "more" closed after loading again when only a part inside it was open', async () => {
+it('keeps "more" open when a part inside it is closed, also after loading again', async () => {
   const title = 'Confirm sample cart footer spacing'
   const parts = () => {
     const more = screen.getByText('more', { selector: 'summary' }).closest('details')!
@@ -215,19 +217,22 @@ it('keeps "more" closed after loading again when only a part inside it was open'
   const first = render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
   fireEvent.click(await screen.findByRole('heading', { level: 3, name: title }))
   const dialog = await screen.findByRole('dialog', { name: title })
+  fireEvent.click(within(dialog).getByText('more'))
   parts().nested.open = true
   fireEvent(parts().nested, new Event('toggle'))
-  expect(parts().more.open).toBe(false)
+  parts().nested.open = false
+  fireEvent(parts().nested, new Event('toggle'))
+  expect(parts().more.open).toBe(true)
   fireEvent.click(dialog.querySelector('a[target="_blank"]')!)
   window.dispatchEvent(new Event('pagehide'))
   first.unmount()
 
   render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
   await screen.findByRole('dialog', { name: title })
-  await waitFor(() => expect(parts().nested.open).toBe(true))
+  await waitFor(() => expect(parts().more.open).toBe(true))
+  expect(parts().nested.open).toBe(false)
   fireEvent(parts().nested, new Event('toggle'))
-  expect(parts().more.open).toBe(false)
-  expect(parts().nested.open).toBe(true)
+  expect(parts().more.open).toBe(true)
 })
 
 it('opens at the reading place when the fresh card is shown before the page has taken over the saved state', async () => {
@@ -241,7 +246,11 @@ it('opens at the reading place when the fresh card is shown before the page has 
   // The first read is the one ahead of time. The second answer is shown at once, ahead of all other changes.
   client.loadCard = id => {
     if (id !== 'DEMO-201' || ++reads !== 2) return load(id)
-    return { then: (show: (value: typeof answer) => void) => { flushSync(() => show(answer)); return Promise.resolve() } } as unknown as ReturnType<typeof load>
+    const shown = {
+      then: (show: (value: typeof answer) => void) => { flushSync(() => show(answer)); return Promise.resolve() },
+      finally: () => shown,
+    }
+    return shown as unknown as ReturnType<typeof load>
   }
   render(<TinSnipsApp client={client} />)
   const dialog = await screen.findByRole('dialog', { name: title })

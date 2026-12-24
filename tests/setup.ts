@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { afterEach } from 'vitest'
 
 /**
  * No test may touch the developer's real `~/.config/tinstar`.
@@ -35,3 +36,7 @@ if (typeof HTMLDialogElement !== 'undefined') {
     this.dispatchEvent(new Event('close'))
   }
 }
+
+afterEach(() => {
+  try { globalThis.localStorage?.clear() } catch { /* node tests have no page store */ }
+})

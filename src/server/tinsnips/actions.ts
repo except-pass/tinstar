@@ -48,6 +48,7 @@ type RecordEntry = { request: unknown; login: string; answer: Operation; writes:
 const now = () => new Date().toISOString()
 const changed = 'The card changed or is no longer eligible. Review it again.'
 const unread = 'The card could not be read. It stays on the list.'
+const notChecked = 'The card could not be checked just now. Nothing was changed.'
 const topicChanged = 'The card changed. It stays on the list.'
 const topicLineChanged = 'The line changed. It stays on the list.'
 const topicMissing = 'This card is not on the list.'
@@ -224,7 +225,7 @@ export class Actions {
     }
     const target = await resolveCardTarget(scope.source, frozen.card_key)
     if (!target || target.id !== frozen.target_id) throw new Conflict(changed)
-    const raw = await scope.source.readPacket(target)
+    const raw = await scope.source.readPacket(target).catch(() => { throw new Refused(notChecked) })
     const hold = cardHold(raw, await scope.source.readHold?.(target))
     if (raw.read_failed || hold?.kind === 'unreadable') throw new Conflict(unread)
     const live = scope.source.kind === 'live'
@@ -304,7 +305,6 @@ export class Actions {
         const row = snapshot.data.cards.find(row => row.card_key === ref.card_key)
         const destination = approvalDestination(row?.destination)
         if (row?.question_incomplete) throw new Conflict(QUESTION_INCOMPLETE)
-        if (scope.source.kind === 'live' && row && row.live_action_allowed === false) throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
         if (row) await this.assertLiveCard(scope, row.card_key)
         if (!row || !row.comment_marks || (ref.result_version !== undefined && ref.result_version !== row.result_version)
           || (ref.text_version !== undefined && ref.text_version !== row.text_version)
@@ -400,7 +400,7 @@ export class Actions {
       const fromTopic = request.path === 'request_changes' && topicEntry
       const packet = fromTopic ? await this.checkTopicApproval(scope, { ...request, ...topicEntry, target_id: target.id,
         text_version: request.text_version, comment_marks: request.comment_marks } as unknown as Selection['items'][number])
-        : await scope.source.readPacket(target)
+        : await scope.source.readPacket(target).catch(() => { throw new Refused(notChecked) })
       if (packet.packet_version !== request.packet_version || packet.review_cycle_id !== request.review_cycle_id
         || packet.card_key !== request.card_key || (request.text_version !== undefined && textVersion(packet) !== request.text_version)) throw new Conflict(changed)
       if (request.path !== 'later' && !fromTopic) {

@@ -318,6 +318,7 @@ export function startServer(opts: ServerOptions) {
       log.info('server', `Tinstar running at ${url} (bound to ${bound.join(', ')})`)
       console.log(`\n  Tinstar running at ${url} (bound to ${bound.join(', ')})\n`)
       void getReachCoordinator().onListening(port).catch(err => log.warn('reach', `reconcile failed: ${(err as Error).message}`))
+      if (liveTinsnipsSource.jiraTarget) void tinsnips.warmLive().catch(() => {})
       if (opts.open) {
         const { execFile } = await import('node:child_process')
         execFile(process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start' : 'xdg-open', [url])

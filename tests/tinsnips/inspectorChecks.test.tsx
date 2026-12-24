@@ -23,6 +23,7 @@ it('lists what Inspector found, with its proof links, on a card without a list o
     restore={null} busy={false} actionError={null} receiptMessage={null} refreshing={false} remainingApprovals={0} onClose={none} onSkip={none}
     onApprove={none} onStageApproval={none} onRefreshEvidence={none} onLeaveForEvidence={none} onRestoreUsed={none} onApproveRest={none} />)
   fireEvent.click(screen.getByText('more'))
+  fireEvent.click(screen.getByText(/Checks and evidence/))
   expect(screen.getByText('2 checks')).toBeInTheDocument()
   expect(screen.queryByText(/OMITTED|no-criteria|Named nowhere/)).not.toBeInTheDocument()
   const row = (name: string) => within(screen.getByText(name).closest('.check') as HTMLElement)
