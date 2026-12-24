@@ -24,6 +24,7 @@ import {
   planDraftSchema,
   verifiedCardSentence,
   cleanCardCriterion,
+  withFreeTextOverflow,
   wrapUntrustedCardData,
   type PlanDraft,
 } from './criteria'
@@ -835,7 +836,8 @@ export async function reviewSinglePacket(
 
   const runTempDir = mkdtempSync(join(tmpdir(), 'tinstar-inspector-run-'))
   try {
-    let packet = { ...context.packet, plan: context.packet.plan.flatMap(cleanCardCriterion) }
+    const overflow = context.packet.plan[0]?.free_text_overflow
+    let packet = { ...context.packet, plan: withFreeTextOverflow(context.packet.plan.flatMap(cleanCardCriterion), overflow) }
     const request = { model, env, timeoutMs: options.timeoutMs ?? DEFAULT_REVIEWER_TIMEOUT_MS }
     const recordedOwnerDecisions = extractRecordedOwnerDecisions(context.recentComments ?? [], context.cardUrl)
     const sources = { description: context.cardDescription ?? '', decisions: recordedOwnerDecisions }
@@ -860,7 +862,7 @@ export async function reviewSinglePacket(
       if (plan.length) {
         packet = {
           ...packet,
-          plan,
+          plan: withFreeTextOverflow(plan, overflow),
           recommendation: {
             ...packet.recommendation,
             remaining_question: recordedHold ? packet.recommendation.remaining_question : null,
@@ -1030,7 +1032,7 @@ export async function reviewSinglePacket(
         const planIds = plan.map(c => c.criterion_id)
         packet = {
           ...packet,
-          plan,
+          plan: withFreeTextOverflow(plan, overflow),
           ...(stillPlaceholder ? {
             recommendation: {
               ...packet.recommendation,

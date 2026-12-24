@@ -44,6 +44,11 @@ function verifiedExcerpts(text: string, quote: string): string[] {
   return cleanRuns(text, start, start + quote.length).map(run => run.trim()).filter(Boolean)
 }
 
+export function withFreeTextOverflow(plan: PlanCriterion[], overflow: PlanCriterion['free_text_overflow']): PlanCriterion[] {
+  if (overflow && plan[0]) plan[0] = { ...plan[0], free_text_overflow: overflow }
+  return plan
+}
+
 export function cleanCardCriterion(criterion: PlanCriterion): PlanCriterion[] {
   const { source_kind, outcome, setup } = criterion
   if (source_kind !== 'listed' && source_kind !== 'free_text' && source_kind !== 'title') return [criterion]

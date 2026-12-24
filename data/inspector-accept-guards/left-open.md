@@ -1,5 +1,5 @@
 # Inspector review
 
-Round 2 settled R4–R8 and R10–R14. The final fix round covers R17–R20 only.
+Round 2 settled R4–R8 and R10–R14. The next round addressed R17–R20. The final round addressed R21 for both rebuilt and supplied plans.
 
-No wording or style changes remain proposed for these four findings. The outer pipeline owns validation and delivery.
+No selected findings remain open. The outer pipeline owns validation and delivery.

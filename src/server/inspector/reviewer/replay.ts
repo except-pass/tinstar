@@ -1,5 +1,5 @@
 import { NO_CRITERIA_ID, type PlanCriterion, type ReviewPacket } from '../../../shared/reviewPacket'
-import { withoutReviewerCommands } from './criteria'
+import { withFreeTextOverflow, withoutReviewerCommands } from './criteria'
 import { cardProjects, extractRelatedKeys } from './history'
 import { retrievePlaybookLessons } from './playbook'
 import {
@@ -145,11 +145,8 @@ export function extractCardCriteria(episode: ReviewEpisode): PlanCriterion[] {
     }))
   }
 
-  const tagged: Array<{
-    text: string
-    sourceKind: CriterionSourceKind
-    freeTextOverflow?: { total: number; cap: number }
-  }> = []
+  const tagged: Array<{ text: string; sourceKind: CriterionSourceKind }> = []
+  let overflow: { total: number; cap: number } | undefined
 
   // 1. Structured markdown contract `# Acceptance criteria` (unchanged)
   if (asOfInput.contractText) {
@@ -174,14 +171,10 @@ export function extractCardCriteria(episode: ReviewEpisode): PlanCriterion[] {
     if (tagged.length === 0) {
       // Free text (including bullets without a criteria heading): always add card title first, then every sentence up to FREE_TEXT_SENTENCE_CAP.
       const sentences = splitFreeTextSentences(desc)
-      const overflow = sentences.length > FREE_TEXT_SENTENCE_CAP
-        ? { total: sentences.length, cap: FREE_TEXT_SENTENCE_CAP }
-        : undefined
-      tagged.push({
-        text: asOfInput.cardTitle,
-        sourceKind: 'title',
-        ...(overflow ? { freeTextOverflow: overflow } : {}),
-      })
+      if (sentences.length > FREE_TEXT_SENTENCE_CAP) {
+        overflow = { total: sentences.length, cap: FREE_TEXT_SENTENCE_CAP }
+      }
+      tagged.push({ text: asOfInput.cardTitle, sourceKind: 'title' })
       for (const sentence of sentences.slice(0, FREE_TEXT_SENTENCE_CAP)) {
         if (sentence.toLowerCase() === asOfInput.cardTitle.trim().toLowerCase()) continue
         tagged.push({ text: sentence, sourceKind: 'free_text' })
@@ -205,7 +198,7 @@ export function extractCardCriteria(episode: ReviewEpisode): PlanCriterion[] {
 
   const empty = deduped.length === 0
   if (empty) deduped.push({ text: 'The card states no criteria.', sourceKind: 'title' })
-  return deduped.map((item, index) => {
+  const plan = deduped.map((item, index): PlanCriterion => {
     const id = empty ? NO_CRITERIA_ID : `AC-${String(index + 1).padStart(2, '0')}`
     return {
       criterion_id: id,
@@ -228,9 +221,9 @@ export function extractCardCriteria(episode: ReviewEpisode): PlanCriterion[] {
       owner_reserved: null,
       release_checks: [],
       source_kind: empty ? 'placeholder' : item.sourceKind,
-      ...(item.freeTextOverflow ? { free_text_overflow: item.freeTextOverflow } : {}),
     }
   })
+  return withFreeTextOverflow(plan, overflow)
 }
 
 /**
