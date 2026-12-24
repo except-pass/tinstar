@@ -401,6 +401,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
 
   useEffect(() => {
     const save = () => {
+      // A decision about this card is on its way. After loading again it must not open by itself.
+      if (busy) return clearReturnState()
       if (!queue || !current || !detail) return
       saveReturnState({
         cardId: current.id,
@@ -417,7 +419,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     }
     window.addEventListener('pagehide', save)
     return () => window.removeEventListener('pagehide', save)
-  }, [queue, current, detail, flow, restore])
+  }, [queue, current, detail, flow, restore, busy])
 
   useEffect(() => {
     if (!current) return
@@ -646,6 +648,13 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const openTakenOut = useRef<string | null>(null)
   useEffect(() => {
     const id = current?.id ?? null
+    // Skipped elsewhere, or before the page was loaded again. The list shows it under the skipped cards.
+    if (current?.group === 'skipped' && !busy) {
+      openTakenOut.current = null
+      closeDetail()
+      dropCardHistory()
+      return
+    }
     if (!id || taken[id]) {
       openTakenOut.current = id
       return
@@ -655,7 +664,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     closeDetail()
     dropCardHistory()
     setMessage('This card changed.')
-  }, [taken, current?.id, busy])
+  }, [taken, current?.id, current?.group, busy])
 
   const advance = () => {
     setChangedMeanwhile(false)

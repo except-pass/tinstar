@@ -12,8 +12,11 @@ export function tinsnipsStorePath(root = getConfigRoot()): string {
   return join(root, 'tinsnips', 'tinsnips.sqlite')
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000
+
 export class TinsnipsStore {
   readonly db: SqliteDatabase
+  private snapshotsRemovedAt = 0
 
   constructor(path = tinsnipsStorePath()) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
@@ -242,6 +245,25 @@ export class TinsnipsStore {
         taken_at = excluded.taken_at,
         payload = excluded.payload
     `).run(snapshotId, scope, takenAt, JSON.stringify(payload))
+    this.removeOldSnapshots()
+  }
+
+  /** At most 20 each minute. An acceptance that was started and is not finished keeps its list. */
+  private removeOldSnapshots() {
+    const now = Date.now()
+    if (now - this.snapshotsRemovedAt < 60_000) return
+    this.snapshotsRemovedAt = now
+    this.db.prepare(`
+      DELETE FROM snapshots WHERE snapshot_id IN (
+        SELECT snapshot_id FROM snapshots WHERE scope = 'expired' AND taken_at < ? AND snapshot_id NOT IN (
+          SELECT json_extract(selections.payload, '$.snapshot_id') FROM selections
+          LEFT JOIN submissions USING (selection_id)
+          LEFT JOIN operations USING (operation_id)
+          WHERE json_extract(selections.payload, '$.snapshot_id') IS NOT NULL
+            AND json_extract(operations.payload, '$.answer.reconciled') IS NOT 1
+        ) LIMIT 20
+      )
+    `).run(new Date(now - DAY_MS).toISOString())
   }
 
   snapshot(snapshotId: string): unknown | null {
@@ -249,8 +271,9 @@ export class TinsnipsStore {
     return row ? JSON.parse(row.payload) : null
   }
 
+  /** An open page may still show an expired list, so its day begins now and not when it was read. */
   invalidateSnapshots(scope: string) {
-    this.db.prepare("UPDATE snapshots SET scope = 'expired' WHERE scope = ?").run(scope)
+    this.db.prepare("UPDATE snapshots SET scope = 'expired', taken_at = ? WHERE scope = ?").run(new Date().toISOString(), scope)
   }
 
   latestSnapshot(scope: string): { snapshot_id: string; payload: unknown } | null {

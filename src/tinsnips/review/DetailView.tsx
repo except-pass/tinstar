@@ -325,7 +325,7 @@ export function DetailView({
         ) : null}
         {actionError ? <p className="action-error">{actionError}</p> : null}
         <div className="card-layout">
-          {fromTopic && (!hasVisual || sourceNotice) ? null : <figure className="jump" id="visual">
+          {(fromTopic && (!hasVisual || sourceNotice)) || (gathering && mediaMessage === missing) ? null : <figure className="jump" id="visual">
             {mediaMessage ? (
               <p className="subtitle" role={failed ? 'alert' : undefined}>
                 {mediaMessage}

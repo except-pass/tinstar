@@ -80,7 +80,7 @@ async function board(count: number, options: { hold?: boolean; edited?: string |
     throw new Error('The reading did not end')
   }
   const holdAgain = () => { gate.hold = true }
-  return { packets, source, keys, targets, listing, topics, topicsFile, reads, most, waiting, releaseAll, holdAgain, newKeeper, keeper, shown, finished }
+  return { store, packets, source, keys, targets, listing, topics, topicsFile, reads, most, waiting, releaseAll, holdAgain, newKeeper, keeper, shown, finished }
 }
 
 const sorted = (keys: string[]) => [...keys].sort()
@@ -396,4 +396,18 @@ it('keeps the number of a half-read topic in the list that is restored after a r
   await shown()
   const restored = await shown(false, newKeeper())
   expect(restored.answer.topics![0]!.reading).toEqual({ left: 2, total: 3 })
+})
+
+it('removes an old stored list a day after a newer one took its place, but not one of an unfinished acceptance', async () => {
+  const { keeper, source, store } = await board(1, { hold: false })
+  const take = async () => (await keeper.queue(source, { wait: true })).answer.snapshot_id
+  const [old, started, finished, last] = [await take(), await take(), await take(), await take()]
+  store.saveSelection('selection-1', { snapshot_id: started })
+  store.saveSelection('selection-2', { snapshot_id: finished })
+  store.claim('selection-2', 'operation-2')
+  store.saveOperation('operation-2', { answer: { items: [] } } as unknown as Parameters<typeof store.saveOperation>[1])
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 25 * 60 * 60 * 1000 })
+  // The last one was the current list until now, so a page may still show it.
+  const now = await take()
+  expect([old, started, finished, last, now].map(id => Boolean(store.snapshot(id)))).toEqual([false, true, false, true, true])
 })
