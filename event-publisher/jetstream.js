@@ -122,7 +122,36 @@ function relayFrame(journal, config, event) {
   if (!config.eventTypes.has(event.event_type) || event.stateObservation || event.inboxDelivery || restrictedComment(event)) return
   const { jiraOwnerRoute: _, jiraOwnerNotice: _notice, ...fact } = event
   if (fact.event_type === 'ticket.blockerCondition.changed') fact.change = { field: 'blockerCondition' }
+  if (fact.event_type === 'ticket.comment.created') {
+    return { ...commentFactNotice(fact), kind: 'fact', topic: factTopic(event) }
+  }
   return { ...fact, kind: 'fact', topic: factTopic(event) }
+}
+
+const commentReferenceKeys = ['interface', 'issue_id', 'issue_key', 'webhook_event', 'comment_id', 'issue_status']
+const commentFactKeys = ['schema', 'source', 'subject', 'observed_at', 'occurred_at', 'observation', 'event_type', 'event_id']
+
+function pickKnown(source, keys) {
+  const out = {}
+  if (!source || typeof source !== 'object') return out
+  for (const key of keys) {
+    if (Object.hasOwn(source, key) && source[key] !== undefined) out[key] = source[key]
+  }
+  return out
+}
+
+function commentFactNotice(fact) {
+  const change = fact.change && typeof fact.change === 'object' ? fact.change : {}
+  const evidenceIn = fact.evidence && typeof fact.evidence === 'object' ? fact.evidence : null
+  const evidence = {}
+  if (evidenceIn && Object.hasOwn(evidenceIn, 'confidence_basis')) evidence.confidence_basis = evidenceIn.confidence_basis
+  const source_reference = pickKnown(evidenceIn?.source_reference, commentReferenceKeys)
+  if (Object.keys(source_reference).length) evidence.source_reference = source_reference
+  return {
+    ...pickKnown(fact, commentFactKeys),
+    change: { field: typeof change.field === 'string' ? change.field : 'comment' },
+    ...(Object.keys(evidence).length ? { evidence } : {}),
+  }
 }
 
 export async function publishPage(journal, config, js, sequence, signal) {

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import {
   EVENTER_CONTRACT_SCHEMA,
   eventerFamilies,
+  type EventerCondition,
   type EventerListenerAction,
   type EventerSourceHealth,
 } from '../../shared/eventer'
@@ -63,7 +64,7 @@ export interface EventerServiceOptions {
 const builtinFamilyCatalog = [
   {
     family: 'jira',
-    event_types: ['ticket.created', 'ticket.status.changed', 'ticket.owner.changed', 'ticket.blockerCondition.changed', 'ticket.dependency.changed', 'ticket.actor.waiting', 'ticket.tend.wake'],
+    event_types: ['ticket.created', 'ticket.status.changed', 'ticket.owner.changed', 'ticket.blockerCondition.changed', 'ticket.comment.created', 'ticket.dependency.changed', 'ticket.actor.waiting', 'ticket.tend.wake'],
     fields: ['issue_id', 'issue_key', 'status', 'owner', 'field', 'environment', 'subject.type', 'subject.id', 'source_id'],
   },
   {
@@ -112,6 +113,17 @@ const builtinFamilyCatalog = [
     fields: ['environment', 'subject.type', 'subject.id', 'source_id'],
   },
 ] as const
+
+function namedWakeTypes(condition: EventerCondition): string[] {
+  if (condition.type === 'next_occurrence' || condition.type === 'count') {
+    return condition.event_type ? [condition.event_type] : []
+  }
+  if (condition.type === 'current_state') return [condition.topic]
+  if (condition.type === 'all_of' || condition.type === 'any_of') {
+    return condition.parts.flatMap(part => part.kind === 'current_truth' ? [part.topic] : part.kind === 'event_in_window' && part.event_type ? [part.event_type] : [])
+  }
+  return []
+}
 
 function grantTargetId(mate: string, home: string): string {
   return 'target:grant:' + createHash('sha256').update(JSON.stringify([mate, home])).digest('hex')
@@ -707,6 +719,7 @@ export class EventerService {
         const deliveries = this.store.listDeliveriesForListener(listener.listener_id)
         const latestDelivery = deliveries[0]
         const pre = await adapter.readPreWaitCard(input.card_id, input.blocker, input.next_check_in).catch(() => null)
+        const warning = this.unseenWakeWarning(listener.condition)
         return {
           outcome: 'saved' as const,
           code: 'already-saved' as const,
@@ -732,6 +745,7 @@ export class EventerService {
           deadline_at: deadlineForLifetime(listener.lifetime),
           listener,
           ...(latestDelivery ? { delivery: latestDelivery } : {}),
+          ...(warning ? { warning } : {}),
         }
       }
       if (intent.phase === 'failed' || intent.phase === 'cancelled') return this.stoppedCardWait(intent)
@@ -890,6 +904,7 @@ export class EventerService {
       : armed.listener
     const first = armed.deliveries[0]
     const delivery = first && (this.store.getDelivery(first.delivery_id)?.delivery ?? first)
+    const warning = this.unseenWakeWarning(listener.condition)
 
     return {
       outcome: 'saved' as const,
@@ -916,6 +931,7 @@ export class EventerService {
       deadline_at: deadlineForLifetime(listener.lifetime),
       listener,
       ...(delivery ? { delivery } : {}),
+      ...(warning ? { warning } : {}),
     }
   }
 
@@ -997,8 +1013,14 @@ export class EventerService {
   }
 
   private inventory(sources: EventerSourceHealth[]) {
+    const publishing = this.publisher?.catalog() ?? { enabled: false as const }
     return {
-      publishing: this.publisher?.catalog() ?? { enabled: false },
+      publishing: 'types' in publishing
+        ? {
+            ...publishing,
+            types: publishing.types.map(type => ({ ...type, last_seen_at: this.store.lastSeenAtForType(type.event_type) })),
+          }
+        : publishing,
       inventory: [
         ...eventerFamilies.map(family => {
           const reports = sources.filter(s => s.family === family)
@@ -1048,11 +1070,15 @@ export class EventerService {
       }
       const families = builtinFamilyCatalog
         .filter(f => !input.family || f.family === input.family)
-        .map(f => ({
-          family: f.family,
-          event_types: [...new Set([...f.event_types, ...(observedTypesByFamily.get(f.family) ?? [])])],
-          fields: [...new Set([...f.fields, ...(observedFieldsByFamily.get(f.family) ?? [])])],
-        }))
+        .map(f => {
+          const event_types = [...new Set([...f.event_types, ...(observedTypesByFamily.get(f.family) ?? [])])]
+          return {
+            family: f.family,
+            event_types,
+            last_seen_at: Object.fromEntries(event_types.map(type => [type, this.store.lastSeenAt(type)])),
+            fields: [...new Set([...f.fields, ...(observedFieldsByFamily.get(f.family) ?? [])])],
+          }
+        })
       const sources = input.family
         ? snapshot.coverage.sources.filter((s: EventerSourceHealth) => s.family === input.family)
         : snapshot.coverage.sources
@@ -1340,6 +1366,7 @@ export class EventerService {
           delivery = this.store.getDelivery(delivery.delivery_id)?.delivery ?? delivery
         }
 
+        const warning = this.unseenWakeWarning(input.condition)
         return {
           ok: true as const,
           outcome: reg.duplicate ? 'duplicate_operation' as const : reg.listener.status,
@@ -1354,6 +1381,7 @@ export class EventerService {
           deadline_at: deadlineForLifetime(reg.listener.lifetime),
           listener: reg.listener,
           delivery,
+          ...(warning ? { warning } : {}),
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Subscription could not be armed'
@@ -1415,6 +1443,15 @@ export class EventerService {
     } catch (error) {
       return this.mapMutationError(error)
     }
+  }
+
+  private unseenWakeWarning(condition: EventerCondition): string | undefined {
+    const published = this.store.publisherTypes()
+    const unseen = namedWakeTypes(condition).filter(name =>
+      !published.some(type => type.event_type === name || name.startsWith(`${type.event_type}:`))
+      && !this.store.lastSeenAt(name))
+    if (!unseen.length) return undefined
+    return `No event of this type has reached the Eventer yet, so this wake-up may never fire: ${unseen.join(', ')}`
   }
 
   private mapMutationError(error: unknown) {
