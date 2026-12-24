@@ -116,7 +116,7 @@ export class Actions {
     if (pending) {
       const current = this.lookup(id)
       if (current && current.entry.login === login && current.entry.answer.items.length)
-        return tinsnipsOperationAnswerSchema.parse(current.entry.answer)
+        return tinsnipsOperationAnswerSchema.parse({ ...current.entry.answer, reconciled: false })
       await pending.catch(() => {})
     }
     const found = this.lookup(id)
@@ -259,24 +259,15 @@ export class Actions {
       if (!snapshot.success || snapshot.data.scope !== request.scope) throw new Conflict('Reload the queue before selecting cards.')
       const items = []
       if (request.purpose === 'topic') {
-        const file = this.topicFile(scope)
         for (const ref of request.items) {
-          const entry = file[ref.card_key]
           const listed = snapshot.data.topics?.flatMap(group => group.cards).find(card => card.card_key === ref.card_key)
           const row = snapshot.data.cards.find(card => card.card_key === ref.card_key)
-          if (!entry) throw new Conflict(topicMissing)
-          if (scope.source.kind === 'live' && (listed ?? row) && (listed ?? row)!.live_action_allowed === false) throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
-          if (listed ?? row) await this.assertLiveCard(scope, ref.card_key)
-          if (!listed || !row || !row.topic || row.topic !== entry.topic
-            || (ref.result_version !== undefined && ref.result_version !== row.result_version)
-            || (ref.text_version !== undefined && ref.text_version !== row.text_version)
-            || (ref.comment_marks && !sameComments(row.comment_marks, ref.comment_marks))
-            || row.packet_version !== ref.packet_version || row.hold || row.read_status !== 'found') throw new Conflict(topicChanged)
-          const destination = entry.destination
-          items.push({ comment_marks: entry.comment_marks, text_version: entry.text_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at ?? null,
+          if (!listed || !row || !row.topic) throw new Conflict(topicMissing)
+          const destination = listed.destination
+          items.push({ comment_marks: listed.comment_marks ?? row.comment_marks, text_version: listed.text_version ?? row.text_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at ?? null,
             approval_text: null, open_text: null, question: row.owner_question ?? null, review_cycle_id: row.review_cycle_id, packet_version: row.packet_version, contract_version: row.contract_version,
             build_revision: row.build_revision, verdict_currency: row.verdict_currency, destination, skip_path: row.skip_path,
-            verb: destination === 'Done' ? 'Accept Final' : 'Accept Review', topic: entry.topic, line: entry.line })
+            verb: destination === 'Done' ? 'Accept Final' : 'Accept Review', topic: row.topic, line: listed.line })
         }
       } else for (const ref of request.items) {
         const row = snapshot.data.cards.find(row => row.card_key === ref.card_key)
@@ -298,7 +289,7 @@ export class Actions {
         selection_id: randomUUID(), snapshot_id: request.snapshot_id, scope: request.scope, owner: login,
         purpose: request.purpose, filter: request.filter, items, destinations: items.map(({ card_key, verb, destination }) => ({ card_key, verb, destination })),
       })
-      for (const frozen of selection.items) await this.checkApproval(scope, frozen, request.purpose)
+      if (request.purpose !== 'topic') for (const frozen of selection.items) await this.checkApproval(scope, frozen, request.purpose)
       answer.selection_id = selection.selection_id
       scope.store.saveSelection(selection.selection_id, selection)
       this.save(scope, entry)

@@ -1,7 +1,7 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Icon } from './icons'
 import { ContextAnchor } from './links'
-import type { CardReceipt, TopicCard, TopicGroup } from './types'
+import type { CardReceipt, TopicGroup } from './types'
 
 interface TopicDialogProps {
   topic: TopicGroup
@@ -19,20 +19,13 @@ interface TopicDialogProps {
   onCloseReceipts: () => void
 }
 
-function destinationSentence(cards: TopicCard[]) {
-  const done = cards.filter(card => card.destination === 'Done').length
-  const waiting = cards.filter(card => card.destination === 'Waiting for Prod Release').length
-  if (done && waiting) {
-    return `${done} ${done === 1 ? 'card moves' : 'cards move'} to Done. ${waiting} ${waiting === 1 ? 'card moves' : 'cards move'} to Waiting for Prod Release.`
-  }
-  if (waiting) return `${waiting} ${waiting === 1 ? 'card moves' : 'cards move'} to Waiting for Prod Release.`
-  return `${done} ${done === 1 ? 'card moves' : 'cards move'} to Done.`
-}
-
 function resultSentence(receipts: CardReceipt[]) {
-  const accepted = receipts.filter(item => item.result === 'accepted').length
-  const left = receipts.length - accepted
-  return left ? `${accepted} accepted, ${left} left out` : `${accepted} accepted`
+  return (['accepted', 'skipped', 'failed', 'uncertain'] as const).flatMap(result => {
+    const count = receipts.filter(item => item.result === result).length
+    if (!count) return []
+    if (result === 'skipped') return [`${count} left out`]
+    return [`${count} ${result}`]
+  }).join(', ') || 'No receipts received'
 }
 
 export function TopicDialog({
@@ -51,8 +44,10 @@ export function TopicDialog({
   onCloseReceipts,
 }: TopicDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
+  const [confirming, setConfirming] = useState(false)
   const chosen = topic.cards.filter(card => ticked[card.id] !== false)
   const n = chosen.length
+  const acceptLabel = n === topic.cards.length ? `Accept all ${n}` : `Accept ${n}`
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -71,6 +66,7 @@ export function TopicDialog({
         event.preventDefault()
         if (busy) return
         if (receipts) onCloseReceipts()
+        else if (confirming) setConfirming(false)
         else onCancel()
       }}
     >
@@ -85,10 +81,15 @@ export function TopicDialog({
           <>
             <p role="status">{resultSentence(receipts)}</p>
             {receipts.filter(item => item.result !== 'accepted').map(item => (
-              <p key={item.id}>{item.id}: {item.reason ?? 'Left out.'}</p>
+              <p key={item.id}>{item.id}: {item.reason ?? (item.result === 'uncertain' ? 'The result is not known yet.' : 'Left out.')}</p>
             ))}
           </>
-        ) : topic.cards.map(card => {
+        ) : confirming ? chosen.map(card => (
+          <div key={card.id} className="topic-row">
+            <span className="topic-line">{card.line}</span>
+            <span className="topic-destination">{card.id} moves to {card.destination}.</span>
+          </div>
+        )) : topic.cards.map(card => {
           const on = ticked[card.id] !== false
           const stopTick = (event: { stopPropagation: () => void }) => { event.stopPropagation() }
           return (
@@ -129,12 +130,16 @@ export function TopicDialog({
           <button className="btn green" type="button" onClick={onCloseReceipts}>Close</button>
         ) : (
           <>
-            <p>{progress ?? (reading ? 'These cards are still being read.' : destinationSentence(chosen))}</p>
+            <p>{progress ?? (reading ? 'These cards are still being read.' : confirming ? 'Only these cards will be accepted.' : `${n} ${n === 1 ? 'card' : 'cards'} selected.`)}</p>
             {reading ? null : !actionsEnabled ? (
               <p className="notice">{liveActionsNotice ?? 'Live actions are switched off.'}</p>
-            ) : (
+            ) : confirming ? (
               <button className="btn green" type="button" onClick={onConfirm} disabled={n === 0 || busy}>
                 Accept {n}
+              </button>
+            ) : (
+              <button className="btn green" type="button" onClick={() => setConfirming(true)} disabled={n === 0 || busy}>
+                {acceptLabel}
               </button>
             )}
           </>

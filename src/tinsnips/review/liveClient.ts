@@ -72,7 +72,7 @@ async function writeWithReadBack<T>(post: () => Promise<T>, read: () => Promise<
       if (!isLostAnswer(again)) throw again
       const againFound = await read()
       if (againFound) return againFound
-      throw new Error(offlineNow() ? NEVER_ARRIVED : MAY_HAVE_ARRIVED)
+      throw new Error(MAY_HAVE_ARRIVED)
     }
   }
 }
@@ -211,20 +211,32 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return skipReceiptFrom(operation.data, input.cardId)
     }
     return writeWithReadBack(post, async () => {
-      const found = await this.readOperationAnswer(input.operationId)
+      const found = await this.readSettledOperation(input.operationId)
       return found ? skipReceiptFrom(found, input.cardId) : null
     })
   }
 
   async restoreSkip(cardId: string, skipId: string): Promise<void> {
-    await writeWithReadBack(async () => {
+    if (offlineNow()) throw new Error(NEVER_ARRIVED)
+    const post = async () => {
       const response = await apiFetch(`${TINSNIPS_API_BASE}/restore-skip`, {
         method: 'POST',
         headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
         body: JSON.stringify({ scope: this.scope, card_key: cardId, skip_id: skipId }),
       })
       await readOk(response, (value) => value)
-    }, async () => null)
+    }
+    try {
+      await post()
+    } catch (err) {
+      if (!isLostAnswer(err)) throw err
+      try {
+        const queue = await this.loadQueue()
+        const card = queue.cards.find(item => item.id === cardId)
+        if (!card || card.skipId !== skipId) return
+      } catch {}
+      throw new Error(MAY_HAVE_ARRIVED)
+    }
   }
 
   async approve(
@@ -281,15 +293,31 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return receiptsFrom(operation.data)
     }
 
-    return writeWithReadBack(postApprove, async () => {
-      const found = await this.readOperationAnswer(intent.approveOperationId)
+    const receipts = await writeWithReadBack(postApprove, async () => {
+      const found = await this.readSettledOperation(intent.approveOperationId)
       return found ? receiptsFrom(found) : null
     })
+    if (receipts.some(item => item.result === 'uncertain')) {
+      const settled = await this.readSettledOperation(intent.approveOperationId)
+      if (settled) return receiptsFrom(settled)
+    }
+    return receipts
   }
 
   async readOperation(id: string): Promise<CardReceipt[] | null> {
     const found = await this.readOperationAnswer(id)
     return found ? receiptsFrom(found) : null
+  }
+
+  private async readSettledOperation(id: string): Promise<TinsnipsOperationAnswer | null> {
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const found = await this.readOperationAnswer(id)
+      if (!found) return null
+      if (found.reconciled && found.items.every(item => item.result !== 'uncertain')
+        && (!found.skip || found.skip.result !== 'uncertain')) return found
+      await new Promise(resolve => setTimeout(resolve, 250))
+    }
+    return this.readOperationAnswer(id)
   }
 
   private async readOperationAnswer(id: string): Promise<TinsnipsOperationAnswer | null> {

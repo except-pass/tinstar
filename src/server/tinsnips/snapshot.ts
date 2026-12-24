@@ -5,12 +5,23 @@ import { tinsnipsQueueAnswerSchema, type TinsnipsQueueAnswer, type TinsnipsScope
 import type { ChapterService } from './chapters/service'
 import type { CardListResult, CardSource } from './source'
 import type { TinsnipsStore } from './store'
-import { buildQueueAnswer, cardHold, resultVersion, reusable, type QueueCopy } from './queue'
+import { buildQueueAnswer, cardHold, resultVersion, type QueueCopy } from './queue'
 import { runWithConcurrency } from '../inspector/reader'
 import { loadTinsnipsConfig } from './config'
 import { getConfigRoot } from '../configRoot'
 import { IsolatedSource } from './isolated'
-import { topicsForScope } from './topics'
+import { sameComments, topicsForScope } from './topics'
+
+function topicLinesMatch(answer: TinsnipsQueueAnswer, file: ReturnType<typeof topicsForScope>) {
+  for (const group of answer.topics ?? []) {
+    for (const card of group.cards) {
+      const entry = file[card.card_key]
+      if (!entry || entry.topic !== group.name || entry.line !== card.line || entry.destination !== card.destination
+        || entry.text_version !== card.text_version || !sameComments(entry.comment_marks, card.comment_marks)) return false
+    }
+  }
+  return true
+}
 
 interface CachedSnapshot {
   valid: boolean
@@ -46,13 +57,7 @@ export class SnapshotKeeper {
       void this.start(source).catch(() => {})
       return this.withAge(last)
     }
-    if (options.wait && this.topicFill.get(scope) && !this.inflight.get(scope)) {
-      await this.topicFill.get(scope)
-      const filled = this.memory.get(scope)
-      if (filled && this.current(filled, source)) return filled
-    }
     const snapshot = await this.start(source, options.onListed)
-    if (options.wait) await this.topicFill.get(scope)
     const latest = this.memory.get(scope) ?? snapshot
     if (!this.current(latest, source)) throw new Error('The review queue changed during the read.')
     return latest
@@ -62,9 +67,9 @@ export class SnapshotKeeper {
     const { scope, cards } = snapshot.answer
     if (this.memory.get(scope) !== snapshot || !snapshot.valid) return false
     const release = scope === 'live' ? readReleases(this.root) : undefined
-    const topicsFile = JSON.stringify(topicsForScope(scope, this.root ?? getConfigRoot(),
-      source instanceof IsolatedSource ? source.sampleTopics : undefined))
-    if (snapshot.topicsFile !== topicsFile) return false
+    const file = topicsForScope(scope, this.root ?? getConfigRoot(),
+      source instanceof IsolatedSource ? source.sampleTopics : undefined)
+    if (snapshot.topicsFile !== JSON.stringify(file) || !topicLinesMatch(snapshot.answer, file)) return false
     return cards.every(row => {
       if (row.packet_version && !row.comment_marks) return false
       const verdict = this.store.latestVerdict(row.card_key, String(row.target_id), release?.results)
@@ -95,8 +100,9 @@ export class SnapshotKeeper {
     if (!saved) return null
     const parsed = tinsnipsQueueAnswerSchema.safeParse(saved.payload)
     if (!parsed.success) return null
+    const file = topicsForScope(scope, this.root ?? getConfigRoot())
     const restored = { valid: true, answer: parsed.data, packets: new Map<string, ReviewPacket>(), copies: new Map<string, QueueCopy>(),
-      topicsFile: JSON.stringify(topicsForScope(scope, this.root ?? getConfigRoot())) }
+      topicsFile: topicLinesMatch(parsed.data, file) ? JSON.stringify(file) : '' }
     this.memory.set(scope, restored)
     return restored
   }
@@ -108,6 +114,12 @@ export class SnapshotKeeper {
 
   private start(source: CardSource, onListed?: (count: number) => void): Promise<CachedSnapshot> {
     const scope = source.kind
+    const filling = this.topicFill.get(scope)
+    const held = this.memory.get(scope)
+    if (filling && held && this.current(held, source)) {
+      if (onListed) onListed(held.answer.cards.length)
+      return Promise.resolve(held)
+    }
     const running = this.inflight.get(scope)
     if (running) {
       if (onListed) void this.counts.get(scope)?.then(onListed)
@@ -161,11 +173,13 @@ export class SnapshotKeeper {
       topics,
       deferTopicReads: source.kind === 'live',
       pendingTopics,
+      unreadTopics: this.memory.get(source.kind)?.answer.topic_unread,
     })
     const snapshot: CachedSnapshot = { valid: true, answer, packets, copies,
       topicsFile: JSON.stringify(topics) }
     if (pendingTopics.length) snapshot.answer = { ...answer, refreshing: true,
       topics_reading: { done: 0, total: pendingTopics.length } }
+    else if (answer.topic_unread?.length) snapshot.answer = { ...answer, topic_unread: answer.topic_unread }
     snapshot.pendingTopics = pendingTopics
     snapshot.liveActions = liveActions
     snapshot.liveActionCards = config.liveActionCards
@@ -190,8 +204,7 @@ export class SnapshotKeeper {
         const hold = cardHold(packet, await source.readHold?.(target))
         const facts = await source.readFacts?.(target).catch(() => null) ?? null
         snapshot.packets.set(target.key, packet)
-        if (reusable(packet, hold, facts, Boolean(source.readFacts)))
-          snapshot.copies.set(target.id, { lastEdited: target.lastEdited ?? '', packet, facts, hold })
+        snapshot.copies.set(target.id, { lastEdited: target.lastEdited ?? '', packet, facts, hold })
       } catch {
         failed.set(target.key, target.title)
       } finally {
@@ -207,18 +220,13 @@ export class SnapshotKeeper {
       source, store: this.store, liveActions: Boolean(snapshot.liveActions), packets,
       root: this.root ?? getConfigRoot(),
       liveActionCards: source.kind === 'isolated' ? null : snapshot.liveActionCards ?? null,
-      topics: snapshot.topics, deferTopicReads: source.kind === 'live',
+      topics: snapshot.topics, deferTopicReads: source.kind === 'live', filled: snapshot.copies,
     })
     if (!snapshot.valid) return
     const current = this.memory.get(source.kind)
     if (current && current !== snapshot && current.answer.snapshot_id !== snapshot.answer.snapshot_id) return
-    const listed = new Set((answer.topics ?? []).flatMap(group => group.cards.map(card => card.card_key)))
-    const unread = pending.flatMap(target => {
-      if (listed.has(target.key)) return []
-      const row = answer.cards.find(card => card.card_key === target.key)
-      if (!failed.has(target.key) && row?.packet_version && row.read_status === 'found') return []
-      return [{ card_key: target.key, title: failed.get(target.key) ?? target.title }]
-    })
+    const unread = pending.flatMap(target => failed.has(target.key)
+      ? [{ card_key: target.key, title: failed.get(target.key) ?? target.title }] : [])
     const finished = unread.length ? { ...answer, topic_unread: unread } : answer
     const next = { valid: true, answer: finished, packets, copies: copies.size ? copies : snapshot.copies, topicsFile: snapshot.topicsFile }
     this.memory.set(source.kind, next)

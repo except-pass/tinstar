@@ -124,7 +124,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     if (read !== queueRead.current) return next
     setQueueError(null)
     applyQueue(next)
-    if (next.topicsReading) return await followTopicReads(read) ?? next
+    if (next.topicsReading) {
+      void followTopicReads(read).catch((err: unknown) => {
+        if (read === queueRead.current) setQueueError(errorMessage(err, 'The finished cards could not be read.'))
+      })
+    }
     return next
   }
 
@@ -286,35 +290,58 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       if (mark !== 'batch') history.pushState({ tinsnips: 'batch' }, '')
       return
     }
+    if (topic) {
+      if (mark !== 'topic') history.pushState({ tinsnips: 'topic' }, '')
+      return
+    }
     if (leavingHistory.current) {
       leavingHistory.current = false
-      if (mark === 'sheet' || mark === 'batch') return
+      if (mark === 'sheet' || mark === 'batch' || mark === 'topic') return
     }
-    if (mark === 'sheet' || mark === 'batch') {
+    if (mark === 'sheet' || mark === 'batch' || mark === 'topic') {
       history.replaceState(current ? { tinsnips: current.id } : {}, '')
     }
-  }, [skipOpen, batch, current?.id])
+  }, [skipOpen, batch, topic, current?.id])
 
   useEffect(() => {
     const onBack = () => {
       const mark = (history.state as { tinsnips?: string } | null)?.tinsnips
       if (skipOpen && mark !== 'sheet') {
-        if (!busy) setSkipOpen(false)
+        if (busy) {
+          history.pushState({ tinsnips: 'sheet' }, '')
+          return
+        }
+        setSkipOpen(false)
         return
       }
       if (batch && mark !== 'batch') {
-        if (busy) return
+        if (busy) {
+          history.pushState({ tinsnips: 'batch' }, '')
+          return
+        }
         setBatch(null)
         setReceipts(null)
         setBatchError(null)
         batchIntent.current = null
         return
       }
+      if (topic && mark !== 'topic') {
+        if (busy) {
+          history.pushState({ tinsnips: 'topic' }, '')
+          return
+        }
+        setTopic(null)
+        setTopicReceipts(null)
+        setTopicError(null)
+        setTopicProgress(null)
+        topicIntent.current = null
+        return
+      }
       if (current && mark !== current.id) closeDetail()
     }
     window.addEventListener('popstate', onBack)
     return () => window.removeEventListener('popstate', onBack)
-  }, [skipOpen, batch, current, busy])
+  }, [skipOpen, batch, topic, current, busy])
 
   const leaveOverlay = () => {
     if ((history.state as { tinsnips?: string } | null)?.tinsnips) {
@@ -900,7 +927,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           ticked={topicTicks[topic.name] ?? Object.fromEntries(topic.cards.map(card => [card.id, true]))}
           receipts={topicReceipts}
           progress={topicProgress}
-          actionsEnabled={Boolean(liveQueue.sample || (liveQueue.liveActionsEnabled && topic.cards.every(card => card.liveActionAllowed)))}
+          actionsEnabled={Boolean(liveQueue.sample || (liveQueue.liveActionsEnabled && topic.cards.filter(card => topicTicks[topic.name]?.[card.id] !== false).every(card => card.liveActionAllowed)))}
           reading={Boolean(liveQueue.topicsReading) || topic.cards.some(card => !card.packetVersion)}
           liveActionsNotice={liveQueue.liveActionsNotice}
           busy={busy}
@@ -917,6 +944,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             setTopic(null)
             setTopicError(null)
             topicIntent.current = null
+            leaveOverlay()
           }}
           onConfirm={() => {
             const chosen = topic.cards.filter(card => topicTicks[topic.name]?.[card.id] !== false)
@@ -940,10 +968,16 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             }, 400)
             void client.approve(items, liveQueue.snapshotId, intent, 'topic').then(async (nextReceipts) => {
               window.clearInterval(poll)
+              let receipts = nextReceipts
+              if (receipts.some(item => item.result === 'uncertain')) {
+                receipts = await client.readOperation?.(intent.approveOperationId).catch(() => receipts) ?? receipts
+              }
               sessionStorage.removeItem(TOPIC_OP)
               setTopicProgress(null)
-              setTopicReceipts(nextReceipts)
+              setTopicReceipts(receipts)
               topicIntent.current = null
+              const accepted = receipts.filter(item => item.result === 'accepted').map(item => item.id)
+              markHandled(accepted)
               const next = await refreshQueue()
               const left = next?.topics.find(group => group.name === topic.name)
               if (left) setTopic(left)
@@ -958,6 +992,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
                 return
               }
               setTopicError(errorMessage(err, 'The cards could not be accepted.'))
+              const next = await refreshQueue()
+              const left = next?.topics.find(group => group.name === topic.name)
+              if (left) setTopic(left)
             }).finally(() => {
               setBusy(false)
             })

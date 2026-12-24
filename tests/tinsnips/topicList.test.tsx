@@ -42,6 +42,8 @@ describe('TinSnips topic lists', () => {
     fireEvent.click(within(dialog).getByRole('checkbox', { name: /DEMO-242/ }))
     expect(within(dialog).getByRole('button', { name: 'Accept 1' })).toBeEnabled()
     fireEvent.click(within(dialog).getByRole('button', { name: 'Accept 1' }))
+    expect(within(dialog).getByText('DEMO-241 moves to Done.')).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Accept 1' }))
     expect(await screen.findByText('1 accepted')).toBeInTheDocument()
   })
 
@@ -65,6 +67,7 @@ describe('TinSnips topic lists', () => {
     fireEvent.keyDown(link, { key: 'Enter' })
     fireEvent.keyDown(link, { key: ' ' })
     expect(within(dialog).getByRole('checkbox', { name: /DEMO-242/ })).toHaveAttribute('aria-checked', 'false')
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Accept 1' }))
     fireEvent.click(within(dialog).getByRole('button', { name: 'Accept 1' }))
     expect(await screen.findByText('1 accepted')).toBeInTheDocument()
     expect(approved).toEqual([['DEMO-241']])
@@ -120,6 +123,7 @@ describe('TinSnips topic lists', () => {
     }
     render(<TinSnipsApp client={client} />)
     fireEvent.click((await screen.findAllByRole('button', { name: 'Look' }))[0]!)
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Checkout' })).getByRole('button', { name: 'Accept all 2' }))
     fireEvent.click(within(screen.getByRole('dialog', { name: 'Checkout' })).getByRole('button', { name: 'Accept 2' }))
     expect(await screen.findByText('2 accepted')).toBeInTheDocument()
     fireEvent.click(within(screen.getByRole('dialog', { name: 'Checkout' })).getByText('Close'))

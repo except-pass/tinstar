@@ -3,7 +3,7 @@ export function newOperationId(): string {
 }
 
 const NEVER_ARRIVED = 'No connection. Nothing was changed. Try again.'
-const MAY_HAVE_ARRIVED = 'No answer. Checking whether it was saved.'
+const MAY_HAVE_ARRIVED = 'No answer. It may have been saved. Check the card before trying again.'
 
 export function neverArrived(err: unknown): boolean {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return true
@@ -13,7 +13,7 @@ export function neverArrived(err: unknown): boolean {
 
 export function errorMessage(err: unknown, fallback: string): string {
   if (err instanceof Error && err.message === MAY_HAVE_ARRIVED) return MAY_HAVE_ARRIVED
-  if (neverArrived(err) || (err instanceof Error && err.message === NEVER_ARRIVED)) return NEVER_ARRIVED
+  if (err instanceof Error && err.message === NEVER_ARRIVED) return NEVER_ARRIVED
   return err instanceof Error && err.message ? err.message : fallback
 }
 
