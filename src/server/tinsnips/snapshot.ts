@@ -142,6 +142,7 @@ export class SnapshotKeeper {
     }, () => this.inflight.get(scope) === pending).then(snapshot => {
       if (this.inflight.get(scope) === pending) {
         this.memory.set(scope, snapshot)
+        this.store.invalidateSnapshots(scope)
         this.store.saveSnapshot(snapshot.answer.snapshot_id, scope, snapshot.answer)
       }
       return snapshot

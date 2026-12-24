@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
-import { loadReturnState } from '../../src/tinsnips/review/returnState'
+import { loadReturnState, saveReturnState } from '../../src/tinsnips/review/returnState'
 
 afterEach(() => {
   sessionStorage.clear()
@@ -103,4 +103,66 @@ it('keeps the reading place when the owner comes back from a link', async () => 
   await new Promise(resolve => setTimeout(resolve, 20))
   expect(dialog.isConnected).toBe(true)
   expect(body.scrollTop).toBe(300)
+})
+
+it('does not open a card again that was being skipped when the page was loaded again', async () => {
+  const title = 'Confirm sample cart footer spacing'
+  const client = new SampleTinSnipsClient()
+  const old = structuredClone(await client.loadQueue())
+  client.skip = () => new Promise(() => {})
+  const first = render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByRole('heading', { level: 3, name: title }))
+  await screen.findByRole('dialog', { name: title })
+  fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
+  fireEvent.click(await screen.findByRole('button', { name: /Review later/ }))
+  await waitFor(() => expect(screen.getByRole('dialog', { name: title })).toBeInTheDocument())
+  window.dispatchEvent(new Event('pagehide'))
+  first.unmount()
+
+  // The first list after loading again is from before the skip.
+  const again = new SampleTinSnipsClient()
+  again.loadQueue = async () => old
+  render(<TinSnipsApp client={again} />)
+  await screen.findByRole('heading', { level: 3, name: title })
+  await new Promise(resolve => setTimeout(resolve, 50))
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it('closes an open card when the new list says that it was skipped', async () => {
+  const title = 'Confirm sample cart footer spacing'
+  const client = new SampleTinSnipsClient()
+  const old = structuredClone(await client.loadQueue())
+  const skipped = structuredClone(old)
+  Object.assign(skipped.cards.find(card => card.id === 'DEMO-201')!, { group: 'skipped', skipId: 'skip-1' })
+  const { card } = await client.loadCard('DEMO-201')
+  saveReturnState({ cardId: 'DEMO-201', chapterId: null, timeS: 0, playing: false, selectedIds: [], revision: card.revision! })
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  let reads = 0
+  client.loadQueue = async () => {
+    if (++reads === 1) return { ...old, refreshing: true }
+    await held
+    return skipped
+  }
+  render(<TinSnipsApp client={client} />)
+  await screen.findByRole('dialog', { name: title })
+  release()
+  expect(await screen.findByRole('button', { name: 'Show it again' })).toBeInTheDocument()
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+})
+
+it('says only that a card is still being prepared while its data is not complete', async () => {
+  const client = new SampleTinSnipsClient()
+  const load = client.loadCard.bind(client)
+  client.loadCard = async id => {
+    const answer = await load(id)
+    Object.assign(answer.card, { gathering: true, ownerNote: null, chapters: [], pictures: [], recordings: [], chapterNotes: [],
+      media: { ...answer.card.media, kind: 'none', clipSrc: null, originalSrc: null, sourceNote: null, sourceState: 'missing' } })
+    return answer
+  }
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
+  expect((await screen.findAllByText('This card is still being prepared.')).length).toBeGreaterThan(0)
+  expect(screen.queryByText('No recording or picture on this card.')).toBeNull()
+  expect(screen.queryByText('Live actions are switched off.')).toBeNull()
 })
