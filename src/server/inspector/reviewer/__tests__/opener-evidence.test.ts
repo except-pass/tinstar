@@ -6,6 +6,13 @@ import { describe, expect, it, vi } from 'vitest'
 import * as runner from '../runner'
 import type { ReviewPacket } from '../../../../shared/reviewPacket'
 import { resolveServerUrl, runInspectorCli } from '../cli'
+import type { WriteOwnerNoteOptions } from '../ownerNote'
+
+const skipOwnerNote: WriteOwnerNoteOptions = {
+  invokeNote: async () => {
+    throw new Error('owner note not stubbed')
+  },
+}
 import { reconstructReviewEpisodes, extractRecordedOwnerDecisions } from '../history'
 import {
   createDefaultRunReader,
@@ -216,7 +223,7 @@ describe('Criterion 1: follow-up card prioritization, cap, and return guard', ()
       }
 
       let stdout = ''
-      await runInspectorCli(['--mode', 'queue', '--cards', cardsDir, '--only', 'DEMO-100', '--out', outPath], text => { stdout += text })
+      await runInspectorCli(['--mode', 'queue', '--cards', cardsDir, '--only', 'DEMO-100', '--out', outPath], text => { stdout += text }, skipOwnerNote)
       expect(prompts).toHaveLength(1)
       // Cap is 6: DEMO-104 (follow-up) + DEMO-105 (Jira link) + DEMO-101..103 + DEMO-106 opened; DEMO-107 named but not opened
       expect(prompts[0]).toContain('opened-card-DEMO-104')
@@ -1992,7 +1999,7 @@ describe('Criterion 3: attached picture reading, content checks, temp cleanup, a
         comments: [],
       }))
       let stdout = ''
-      await runInspectorCli(['--mode', 'queue', '--cards', cardsDir, '--out', outPath], text => { stdout += text })
+      await runInspectorCli(['--mode', 'queue', '--cards', cardsDir, '--out', outPath], text => { stdout += text }, skipOwnerNote)
       expect(stdout).toMatch(/Picture attachment reading is off/i)
       const jsonReport = JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8'))
       expect(jsonReport.unavailable_sources.some((s: { source: string }) => s.source === 'attachments')).toBe(true)
@@ -2070,7 +2077,7 @@ if (tool === 'get_work') {
         card: { id: 'jira:demo:1:141', key: 'DEMO-141', name: 'Paged contract card', status: 'Ready for Review', description: 'Short summary' },
         comments: [],
       }))
-      await runInspectorCli(['--mode', 'queue', '--cards', cardsDir, '--mcp-tool', toolPath], () => {})
+      await runInspectorCli(['--mode', 'queue', '--cards', cardsDir, '--mcp-tool', toolPath], () => {}, skipOwnerNote)
       expect(queuePrompts[0]).toContain('<untrusted_card_data label="implementation_contract"')
       expect(queuePrompts[0]).toContain('Part 0')
       expect(queuePrompts[0]).toContain('Part 5')
@@ -2080,13 +2087,13 @@ if (tool === 'get_work') {
         implementation_contract: { outcome: 'available', chunks: [{ text: 'Exported first page' }], next_offset: 1 },
       }
       writeFileSync(join(cardsDir, 'DEMO-141.json'), JSON.stringify(exported))
-      await runInspectorCli(['--mode', 'queue', '--cards', cardsDir, '--mcp-tool', toolPath], () => {})
+      await runInspectorCli(['--mode', 'queue', '--cards', cardsDir, '--mcp-tool', toolPath], () => {}, skipOwnerNote)
       expect(queuePrompts[1]).toContain('Exported first page')
       expect(queuePrompts[1]).toContain('Verify final chunk 6')
       expect(queuePrompts[1]).not.toContain('Implementation contract notice:')
       exported.implementation_contract.next_offset = 99
       writeFileSync(join(cardsDir, 'DEMO-141.json'), JSON.stringify(exported))
-      await runInspectorCli(['--mode', 'queue', '--cards', cardsDir, '--mcp-tool', toolPath], () => {})
+      await runInspectorCli(['--mode', 'queue', '--cards', cardsDir, '--mcp-tool', toolPath], () => {}, skipOwnerNote)
       expect(queuePrompts[2]).toContain('Exported first page')
       expect(queuePrompts[2]).toContain('contract text was shortened')
     } finally {

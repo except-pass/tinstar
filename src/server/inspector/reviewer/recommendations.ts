@@ -490,6 +490,15 @@ export function formatPrivateReportMarkdown(report: QueueAuditReport): string {
     lines.push(
       `- ${card.card_key} | ${card.proposed_verb} -> ${card.proposed_next_status ?? 'none'} | batch=${card.batch_eligible ? 'yes' : 'no'} | saved=${card.effort_saved_estimate}${cost} | ${card.short_reason}${conflictTag}${shortTag}${bgTag} | ${link}`,
     )
+    if (card.owner_note && !card.owner_note.reader_failed) {
+      const noteText = [
+        card.owner_note.asked_for ? `You asked for: ${card.owner_note.asked_for}` : '',
+        card.owner_note.got ? `You got: ${card.owner_note.got}` : '',
+        card.owner_note.not_perfect ? `Not perfect: ${card.owner_note.not_perfect}` : '',
+        card.owner_note.question,
+      ].map(part => (part ?? '').replace(/\s+/g, ' ').trim()).filter(Boolean).join(' ')
+      if (noteText) lines.push(`  ${noteText}`)
+    }
   }
 
   const cardsWithBackground = report.cards.filter(card => card.background_context?.length)

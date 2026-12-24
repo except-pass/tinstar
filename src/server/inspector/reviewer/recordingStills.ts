@@ -73,8 +73,12 @@ export function recordingStillEvidenceId(attachmentId: string, timeS: number): s
   return `opened-rec-${attachmentId}-t${Math.max(0, Math.round(timeS * 1000))}`
 }
 
-export function recordingSpeechEvidenceId(attachmentId: string, startS: number): string {
-  return `opened-rec-${attachmentId}-s${Math.max(0, Math.round(startS * 1000))}`
+export function recordingSpeechEvidenceId(attachmentId: string, startS: number, index = 0): string {
+  return `opened-rec-${attachmentId}-s${Math.max(0, Math.round(startS * 1000))}-${index}`
+}
+
+export function recordingPauseEvidenceId(attachmentId: string): string {
+  return `opened-rec-${attachmentId}-pauses`
 }
 
 export function recordingPictureLabel(filename: string, timeS: number): string {
@@ -162,35 +166,41 @@ export function chooseRecordingTimes(params: {
     .filter(timeS => timeS > TIME_EPSILON_S && timeS < lastS - TIME_EPSILON_S)
 
   const cap = Math.max(1, Math.min(MAX_RECORDING_STILLS, params.maxPictures))
+  if (cap === 1) {
+    return uniqueSortedTimes([firstS], durationS)
+  }
   const kept = uniqueSortedTimes([firstS, lastS], durationS)
 
-  const largestGapIndex = (times: number[]): number => {
-    let best = 0
-    let bestGap = -1
-    for (let i = 0; i < times.length - 1; i++) {
-      const gap = times[i + 1]! - times[i]!
-      if (gap > bestGap) {
-        bestGap = gap
-        best = i
-      }
-    }
-    return best
+  const scenesBetween = (start: number, end: number): number[] =>
+    sceneTimes.filter(timeS => timeS > start + TIME_EPSILON_S && timeS < end - TIME_EPSILON_S)
+
+  const gapNeedsPicture = (start: number, end: number): boolean => {
+    const gap = end - start
+    return gap > RECORDING_GAP_FILL_S + TIME_EPSILON_S || scenesBetween(start, end).length > 0
   }
 
   while (kept.length < cap) {
-    const gapIndex = largestGapIndex(kept)
+    let gapIndex = -1
+    let bestGap = -1
+    for (let i = 0; i < kept.length - 1; i++) {
+      const start = kept[i]!
+      const end = kept[i + 1]!
+      const gap = end - start
+      if (!gapNeedsPicture(start, end)) continue
+      if (gap > bestGap) {
+        bestGap = gap
+        gapIndex = i
+      }
+    }
+    if (gapIndex < 0) break
     const start = kept[gapIndex]!
     const end = kept[gapIndex + 1]!
-    const gap = end - start
-    const scenesInGap = sceneTimes.filter(timeS => timeS > start + TIME_EPSILON_S && timeS < end - TIME_EPSILON_S)
-    if (gap <= RECORDING_GAP_FILL_S + TIME_EPSILON_S && scenesInGap.length === 0) break
+    const scenesInGap = scenesBetween(start, end)
     const midpoint = (start + end) / 2
     const nearestScene = scenesInGap.length > 0
       ? scenesInGap.reduce((best, timeS) => Math.abs(timeS - midpoint) < Math.abs(best - midpoint) ? timeS : best)
       : null
-    const sceneFitsGap = nearestScene !== null
-      && Math.abs(nearestScene - midpoint) <= Math.max(RECORDING_GAP_FILL_S, gap / 4)
-    const pick = sceneFitsGap ? nearestScene : midpoint
+    const pick = nearestScene ?? midpoint
     if (pick - start <= TIME_EPSILON_S || end - pick <= TIME_EPSILON_S) break
     kept.push(pick)
     kept.sort((a, b) => a - b)
@@ -373,10 +383,12 @@ function parseSpeechJson(raw: string): SpeechLine[] | null {
     const lines: SpeechLine[] = []
     for (const item of parsed) {
       if (!item || typeof item !== 'object') return null
-      const start = Number((item as { start?: unknown }).start)
-      const end = Number((item as { end?: unknown }).end)
+      const start = (item as { start?: unknown }).start
+      const end = (item as { end?: unknown }).end
       const text = (item as { text?: unknown }).text
-      if (!Number.isFinite(start) || !Number.isFinite(end) || typeof text !== 'string') return null
+      if (typeof text !== 'string') return null
+      if (typeof start !== 'number' || typeof end !== 'number') continue
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < 0 || end < start) continue
       const clean = text.trim()
       if (!clean) continue
       lines.push({ start, end, text: clean })
@@ -522,23 +534,25 @@ export function recordingOpenFailureReason(error: unknown): string {
   return error instanceof Error ? error.message : 'recording could not be opened'
 }
 
+export const RECORDING_JUDGE_INSTRUCTIONS = [
+  'These pictures come from attached recordings, in time order.',
+  'Each picture is named recording <file name>, at m:ss.',
+  'Text on the screen counts as seen, including a spoken conversation that the page shows as text.',
+  'Spoken words, when present, were written down by a program; small mistakes are possible.',
+  'Words written down with their times, together with measured pauses, are proof for: what was said, in which order, whether an answer was completed, cut off, repeated or restarted, and whether there was a gap.',
+  'A real gap or a repeated opening in the words must count against a claim that the answer was not cut off or not restarted.',
+  'Only tone, voice quality and loudness are not judged. Ask for a person only for those, or when words and pauses contradict the claim.',
+  'Movement between two pictures was not seen. If the question is about smooth movement, say exactly what a person has to watch, and at which second.',
+  'An opened recording picture proves only what it directly shows at that second. Name the recording and the second as proof.',
+].join('\n')
+
 export function buildRecordingJudgeNotes(params: {
   pictures: Array<{ filename: string; timeS: number }>
   speech: Array<{ filename: string; lines: SpeechLine[]; notice: string | null }>
   pauses?: Array<{ filename: string; line: string }>
   unopened: Array<{ filename: string; reason: string }>
 }): string {
-  const lines = [
-    'These pictures come from attached recordings, in time order.',
-    'Each picture is named recording <file name>, at m:ss.',
-    'Text on the screen counts as seen, including a spoken conversation that the page shows as text.',
-    'Spoken words, when present, were written down by a program; small mistakes are possible.',
-    'Words written down with their times, together with measured pauses, are proof for: what was said, in which order, whether an answer was completed, cut off, repeated or restarted, and whether there was a gap.',
-    'A real gap or a repeated opening in the words must count against a claim that the answer was not cut off or not restarted.',
-    'Only tone, voice quality and loudness are not judged. Ask for a person only for those, or when words and pauses contradict the claim.',
-    'Movement between two pictures was not seen. If the question is about smooth movement, say exactly what a person has to watch, and at which second.',
-    'An opened recording picture proves only what it directly shows at that second. Name the recording and the second as proof.',
-  ]
+  const lines: string[] = []
   if (params.pictures.length > 0) {
     lines.push('Opened recording pictures:')
     for (const picture of params.pictures) {

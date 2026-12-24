@@ -30,6 +30,7 @@ import {
 import {
   DEFAULT_REVIEWER_MODEL,
   DEFAULT_REVIEWER_TIMEOUT_MS,
+  QuotaRefusalError,
   latestAvailableProofTime,
   reviewQueueSequentially,
   type ReviewerRunnerOptions,
@@ -41,7 +42,7 @@ import type {
   ReviewEpisode,
   UnavailableSourceNotice,
 } from './types'
-import { runOwnerNoteCli, type WriteOwnerNoteOptions } from './ownerNote'
+import { runOwnerNoteCli, writeOwnerNote, type WriteOwnerNoteOptions } from './ownerNote'
 
 const execFileAsync = promisify(execFile)
 const MAX_CONTRACT_PAGES = 200
@@ -382,6 +383,25 @@ export async function runInspectorCli(
     const priorEntries = values.resume && values.log ? await readLoggedRecommendations(values.log) : []
     const priorByKey = new Map(priorEntries.map(entry => [entry.card_key, entry]))
     const inputsByKey = new Map<string, { revision: string; requirementsHash?: string }>()
+    const recordsByKey = new Map(records.map(record => [inferCardKey(record), record]))
+    const noteTimeoutMs = Number(values['timeout-ms'])
+    const attachOwnerNote = async (verdict: InspectorVerdict): Promise<InspectorVerdict> => {
+      if (verdict.owner_note) return verdict
+      const record = recordsByKey.get(verdict.card_key)
+      if (!record) return verdict
+      try {
+        const noted = await writeOwnerNote(verdict, record, {
+          ...noteOptions,
+          model: values.model,
+          timeoutMs: Number.isFinite(noteTimeoutMs) && noteTimeoutMs > 0 ? noteTimeoutMs : DEFAULT_REVIEWER_TIMEOUT_MS,
+        })
+        return noted.verdict
+      } catch (error) {
+        if (error instanceof QuotaRefusalError) throw error
+        process.stderr.write(`Owner note for ${verdict.card_key} was not written: ${error instanceof Error ? error.message : String(error)}\n`)
+        return verdict
+      }
+    }
 
     const contexts: ReviewerPacketContext[] = []
     const resumedVerdicts: InspectorVerdict[] = []
@@ -467,9 +487,9 @@ export async function runInspectorCli(
         && existing.verdict?.review_cycle_id === packet.review_cycle_id && existing.verdict.card_key === key
         && existing.verdict.recommendation.action !== 'accept'
         && !packet.owner_choice && !packet.evidence_requests.some(request => request.state !== 'answered')) {
-        resumedVerdicts.push(applyConflictingComments(
+        resumedVerdicts.push(await attachOwnerNote(applyConflictingComments(
           existing.verdict, priorComments, latestAvailableProofTime(packet, submittedAt), record.card.flagged,
-        ))
+        )))
         continue
       }
 
@@ -532,10 +552,11 @@ export async function runInspectorCli(
     const seq = await reviewQueueSequentially(contexts, {
       ...runnerOptions,
       onCardComplete: async verdict => {
-        incrementalVerdicts.push(verdict)
+        const noted = await attachOwnerNote(verdict)
+        incrementalVerdicts.push(noted)
         if (values.log) {
-          const inputs = inputsByKey.get(verdict.card_key)!
-          await logRecommendationBeforeOwnerAction(values.log, verdict, inputs.revision, null, inputs.requirementsHash)
+          const inputs = inputsByKey.get(noted.card_key)!
+          await logRecommendationBeforeOwnerAction(values.log, noted, inputs.revision, null, inputs.requirementsHash)
         }
         await flushReport()
       },

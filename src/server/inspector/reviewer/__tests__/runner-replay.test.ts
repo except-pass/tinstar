@@ -6,6 +6,13 @@ import * as runner from '../runner'
 import { assembleReviewPacket } from '../../assemblePacket'
 import { evidenceItemSchema, type ReviewPacket } from '../../../../shared/reviewPacket'
 import { resolveMcpToolPath, runInspectorCli } from '../cli'
+import type { WriteOwnerNoteOptions } from '../ownerNote'
+
+const skipOwnerNote: WriteOwnerNoteOptions = {
+  invokeNote: async () => {
+    throw new Error('owner note not stubbed')
+  },
+}
 import { reconstructReviewEpisodes } from '../history'
 import { seedDefaultPlaybook } from '../playbook'
 import {
@@ -2241,7 +2248,7 @@ describe('review boundaries', () => {
       const args = kind === 'supplied'
         ? ['--cards', dir, '--packets', dir, '--log', log]
         : ['--cards', dir, '--log', log]
-      await runInspectorCli(args, () => {})
+      await runInspectorCli(args, () => {}, skipOwnerNote)
       expect(queue.mock.calls[0]![0][0]?.commentsComplete).toBe(false)
       const [entry] = await readLoggedRecommendations(log)
       expect(entry!.verdict.recommendation.eligible).toBe(false)
@@ -2265,14 +2272,14 @@ describe('review boundaries', () => {
       const args = ['--cards', dir, '--packets', dir, '--resume', '--log', log, '--out', out]
       const card = { id: 'sample', key: packet.card_key, name: packet.card_title, description: 'Export once.', status: 'Ready for Review', last_edited_time: packet.assembled_at }
       writeFileSync(join(dir, 'card.json'), JSON.stringify({ card }))
-      await runInspectorCli(args, () => {})
+      await runInspectorCli(args, () => {}, skipOwnerNote)
       const [entry] = await readLoggedRecommendations(log)
       expect(entry!.verdict.recommendation.eligible).toBe(true)
       writeFileSync(join(dir, 'card.json'), JSON.stringify({
         card,
         comments: [{ id: 'hold', created_at: packet.assembled_at, body: 'Production hold' }],
       }))
-      await runInspectorCli(args, () => {})
+      await runInspectorCli(args, () => {}, skipOwnerNote)
       expect(queue.mock.calls[1]![0]).toHaveLength(1)
       const md = readFileSync(out, 'utf8')
       const audit = JSON.parse(readFileSync(out + '.json', 'utf8'))
@@ -2301,7 +2308,7 @@ describe('review boundaries', () => {
       const run = async () => {
         writeFileSync(join(dir, 'packet.json'), JSON.stringify(packet))
         writeFileSync(join(dir, 'card.json'), JSON.stringify({ card, comments }))
-        await runInspectorCli(['--cards', dir, '--packets', dir, '--log', log, '--resume'], () => {})
+        await runInspectorCli(['--cards', dir, '--packets', dir, '--log', log, '--resume'], () => {}, skipOwnerNote)
       }
       await run()
       await run()
@@ -2437,7 +2444,7 @@ describe('review context isolation', () => {
         ],
       }))
       const args = ['--cards', dir, '--log', log, '--only', 'DEMO-10']
-      await runInspectorCli(args, () => {})
+      await runInspectorCli(args, () => {}, skipOwnerNote)
       expect(prompts[0]).toContain('Revised submission')
       expect(prompts[0]).not.toContain('DEMO-91')
       const [first] = await readLoggedRecommendations(log)
@@ -2445,7 +2452,7 @@ describe('review context isolation', () => {
       const verdict = await reviewSinglePacket({ packet: makeBasePacket() }, { invokeModel: passModel })
       await logRecommendationBeforeOwnerAction(log, verdict, 'sample')
       let report = ''
-      await runInspectorCli([...args, '--resume'], text => { report = text })
+      await runInspectorCli([...args, '--resume'], text => { report = text }, skipOwnerNote)
       expect(report).not.toContain('batch=yes')
       expect(prompts).toHaveLength(2)
       expect(prompts[1]).not.toContain('DEMO-91')

@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { z } from 'zod'
 import { zodToJsonSchema } from 'zod-to-json-schema'
@@ -12,8 +12,10 @@ import {
   classifyOwnerSource,
   inferCardKey,
   normalizeCommentsChronological,
+  reconstructReviewEpisodes,
   sanitizeRecorderName,
 } from './history'
+import { buildPacketFromEpisode } from './replay'
 import { readLoggedRecommendations, type LoggedRecommendationEntry } from './recommendations'
 import {
   DEFAULT_REVIEWER_MODEL,
@@ -290,6 +292,14 @@ function cardNamesBlocker(card: OwnerNoteCardInput, judgment: OwnerNoteJudgmentI
   return /\bblocker\b/i.test(`${card.cardText}\n${judgmentCorpus(judgment)}`)
 }
 
+export function judgmentHasUnresolvedGap(judgment: OwnerNoteJudgmentInput): boolean {
+  if (judgment.action !== 'accept') return true
+  return judgment.findings.some(finding =>
+    Boolean(finding.remaining_gap?.trim())
+    || (finding.state !== 'pass' && finding.state !== 'waived' && finding.state !== 'substitute' && finding.state !== 'context'),
+  )
+}
+
 const VAGUE_NOT_PERFECT_RE =
   /^(?:some|several|a few|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+(?:checks?|tests?|items?)\s+still\s+need(?:s)?\s+proof\.?$/i
 
@@ -349,6 +359,9 @@ export function ownerNoteCheckErrors(
   }
   if (note.not_perfect && vagueNotPerfect(note.not_perfect)) {
     errors.push('not_perfect must name the concrete thing, not only that checks still need proof')
+  }
+  if (judgmentHasUnresolvedGap(judgment) && !note.not_perfect?.trim()) {
+    errors.push('a judgment with an unresolved gap must name that gap in not_perfect')
   }
   const sendBack = Boolean(note.unanswered_owner_question || note.odd_numbers || note.team_question)
   if (sendBack && note.question) {
@@ -427,6 +440,14 @@ function shapeSendBack(draft: OwnerNoteDraft, judgment: OwnerNoteJudgmentInput):
   }
 }
 
+function preservesJudgedHold(verdict: InspectorVerdict): boolean {
+  return Boolean(
+    verdict.prompt_injection_detected
+    || verdict.recommendation.action === 'needs_owner'
+    || verdict.proposed_verb === 'Hold / Needs Owner',
+  )
+}
+
 export function applyOwnerNoteAction(
   verdict: InspectorVerdict,
   note: OwnerNote,
@@ -435,9 +456,10 @@ export function applyOwnerNoteAction(
     return { ...verdict, owner_note: note, owner_note_reader_failed: true }
   }
   const withNote = { ...verdict, owner_note: note, owner_note_reader_failed: false }
+  if (preservesJudgedHold(verdict)) return withNote
   const unfinished = Boolean(note.unanswered_owner_question || note.odd_numbers || note.team_question)
   if (!unfinished && validOwnerDecision(note.owner_decision)) {
-    if (verdict.recommendation.action === 'accept' || verdict.recommendation.action === 'needs_owner') {
+    if (verdict.recommendation.action === 'accept') {
       return {
         ...withNote,
         recommendation: {
@@ -477,6 +499,7 @@ export function applyOwnerNoteAction(
     proposed_verb: 'Reject Review',
     proposed_next_status: 'Queued',
     open_question: teamQuestion,
+    exact_consequence: `Dry-run: ${verdict.card_key} returns to Queued: ${teamQuestion}`.slice(0, 1000),
     exception_record: {
       ...verdict.exception_record,
       needed: true,
@@ -495,7 +518,7 @@ export function buildOwnerNotePrompt(
     'Write a short note a busy reader can hear after a clip. Use this fixed shape.',
     'asked_for: one spoken sentence of what was asked, in everyday words, not the card title.',
     'got: one or two spoken sentences of what one now sees or can do.',
-    'not_perfect: one sentence only if a remaining gap matters for a yes; otherwise null. Name the concrete thing. Never write only "Some checks still need proof" or "Three checks still need proof".',
+    'not_perfect: one sentence naming what is still open whenever the judgment has an unresolved gap, missing proof, or is not a finished accept; otherwise null. Name the concrete thing. Never write only "Some checks still need proof" or "Three checks still need proof".',
     'question: for a finished proven card, exactly "Accept this?". For a real choice about options, money, or risk, the owner_decision question. For a card that goes back to the team, null.',
     'more: only for after a tap. What was tested with the numbers, what was not tested, on_yes and on_no, and a blocker. At most 120 words.',
     'All shown fields except more together: at most 40 words. Labels are not counted. Write so asked_for, got, and the question sound natural when spoken.',
@@ -779,6 +802,12 @@ function asCardRecord(raw: unknown): RawWorkCardRecord | null {
   return record
 }
 
+interface OwnerNoteQueueCard {
+  record: RawWorkCardRecord
+  reviewCycleId: string
+  buildRevision: string
+}
+
 function packetAsRecord(packet: ReviewPacket): RawWorkCardRecord {
   return {
     card: {
@@ -791,10 +820,20 @@ function packetAsRecord(packet: ReviewPacket): RawWorkCardRecord {
   }
 }
 
-export function loadOwnerNoteQueue(queuePath: string): Map<string, RawWorkCardRecord> {
-  const map = new Map<string, RawWorkCardRecord>()
-  const add = (record: RawWorkCardRecord) => {
-    map.set(inferCardKey(record), record)
+function cycleAndBuildFromRecord(record: RawWorkCardRecord): { reviewCycleId: string; buildRevision: string } | null {
+  const episodes = reconstructReviewEpisodes(record, { includeOpenEpisode: true })
+  const openEp = episodes.at(-1)
+  if (!openEp) return null
+  const packet = buildPacketFromEpisode(openEp)
+  return { reviewCycleId: packet.review_cycle_id, buildRevision: packet.build.revision }
+}
+
+export function loadOwnerNoteQueue(queuePath: string): Map<string, OwnerNoteQueueCard> {
+  const map = new Map<string, OwnerNoteQueueCard>()
+  const add = (record: RawWorkCardRecord, cycle?: { reviewCycleId: string; buildRevision: string } | null) => {
+    const resolved = cycle ?? cycleAndBuildFromRecord(record)
+    if (!resolved) return
+    map.set(inferCardKey(record), { record, ...resolved })
   }
   const stats = statSync(queuePath)
   if (stats.isDirectory()) {
@@ -807,7 +846,12 @@ export function loadOwnerNoteQueue(queuePath: string): Map<string, RawWorkCardRe
         continue
       }
       const packet = reviewPacketSchema.safeParse(raw)
-      if (packet.success) add(packetAsRecord(packet.data))
+      if (packet.success) {
+        add(packetAsRecord(packet.data), {
+          reviewCycleId: packet.data.review_cycle_id,
+          buildRevision: packet.data.build.revision,
+        })
+      }
     }
     return map
   }
@@ -872,22 +916,30 @@ export async function runOwnerNoteCli(
   if (!values.log || !values.queue || !values.cards || !values.out) {
     throw new Error('--log, --queue, --cards and --out are required')
   }
+  if (resolve(values.out) === resolve(values.log)) {
+    throw new Error('--out must not be the same file as --log')
+  }
   const keys = parseCardKeys(values.cards)
   const queue = loadOwnerNoteQueue(values.queue)
   const logged = await readLoggedRecommendations(values.log)
-  const byKey = new Map(logged.map(entry => [entry.card_key, entry]))
   const timeoutMs = Number(values['timeout-ms'])
   await mkdir(dirname(values.out), { recursive: true })
   writeFileSync(values.out, '', 'utf8')
 
   for (const key of keys) {
-    const entry = byKey.get(key)
-    const record = queue.get(key)
+    const card = queue.get(key)
+    const entry = card
+      ? [...logged].reverse().find(item =>
+        item.card_key === key
+        && item.review_cycle_id === card.reviewCycleId
+        && item.build_revision === card.buildRevision
+        && item.verdict.review_cycle_id === card.reviewCycleId)
+      : undefined
     let written: LoggedRecommendationEntry
     try {
-      if (!entry) throw new Error(`No saved result for ${key}`)
-      if (!record) throw new Error(`No queue card for ${key}`)
-      const result = await writeOwnerNote(entry.verdict, record, {
+      if (!card) throw new Error(`No queue card for ${key}`)
+      if (!entry) throw new Error(`No saved result for ${key} matching this review cycle and build`)
+      const result = await writeOwnerNote(entry.verdict, card.record, {
         ...options,
         model: values.model,
         timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_REVIEWER_TIMEOUT_MS,
