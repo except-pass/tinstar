@@ -7,8 +7,9 @@ import { readSwipe, swipeAllowed } from './gestures'
 import { Icon } from './icons'
 import { ContextAnchor, LinkedText, isSafeHttpUrl, sameOriginMediaUrl, sourceStateLabel } from './links'
 import type { CardDetail, ChapterView } from './types'
+import type { ReadingPlace } from './returnState'
 
-export interface PlaybackSnapshot {
+export interface PlaybackSnapshot extends ReadingPlace {
   chapterId: string | null
   playback?: 'original' | 'clip'
   recording?: string | null
@@ -195,10 +196,21 @@ export function DetailView({
     }
   }, [restore, onRestoreUsed, card.id])
 
-  // Only another card starts at the top. Coming back from a link keeps the place.
+  // Only another card starts at the top. Coming back from a link keeps the place, also when the page was loaded again.
   useEffect(() => {
     const body = dialogRef.current?.querySelector('.body')
-    if (body) body.scrollTop = 0
+    if (!body) return
+    body.querySelectorAll('details').forEach((item, index) => { if (restore?.parts?.[index]) item.open = true })
+    const top = restore?.scrollTop ?? 0
+    const place = () => { body.scrollTop = top }
+    place()
+    if (!top) return
+    // Pictures and clips get their height later. The place is kept until the owner scrolls.
+    const listening = new AbortController()
+    const stop = () => listening.abort()
+    for (const event of ['load', 'loadedmetadata']) body.addEventListener(event, place, { capture: true, signal: listening.signal })
+    for (const event of ['pointerdown', 'wheel', 'keydown']) body.addEventListener(event, stop, { signal: listening.signal })
+    return stop
   }, [card.id])
 
   useEffect(() => {

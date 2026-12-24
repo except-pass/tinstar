@@ -9,7 +9,7 @@ import { errorMessage, mayHaveArrived, newOperationId } from './operationId'
 import { ContextAnchor } from './links'
 import { QueueView } from './QueueView'
 import { needsInput, recommended } from './queue'
-import { clearReturnState, loadReturnState, saveReturnState } from './returnState'
+import { clearReturnState, loadReturnState, readingPlace, saveReturnState } from './returnState'
 import { TestRecordsBand } from './TestRecordsBand'
 import { SkipSheet } from './SkipSheet'
 import type { CardDetail, CardReceipt, QueueAnswer, QueueCard, QueueFilter, TopicGroup } from './types'
@@ -404,7 +404,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       // A decision about this card is on its way. After loading again it must not open by itself.
       if (busy) return clearReturnState()
       if (!queue || !current || !detail) return
+      // While a link is open, the state from the moment of leaving is there already. Only the place is new.
+      const left = loadReturnState()
+      if (left?.cardId === current.id) return saveReturnState({ ...left, ...readingPlace() })
       saveReturnState({
+        ...readingPlace(),
         cardId: current.id,
         chapterId: restore?.chapterId ?? null,
         recording: restore?.recording ?? null,
@@ -1002,6 +1006,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           }}
           onLeaveForEvidence={(snapshot) => {
             saveReturnState({
+              ...readingPlace(),
               cardId: detail.id,
               recording: snapshot.recording,
               playback: snapshot.playback,

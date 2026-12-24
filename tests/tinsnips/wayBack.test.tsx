@@ -173,3 +173,34 @@ it('says only that a card is still being prepared while its data is not complete
   expect(screen.queryByText('No recording or picture on this card.')).toBeNull()
   expect(screen.queryByText('Live actions are switched off.')).toBeNull()
 })
+
+it('opens a thrown-away page again at the reading place, with the same parts open', async () => {
+  const title = 'Confirm sample cart footer spacing'
+  const first = render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
+  fireEvent.click(await screen.findByRole('heading', { level: 3, name: title }))
+  const dialog = await screen.findByRole('dialog', { name: title })
+  const parts = () => [...screen.getByRole('dialog', { name: title }).querySelectorAll('details')].map(item => item.open)
+  expect(parts().length).toBeGreaterThan(1)
+  dialog.querySelectorAll('details').forEach((item, index) => { item.open = index < 2 })
+  const before = parts()
+  dialog.querySelector('.body')!.scrollTop = 300
+  fireEvent.click(dialog.querySelector('a[target="_blank"]')!)
+  // The phone throws the page away while the link is open.
+  window.dispatchEvent(new Event('pagehide'))
+  first.unmount()
+
+  render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
+  const again = await screen.findByRole('dialog', { name: title })
+  const body = again.querySelector('.body')!
+  await waitFor(() => expect(body.scrollTop).toBe(300))
+  expect(parts()).toEqual(before)
+  // A picture that gets its height later must not move the place, until the owner scrolls.
+  const picture = body.appendChild(document.createElement('img'))
+  body.scrollTop = 120
+  fireEvent.load(picture)
+  expect(body.scrollTop).toBe(300)
+  fireEvent.pointerDown(body)
+  body.scrollTop = 120
+  fireEvent.load(picture)
+  expect(body.scrollTop).toBe(120)
+})
