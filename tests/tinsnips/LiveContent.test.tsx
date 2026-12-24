@@ -274,9 +274,10 @@ it('labels links in findings without losing the destination or surrounding punct
   expect(leave).toHaveBeenCalledOnce()
 })
 
-it('keeps a card readable when the server sets aside an older saved chapter', async () => {
+it.each(['video', 'image'] as const)('shows the original %s inline when an older clip is set aside', async kind => {
   const client = new SampleTinSnipsClient()
   const raw = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[1]!)
+  raw.media = [{ ...raw.media[0]!, mime_type: kind === 'video' ? 'video/mp4' : 'image/png' }]
   raw.chapters = []
   raw.chapter_unavailable_reason = 'The saved clip needs to be refreshed.'
   vi.spyOn(client, 'loadCard').mockResolvedValue(mapCardAnswer(raw))
@@ -284,9 +285,8 @@ it('keeps a card readable when the server sets aside an older saved chapter', as
   fireEvent.click(await screen.findByText('Spot-check'))
   const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
   const visual = dialog.querySelector<HTMLElement>('#visual')!
-  expect(visual.children).toHaveLength(1)
-  expect(visual).toHaveTextContent('The saved clip needs to be refreshed.')
-  expect(within(visual).getByRole('link', { name: 'Open original' })).toHaveAttribute('href', raw.media[0]!.media_url)
+  expect(visual.firstElementChild).toHaveTextContent('The saved clip needs to be refreshed.')
+  expect(visual.querySelector(kind === 'video' ? 'video' : 'img')).toHaveAttribute('src', raw.media[0]!.media_url)
   expect(within(dialog).getByText(/Acceptance criteria and evidence/)).toBeVisible()
   expect(dialog).not.toHaveTextContent('The card could not be read.')
 })

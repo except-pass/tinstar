@@ -148,7 +148,7 @@ export function DetailView({
   const hasVisual = mediaSrc || shotSrc || formatBlocks.some(block =>
     block.format !== 'measurement' && block.format !== 'sequence')
   const missing = 'No recording or picture on this card.'
-  const mediaMessage = failed ?? noClip ?? card.media.chapterUnavailable ?? (sourceNotice || !hasVisual
+  const mediaMessage = failed ?? noClip ?? (sourceNotice || !hasVisual
     ? card.media.sourceNote ?? (card.media.sourceState === 'missing' ? missing : sourceNotice ?? missing)
     : null)
   const leaveForEvidence = () => {
@@ -332,6 +332,8 @@ export function DetailView({
                   onClick={leaveForEvidence}>Open original</a></>}
               </p>
             ) : <>
+            {(card.media.chapterUnavailable || (clipSrc && failure?.src === clipSrc)) &&
+              <p className="subtitle">The saved clip needs to be refreshed.</p>}
             {(mediaLabel || card.environment) && <div className="ehead">
               {mediaLabel && <span>{mediaLabel}</span>}
               {card.environment && <span>{card.environment}</span>}
@@ -366,6 +368,7 @@ export function DetailView({
                 <div className="viewer">
                   <video
                     onError={event => {
+                      if (mediaSrc === clipSrc && originalSrc && originalSrc !== clipSrc) switchFile('original')
                       const code = event.currentTarget.error?.code
                       const reason = code === 2 ? 'The recording could not be downloaded.' :
                         code === 3 ? 'This device could not decode the recording.' : 'The recording is missing or cannot be opened.'

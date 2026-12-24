@@ -82,12 +82,12 @@ describe('TinSnips chapter times', () => {
     expect(video.currentTime).toBe(0)
   })
 
-  it.each([true, false])('keeps the original available with a reason when clip generation failed: %s', async failed => {
+  it.each(['render_failed', 'stale_build', null] as const)('keeps the original available with a reason for %s', async failed => {
     const client = new SampleTinSnipsClient()
     const answer = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[1]!)
     const reason = failed ? 'Clip generation failed.' : 'No time was cited for the recording.'
     if (failed) Object.assign(answer.chapters[0]!, {
-      current: false, fallback_reason: 'render_failed', fallback_text: reason, media_url: null,
+      current: false, fallback_reason: failed, fallback_text: reason, media_url: null, original_url: null,
     })
     else {
       answer.chapters = []
@@ -97,14 +97,8 @@ describe('TinSnips chapter times', () => {
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByText('Spot-check'))
     const dialog = await screen.findByRole('dialog', { name: answer.packet.card_title })
-    if (failed) {
-      expect(dialog.querySelector('video')).toBeNull()
-      expect(screen.getByRole('link', { name: 'Open original' })).toHaveAttribute('href', expect.stringContaining('/original'))
-      expect(dialog.querySelector('#visual')?.children).toHaveLength(1)
-    } else {
-      expect(dialog.querySelector('video')?.getAttribute('src')).toContain('/original')
-    }
-    expect(screen.getByText(reason)).toBeVisible()
+    expect(dialog.querySelector('video')?.getAttribute('src')).toContain('/original')
+    expect(screen.getByText(failed ? 'The saved clip needs to be refreshed.' : reason)).toBeVisible()
     expect(screen.queryByRole('button', { name: 'Narrated clip' })).toBeNull()
   })
 })

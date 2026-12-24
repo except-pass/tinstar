@@ -146,12 +146,16 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   const packet = answer.packet
   const presentation: PacketPresentationOverlay | null = answer.presentation
   const context = presentation?.context
-  const chapter = answer.chapters.find(item => item.current && item.media_url)
-    ?? answer.chapters.find(item => item.original_url && (item.current || item.fallback_reason === 'render_failed'))
-    ?? answer.chapters[0]
   const media = ['video/', 'image/'].map(prefix =>
     answer.media.find(item => item.current && item.access === 'available' && item.mime_type.startsWith(prefix)),
   ).find(Boolean) ?? answer.media.find(item => /^(video|image)\//.test(item.mime_type))
+  // A failed or outdated clip must not hide a current attachment or supply obsolete timings.
+  const chapters = media?.current && media.access === 'available'
+    ? answer.chapters.filter(item => item.fallback_reason !== 'render_failed' && item.fallback_reason !== 'stale_build')
+    : answer.chapters
+  const chapter = chapters.find(item => item.current && item.media_url)
+    ?? chapters.find(item => item.original_url && (item.current || item.fallback_reason === 'render_failed'))
+    ?? chapters[0]
   const rec = recommendationLabel(answer)
   const independent = packet.findings.filter((finding) => finding.basis === 'independent')
   const verdict = answer.verdict_currency === 'current' ? answer.verdict : null
@@ -242,10 +246,10 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
       caption: supplied(chapter?.decisive_moment ?? media?.access_reason),
       sourceState,
       sourceNote: supplied(originalMedia?.access_reason),
-      chapterUnavailable: typeof answer.chapter_unavailable_reason === 'string' ? supplied(answer.chapter_unavailable_reason) : null,
+      chapterUnavailable: !chapter && (!!answer.chapter_unavailable_reason || chapters.length < answer.chapters.length),
     },
     chapterNotes,
-    chapters: answer.chapters.map((item) => ({
+    chapters: chapters.map((item) => ({
       id: item.chapter_id,
       originalSrc: (item.current || item.fallback_reason === 'render_failed') &&
         !answer.media.some(media => media.media_url === item.original_url && media.mime_type.startsWith('image/'))
