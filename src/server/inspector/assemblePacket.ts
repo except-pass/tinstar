@@ -199,8 +199,8 @@ function failureLine(text: string) {
 }
 
 function failureNote(text: string, fallback: string) {
-  const line = failureLine(text)
-  return line ? clampLabel(redactJiraText(line)) : fallback
+  const found = text.split(/\r?\n/).filter(hasFailure).map(line => clampLabel(redactJiraText(line)))
+  return found.length ? found.join('\n') : fallback
 }
 
 function textVerdict(text: string) {
@@ -220,119 +220,149 @@ function grantedWaiver(line: string) {
   return scope && !/\b(?:denied|rejected|revoked|not granted|not approved)\b/i.test(scope) ? scope.trim() : undefined
 }
 
-function requirementResultOnLine(line: string, id: string): boolean {
-  const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return new RegExp(`(?:^|[^\\w-])${escaped}(?:\\s*:\\s*|\\s+)(?:FAIL(?:ED)?|not ok)\\b`, 'i').test(line)
-    || new RegExp(`\\bFAIL(?:ED)?\\b\\s*[:\\-]?\\s*${escaped}(?:[^\\w-]|$)`, 'i').test(line)
+const RESULT_TOKEN = String.raw`(?:PASS(?:ED)?|FAIL(?:ED)?|OK|not ok(?:\s+\d+(?:\s+-\s+\S.*)?)?)`
+const SEP_TOKEN = String.raw`(?:\s*[:\-–—]\s*|\s+)`
+
+function stripLogLead(line: string): string {
+  return line.replace(/^\s*(?:#+\s*)?/, '').replace(/\*\*/g, '')
+    .replace(/^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?(?:criterion\s*:?\s+)?/i, '').trim()
 }
 
-function summaryDoubtIds(lines: string[], criterionIds: string[], matchIds: ReturnType<typeof criterionMatcher>): Set<string> {
-  const namedFails = new Set<string>()
-  let inSummary = false
-  let passingMention = false
-  let maxCount = 0
-  for (const line of lines) {
-    if (/^\s*(?:#+\s|Summary:\s*$)/i.test(line)) {
-      inSummary = !matchIds(line).length && /^\s*(?:#+\s+)?Summary\b/i.test(line)
-      continue
-    }
-    if (!inSummary || !hasFailure(line)) continue
-    const count = /\b([1-9]\d*)\s+failed\b/i.exec(line)
-    if (count) maxCount = Math.max(maxCount, Number(count[1]))
-    const mentioned = matchIds(line).filter(id => criterionIds.includes(id))
-    if (!mentioned.length) continue
-    let namedResult = false
-    for (const id of mentioned) {
-      if (!requirementResultOnLine(line, id)) continue
-      namedFails.add(id)
-      namedResult = true
-    }
-    if (!namedResult) {
-      passingMention = true
-      for (const id of mentioned) namedFails.add(id)
+function lineResultKind(line: string): 'pass' | 'fail' | null {
+  const verdict = textVerdict(line)
+  return verdict === 'pass' || verdict === 'fail' ? verdict : null
+}
+
+function isFailureTotal(line: string): boolean {
+  return hasFailure(line) && (/\b[1-9]\d*\s+(?:tests?\s+)?failed\b/i.test(line) || /\bfailed:\s*[1-9]\d*\b/i.test(line)
+    || /\btests?:\s*[1-9]\d*\s+failed\b/i.test(line))
+}
+
+function bareLabelIds(line: string, matchIds: ReturnType<typeof criterionMatcher>): string[] {
+  const text = stripLogLead(line).replace(/:$/, '').trim()
+  const ids = matchIds(text)
+  return ids.length === 1 && text === ids[0] ? ids : []
+}
+
+function ownResultIds(line: string, matchIds: ReturnType<typeof criterionMatcher>): { ids: string[]; kind: 'pass' | 'fail' } | null {
+  const text = stripLogLead(line)
+  const mentioned = matchIds(text)
+  const kind = lineResultKind(text)
+  if (!kind || !mentioned.length) return null
+
+  if (text.includes('|')) {
+    const cells = text.split('|').map(cell => cell.trim()).filter(Boolean)
+    const idCells = cells.filter(cell => matchIds(cell).length === 1 && matchIds(cell)[0] === cell)
+    const resultCells = cells.filter(cell => lineResultKind(cell))
+    if (idCells.length === 1 && resultCells.length === 1 && mentioned.length === 1) {
+      return { ids: mentioned, kind: lineResultKind(resultCells[0]!)! }
     }
   }
-  if (!passingMention && !(namedFails.size > 0 && maxCount > namedFails.size)) return new Set()
-  return new Set(criterionIds.filter(id => !namedFails.has(id)))
+
+  const idAlt = mentioned.map(id => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')
+  const closed = [
+    new RegExp(String.raw`^(${idAlt})${SEP_TOKEN}${RESULT_TOKEN}\b`),
+    new RegExp(String.raw`^${RESULT_TOKEN}${SEP_TOKEN}(${idAlt})\b`),
+    new RegExp(String.raw`^Test\s+(${idAlt})\s*:\s*${RESULT_TOKEN}\b`),
+    new RegExp(String.raw`^\[${RESULT_TOKEN}\]\s+(${idAlt})\b`),
+    new RegExp(String.raw`^(${idAlt})\s+\[${RESULT_TOKEN}\]`),
+    new RegExp(String.raw`^(${idAlt})\s+\(${RESULT_TOKEN}\)`),
+    new RegExp(String.raw`^(${idAlt})\s*[:\-–—]\s*.+`),
+  ]
+  let lead: string | undefined
+  for (const pattern of closed) {
+    const match = pattern.exec(text)
+    if (match?.[1] && lineResultKind(text)) {
+      lead = match[1]
+      break
+    }
+  }
+  if (!lead) return null
+
+  const restIds = mentioned.filter(id => id !== lead)
+  if (!restIds.length) return { ids: [lead], kind }
+  const after = text.slice(text.indexOf(lead) + lead.length)
+  const list = new RegExp(String.raw`^${RESULT_TOKEN}${SEP_TOKEN}(?:${idAlt})(?:\s*(?:,|and)\s*(?:${idAlt}))*$`, 'i')
+  if (kind === 'fail' && list.test(text)) return { ids: mentioned, kind }
+  if (restIds.every(id => after.includes(id))) return kind === 'pass' ? null : { ids: [lead], kind }
+  return null
 }
 
 function criterionParts(text: string, criterionIds: string[], matchIds: ReturnType<typeof criterionMatcher>, explicit: boolean) {
-  if (criterionIds.length < 2) return [{ criterionIds, text }]
+  if (criterionIds.length < 2) return [{ criterionIds, text, doubted: false }]
 
   const sections = new Map(criterionIds.map(id => [id, [] as string[]]))
-  const outside: string[] = []
-  let active: string[] = []
-  let depth = 0
-  let inSummary = false
+  const ownPass = new Set<string>()
+  const ownFail = new Set<string>()
+  const failAll: string[] = []
+  const doubtFail: string[] = []
   const lines = text.split(/\r?\n/)
-  const doubtIds = summaryDoubtIds(lines, criterionIds, matchIds)
-  for (const line of lines) {
-    const heading = /^\s*(#+)\s/.exec(line)?.[1]?.length ?? 0
-    let inline: string[] | undefined
-    if (heading || /^\s*Summary:\s*$/i.test(line)) {
-      const ids = matchIds(line)
-      inSummary = !ids.length && /^\s*(?:#+\s+)?Summary\b/i.test(line)
-      if (inSummary || ids.length || !depth || heading <= depth) {
-        active = ids
-        depth = ids.length ? heading : 0
-      }
-    } else {
-      let rest = line.replace(/^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?(?:criterion\s*:?\s+)?/i, '')
-      const ids: string[] = []
-      const mentioned = matchIds(rest)
-      for (const id of mentioned) {
-        const separator = ids.length ? /^\s*(?:,|&|and\b)\s*/i.exec(rest)?.[0] : ''
-        if (separator === undefined || !rest.startsWith(id, separator.length)) break
-        const end = separator.length + id.length
-        if (/[\w-]/.test(rest.charAt(end))) break
-        ids.push(id)
-        rest = rest.slice(end)
-      }
-      if (ids.length && /^\s*:?\s*$/.test(rest)) {
-        // A headed section keeps its owner; a bare id line is not a new heading.
-        if (depth > 0) inline = active
-        else {
-          active = ids
-          inSummary = false
-          depth = 0
-        }
-      } else if (ids.length && (/^\s*(?:[:–—(\[-]|(?:PASS(?:ED)?|OK)\b)/.test(rest) || /^\s*(?:fail(?:ed)?|not ok)\b/i.test(rest))) {
-        inline = ids
-        if (!depth || active.length > 1) {
-          active = []
-          depth = 0
-        }
-      } else if (inSummary && mentioned.length === 1 && hasFailure(line)) {
-        inline = mentioned
-      } else if (ids.length) {
-        // Prose can describe a failure in this section, but a quoted PASS isn't proof.
-        // Without a heading, don't extend a bare label across an ambiguous reference.
-        inline = active
-        if (!depth) active = []
-        if (textVerdict(line) === 'pass') continue
-      }
-    }
-    const targets = inline ?? active
-    // An unnamed pass under a heading that names several requirements proves none of them.
-    if (targets.length > 1 && !matchIds(line).length && textVerdict(line) === 'pass') {
-      outside.push(line)
-      continue
-    }
-    if (!targets.length) outside.push(line)
-    for (const id of targets) sections.get(id)?.push(line)
+  let section: string[] = []
+
+  const add = (ids: string[], line: string) => {
+    for (const id of ids) sections.get(id)?.push(line)
   }
 
-  if (outside.length === lines.length) return [{ criterionIds, text }]
-  const shared = outside.filter(line => !grantedWaiver(line)).join('\n')
-  const common = outside.filter(line => grantedWaiver(line) || textVerdict(line) !== 'pass')
-  const sharedFailure = textVerdict(shared) === 'fail'
-  return [...sections]
-    .filter(([, sectionLines]) => explicit || sectionLines.length || sharedFailure || doubtIds.size > 0)
-    .map(([id, sectionLines]) => {
-      const doubted = doubtIds.has(id)
-      const partCommon = doubted ? common.filter(line => !hasFailure(line) || matchIds(line).includes(id)) : common
-      const partLines = doubted ? sectionLines.filter(line => textVerdict(line) !== 'pass') : sectionLines
-      return { criterionIds: [id], text: [...partCommon, ...partLines].join('\n') }
+  for (const line of lines) {
+    if (grantedWaiver(line)) {
+      add(section.length ? section : criterionIds, line)
+      continue
+    }
+    const heading = /^\s*(#+)\s/.test(line) || /^\s*Summary:\s*$/i.test(line)
+    const labels = bareLabelIds(line, matchIds)
+    if (heading || labels.length) {
+      const ids = labels.length ? labels : matchIds(line)
+      if (labels.length || ids.length || /^\s*(?:#+\s+)?Summary\b/i.test(line) || !section.length) section = ids
+      const owned = ownResultIds(line, matchIds)
+      if (owned) {
+        add(owned.ids, line)
+        for (const id of owned.ids) (owned.kind === 'fail' ? ownFail : ownPass).add(id)
+      } else add(section, line)
+      continue
+    }
+
+    const owned = ownResultIds(line, matchIds)
+    if (owned) {
+      if (owned.kind === 'pass' && matchIds(line).length > 1) continue
+      add(owned.ids, line)
+      for (const id of owned.ids) (owned.kind === 'fail' ? ownFail : ownPass).add(id)
+      continue
+    }
+
+    const mentioned = matchIds(line)
+    const kind = lineResultKind(line)
+    if (!mentioned.length && kind && section.length === 1) {
+      add(section, line)
+      if (kind === 'fail') ownFail.add(section[0]!)
+      else ownPass.add(section[0]!)
+      continue
+    }
+    if (mentioned.length === 1 && /^\s*(?:[:\-–—]|\[|\()/.test(stripLogLead(line).slice(mentioned[0]!.length))) {
+      add(mentioned, line)
+      if (kind === 'fail') ownFail.add(mentioned[0]!)
+      else if (kind === 'pass' && matchIds(line).length === 1) ownPass.add(mentioned[0]!)
+      continue
+    }
+    if (kind === 'pass') continue
+    if (hasFailure(line)) {
+      if (!mentioned.length && !isFailureTotal(line)) failAll.push(line)
+      else doubtFail.push(line)
+      continue
+    }
+    add(section, line)
+  }
+
+  return criterionIds
+    .filter(id => explicit || (sections.get(id)?.length ?? 0) > 0 || failAll.length > 0 || doubtFail.length > 0
+      || ownPass.has(id) || ownFail.has(id))
+    .map(id => {
+      const body = [...(sections.get(id) ?? [])]
+      const doubted = doubtFail.length > 0 && ownPass.has(id) && !ownFail.has(id) && failAll.length === 0
+      const extra = [
+        ...failAll,
+        ...doubtFail,
+      ]
+      return { criterionIds: [id], text: [...body, ...extra].join('\n'), doubted }
     })
 }
 
@@ -746,8 +776,10 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
         outcome = 'substitute'
       } else if (bodyVerdict === 'missing' || bodyVerdict === 'not_generated') {
         outcome = bodyVerdict
-      } else if (bodyVerdict === 'fail') {
+      } else if (bodyVerdict === 'fail' && !part.doubted) {
         outcome = 'fail'
+      } else if (part.doubted) {
+        outcome = 'info'
       } else if (scopes.length) {
         outcome = 'waived'
         waiver = { source: clampLabel(`${reportedBy} (comment ${comment.id})`), scope: scopes.join('\n').slice(0, 1000) }
@@ -828,7 +860,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
         ? `Attachment ${att.filename} (${att.size} bytes) available.`
         : `Attachment ${att.filename} inaccessible: ${att.access_reason ?? 'unavailable'}.`
       for (const part of parts) {
-        const outcome = isAvailable ? att.outcome ?? textVerdict(part.text) : 'inaccessible'
+        const outcome = isAvailable ? att.outcome ?? (part.doubted ? 'info' : textVerdict(part.text)) : 'inaccessible'
         signals.push({
           hasProof: isAvailable,
           evidenceId,
@@ -838,7 +870,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
           verifier: reportedBy,
           capturedAt,
           buildRevision: attBuild,
-          note: outcome === 'fail' ? failureNote(part.text, note) : note,
+          note: outcome === 'fail' || part.doubted ? failureNote(part.text, part.text || note) : note,
           accessReason: isAvailable ? null : (att.access_reason ?? 'Attachment inaccessible'),
         })
       }
