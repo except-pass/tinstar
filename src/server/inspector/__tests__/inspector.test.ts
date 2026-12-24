@@ -897,14 +897,19 @@ describe('Inspector assembler', () => {
     ]
     // The table stands outside every section, so one failure in it counts for all requirements.
     const proof = (rows: string[]) => [...rows, '## AC-01', 'PASS', '## AC-02', 'PASS'].join('\n')
+    table.push('| REQ-06: failed sign-in | proof.log | v2 |')
     expectStates(proof(table), ['pass', 'pass'])
-    expectStates(proof([...table, '| AC-06: failed |  | v2.4.1 |']), ['fail', 'fail'])
+    for (const result of ['failed', 'failed twice', 'failed unexpectedly', 'failed update after reboot']) {
+      expectStates(proof([...table, `| REQ-05: ${result} | run.log | v2 |`]), ['fail', 'fail'])
+    }
   })
 
   it.each([
     'AC-01: failed', 'AC-01: FAILED', 'AC-01 failed: reason', 'AC-01: 3 tests failed', 'AC-01: 3 failed',
     'AC-01: failed restore', 'AC-01 failed validation',
     '| AC-01: failed | run.log | v2 |', '| AC-01: FAILED | run.log | v2 |', '| AC-01 failed: timeout | run.log | v2 |',
+    '| AC-01: failed restore | failed on Safari |',
+    '| AC-01: failed restore, failed | run.log |',
     '| AC-01: failed on Safari | run.log | v2 |', '| AC-01 failed validation | run.log | v2 |',
     '| AC-01: failed restore | failed | v2 |', '| AC-01: failed restore | 3 tests failed | v2 |',
     '| AC-01: failed restore: failed | run.log | v2 |', '| AC-01: failed restore | FAILED | v2 |',
@@ -1859,6 +1864,7 @@ describe('Signed-in read-only comment history route', () => {
 
   it.each([
     ['fails', () => Response.json({}, { status: 500 })],
+    ['repeats one ID', () => Response.json({ startAt: 50, total: 60, comments: all.slice(49, 59) })],
     ['shows that a comment was deleted meanwhile', () => Response.json({ startAt: 50, total: 59, comments: all.slice(51) })],
   ])('never calls the history complete when the second page %s', async (_, secondPage) => {
     const { url, headers } = await start(secondPage)

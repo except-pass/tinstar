@@ -1311,10 +1311,8 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
 
     // List attachments once (if configured) and open every text file first
     // so links inside worker-supplied text files to PRs, commits, or runs are followed like comments.
-    const shouldListAttachments = Boolean(attachmentReader && cardId)
-      && (!openEvidenceRequest || wantsPicture || wantsTextFile || linkedEvidence)
     let sortedAttachments: AttachmentMeta[] | null = null
-    if (shouldListAttachments && attachmentReader && cardId) {
+    if (attachmentReader && cardId) {
       try {
         const rawList = await attachmentReader.list(cardId)
         sortedAttachments = [...rawList].sort((a, b) => {
@@ -1335,9 +1333,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     }
 
     const textAttachmentComments: LinkOrigin[] = []
-    const shouldFetchTextFiles = Boolean(sortedAttachments && cardId)
-      && (!openEvidenceRequest || wantsTextFile || linkedEvidence)
-    if (shouldFetchTextFiles && sortedAttachments && attachmentReader && cardId) {
+    if (sortedAttachments && attachmentReader && cardId) {
       const readable: Array<{ att: AttachmentMeta; bytes: number; masked: string }> = []
       for (const att of sortedAttachments) {
         if (!isCandidateTextAttachment(att)) continue
@@ -2421,7 +2417,9 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           s.blocked_action === 'read-only picture attachment inspection' && s.source !== `attachments:${packet.card_key}:recordings`))
       const textFileRequirementMet = !wantsTextFile
         || (openedTextFiles.length > 0 && !unavailableSources.some(s => s.blocked_action === 'read-only text attachment inspection'))
-      const openedIds = new Set(newEvidence.filter(item => item.opened_scope !== 'pr_metadata_only').map(item => item.evidence_id))
+      const requestedEvidence = wantsTextFile || linkedEvidence ? newEvidence
+        : newEvidence.filter(item => item.opened_scope !== 'text_attachment_readback')
+      const openedIds = new Set(requestedEvidence.filter(item => item.opened_scope !== 'pr_metadata_only').map(item => item.evidence_id))
       const answered = !noTarget && !missingTarget && pictureRequirementMet && textFileRequirementMet
         && openedIds.size > 0
         && prs.every(pr => openedIds.has(`opened-pr-${pr.repo}-${pr.number}`))
@@ -2440,10 +2438,11 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
         resolvedEvidenceRequest: {
           request_id: openEvidenceRequest.request_id,
           state: answered ? 'answered' : 'blocked',
-          evidence_ids: noTarget ? [] : newEvidence.map(item => item.evidence_id),
+          evidence_ids: noTarget ? [] : requestedEvidence.map(item => item.evidence_id),
           blocker: answered ? null : noTarget
             ? 'No openable PR, run, card, picture, text file, or comment identified for this request'
-            : unavailableSources[0]?.reason ?? 'Could not open all requested proof',
+            : unavailableSources.find(s => wantsTextFile || s.blocked_action !== 'read-only text attachment inspection')?.reason
+              ?? 'Could not open all requested proof',
         },
       }
     }

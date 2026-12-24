@@ -181,21 +181,17 @@ const NEGATED_PASS = /\b(?:not|never|no|\w+n['’]t|0|zero)\s+(?:(?:a|yet|(?:all
 
 // In the table row "| AC-05: failed restore, reserved | run.log | v2 |" the number belongs to a requirement
 // name and "failed" describes the next word. "failed on Safari" or a "failed" that stands alone is a result.
-const RESULT_WORDS = 'to|on|in|at|for|by|with|without|after|before|because|since|when|while|during|due|as|and|but|again'
-const TEST_CASE_CELL = new RegExp(String.raw`((?:^|\|)[\s*_]*[a-z][\w-]*-\d+\s*[:-]\s+)failed(?=\s+[a-z])(?!\s+(?:${RESULT_WORDS})\b)`, 'gi')
-const RESULT_CELL = new RegExp(String.raw`(?:[|:]|\s[–—-]\s)[\s*_]*fail(?:ed)?(?:[\s*_]*(?:$|[|:;,()]|\.(?:\s|$))|\s+(?:${RESULT_WORDS})\b)`, 'i')
-
-function withoutTestCaseNames(line: string): string {
-  if (!line.includes('|')) return line
-  const rest = line.replace(TEST_CASE_CELL, '$1')
-  return RESULT_CELL.test(rest) ? line : rest
-}
+const TEST_CASE_CELL = /(?:^|\|)[\s*_]*[a-z][\w-]*-\d+\s*:\s+failed\s+(?:restore|rollback|login|sign-in|command|write|read|request|connection|update|upload|download)(?=\s*(?:,|\||$))/gi
 
 function hasFailure(line: string): boolean {
   const results = line.replace(/\b(?:0|zero|no)\s+(?:(?:tests?|checks?)\s+)?fail(?:ed)?\b/gi, '')
   if (/(?:^|[:–—-])\s*not ok\b|\bnot ok\s+\d+\b/i.test(results)) return true
+  if (results.includes('|')) {
+    const rest = results.replace(TEST_CASE_CELL, '|').replace(/(?:^|\|)\s*[\w.-]+\.\w+\s*(?=\||$)/g, '|')
+    return /\bfail(?:ed)?\b/i.test(rest)
+  }
   if (!/\bFAIL(?:ED)?\b/.test(results)) {
-    return /\b(?:tests?|checks?|verification|result|status|outcome|\d+)\s*[:=-]?\s+fail(?:ed)?\b|^\s*fail(?:ed)?\b|\bfailed with\b|\bfailed (?:before|after) (?:the )?(?:fix|change|patch)\b/i.test(withoutTestCaseNames(results))
+    return /\b(?:tests?|checks?|verification|result|status|outcome|\d+)\s*[:=-]?\s+fail(?:ed)?\b|^\s*fail(?:ed)?\b|\bfailed with\b|\bfailed (?:before|after) (?:the )?(?:fix|change|patch)\b/i.test(results)
   }
 
   const recovery = /\bFAILED(?:\s+(?:\([^()]*\)|`[^`]*`))?\s+(?:before (?:the )?(?:fix|change|patch)|on the original code)\s*[,;]\s*PASSED(?:\s+(\([^()]*\)|`[^`]*`))?(?: after (?:it|(?:the )?(?:fix|change|patch))| on (?:PR|pull request) #?\d+)?(?:[.!]?\s*$|\s*;(.*)$)/.exec(results)

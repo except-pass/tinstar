@@ -3331,6 +3331,9 @@ export class JiraWork extends JiraClient {
         // A comment added or deleted between two pages shifts the next page, which can hide one.
         if (changed) return { comments, total: batch.total, complete: false, reason: 'Jira comments changed while they were read' }
         if (startAt >= batch.total) {
+          if (seen.size !== batch.total) {
+            return { comments, total: batch.total, complete: false, reason: 'Distinct Jira comment count differs from total' }
+          }
           return { comments, total: batch.total, complete: true }
         }
         if (!batch.comments.length) {

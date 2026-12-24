@@ -3828,6 +3828,8 @@ describe('Evidence selection safeguards', () => {
   })
 
   it.each([
+    ['pictures', 'answered'],
+    ['https://github.com/acme/demo/pull/42', 'blocked'],
     ['pictures and https://github.com/acme/demo/pull/42', 'blocked'],
     ['pictures and https://github.com/acme/demo/actions/runs/42', 'blocked'],
     ['pictures and linked card DEMO-200', 'blocked'],
@@ -3842,6 +3844,7 @@ describe('Evidence selection safeguards', () => {
       attachmentReader: {
         list: async () => [{ id: '1', filename: 'image.png' }, { id: '2', filename: 'proof.txt' }],
         download: async (_, id) => {
+          if (id === '2' && text === 'pictures') return Buffer.from('Proof')
           if ((id === '1') !== pictures) throw new Error('unreadable')
           return pictures ? VALID_PNG : Buffer.from('Proof\n-----BEGIN PRIVATE KEY-----\nkeyMaterial')
         },
@@ -3855,6 +3858,7 @@ describe('Evidence selection safeguards', () => {
       },
     })
     expect(result?.resolvedEvidenceRequest?.state).toBe(expected)
+    if (text === 'pictures') expect(result?.openedTextFiles?.[0]?.content).toBe('Proof')
     if (!pictures) expect(result?.openedTextFiles?.[0]?.content).toBe('Proof\n[private key omitted]')
   })
 })
