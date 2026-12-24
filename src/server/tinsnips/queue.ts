@@ -40,6 +40,20 @@ import { cardReady, releasedNote } from './ready'
 import { loadTinsnipsConfigSync, liveActionAllowed } from './config'
 import { preparedChapter, preparedClip } from './prepared'
 
+let sourceReads = 0
+const sourceWait: Array<() => void> = []
+
+export async function withSourceRead<T>(read: () => Promise<T>): Promise<T> {
+  while (sourceReads >= 2) await new Promise<void>(resolve => sourceWait.push(resolve))
+  sourceReads++
+  try {
+    return await read()
+  } finally {
+    sourceReads--
+    sourceWait.shift()?.()
+  }
+}
+
 /** Clips help to read a card. Without them the card stays open. */
 function readClips<T>(cardKey: string, read: () => T): T | undefined {
   try {
@@ -182,7 +196,7 @@ export async function buildQueueAnswer(input: {
     targets: [], complete: false, expected: null, reason: 'Queue search failed',
   }))
   input.onListed?.(listed.targets.length)
-  const cards = await runWithConcurrency(listed.targets, 6, async (target): Promise<TinsnipsQueueCard> => {
+  const cards = await runWithConcurrency(listed.targets, 2, async (target): Promise<TinsnipsQueueCard> => withSourceRead(async () => {
     const live = input.source.kind === 'live'
     const saved = input.store.latestVerdict(target.key, target.id, released)
     const ready = cardReady(target.key, saved, released, live)
@@ -298,7 +312,7 @@ export async function buildQueueAnswer(input: {
       read_status: readStatus,
       live_action_allowed: allowed,
     }
-  })
+  }))
 
   const read = cards.filter(card => card.read_status === 'found').length
   const complete = listed.complete && read === cards.length && (listed.expected === null || read === listed.expected)

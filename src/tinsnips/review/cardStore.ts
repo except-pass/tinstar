@@ -18,3 +18,9 @@ export function saveSavedCard(card: CardDetail): void {
     localStorage.setItem(KEY, JSON.stringify(next.slice(-40)))
   } catch { /* the page still works when the store is full or blocked */ }
 }
+
+export function dropSavedCard(cardId: string): void {
+  try {
+    localStorage.setItem(KEY, JSON.stringify(loadSavedCards().filter(card => card.id !== cardId)))
+  } catch { /* the page still works when the store is full or blocked */ }
+}

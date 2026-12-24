@@ -231,7 +231,7 @@ it('reports a malformed server answer with only the key and field path', async (
   } finally { log.mockRestore() }
 })
 
-it('returns the count before six concurrent reads finish and shares them with GET', async () => {
+it('returns the count before two concurrent reads finish and shares them with GET', async () => {
   const { base, source, liveStore, root } = await startApi()
   for (const card of TINSNIPS_API_FIXTURE_V1.cards) {
     if (card.verdict) liveStore.saveVerdict(card.packet.card_key, card.verdict)
@@ -251,11 +251,16 @@ it('returns the count before six concurrent reads finish and shares them with GE
   try {
     const progress = await fetch(url + '&progress=1', { method: 'HEAD', headers: ownerHeaders, signal: AbortSignal.timeout(5000) })
     expect(Number(progress.headers.get('X-TinSnips-Count'))).toBe(TINSNIPS_API_FIXTURE_V1.cards.length)
-    expect(reads).toHaveBeenCalledTimes(6)
+    expect(reads).toHaveBeenCalledTimes(2)
   } finally { release() }
-  expect((await fetch(url, { headers: ownerHeaders })).status).toBe(200)
+  await vi.waitFor(() => {
+    expect(reads.mock.calls.length).toBe(TINSNIPS_API_FIXTURE_V1.cards.length)
+  })
   expect(list).toHaveBeenCalledTimes(1)
-  expect(reads.mock.calls.length).toBeGreaterThanOrEqual(TINSNIPS_API_FIXTURE_V1.cards.length)
+  expect((await fetch(url, { headers: ownerHeaders })).status).toBe(200)
+  await vi.waitFor(() => {
+    expect(reads.mock.calls.length).toBe(TINSNIPS_API_FIXTURE_V1.cards.length * 3)
+  })
 })
 
 it('keeps picture bytes out of the queue, sizes a private poster once and checks access on every read', async () => {

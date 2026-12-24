@@ -262,7 +262,7 @@ export function DetailView({
           leaveForEvidence()
           window.open(source, '_blank', 'noopener,noreferrer')
         } else if (originalSrc) switchFile('original')
-        else dialogRef.current?.querySelector('details')?.setAttribute('open', '')
+        else setMoreOpen(true)
       }}
       onEnlarge={(src, label) => {
         const safe = sameOriginMediaUrl(src)
@@ -649,7 +649,6 @@ export function DetailView({
           </> : null}
         </details>
         {card.ownerNote?.more ? <p>{prose(card.ownerNote.more)}</p> : null}
-        {card.readAt ? <p>Last read {card.readAt}</p> : null}
         {extraMediaBehindMore ? (
           <div className="extra-media">
             {recordings.length > 1 ? (
@@ -707,6 +706,7 @@ export function DetailView({
             ) : null}
           </div>
         ) : null}
+        {card.readAt ? <p>Last read {card.readAt}</p> : null}
         </> : null}
         </details>
           </div>
@@ -715,7 +715,7 @@ export function DetailView({
       <footer>
         <div className="wrap">
           <div className="transit">
-            {gathering ? 'This card is still being prepared.' : !actionsEnabled && !actionsNotice ? 'Live actions are switched off.' : card.destination ? (
+            {gathering ? 'This card is still being prepared.' : !enabled && !actionsNotice ? 'Live actions are switched off.' : card.destination ? (
               card.approvalText ?? <>Approval moves this card to <b>{card.destination}</b></>
             ) : (
               card.approvalBlocker ?? (card.finding.questionIncomplete ? 'Approve is off until Inspector asks again.' : 'No destination recorded.')

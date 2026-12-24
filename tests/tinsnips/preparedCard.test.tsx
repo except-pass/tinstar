@@ -43,7 +43,7 @@ it('shows a prepared clip without empty labels, with its poster and no chapter b
   expect(within(dialog).queryByText('1 of 1')).toBeNull()
 })
 
-it('warns above a stale prepared clip and prevents decisions', async () => {
+it('hides decisions on a stale prepared clip', async () => {
   const client = new SampleTinSnipsClient()
   const answer = await client.loadCard('DEMO-202')
   answer.card.stale = true
@@ -52,7 +52,7 @@ it('warns above a stale prepared clip and prevents decisions', async () => {
   render(<TinSnipsApp client={client} />)
   fireEvent.click(await screen.findByText('Spot-check'))
   const dialog = await screen.findByRole('dialog', { name: answer.card.title })
-  expect(within(dialog).queryByText('This card changed after the clip was made.')).toBeNull()
+  expect(within(dialog).queryByText(/This card changed after the clip was made/)).toBeNull()
   expect(within(dialog).queryByRole('button', { name: /^(Approve|Skip)$/ })).toBeNull()
 })
 

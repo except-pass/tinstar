@@ -226,7 +226,6 @@ export class Actions {
         const row = snapshot.data.cards.find(row => row.card_key === ref.card_key)
         const destination = approvalDestination(row?.destination)
         if (row?.question_incomplete) throw new Conflict(QUESTION_INCOMPLETE)
-        if (scope.source.kind === 'live' && row && row.live_action_allowed === false) throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
         if (row) await this.assertLiveCard(scope, row.card_key)
         if (!row || !row.comment_marks || (ref.result_version !== undefined && ref.result_version !== row.result_version)
           || (ref.text_version !== undefined && ref.text_version !== row.text_version)
