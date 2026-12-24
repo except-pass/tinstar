@@ -17,7 +17,7 @@ describe('recording times in text', () => {
   it.each([
     'lamp.mp4 was recorded on 22 Dec at 14:30 UTC',
     'lamp.mp4 was recorded 19:42 to 19:47Z',
-    'lamp.mp4 shows the peak at 6:40 PM and the dip at 4:35 a.m. EST',
+    'lamp.mp4 shows the peak at 7:15 PM and the dip at 3:25 a.m. EST',
     'lamp.mp4 taken 2026-01-05T19:53Z and 2026-01-05 19:53',
   ])('does not take a clock time for a recording time: %s', text => {
     expect(times(text)).toEqual([])
