@@ -1527,4 +1527,34 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     )
     expect(screen.getByText('Live · coverage unknown')).toHaveClass('is-warn')
   })
+
+  it('shows a readable published event name with a space in the sender', () => {
+    const rawType = 'mate.Some%20Mate.work-milestone.v1'
+    const readable = 'Some Mate: work milestone'
+    const base = bundle.snapshot.recent_history.find(entry => entry.event?.kind === 'fact')!
+    if (base.event?.kind !== 'fact') throw new Error('Expected a fact fixture')
+    const snapshot: EventerSnapshot = {
+      ...bundle.snapshot,
+      recent_history: [{
+        ...base,
+        event: {
+          ...base.event,
+          event_id: 'evt-published-space',
+          source_id: 'publish:mate.Some%20Mate.work-milestone.v1:fixture:facts',
+          family: 'team',
+          event_type: rawType,
+          subject: { type: 'publisher', id: `${rawType}:fixture` },
+          summary: rawType,
+        },
+      }],
+    }
+    const { container } = render(<StaticEventerMonitor snapshot={snapshot} />)
+    expect(container.querySelector('.ev-ev-title')?.textContent).toBe(readable)
+    expect(container.querySelector('.ev-what')?.textContent).toBe(readable)
+    fireEvent.click(screen.getByRole('button', { name: `Replay event ${readable}` }))
+    expect(container.querySelector('.ev-headline-text')?.textContent).toBe(readable)
+    const detail = container.querySelector('.ev-detail') as HTMLElement
+    expect(within(detail).getByText(readable)).toBeInTheDocument()
+    expect(within(detail).getByText(`evt-published-space · ${rawType}`)).toBeInTheDocument()
+  })
 })

@@ -959,3 +959,24 @@ export const eventerWaitComparisonReportSchema = z.object({
   }),
 }).strict()
 export type EventerWaitComparisonReport = z.infer<typeof eventerWaitComparisonReportSchema>
+
+const publishedEventTypePattern = /^mate\.(.+)\.([a-z][a-z0-9_-]*)\.v[1-9]\d*$/
+
+export function publishedEventDisplayName(eventType: string, displayText?: string | null): string {
+  if (typeof displayText === 'string' && displayText.trim() && displayText !== eventType) return displayText.trim()
+  const match = publishedEventTypePattern.exec(eventType)
+  if (!match) return eventType
+  let sender = match[1]!
+  try {
+    sender = decodeURIComponent(sender)
+  } catch {
+    // Keep the encoded sender when the type is not valid URI text.
+  }
+  return `${sender}: ${match[2]!.replace(/[-_]+/g, ' ')}`
+}
+
+export function eventDisplaySummary(event: { kind: string; summary: string; event_type?: string } | null | undefined): string {
+  if (!event) return 'Event recorded'
+  if (event.kind !== 'fact' || !event.event_type || !publishedEventTypePattern.test(event.event_type)) return event.summary
+  return publishedEventDisplayName(event.event_type, event.summary)
+}
