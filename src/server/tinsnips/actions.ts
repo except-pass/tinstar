@@ -17,6 +17,7 @@ import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed } from './identit
 import { approvalDestination } from './hold'
 import { cardHold, rankCard, resolveCardTarget, reviewedPacket, staleReason } from './queue'
 import { Reviews, type Reviewer } from './review'
+import { readReleases } from './openPoints'
 import { IsolatedSource } from './isolated'
 import type { CardSource } from './source'
 import type { TinsnipsStore } from './store'
@@ -145,14 +146,15 @@ export class Actions {
     const stale = staleReason(raw, verdict)
     if (stale && frozen.verdict_currency === 'current') throw new Conflict(stale)
     const packet = reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id))
-    const rank = rankCard({ packet, verdict, readStatus: 'found', hold: hold?.text })
+    const release = scope.source.kind === 'live' ? readReleases(this.root).open[target.key] : undefined
+    const rank = rankCard({ packet, verdict, readStatus: 'found', hold: hold?.text, release })
     if (rank.decision?.answerable === false) throw new Conflict(QUESTION_INCOMPLETE)
     const skip = scope.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
     if (packet.card_key !== frozen.card_key || packet.review_cycle_id !== frozen.review_cycle_id
       || packet.contract_version !== frozen.contract_version || packet.packet_version !== frozen.packet_version
       || packet.build.revision !== frozen.build_revision || (verdict?.logged_at ?? null) !== frozen.verdict_at
       || (rank.decision?.question ?? null) !== (frozen.question ?? null)
-      || (rank.approvalText ?? null) !== (frozen.approval_text ?? null)
+      || (rank.approvalText ?? null) !== (frozen.approval_text ?? null) || (rank.openText ?? null) !== (frozen.open_text ?? null)
       || hold || rank.destination !== frozen.destination || (skip?.path ?? null) !== frozen.skip_path
       || (purpose === 'batch' ? !rank.eligible || skip : rank.bucket === 'gathering')) throw new Conflict(changed)
   }
@@ -186,7 +188,7 @@ export class Actions {
         if (!row || row.verdict_at !== ref.verdict_at || (row.owner_question ?? null) !== ref.question || row.packet_version !== ref.packet_version || !destination || row.hold || row.read_status !== 'found'
           || (!row.eligible && (request.purpose === 'batch' || row.bucket !== 'needs_input'))) throw new Conflict(changed)
         return { card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at,
-          approval_text: row.approval_text, question: row.owner_question ?? null, review_cycle_id: row.review_cycle_id, packet_version: row.packet_version, contract_version: row.contract_version,
+          approval_text: row.approval_text, open_text: row.open_text ?? null, question: row.owner_question ?? null, review_cycle_id: row.review_cycle_id, packet_version: row.packet_version, contract_version: row.contract_version,
           build_revision: row.build_revision, verdict_currency: row.verdict_currency, destination, skip_path: row.skip_path,
           verb: destination === 'Done' ? 'Accept Final' : 'Accept Review' }
       })
@@ -229,7 +231,7 @@ export class Actions {
       try {
         await check()
         await this.move(scope, entry, item, { card_id: String(frozen.target_id), operation_id: randomUUID(),
-          verb: frozen.verb, evidence: `${writeAs(scope.test, login).who} confirmed ${frozen.packet_version} for ${frozen.destination}.` }, check)
+          verb: frozen.verb, evidence: `${writeAs(scope.test, login).who} confirmed ${frozen.packet_version} for ${frozen.destination}.${frozen.open_text ? `\nAccepted with this open: ${frozen.open_text}` : ''}` }, check)
       } catch (error) {
         item.result = 'skipped'
         item.reason = refusal(error)

@@ -70,7 +70,7 @@ export async function importedCard() {
   }) as typeof fetch)
   const store = new TinsnipsStore(join(root, 'live.sqlite'))
   const isolated = new TinsnipsStore(join(root, 'isolated.sqlite'))
-  const released = (on: boolean) => writeFile(join(root, 'released.json'), JSON.stringify(on ? { 'DEMO-51': checkedAt } : {}))
+  const released = (entry: unknown) => writeFile(join(root, 'released.json'), JSON.stringify(entry ? { 'DEMO-51': entry === true ? checkedAt : entry } : {}))
   await released(true)
   await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'] },
     tinsnips: { liveActions: true, live_action_cards: ['DEMO-51'], no_write_hosts: ['demo-computer'] } }))
@@ -118,11 +118,12 @@ export async function importedCard() {
   const card = async () => tinsnipsCardOkSchema.parse(await call('card/DEMO-51?scope=live')).data
   let operation = 0
   /** The owner taps Approve on the open card. Returns the result, or the refusal. */
-  const accept = async (): Promise<string> => {
+  const accept = async (purpose = 'single', beforeConfirm?: () => unknown): Promise<string> => {
     const { snapshot_id, cards } = await queue()
-    const chosen = await call('selection', { operation_id: 'select-' + ++operation, scope: 'live', snapshot_id, purpose: 'single',
+    const chosen = await call('selection', { operation_id: 'select-' + ++operation, scope: 'live', snapshot_id, purpose,
       items: [{ card_key: 'DEMO-51', packet_version: cards[0]!.packet_version, verdict_at: cards[0]!.verdict_at, question: cards[0]!.owner_question ?? null }] })
     if (!chosen.ok) return chosen.error.code
+    await beforeConfirm?.()
     const answer = await call('approve', { operation_id: 'approve-' + operation, selection_id: chosen.data.selection_id, confirmed: true })
     return answer.ok ? answer.data.items[0].result : answer.error.code
   }

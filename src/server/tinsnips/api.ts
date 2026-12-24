@@ -15,6 +15,7 @@ import { loadTinsnipsConfig, releasedResults } from './config'
 import type { TestIdentity } from './config'
 import { WriteGate, type Whois } from './writeGate'
 import { join } from 'node:path'
+import { readReleases } from './openPoints'
 import { getConfigRoot } from '../configRoot'
 import { readBody } from '../api/readBody'
 import type { Reviewer } from './review'
@@ -210,6 +211,7 @@ export class TinsnipsApi {
           cardKey,
           snapshotId,
           released: scope === 'live' ? releasedResults(this.root) : undefined,
+          open: scope === 'live' ? readReleases(this.root).open : undefined,
           clips: scope === 'live' ? this.clips.service : undefined,
         })
         if (scope === 'live' && card.live_actions_enabled && await this.refuseWrite(req)) card.live_actions_enabled = false

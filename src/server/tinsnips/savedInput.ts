@@ -56,7 +56,7 @@ export async function matchSavedInput(source: CardSource, store: TinsnipsStore, 
   if (!notes?.comments_complete || notes.attachments_status !== 'available'
     || packet.evidence.some(item => item.source.kind === 'jira_attachment' && item.access.status !== 'available')) return verdict
   // A card that did change is compared once, not on every load of the queue.
-  const compared = JSON.stringify([packet.packet_version, packet.review_cycle_id, verdict.logged_at, saved.data.version])
+  const compared = JSON.stringify([packet.packet_version, packet.review_cycle_id, verdict.logged_at, saved.data.version, upTo(packet.comment_marks ?? [], at)])
   const known = refused.get(store) ?? new Map<string, string>()
   refused.set(store, known)
   if (known.get(target.key) === compared) return verdict

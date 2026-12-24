@@ -1,4 +1,5 @@
 import { releasedResults } from './config'
+import { readReleases } from './openPoints'
 import type { ReviewPacket } from '../../shared/reviewPacket'
 import type { TinsnipsQueueAnswer, TinsnipsScope } from '../../shared/tinsnipsApi'
 import type { ChapterService } from './chapters/service'
@@ -78,6 +79,7 @@ export class SnapshotKeeper {
     const packets = new Map<string, ReviewPacket>()
     const copies = new Map<string, QueueCopy>()
     const answer = await buildQueueAnswer({
+      open: source.kind === 'live' ? readReleases(this.root).open : undefined,
       released, clips: this.clips, onListed, copies, previous: this.memory.get(source.kind)?.copies,
       source,
       store: this.store,

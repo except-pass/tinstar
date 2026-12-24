@@ -1,0 +1,80 @@
+import { expect, it } from 'vitest'
+import { mapCardAnswer } from '../../../tinsnips/review/mapAnswer'
+import { checkedAt, importedCard, pass, point } from './importedCard'
+
+const gap = 'The timer stops when the phone is locked. DEMO-52 repairs it.'
+const note = { asked_for: 'A timer.', got: 'The timer shows.', not_perfect: gap, question: 'Accept this?', more: 'Seen on the phone.' }
+const asksWorker = 'Please test the locked phone again.'
+const recommendation = { action: 'gathering', eligible: false, intent: 'One point fails.', destination: null, blockers: ['P-02 fails.'],
+  remaining_question: asksWorker, unmet_criterion_ids: ['P-02'] }
+const failed = { ...pass('P-02'), state: 'fail', basis: 'reported' }
+const result = { recommendation, findings: [pass('P-01'), failed], owner_note: note, doubt: true, open_question: asksWorker,
+  proposed_verb: 'Gather Evidence', proposed_next_status: 'Ready for Review', model_draft: { question_for: 'worker' } }
+const release = { result: checkedAt, open_points: ['P-02'], destination: 'Done' }
+
+async function gapCard(patch: Record<string, unknown> = {}, entry: unknown = release) {
+  const made = await importedCard()
+  expect(await made.check({ ...result, ...patch })).toMatchObject({ imported: 1, unreadable: 0 })
+  await made.released(entry)
+  return made
+}
+
+it('lets the owner accept a card with its named gap, and writes the gap into the note', async () => {
+  const { jira, row, card, accept } = await gapCard()
+  expect(await row()).toMatchObject({ bucket: 'needs_input', eligible: false, destination: 'Done', open_text: gap, remaining_question: null, owner_question: null })
+  const answer = await card()
+  expect(answer).toMatchObject({ bucket: 'needs_input', eligible: false, destination: 'Done', decision: null, approval_blocker: null })
+  const shown = mapCardAnswer(answer).card
+  expect(shown).toMatchObject({ gathering: false, destination: 'Done', finding: { remainingQuestion: null } })
+  expect(shown.approvalText).toContain(gap)
+  expect(await accept()).toBe('accepted')
+  expect(jira.moved).toEqual(['Done'])
+  expect(JSON.stringify(jira.comments.at(-1))).toContain(`Accepted with this open: ${gap}`)
+})
+
+it('never accepts such a card together with others', async () => {
+  const { jira, accept } = await gapCard()
+  expect(await accept('batch')).toBe('CONFLICT')
+  expect(jira.moved).toEqual([])
+})
+
+it.each<[string, Record<string, unknown>, unknown]>([
+  ['the release names no open point', {}, checkedAt],
+  ['one more point is not proven', { findings: [{ ...pass('P-01'), evidence_ids: [] }, failed] }, release],
+  ['a named point is proven', {}, { ...release, open_points: ['P-01', 'P-02'] }],
+  ['no sentence says what is open', { owner_note: { ...note, not_perfect: null } }, release],
+  ['the destination is unknown', {}, { ...release, destination: 'In Progress' }],
+  ['another result is released', {}, { ...release, result: '2026-01-03T00:00:00.000Z' }],
+  ['Inspector asks the owner', { model_draft: { question_for: 'owner' } }, release],
+  ['Inspector sends the card back', { recommendation: { ...recommendation, action: 'return' } }, release],
+  ['a point is kept for the owner', { plan: [point('P-01'), { ...point('P-02'), owner_reserved: 'Look at it yourself.' }] }, release],
+])('does not accept the card when %s', async (_name, patch, entry) => {
+  const { jira, row, card, accept } = await gapCard(patch, entry)
+  expect((await row()).open_text).toBeNull()
+  expect((await card()).eligible).toBe(false)
+  expect(await accept()).not.toBe('accepted')
+  expect(jira.moved).toEqual([])
+})
+
+it.each<[string, (made: Awaited<ReturnType<typeof importedCard>>) => unknown]>([
+  ['the release', made => made.released({ ...release, open_points: ['P-01'] })],
+  ['the destination', made => made.released({ ...release, destination: 'Waiting for Prod Release' })],
+  ['the open sentence', made => made.check({ ...result, owner_note: { ...note, not_perfect: 'Something else.' } })],
+  ['the card', made => { made.jira.description = 'Show the timer in red.' }],
+])('refuses when %s changes before the owner confirms', async (_name, change) => {
+  const made = await gapCard()
+  expect(await made.accept('single', () => change(made))).not.toBe('accepted')
+  expect(made.jira.moved).toEqual([])
+})
+
+it('does not accept the card when its result is outdated or it is on hold', async () => {
+  const { jira, row, accept } = await gapCard()
+  jira.comments.push({ ...jira.comments[0], id: '2', body: 'On hold until DEMO-9 is done.', created: '2026-01-01T09:00:00.000Z' })
+  expect((await row()).open_text).toBeNull()
+  expect(await accept()).toBe('CONFLICT')
+  jira.comments.splice(1)
+  expect((await row()).open_text).toBe(gap)
+  jira.comments.push({ ...jira.comments[0], id: '3', body: 'The timer is blue now.', created: '2026-01-03T00:00:00.000Z', updated: '2026-01-03T00:00:00.000Z' })
+  expect((await row()).open_text).toBeNull()
+  expect(await accept()).toBe('CONFLICT')
+})

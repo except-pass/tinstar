@@ -24,6 +24,7 @@ import { findHold } from './chapters/written'
 import { approvalDestination } from './hold'
 import { inspectorChecks } from './findings'
 import { inspectorPlan, inspectorProvedAll } from './inspectorPlan'
+import { openDecision, type OpenRelease } from './openPoints'
 import { matchSavedInput } from './savedInput'
 import { faultLine, TinsnipsNotFoundError } from './errors'
 import { buildPresentationOverlay, cardArea, packetMediaFallback } from './overlay'
@@ -54,10 +55,14 @@ function actionWords(text: string) {
     .replace(/^(.+) (?:was|were|has been|have been) (\w+)$/, '$2 $1')
 }
 
-export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0]) {
+export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0] & { release?: OpenRelease }) {
   const rank = rankReviewQueueCard(input)
   if (input.packet && input.readStatus === 'found' && inspectorProvedAll(input.packet, input.verdict, input.hold))
     Object.assign(rank, { bucket: 'recommended', eligible: true, destination: input.verdict!.recommendation.destination })
+  const open = input.packet && input.readStatus === 'found' ? openDecision(input.packet, input.verdict, input.release, input.hold) : null
+  // Never recommended and never offered with other cards. Inspector's question to the worker is not one for the owner.
+  if (open) return { ...rank, bucket: 'needs_input' as const, eligible: false, destination: open.destination as string | null,
+    decision: null, blocker: null, approvalText: open.approvalText, openText: open.text }
   // A new owner question takes priority even when the worker packet still says gathering.
   if (rank.verdict_currency === 'current' && input.verdict?.recommendation.action === 'return') {
     rank.bucket = 'needs_input'
@@ -103,7 +108,7 @@ export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0]) {
   }
   const action = decision?.what_was_done ?? decision?.question
   const approvalText = destination && action ? `Approve accepts “${action}” and moves this card to ${destination}.` : null
-  return { ...rank, destination, decision, blocker, approvalText }
+  return { ...rank, destination, decision, blocker, approvalText, openText: null }
 }
 
 export function clipResult(packet: ReviewPacket, verdict: ReviewerVerdictRef | null) {
@@ -178,6 +183,8 @@ export async function buildQueueAnswer(input: {
   source: CardSource
   store: TinsnipsStore
   released?: Record<string, string>
+  /** The releases that name open points. */
+  open?: Record<string, OpenRelease>
   liveActions: boolean
   snapshotId?: string
   now?: () => string
@@ -232,7 +239,7 @@ export async function buildQueueAnswer(input: {
         input.clips?.chapters(target.key, packet!.packet_version, clipMedia, clipResult(packet!, verdict)))
         ?.find(item => item.current && item.poster_url)?.poster_url
     if (packet) packet = reviewedPacket(packet, verdict, input.store.requests(target.key, packet.review_cycle_id))
-    const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null })
+    const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null, release: input.open?.[target.key] })
     const skip = packet && input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
     const skipped = Boolean(skip)
     return {
@@ -250,9 +257,10 @@ export async function buildQueueAnswer(input: {
       bucket: hidden ? 'gathering' : skipped ? 'needs_input' : ranked.bucket,
       eligible: !hidden && !skipped && ranked.eligible,
       destination: approvalDestination(ranked.destination),
-      remaining_question: hidden ? null : ranked.decision?.answerable === false ? QUESTION_INCOMPLETE
+      remaining_question: hidden || ranked.openText ? null : ranked.decision?.answerable === false ? QUESTION_INCOMPLETE
         : ranked.decision?.question ?? packet?.recommendation.remaining_question ?? readReason,
       approval_text: ranked.approvalText,
+      open_text: ranked.openText,
       owner_question: ranked.decision?.question ?? null,
       question_incomplete: ranked.decision?.answerable === false,
       hold: hidden ? null : hold,
@@ -296,6 +304,8 @@ export async function buildCardAnswer(input: {
   source: CardSource
   store: TinsnipsStore
   released?: Record<string, string>
+  /** The releases that name open points. */
+  open?: Record<string, OpenRelease>
   liveActions: boolean
   cardKey: string
   snapshotId: string
@@ -318,6 +328,7 @@ export async function buildCardAnswer(input: {
     readStatus: 'found',
     verdict,
     hold: hold?.text ?? null,
+    release: input.open?.[target.key],
   })
   const skip = input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
   const skipped = Boolean(skip)

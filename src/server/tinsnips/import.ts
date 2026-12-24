@@ -16,6 +16,8 @@ export async function importVerdicts(folder: string, store: TinsnipsStore) {
     if (!/^[A-Z][A-Z0-9_]*-[1-9]\d*$/.test(key)) continue
     try {
       const verdict = inspectorVerdictSchema.parse(entry.verdict)
+      const owner_note = entry.verdict && typeof entry.verdict === 'object' && 'owner_note' in entry.verdict
+        ? (entry.verdict as { owner_note: unknown }).owner_note : undefined
       const copy = JSON.parse(await readFile(join(folder, 'cards', key + '.json'), 'utf8'))
       const packet = packetFromCopy(copy)
       if (verdict.card_key !== key || typeof copy.card.id !== 'string' || !copy.card.id || packet.card_key !== key)
@@ -37,7 +39,8 @@ export async function importVerdicts(folder: string, store: TinsnipsStore) {
       }
       // The same result can have been saved by an earlier program version that named the card version differently.
       const changed = store.saveVerdict(key, { ...verdict, packet_version, comments_read, opened_evidence, saved_card_id: copy.card.id,
-        saved_input: sameInput ? savedInput(copy, packet) : null, ...kept })
+        saved_input: sameInput ? savedInput(copy, packet) : null,
+        ...(owner_note !== undefined ? { owner_note } : {}), ...kept })
       if (!changed) counts.unchanged++
       else if (previous?.logged_at === verdict.logged_at) counts.refreshed++
       else counts.imported++
