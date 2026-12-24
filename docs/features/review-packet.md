@@ -143,8 +143,9 @@ settings as any other decision.
 For prepared media, put the [clip metadata](../../src/server/tinsnips/prepared.ts)
 in `prepared-clips/<card-key>.json` alongside the video, captions and optional
 JPEG poster. Its result timestamp must match the release. An optional `title`
-of up to 80 characters replaces the card title in the list and on the open card.
-The original title moves under **more**. A longer title is ignored.
+of up to 80 characters replaces the card title in the list, on the open card and
+in the group approval. The original title moves under **more**, and search finds
+both. A longer title is ignored.
 
 The server may show a card from its last complete read while it reads the card
 again. **more** ends with the time of the last read. Every decision reads the
