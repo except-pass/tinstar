@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import type { EventerEnvironment, EventerSourceHealth } from '../../shared/eventer'
+import { publishedEventDisplayName, type EventerEnvironment, type EventerSourceHealth } from '../../shared/eventer'
 import type { EventerCallerIdentity } from '../reconciliation/callerGrants'
 import type { EventerConfig } from '../reconciliation/config'
 import { log } from '../logger'
@@ -221,7 +221,7 @@ export class Publisher {
     this.store.upsertSourceHealth(report, now)
     const common = {
       event_id: 'publish:' + randomUUID(), source_id, environment, family: type.family,
-      subject: { type: 'publisher', id: topic }, observed_at, evidence_pointer: null, summary: type.event_type,
+      subject: { type: 'publisher', id: topic }, observed_at, evidence_pointer: null, summary: publishedEventDisplayName(type.event_type),
     }
     if (fresh_until) {
       this.store.ingestState({ ...common, kind: 'state', topic, freshness: 'fresh', fresh_until, revision: count, state: values }, now, this.resolveTarget)

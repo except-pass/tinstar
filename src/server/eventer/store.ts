@@ -393,6 +393,11 @@ export class EventerStore {
       CREATE TABLE IF NOT EXISTS eventer_publish_types (
         event_type TEXT PRIMARY KEY, definition TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS eventer_seen_types (
+        name TEXT PRIMARY KEY,
+        last_seen_at TEXT NOT NULL,
+        last_seen_ms INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS eventer_observers (
         observer_id TEXT PRIMARY KEY, record TEXT NOT NULL
       );
@@ -615,6 +620,53 @@ export class EventerStore {
       this.db.exec("UPDATE eventer_gaps SET owner = 'accounting' WHERE gap_id LIKE 'gap:source:%' OR gap_id LIKE 'gap:journal-mismatch:%'")
       this.db.exec("UPDATE eventer_gaps SET owner = 'system' WHERE gap_id = 'gap:stream:evicted-before'")
     }
+    this.fillSeenTypesFromHistory()
+  }
+
+  private fillSeenTypesFromHistory(): void {
+    this.inTx(() => {
+      const count = this.db.prepare('SELECT COUNT(*) AS n FROM eventer_seen_types').get() as { n: number }
+      if (count.n > 0) return
+      const rows = this.db.prepare('SELECT recorded_at, recorded_at_ms, entry_json FROM eventer_history').all() as Array<{
+        recorded_at: string
+        recorded_at_ms: number
+        entry_json: string
+      }>
+      for (const row of rows) {
+        const entry = JSON.parse(row.entry_json) as EventerHistoryEntry
+        if (entry.event?.kind === 'fact') this.noteSeenType(entry.event.event_type, row.recorded_at, row.recorded_at_ms)
+        else if (entry.event?.kind === 'state') {
+          const observedMs = Date.parse(entry.event.observed_at)
+          this.noteSeenType(entry.event.topic, Number.isFinite(observedMs) ? entry.event.observed_at : row.recorded_at, Number.isFinite(observedMs) ? observedMs : row.recorded_at_ms)
+        }
+      }
+      for (const row of this.db.prepare('SELECT topic, observed_at_ms FROM eventer_states').all() as Array<{ topic: string; observed_at_ms: number }>) {
+        this.noteSeenType(row.topic, new Date(row.observed_at_ms).toISOString(), row.observed_at_ms)
+      }
+    })
+  }
+
+  private noteSeenType(name: string, lastSeenAt: string, lastSeenMs: number): void {
+    this.db.prepare(`
+      INSERT INTO eventer_seen_types (name, last_seen_at, last_seen_ms) VALUES (?, ?, ?)
+      ON CONFLICT(name) DO UPDATE SET
+        last_seen_at = CASE WHEN excluded.last_seen_ms >= eventer_seen_types.last_seen_ms THEN excluded.last_seen_at ELSE eventer_seen_types.last_seen_at END,
+        last_seen_ms = MAX(eventer_seen_types.last_seen_ms, excluded.last_seen_ms)
+    `).run(name, lastSeenAt, lastSeenMs)
+  }
+
+  lastSeenAt(name: string): string | null {
+    try {
+      const row = this.db.prepare('SELECT last_seen_at FROM eventer_seen_types WHERE name = ?').get(name) as { last_seen_at: string } | undefined
+      return row?.last_seen_at ?? null
+    } catch {
+      return null
+    }
+  }
+
+  lastSeenAtForType(eventType: string): string | null {
+    const row = this.db.prepare('SELECT last_seen_at FROM eventer_seen_types WHERE name = ? OR instr(name, ? || \':\') = 1 ORDER BY last_seen_ms DESC LIMIT 1').get(eventType, eventType) as { last_seen_at: string } | undefined
+    return row?.last_seen_at ?? null
   }
 
   close(): void {
@@ -2343,6 +2395,7 @@ export class EventerStore {
       const seen = this.db.prepare('SELECT 1 FROM eventer_processed_events WHERE event_id = ?').get(event.event_id)
       if (seen) return { duplicate: true, entry: null, deliveries: [] as EventerDelivery[] }
       this.db.prepare('INSERT INTO eventer_processed_events (event_id, processed_at) VALUES (?, ?)').run(event.event_id, nowIso)
+      this.noteSeenType(event.event_type, nowIso, nowMs)
 
       // An incoming fact updates last_observed_at only; it does not prove source health or fresh polling.
       const sourcesMap = this.readSourcesMap()
@@ -2500,6 +2553,7 @@ export class EventerStore {
       const seen = this.db.prepare('SELECT 1 FROM eventer_processed_events WHERE event_id = ?').get(state.event_id)
       if (seen) return { duplicate: true, entry: null, deliveries: [] as EventerDelivery[] }
       this.db.prepare('INSERT INTO eventer_processed_events (event_id, processed_at) VALUES (?, ?)').run(state.event_id, nowIso)
+      this.noteSeenType(state.topic, nowIso, nowMs)
 
       const observedMs = Date.parse(state.observed_at)
       const freshUntilMs = Date.parse(state.fresh_until)

@@ -6,6 +6,7 @@ import {
   type EventerHistoryEntry,
   type EventerListener,
   type EventerRecipientTarget,
+  eventDisplaySummary,
 } from '../shared/eventer'
 import { useEventerFeed, type EventerFeedHook } from './client'
 import './eventerMonitor.css'
@@ -1125,6 +1126,7 @@ export function EventerMonitor({
                         const nodeState = nodeStates.get(key)
                         const evt = entry.event!
                         const verdict = formatEntryVerdict(entry, state)
+                        const eventLabel = eventDisplaySummary(evt)
                         return (
                           <button
                             key={entry.cursor}
@@ -1132,12 +1134,12 @@ export function EventerMonitor({
                             className="ev-item"
                             data-node-key={key}
                             data-state={nodeState}
-                            title={`${evt.summary} · ${verdict.text}`}
-                            aria-label={`Replay event ${evt.summary}`}
+                            title={`${eventLabel} · ${verdict.text}`}
+                            aria-label={`Replay event ${eventLabel}`}
                             onClick={() => select({ kind: 'event', cursor: entry.cursor, replay: true })}
                           >
                             <span>
-                              <span className="ev-ev-title">{evt.summary}</span>
+                              <span className="ev-ev-title">{eventLabel}</span>
                               <small>
                                 <span className="ev-ev-route">{verdict.routePart}</span>
                                 {verdict.statusPart && <span className="ev-ev-status"> {verdict.statusPart}</span>}
@@ -1464,7 +1466,7 @@ export function EventerMonitor({
             {visibleLogEntries.map(entry => {
               const verdict = formatEntryVerdict(entry, state)
               const familyText = entry.event ? topicGroupForFamily(entry.event.family).logLabel : 'Missing events'
-              const whatText = entry.event?.summary ?? formatCoverageGapEntrySummary(entry.gap, referenceNowMs)
+              const whatText = entry.event ? eventDisplaySummary(entry.event) : formatCoverageGapEntrySummary(entry.gap, referenceNowMs)
               return (
                 <button
                   key={entry.cursor}
@@ -1504,7 +1506,7 @@ export function EventerMonitor({
                   <div className="ev-detail-head">
                     <div>
                       <span className="ev-replay-badge">Replay · {formatMonitorTime(entryDisplayTime(entry), referenceNowMs)}</span>{' '}
-                      <strong>{entry.event?.summary ?? formatCoverageGapEntrySummary(entry.gap, referenceNowMs)}</strong>
+                      <strong>{entry.event ? eventDisplaySummary(entry.event) : formatCoverageGapEntrySummary(entry.gap, referenceNowMs)}</strong>
                     </div>
                     <button type="button" className="ev-detail-btn" onClick={() => select({ kind: 'none' })}>
                       Close details

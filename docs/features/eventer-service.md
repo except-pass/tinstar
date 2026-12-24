@@ -80,6 +80,7 @@ Example configuration using invented stand-in targets:
 The MCP tools and CLI share the same service layer. Run `tinstar <tool> --help` for CLI options.
 
 - `events`: `discover`, `sources`, `history`, `inspect`, `wait_report`
+  - `discover` returns each family's `event_types` with a `last_seen_at` map. A type that has not arrived has `null`. Eventer keeps these times across restarts.
   - When `history` is called with filters (`family`, `event_type`, `kind`), a page can contain fewer entries than `limit`; `next_cursor` always advances past all scanned entries in the page.
   - Run `tinstar events wait_report` or call the MCP tool `events` with `{"action":"wait_report"}` to compare every synced waiting card with its registrations and manual exceptions. The report reads one stored snapshot without fetching cards or changing state. Check `board_coverage` before treating the list as complete. The CLI opens the existing Eventer database read-only and reports an error if it is missing or needs migration.
     - Each card appears once with its wait, type, condition, owner, and either proof of a single matching armed listener or a reason it needs a person. For a pending registration, repeat the original operation to finish or repair it. A paused registration is a separate state. If the sole matching armed listener fails the [revision filter checks](#revision-filters), the report returns `failed_registration` with a reason in `needs_person_reason` and no proof of registration. The report leaves the listener unchanged.
@@ -92,6 +93,10 @@ For `subscriptions create`, supply `operation_id`, `label`, `condition`, `lifeti
 
 While the watch is retained, repeating the same `create` request returns the existing watch without triggering another delivery attempt. Different parameters conflict. Use a fresh operation ID for each new watch because pruning a closed watch also removes its operation record.
 
+### Unseen event types
+
+When a new `subscriptions create` or [Jira Block](jira-work.md#eventer-card-waits) listener names an event type or state topic that has never arrived and is not a registered publishing type, Eventer still arms the wake-up and includes a `warning` that it may never fire. This warning applies to `next_occurrence`, `count`, `current_state`, `all_of` and `any_of` conditions.
+
 ### Revision filters
 
 For new `subscriptions create` and [Jira Block](jira-work.md#eventer-card-waits) requests, Eventer checks `current_state` filters and every `current_truth` part of `all_of` and `any_of`. A refusal explains how to correct the filters before anything is saved or armed. Retrying a recorded `operation_id` with its original inputs follows the recorded operation without rechecking these filters.
@@ -102,7 +107,7 @@ For new `subscriptions create` and [Jira Block](jira-work.md#eventer-card-waits)
 
 ### Publishing and scheduled observations
 
-Check `events sources` for existing feeds first. `inventory` distinguishes supported families from waits without an integration. `publishing` lists registered versions and permitted source names, fields, environments and minimum intervals. The three example waits for CSIP admission, target snapshots and utility cancellation have no built-in connector.
+Check `events sources` for existing feeds first. `inventory` distinguishes supported families from waits without an integration. `publishing` lists registered versions, each type's `last_seen_at`, and permitted source names, fields, environments and minimum intervals. The three example waits for CSIP admission, target snapshots and utility cancellation have no built-in connector.
 
 Publishing defaults to off. To allow manual fixture events, set `reconciliation.eventer.publish` to `{"enabled":true,"environments":["fixture"]}` and restart the service. Only a mate with an existing [caller grant](#caller-identity-option-a) can publish. Both direct MCP catalogs verify the key on each request. A mate can publish without an entry in `mcp.mateLabels`. For local CLI commands supply `--caller-id` and `--caller-token-file` using the same grant. The ChatGPT connection does not expose this tool.
 

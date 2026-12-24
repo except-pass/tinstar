@@ -5,6 +5,7 @@ import {
   eventerDeltaSchema,
   eventerHistoryResumeSchema,
   eventerSnapshotSchema,
+  eventDisplaySummary,
   type EventerCardWait,
   type EventerCoverageGap,
   type EventerCoverageSummary,
@@ -1746,7 +1747,7 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
       activeEdges,
       missGroupId: group.id,
       missUncertain: uncertain,
-      headline: evt?.summary ?? 'Event recorded',
+      headline: eventDisplaySummary(evt),
       outcomeLabel: uncertain ? evaluationLabel(selectedEvent) : 'No match',
       outcomeTone: uncertain ? 'blue' : 'mid',
     }
@@ -1833,7 +1834,7 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
     activeEdges,
     missGroupId: null,
     missUncertain: false,
-    headline: evt?.summary ?? 'Event recorded',
+    headline: eventDisplaySummary(evt),
     outcomeLabel: uncertain ? `${outcomeLabel} · ${evaluationLabel(selectedEvent)}` : outcomeLabel,
     outcomeTone: uncertain ? 'blue' : outcomeTone,
   }
