@@ -31,7 +31,7 @@ import { evidenceFor, isRecording, planChapters, sourceBuild, usableVerdict } fr
 import { holdsNumber, writtenBlocks } from './written'
 import { layOutClip, type ClipTimeline } from './timeline'
 import type { CardChapter, CardChapters, CardContext, ChapterFallback, ChapterPlan, FetchMedia, FetchedMedia, PlannedChapter } from './types'
-import { espeakVoice, type Speak } from './voice'
+import { commandVoice, type Speak } from './voice'
 
 const SOUND_ONLY_FRAME = { width: 1280, height: 720 }
 const PICTURE_FRAMES = [{ width: 1280, height: 720 }, { width: 960, height: 960 }, { width: 720, height: 1280 }]
@@ -137,7 +137,7 @@ export class ChapterService {
 
   constructor(options: ChapterServiceOptions = {}) {
     this.dir = options.dir ?? join(getConfigRoot(), 'tinsnips', 'chapters')
-    this.speak = options.speak ?? espeakVoice
+    this.speak = options.speak ?? commandVoice
     this.mediaUrl = options.mediaUrl
       ?? ((cardKey, mediaId) => `/api/tinsnips/media/${encodeURIComponent(cardKey)}/${encodeURIComponent(mediaId)}`)
     this.jobs = options.clipJobs ?? {}

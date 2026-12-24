@@ -6,14 +6,13 @@ import type { TinsnipsNarrationCue, TinsnipsSilentStretch } from '../../../share
 import { toPlainCaptionSentence, type NarratedClipSpec } from '../../inspector/producer'
 import { formatTime } from './citations'
 import type { PlannedChapter, PlayWindow } from './types'
-import type { Speak } from './voice'
+import { voiceCommand, type Speak } from './voice'
 
 const AIM_S = 45
 const GAP_S = 0.35
 const EDGE_S = 0.4
 /** Seconds of original kept after the last cited time even when the clip runs long. */
 const KEEP_AFTER_CITED_S = 6
-const LABEL_S = 2
 const PICTURE_S = 4
 const WORDS_PER_SECOND = 2.5
 const MAX_SPEECH_S = 20
@@ -73,7 +72,8 @@ export async function layOutClip(chapter: PlannedChapter, options: {
   let voiced = all.length > 0
   for (const { text } of all) {
     const words = spokenText(text)
-    const path = join(options.voiceDir, `${createHash('sha256').update(words).digest('hex').slice(0, 16)}.wav`)
+    // The command is part of the name, so another voice is not taken for this one.
+    const path = join(options.voiceDir, `${createHash('sha256').update(`${voiceCommand()}\n${words}`).digest('hex').slice(0, 16)}.wav`)
     const length = await options.speak(words, path)
     // A clip with half its lines spoken would be a silent gap, so it is all or nothing.
     if (length === null) {
@@ -160,8 +160,7 @@ export async function layOutClip(chapter: PlannedChapter, options: {
       hold_after_s,
       labels: [
         { start_s: 0, end_s: hold_before_s, text: 'Paused' },
-        // Shown briefly so that it does not cover the evidence. The caption keeps the range.
-        { start_s: hold_before_s, end_s: Math.min(playEnd, hold_before_s + LABEL_S), text: `Original ${range.replace(' to ', '–')}` },
+        { start_s: hold_before_s, end_s: playEnd, text: `Original ${range.replace(' to ', '–')}` },
         { start_s: playEnd, end_s: duration_s, text: 'Paused' },
       ].filter(label => label.end_s > label.start_s),
     },
