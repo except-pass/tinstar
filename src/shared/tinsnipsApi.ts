@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { packetPresentationOverlaySchema } from '../tinsnips/presentation'
+import { ownerDecisionSchema } from './ownerDecision'
 import {
   approvalItemResultSchema,
   approvalRecordSchema,
@@ -93,6 +94,8 @@ export const tinsnipsQueueCardSchema = z.object({
   eligible: z.boolean(),
   destination: nullableText,
   remaining_question: nullableText,
+  /** True when the question does not show what it is about. Such a card cannot be approved. */
+  question_incomplete: z.boolean().optional(),
   hold: tinsnipsHoldSchema.nullable(),
   skip_path: skipPathSchema.nullable(),
   media_status: tinsnipsMediaStatusSchema,
@@ -298,6 +301,8 @@ export const tinsnipsCardAnswerSchema = z.object({
   eligible: z.boolean(),
   destination: nullableText,
   hold: tinsnipsHoldSchema.nullable(),
+  /** What the current result asks, and what it is about. */
+  decision: ownerDecisionSchema.nullable(),
   coverage: queueCoverageSchema,
   chapters: z.array(tinsnipsChapterSchema),
   /** Why a recording has no clip, and other remarks about the clips. */

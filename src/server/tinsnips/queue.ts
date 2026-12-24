@@ -18,6 +18,7 @@ import {
   type TinsnipsQueueCard,
   type TinsnipsReviewRun,
 } from '../../shared/tinsnipsApi'
+import { ownerDecision, QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { runWithConcurrency } from '../inspector/reader'
 import { findHold } from './chapters/written'
 import { approvalDestination } from './hold'
@@ -52,14 +53,15 @@ export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0]) {
   }
   const failed = input.packet?.findings.some(finding => finding.state === 'fail') ||
     (rank.verdict_currency === 'current' && input.verdict?.recommendation.action === 'return')
-  const destination = failed || input.hold ? null : approvalDestination(rank.destination)
+  const decision = rank.verdict_currency === 'current' ? ownerDecision(input.verdict) : null
+  const destination = failed || input.hold || decision?.answerable === false ? null : approvalDestination(rank.destination)
   if (rank.eligible && (input.verdict?.open_question || input.verdict?.doubt || input.verdict?.recommendation.remaining_question)) {
-    return { ...rank, destination, eligible: false, bucket: 'needs_input' as const }
+    return { ...rank, destination, eligible: false, bucket: 'needs_input' as const, decision }
   }
   if (rank.eligible && (!destination || destination !== input.verdict?.recommendation.destination)) {
-    return { ...rank, destination: null, eligible: false, bucket: 'needs_input' as const }
+    return { ...rank, destination: null, eligible: false, bucket: 'needs_input' as const, decision }
   }
-  return { ...rank, destination }
+  return { ...rank, destination, decision }
 }
 
 export function staleReason(packet: ReviewPacket | null, verdict: ReviewerVerdictRef | null): string | null {
@@ -194,7 +196,9 @@ export async function buildQueueAnswer(input: {
       bucket: skipped ? 'needs_input' : ranked.bucket,
       eligible: skipped ? false : ranked.eligible,
       destination: approvalDestination(ranked.destination),
-      remaining_question: packet?.recommendation.remaining_question ?? readReason,
+      remaining_question: ranked.decision?.answerable === false ? QUESTION_INCOMPLETE
+        : ranked.decision?.question ?? packet?.recommendation.remaining_question ?? readReason,
+      question_incomplete: ranked.decision?.answerable === false,
       hold,
       skip_path: skip?.path ?? null,
       media_status: packet ? mediaStatus(packet) : 'missing',
@@ -304,6 +308,7 @@ export async function buildCardAnswer(input: {
     eligible: skipped ? false : ranked.eligible,
     destination: approvalDestination(ranked.destination),
     hold,
+    decision: ranked.decision,
     coverage: Array.isArray(packet.read_gaps) && packet.read_gaps.length
       ? { complete: false, expected: 1, read: 1, reason: packet.read_gaps.join('; ') }
       : { complete: true, expected: 1, read: 1, reason: null },

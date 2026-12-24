@@ -99,6 +99,12 @@ export interface FindingView {
   observation: string
   unverifiedNote: string | null
   remainingQuestion: string | null
+  /** What the question is about. Empty when the question says it all. */
+  questionDetails: string[]
+  whatWasDone: string | null
+  approved: { text: string; day: string | null } | null
+  openPoints: string[]
+  questionIncomplete: boolean
   nextStep: string | null
   testGap: string | null
   requestNote: string | null

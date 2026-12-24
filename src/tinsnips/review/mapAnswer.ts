@@ -83,6 +83,13 @@ export function mapQueueAnswer(answer: TinsnipsQueueAnswer): QueueAnswer {
   }
 }
 
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
+
+function plainDay(day: string | null): string | null {
+  const [year, month, date] = (day ?? '').split('-').map(Number)
+  return year && date && MONTHS[month! - 1] ? `${date} ${MONTHS[month! - 1]} ${year}` : null
+}
+
 function findingFor(packet: ReviewPacket, criterionId: string, basis: ReviewFinding['basis']): ReviewFinding | undefined {
   return packet.findings.find((finding) => finding.criterion_id === criterionId && finding.basis === basis)
 }
@@ -182,8 +189,10 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   )
 
   const independentCurrent = Boolean(verdict) && independent.length > 0
-  const question = supplied(answer.hold?.text) ?? (verdict?.recommendation.action === 'gathering'
-    ? null : supplied(verdict?.recommendation.remaining_question))
+  // A hold or missing evidence comes before the question.
+  const decision = answer.hold || !verdict || verdict.recommendation.action === 'gathering' ? null : answer.decision
+  const asked = decision?.answerable ? decision : null
+  const question = supplied(answer.hold?.text) ?? supplied(asked?.question)
   // A reported finding can still be the Inspector's assessment of a claim.
   // Only attribute a worker's own comment to the tester.
   const submission = packet.evidence.find(item => item.evidence_id === packet.submission_evidence_id &&
@@ -282,6 +291,11 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
         ? supplied(answer.verdict_stale_reason) ?? 'Checked before the card changed.'
         : reason ?? 'Not checked yet.',
       remainingQuestion: question,
+      questionDetails: asked?.details ?? [],
+      whatWasDone: asked?.what_was_done ?? null,
+      approved: asked?.approved ? { text: asked.approved.text, day: plainDay(asked.approved.day) } : null,
+      openPoints: asked?.open_points ?? [],
+      questionIncomplete: decision?.answerable === false,
       nextStep: independentCurrent && !answer.hold && answer.verdict?.recommendation.action === 'accept' &&
         answer.bucket === 'recommended' && answer.verdict.recommendation.intent !== reason
         ? supplied(answer.verdict.recommendation.intent) : null,

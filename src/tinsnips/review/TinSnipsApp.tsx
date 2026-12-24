@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { BatchDialog } from './BatchDialog'
 import { SelectionChanged, type ApproveIntent, type TinSnipsClient } from './client'
 import { DetailView, type PlaybackSnapshot } from './DetailView'
@@ -278,7 +279,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     if (!liveQueue || !detail || !current) return
     if (busy || !actionsEnabled || detail.hold) return
     if (!detail.destination) {
-      setCardError('No destination is recorded.')
+      setCardError(detail.finding.questionIncomplete ? QUESTION_INCOMPLETE : 'No destination is recorded.')
       return
     }
     if (!(await guardSend())) return

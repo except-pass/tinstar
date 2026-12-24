@@ -1,4 +1,5 @@
 import type { PacketPresentationOverlay } from '../tinsnips/presentation'
+import { ownerDecision } from './ownerDecision'
 import {
   REVIEW_PACKET_SCHEMA,
   rankReviewQueueCard,
@@ -372,6 +373,7 @@ function cardAnswer(packetValue: ReviewPacket, extras: Partial<TinsnipsCardAnswe
     }).eligible,
     destination: extras.destination ?? packetValue.recommendation.destination,
     hold: extras.hold ?? null,
+    decision: extras.decision ?? ((extras.verdict_currency ?? currency) === 'current' ? ownerDecision(extras.verdict) : null),
     coverage: extras.coverage ?? { complete: true, expected: 1, read: 1, reason: null },
     chapters,
     media,

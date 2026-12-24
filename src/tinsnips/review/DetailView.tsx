@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { TestRecordsBand } from './TestRecordsBand'
 import { FindingText } from './FindingText'
 import { FormatStage } from './FormatStage'
@@ -462,8 +463,20 @@ export function DetailView({
               <div className="question">
                 <h3 className="gold">Your decision</h3>
                 <p>{prose(card.finding.remainingQuestion)}</p>
+                {([
+                  ['What was said', card.finding.questionDetails.join('\n')],
+                  ['What was done', card.finding.whatWasDone],
+                  [card.finding.approved?.day ? `What you approved on ${card.finding.approved.day}` : 'What you approved', card.finding.approved?.text],
+                  ['Also open', card.finding.openPoints.join('\n')],
+                ] as const).map(([title, text]) => text && (
+                  <div className="review-note" key={title}>
+                    <h3>{title}</h3>
+                    <FindingText onLeave={leaveForEvidence} tester text={text} />
+                  </div>
+                ))}
               </div>
             ) : null}
+            {card.finding.questionIncomplete && <p className="subtitle">{QUESTION_INCOMPLETE}</p>}
             {card.finding.requestNote ? <p className="subtitle">Evidence requested · {prose(card.finding.requestNote)}</p> : null}
             {card.finding.nextStep && <FindingText onLeave={leaveForEvidence} text={card.finding.nextStep} />}
             {card.finding.testGap ? (
@@ -577,7 +590,7 @@ export function DetailView({
                 Approval moves this card to <b>{card.destination}</b>
               </>
             ) : (
-              'No destination recorded.'
+              card.finding.questionIncomplete ? 'Approve is off until Inspector asks again.' : 'No destination recorded.'
             )}
             {stagedApproval ? ' · Approval staged. Tap Approve to confirm.' : ''}
           </div>

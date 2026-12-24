@@ -7,6 +7,7 @@ import {
   tinsnipsSkipRequestSchema, type TinsnipsOperationAnswer, type TinsnipsScope,
   type TinsnipsSelectionAnswer, type TinsnipsSkipRequest,
 } from '../../shared/tinsnipsApi'
+import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { tinsnipsOwnerGrant, type JiraWork } from '../reconciliation/jiraWork'
 import type { JiraTransition } from '../reconciliation/jiraWorkRules'
 import { loadTinsnipsConfig, TINSNIPS_OWNER_PATH } from './config'
@@ -145,6 +146,7 @@ export class Actions {
       const items = request.items.map(ref => {
         const row = snapshot.data.cards.find(row => row.card_key === ref.card_key)
         const destination = approvalDestination(row?.destination)
+        if (row?.question_incomplete) throw new Conflict(QUESTION_INCOMPLETE)
         if (!row || row.packet_version !== ref.packet_version || !destination || row.hold || row.read_status !== 'found'
           || (!row.eligible && (request.purpose === 'batch' || row.bucket !== 'needs_input'))) throw new Conflict(changed)
         return { card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at,
@@ -194,6 +196,7 @@ export class Actions {
         if (stale && frozen.verdict_currency === 'current') throw new Conflict(stale)
         const packet = reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id))
         const rank = rankCard({ packet, verdict, readStatus: 'found', hold: hold?.text })
+        if (rank.decision?.answerable === false) throw new Conflict(QUESTION_INCOMPLETE)
         const skip = scope.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
         if (packet.card_key !== frozen.card_key || packet.review_cycle_id !== frozen.review_cycle_id
           || packet.contract_version !== frozen.contract_version || packet.packet_version !== frozen.packet_version

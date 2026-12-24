@@ -8,6 +8,7 @@ import {
   type TinsnipsMediaDescriptor,
   type TinsnipsReelAnswer,
 } from '../../../shared/tinsnipsApi'
+import { pointsElsewhere } from '../../../shared/ownerDecision'
 import type { SequenceStep } from '../../../tinsnips/presentation'
 import { getConfigRoot } from '../../configRoot'
 import {
@@ -264,10 +265,14 @@ export class ChapterService {
     return join(this.dir, 'cards', `${encodeURIComponent(cardKey)}.json`)
   }
 
-  /** A chapter from an earlier version does not name its originals, so their access cannot be checked. It counts as not made. */
+  /**
+   * A chapter from an earlier version does not name its originals, so their access cannot be checked.
+   * Or its narrator asks about something "shown below" that the clip never shows. Both count as not made.
+   */
   private load(cardKey: string): StoredCard & { unavailable_reason?: string } {
     const stored = this.loadAll(cardKey)
-    const rows = stored.rows.filter(row => Array.isArray(row.chapter.source_media_ids))
+    const rows = stored.rows.filter(row => Array.isArray(row.chapter.source_media_ids)
+      && !row.chapter.narration_cues.some(cue => cue.text.endsWith('?') && pointsElsewhere(cue.text)))
     if (rows.length === stored.rows.length) return stored
     return { ...stored, made: false, rows,
       unavailable_reason: rows.length ? undefined : 'The saved clip needs to be refreshed.' }

@@ -1,7 +1,8 @@
 import type { EvidenceItem, ReviewPacket } from '../../../shared/reviewPacket'
 import type { TinsnipsMediaDescriptor } from '../../../shared/tinsnipsApi'
+import { ownerDecision, QUESTION_INCOMPLETE } from '../../../shared/ownerDecision'
 import { formatTime, mentionsMedia, scanCitations, type TimeCitation } from './citations'
-import { actionSentence, momentSentence, ownerQuestion, requestSentence } from './narration'
+import { actionSentence, decisionLines, momentSentence, requestSentence } from './narration'
 import { buildInName, findComparisons, type Comparison } from './comparisons'
 import { checksOnly, findHold, findMeasurements, findUntested } from './written'
 import type { CardContext, ChapterFallback, ChapterPlan, ChapterVerdict, PlannedChapter, PlayWindow } from './types'
@@ -170,13 +171,17 @@ export function planChapters(
     if (twin && twin.media_id !== item.media_id) notes.push(`${item.filename} is attached more than once. One copy is used.`)
   }
 
-  const open_question = verdict ? (verdict.open_question ?? verdict.recommendation.remaining_question) : packet.recommendation.remaining_question
+  const decision = ownerDecision(verdict ?? packet)
   const proposed_action = proposedAction(packet, verdict)
   const hold = findHold(packet)
   if (hold) notes.push(`This card waits for ${hold.waits_for}. ${hold.text}`)
   const untested = findUntested(packet)
   notes.push(...untested)
-  const spokenEnd = { question: ownerQuestion(open_question), action: actionSentence(proposed_action) }
+  const asked = decisionLines(decision)
+  const spokenEnd = { ...asked, action: actionSentence(proposed_action) }
+  const open_question = !decision?.answerable ? null
+    : asked.question ? [...asked.subject, asked.question].join(' ') : [decision.question, ...decision.details].join(' ')
+  if (verdict && decision?.answerable === false) notes.push(QUESTION_INCOMPLETE)
   const base = {
     card_key: packet.card_key,
     open_question,
@@ -335,7 +340,7 @@ export function planChapters(
   if (cardIsOlder) notes.push(`The card names build ${packet.build.revision}, but newer pictures are from build ${newest}. Older pictures are shown only as such.`)
   const closed = packet.evidence.find(item => item.access.status === 'inaccessible')
   const requests = requestTexts(packet, [])
-  const judged = [requests[0], open_question, ...packet.plan.map(item => `${item.outcome.expect}\n${item.proof_required}`)].join('\n')
+  const judged = [requests[0], decision?.question, ...packet.plan.map(item => `${item.outcome.expect}\n${item.proof_required}`)].join('\n')
   const still = {
     ...base, criterion_ids: [], request: requests[0]!, decisive_origin: 'none' as const, decisive_source: null,
     recording: null, cited_times_s: [], play: null,
@@ -346,7 +351,7 @@ export function planChapters(
     kind: 'explanation',
     title: written ? 'Written proof' : 'No recording',
     decisive_moment: reason,
-    spoken: { request: null, moment: null, question: null, action: null },
+    spoken: { request: null, moment: null, subject: [], question: null, more: null, action: null },
     pictures: [],
     picture_labels: [],
     source_build_revision: null,
@@ -370,11 +375,11 @@ export function planChapters(
       const findings = [...checksOnly(verdict?.findings ?? []), ...(verdict?.findings ? [] : packet.findings)]
       const reason = `No recording and no picture is attached to this card.${files.length ? ` Its proof is written, in ${plural(files.length, 'file')}.` : ''}`
       explain('missing_media', reason, files.length || findings.length || untested.length || hold ? {
-        summary: spokenEnd.question ?? reason, findings, sources: files, hold, untested, measurements: findMeasurements(packet, findings, context.media),
+        summary: (asked.question && open_question) || reason, findings, sources: files, hold, untested, measurements: findMeasurements(packet, findings, context.media),
       } : null)
     }
   } else if (!pairs.length && !spokenEnd.question) {
-    notes.push('There is no recording and no open question for the owner. The pictures are shown as they are.')
+    notes.push(`There is no recording and no ${decision?.asks === 'owner' ? 'question that can be spoken' : 'open question for the owner'}. The pictures are shown as they are.`)
   } else if (!pairs.length && NEEDS_MOTION_OR_SOUND.test(judged)) {
     explain('missing_media', `No recording is attached. The question is about sound, motion or time, which the ${plural(pictures.length, 'picture')} cannot show.`)
   } else {

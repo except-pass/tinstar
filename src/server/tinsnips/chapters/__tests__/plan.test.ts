@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { QUESTION_INCOMPLETE } from '../../../../shared/ownerDecision'
 import { scanCitations } from '../citations'
 import { buildRelation, planChapters } from '../plan'
 import { demoComment, demoContext, demoMedia, demoPacket, demoVerdict } from './demo'
@@ -129,6 +130,18 @@ describe('chapter plan', () => {
     const pair = planChapters({ packet: quiet, media: [demoMedia('1', 'menu-after.png'), demoMedia('2', 'other.png'), demoMedia('3', 'menu-before.png')] })
     expect(pair.chapters[0]).toMatchObject({ kind: 'pictures', title: 'Before and after', picture_labels: ['Before', 'After'] })
     expect(pair.chapters[0]!.pictures.map(item => item.media_id)).toEqual(['3', '1'])
+  })
+
+  it('never asks about an action that it does not name', () => {
+    const verdict = (exception_record: object) => demoVerdict({ open_question: 'Do you approve the action shown below?',
+      exception_record: { needed: true, key_question: null, relevant_evidence: [], proposed_next_action: null, ...exception_record } })
+    const context = { packet: demoPacket(), media: [demoMedia('6001', 'lamp.png', { mime_type: 'image/png' })] }
+    const missing = planChapters(demoContext({ ...context, verdict: verdict({}) }))
+    expect(missing.chapters).toEqual([])
+    expect(missing.notes).toContain(QUESTION_INCOMPLETE)
+    const named = planChapters(demoContext({ ...context, verdict: verdict({ comparison: { what_was_done: 'Replacing all five sample lamps' } }) }))
+    expect(named.chapters[0]!.spoken).toMatchObject({ subject: ['The worker did this: Replacing all five sample lamps.'], question: 'Do you approve this?' })
+    expect(named.chapters[0]!.open_question).toBe('The worker did this: Replacing all five sample lamps. Do you approve this?')
   })
 
   it('shows pictures only when stills can answer the question', () => {

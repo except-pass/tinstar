@@ -29,7 +29,11 @@ export type CardMoments = Record<string, Moment[]>
 export interface SpokenLines {
   request: string | null
   moment: string | null
+  /** What the question is about: what was done and what the owner had approved. */
+  subject: string[]
   question: string | null
+  /** How many other points are open. */
+  more: string | null
   action: string | null
 }
 

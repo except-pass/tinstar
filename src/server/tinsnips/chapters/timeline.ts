@@ -56,14 +56,16 @@ export async function layOutClip(chapter: PlannedChapter, options: {
   has_video: boolean
   stills?: string[]
 }): Promise<ClipTimeline> {
-  const { request, moment, question, action } = chapter.spoken
+  const { request, moment, subject, question, more, action } = chapter.spoken
   const all: Array<{ part: 'before' | 'after'; role: Role; text: string; droppable: number }> = []
   const add = (part: 'before' | 'after', role: Role, text: string | null, droppable = 0) => {
     if (text) all.push({ part, role, text: toPlainCaptionSentence(text), droppable })
   }
   add('before', 'context', request, 2)
   add('before', 'takeaway', moment)
+  for (const line of subject) add('after', 'context', line)
   add('after', 'question', question)
+  add('after', 'context', more)
   add('after', 'takeaway', action, 1)
 
   mkdirSync(options.voiceDir, { recursive: true })

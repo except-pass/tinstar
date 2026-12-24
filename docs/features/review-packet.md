@@ -219,8 +219,10 @@ goes beyond the owner's words, the reviewer asks whether the owner approves
 the action. The queue card and private report show the recorded quote with
 its date and recorder, followed by what was done. Both texts appear in full
 below the question, with secrets masked. The question names the action when
-it fits or refers to the comparison below. Without a quote, the reviewer
-omits the comparison and asks which action needs approval if it cannot name it.
+it fits or refers to the comparison below. Without a quote, the comparison
+holds only the action. TinSnips shows and speaks these texts with the question
+(`src/shared/ownerDecision.ts`). A question that names nothing and has no such
+texts cannot be approved, and Inspector has to ask again.
 
 For an undated quote, the reviewer shows the quote and asks when the
 owner answered. If the quote is missing, the

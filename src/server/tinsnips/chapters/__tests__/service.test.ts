@@ -89,6 +89,16 @@ describe('chapter service', () => {
     expect(fetchMedia).not.toHaveBeenCalled()
   })
 
+  it('counts a saved clip that asks about something "shown below" as not made', async () => {
+    const service = make()
+    await service.make(demoContext(), fetchMedia)
+    expect(service.madeFor('DEMO-1', 'pkt-1')).toBe(true)
+    const file = join(dir, 'out', 'cards', 'DEMO-1.json')
+    writeFileSync(file, readFileSync(file, 'utf8').replaceAll('Does the lamp dim too long?', 'Do you approve the action shown below?'))
+    expect(service.madeFor('DEMO-1', 'pkt-1')).toBe(false)
+    expect(service.read('DEMO-1', 'pkt-1')).toMatchObject({ chapters: [], unavailable_reason: 'The saved clip needs to be refreshed.' })
+  })
+
   it('makes only the affected chapter again after new proof and removes the replaced file', async () => {
     const service = make()
     const before = await service.make(demoContext({ packet: twoMoments() }), fetchMedia)

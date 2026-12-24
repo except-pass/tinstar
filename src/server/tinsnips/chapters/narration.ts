@@ -1,9 +1,12 @@
+import { namesItsSubject, type OwnerDecision } from '../../../shared/ownerDecision'
 import { stripTechnicalIdsFromQuestion } from '../../inspector/reviewer/recommendations'
 
 const REQUEST_WORDS = 15
 const MOMENT_WORDS = 18
 const QUESTION_WORDS = 26
 const ACTION_WORDS = 15
+/** For each of: what was done, what the owner had approved, and a quote below the question. */
+const SUBJECT_WORDS = 35
 
 const KIND_PREFIX = /^(?:bug|fix|hotfix|feature|task|story|chore|spike|epic|improvement|request)\s*(?:[:–—]|-\s)\s*/i
 /** "Product name — do this": at most four words before a spaced dash. */
@@ -11,11 +14,10 @@ const PRODUCT_PREFIX = /^(?:[\p{L}\d./&+]+\s+){1,4}[–—-]\s+(?=\S)/u
 /** Card numbers, links and commit ids are for reading, not for listening. */
 const CARD_PREFIX = /^[A-Z][A-Z0-9_]*-\d+\s*[:–—-]?\s+/
 const NOT_SPOKEN = /\b[A-Z][A-Z0-9_]+-\d+\b|https?:\/\/|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/i
+const LINK_OR_COMMIT = /https?:\/\/|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/i
 const LIST_REMAINDER = /\bsee the notes\b|\band \d+ more\b|\b(?:\w+|\d+) more items\b/i
 /** Sentences the review tools fill in by themselves. They ask the owner nothing. */
 const MACHINE_TEXT = /^(?:collect|gather|obtain|get|request|wait|open and verify)\b|\bindependent proof\b|\bmissing evidence\b|\bcriterion\b/i
-/** A request for more evidence goes to the worker, not to the owner. */
-const ASKS_FOR_EVIDENCE = /^(?:can|could|will|would) (?:you|the worker) (?:please )?(?:provide|show|verify|obtain|collect|attach|supply|resolve|prove|get|share|confirm)\b/i
 
 const words = (text: string) => text.split(/\s+/).filter(Boolean).length
 const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
@@ -56,12 +58,46 @@ export function momentSentence(moment: { text: string | null; label: string | nu
   return moment.at ? `Watch what happens at ${moment.at}.` : null
 }
 
-/** The open question only when it really asks the owner something. */
-export function ownerQuestion(text: string | null | undefined): string | null {
-  const whole = text?.trim() ?? ''
-  if (LIST_REMAINDER.test(whole) || MACHINE_TEXT.test(whole) || ASKS_FOR_EVIDENCE.test(whole)) return null
-  const sentence = oneSentence(whole, QUESTION_WORDS)
-  return sentence?.endsWith('?') ? sentence : null
+/** As many whole sentences as fit. Null when not even the first one can be said. */
+function wholeSentences(text: string, lead: string, leadInPart = lead): string[] | null {
+  // A leading "A." or "2." is the mark of a chosen option.
+  const all = text.replace(/\s+/g, ' ').trim().replace(/^(?:[A-Z]|\d{1,4})[.)]\s+/, '').split(/(?<=[.!?])\s+(?=[\p{Lu}\d'"“])/u)
+  const said: string[] = []
+  for (const sentence of all) {
+    if (LINK_OR_COMMIT.test(sentence) || words([...said, sentence].join(' ')) > SUBJECT_WORDS) break
+    said.push(/[.!?]['"”]?$/.test(sentence) ? sentence : `${sentence}.`)
+  }
+  if (!said[0]) return null
+  return [`${said.length < all.length ? leadInPart : lead}${said[0]}`, ...said.slice(1)]
+}
+
+export interface SpokenDecision {
+  /** What the question is about. Said before it. */
+  subject: string[]
+  question: string | null
+  more: string | null
+}
+
+/** What the clip asks the owner. It asks nothing when it cannot also say what the question is about. */
+export function decisionLines(decision: OwnerDecision | null): SpokenDecision {
+  const nothing: SpokenDecision = { subject: [], question: null, more: null }
+  const text = decision?.question
+  if (!text || decision.asks !== 'owner' || !decision.answerable || LIST_REMAINDER.test(text) || MACHINE_TEXT.test(text)) return nothing
+  const question = oneSentence(text, QUESTION_WORDS)
+  if (!question?.endsWith('?')) return nothing
+  // Inspector may have cut a long quote in the middle. That is for reading only.
+  const quoted = decision.details.map(line => /…|\.\.\./.test(line) ? null : wholeSentences(line, ''))
+  // "Do you approve “…”?" already names the action.
+  const named = Boolean(decision.what_was_done && question.includes(decision.what_was_done))
+  const done = decision.what_was_done && !named ? wholeSentences(decision.what_was_done, 'The worker did this: ', 'The worker did this, among other things: ') : []
+  const approved = decision.approved ? wholeSentences(decision.approved.text, 'You had approved: ', 'You had approved, among other things: ') : []
+  if (quoted.includes(null) || (!namesItsSubject(question) && !quoted.length && !done?.length)) return nothing
+  const count = decision.open_points.length
+  return {
+    subject: [...quoted.flatMap(lines => lines ?? []), ...(done ?? []), ...(approved ?? [])],
+    question,
+    more: count ? `${count} more ${count === 1 ? 'point is' : 'points are'} open.` : null,
+  }
 }
 
 export function actionSentence(text: string | null | undefined): string | null {

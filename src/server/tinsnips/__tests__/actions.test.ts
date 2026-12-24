@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { expect, it, onTestFinished } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
 import { tinsnipsReviewOkSchema, tinsnipsCardOkSchema, tinsnipsOperationOkSchema, tinsnipsSelectionOkSchema, tinsnipsQueueOkSchema } from '../../../shared/tinsnipsApi'
+import { QUESTION_INCOMPLETE } from '../../../shared/ownerDecision'
 import { assembleReviewPacket } from '../../inspector/assemblePacket'
 import type { Reviewer } from '../review'
 import { QuotaRefusalError } from '../../inspector/reviewer/runner'
@@ -59,6 +60,22 @@ it('executes a frozen batch only once with native transitions, discarding change
   expect(source.writes).toEqual(['DEMO-202'])
   expect(answer.approved_by).not.toBe(answer.recommended_by)
   expect(await call('approve', { ...request, selection_id: 'changed' })).toMatchObject({ error: { code: 'CONFLICT' } })
+})
+
+it('refuses to approve a card whose question names nothing, also when the question changed after the selection', async () => {
+  const { call, select, store, source } = await setup()
+  const selection = await select()
+  const row = fixture.cards.find(item => item.packet.card_key === 'DEMO-202')!
+  store.saveVerdict('DEMO-202', { ...row.verdict!, open_question: 'Do you approve the action shown below?' })
+  const answer = tinsnipsOperationOkSchema.parse(await call('approve', { ...fixture.requests.approve, selection_id: selection.selection_id })).data
+  expect(answer.items[0]).toMatchObject({ card_key: 'DEMO-202', result: 'skipped', reason: QUESTION_INCOMPLETE })
+  expect(source.writes).toEqual(['DEMO-203'])
+  const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated')).data
+  expect(queue.cards.find(item => item.card_key === 'DEMO-202')).toMatchObject({ destination: null, question_incomplete: true, remaining_question: QUESTION_INCOMPLETE })
+  expect(await call('selection', { ...fixture.requests.selection, operation_id: 'op-incomplete', snapshot_id: queue.snapshot_id }))
+    .toMatchObject({ error: { message: QUESTION_INCOMPLETE } })
+  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=isolated')).data
+  expect(card).toMatchObject({ destination: null, decision: { answerable: false } })
 })
 
 it('reconciles a lost answer without repeating a write and continues after failure', async () => {
