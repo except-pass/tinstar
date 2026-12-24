@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { BrandMark, Icon } from './icons'
 import { needsInput, recommended, visibleCards } from './queue'
 import { CardThumb } from './thumb'
-import type { QueueAnswer, QueueCard, QueueFilter } from './types'
+import type { QueueAnswer, QueueCard, QueueFilter, TopicGroup } from './types'
 
 interface QueueViewProps {
   selectedCount: number
@@ -19,6 +19,7 @@ interface QueueViewProps {
   onSpotCheck: () => void
   onApproveBatch: () => void
   onOpenCard: (card: QueueCard) => void
+  onLookTopic?: (topic: TopicGroup) => void
 }
 
 function ageLabel(ageMs?: number): string | null {
@@ -44,6 +45,7 @@ export function QueueView({
   onSpotCheck,
   onApproveBatch,
   onOpenCard,
+  onLookTopic,
 }: QueueViewProps) {
   const counts = answer.counts
   const needs = needsInput(answer.cards)
@@ -51,7 +53,7 @@ export function QueueView({
   const [preparedOpen, setPreparedOpen] = useState(false)
   const term = search.trim()
   const ready = visibleCards(answer, filter, search)
-  const prepared = answer.cards.filter((card) => card.group === 'gathering' && !ready.includes(card)
+  const prepared = answer.cards.filter((card) => card.group === 'gathering' && !card.topic && !ready.includes(card)
     && [card.id, card.area, card.title].join(' ').toLowerCase().includes(term.toLowerCase()))
   const skipped = filter === 'all' ? answer.cards.filter(card => card.group === 'skipped'
     && [card.id, card.area, card.title].join(' ').toLowerCase().includes(term.toLowerCase())) : []
@@ -106,7 +108,20 @@ export function QueueView({
           </div>
         </div>
       </section>
-      {readyCount === 0 ? <p className="empty">Nothing needs you right now.</p> : null}
+      {(answer.topics ?? []).length > 0 ? (
+        <section className="topic-list" aria-label="Finished cards">
+          {(answer.topics ?? []).map(topic => (
+            <div className="line" key={topic.name}>
+              <div className="count">
+                <span className="num mint">{topic.cards.length}</span>
+                {topic.name}
+              </div>
+              <button className="btn" type="button" onClick={() => onLookTopic?.(topic)}>Look</button>
+            </div>
+          ))}
+        </section>
+      ) : null}
+      {readyCount === 0 && (answer.topics ?? []).length === 0 ? <p className="empty">Nothing needs you right now.</p> : null}
       {(answer.sample || answer.liveActionsEnabled) && selectedCount < rec.length && <button className="mint" type="button" onClick={onResetSelection}>
         Select all {rec.length} recommended cards
       </button>}

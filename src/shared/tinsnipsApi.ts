@@ -118,6 +118,8 @@ export const tinsnipsQueueCardSchema = z.object({
   verdict_stale_reason: nullableText.optional(),
   read_status: z.enum(['found', 'inaccessible', 'incomplete', 'stale', 'failed']),
   live_action_allowed: z.boolean().optional(),
+  /** The approved list this card is shown in, when it needs no look. */
+  topic: shortLabel.nullable().optional(),
 }).passthrough().superRefine((card, ctx) => {
   if (card.eligible && card.bucket !== 'recommended') {
     ctx.addIssue({ code: 'custom', path: ['eligible'], message: 'Only recommended cards can be eligible' })
@@ -145,6 +147,32 @@ export const tinsnipsQueueCountsSchema = z.object({
 }).passthrough()
 export type TinsnipsQueueCounts = z.infer<typeof tinsnipsQueueCountsSchema>
 
+export const tinsnipsTopicCardSchema = z.object({
+  card_key: shortLabel,
+  title: nonEmptyText,
+  line: nonEmptyText,
+  destination: z.enum(['Done', 'Waiting for Prod Release']),
+  live_action_allowed: z.boolean().optional(),
+  card_url: nullableText,
+  packet_version: shortLabel.nullable(),
+  text_version: nonEmptyText.optional(),
+  result_version: shortLabel.optional(),
+  comment_marks: z.array(commentMarkSchema).optional(),
+  verdict_at: nullableText.optional(),
+  owner_question: nullableText.optional(),
+  review_cycle_id: shortLabel.nullable().optional(),
+  contract_version: nullableText.optional(),
+  build_revision: shortLabel.nullable().optional(),
+  target_id: shortLabel.optional(),
+}).passthrough()
+export type TinsnipsTopicCard = z.infer<typeof tinsnipsTopicCardSchema>
+
+export const tinsnipsTopicSchema = z.object({
+  name: shortLabel,
+  cards: z.array(tinsnipsTopicCardSchema),
+}).passthrough()
+export type TinsnipsTopic = z.infer<typeof tinsnipsTopicSchema>
+
 export const tinsnipsQueueAnswerSchema = z.object({
   schema: z.literal(TINSNIPS_API_SCHEMA),
   snapshot_id: shortLabel,
@@ -155,12 +183,14 @@ export const tinsnipsQueueAnswerSchema = z.object({
   live_actions_enabled: z.boolean(),
   live_actions_notice: nullableText,
   cards: z.array(tinsnipsQueueCardSchema),
+  topics: z.array(tinsnipsTopicSchema).optional(),
   age_ms: nonNegInt.optional(),
   refreshing: z.boolean().optional(),
 }).passthrough().superRefine((queue, ctx) => {
-  const needs = queue.cards.filter(card => card.bucket === 'needs_input').length
-  const recommended = queue.cards.filter(card => card.bucket === 'recommended').length
-  const gathering = queue.cards.filter(card => card.bucket === 'gathering').length
+  const listed = queue.cards.filter(card => !card.topic)
+  const needs = listed.filter(card => card.bucket === 'needs_input').length
+  const recommended = listed.filter(card => card.bucket === 'recommended').length
+  const gathering = listed.filter(card => card.bucket === 'gathering').length
   const unfiltered = queue.counts.needs_input + queue.counts.recommended + queue.counts.gathering === needs + recommended + gathering
   if (unfiltered && (queue.counts.needs_input !== needs || queue.counts.recommended !== recommended || queue.counts.gathering !== gathering)) {
     ctx.addIssue({ code: 'custom', path: ['counts'], message: 'Queue counts must match the same card list' })
@@ -318,6 +348,7 @@ export type TinsnipsCheck = z.infer<typeof tinsnipsCheckSchema>
 
 export const tinsnipsCardAnswerSchema = z.object({
   text_version: nonEmptyText.optional(),
+  comment_marks: z.array(commentMarkSchema).optional(),
   result_version: shortLabel.optional(),
   area: z.string().trim().max(256).optional(),
   schema: z.literal(TINSNIPS_API_SCHEMA),
@@ -391,14 +422,14 @@ export const tinsnipsReviewAnswerSchema = z.object({
 }).passthrough()
 export type TinsnipsReviewAnswer = z.infer<typeof tinsnipsReviewAnswerSchema>
 
-export const tinsnipsSelectionPurposeSchema = z.enum(['single', 'batch'])
+export const tinsnipsSelectionPurposeSchema = z.enum(['single', 'batch', 'topic'])
 export type TinsnipsSelectionPurpose = z.infer<typeof tinsnipsSelectionPurposeSchema>
 
 export const tinsnipsSelectionItemRefSchema = z.object({
   result_version: shortLabel.optional(),
   text_version: nonEmptyText.optional(),
   comment_marks: z.array(commentMarkSchema).optional(),
-  verdict_at: shortLabel,
+  verdict_at: shortLabel.nullable(),
   question: nullableText,
   card_key: shortLabel,
   packet_version: shortLabel,
@@ -422,6 +453,9 @@ export const tinsnipsSelectionRequestSchema = z.object({
   }
   if (selection.purpose === 'single' && selection.items.length !== 1) {
     ctx.addIssue({ code: 'custom', path: ['items'], message: 'A single selection names exactly one card and the version the owner saw' })
+  }
+  if (selection.purpose === 'topic' && selection.items.length > 15) {
+    ctx.addIssue({ code: 'custom', path: ['items'], message: 'A topic selection names at most 15 cards' })
   }
 })
 export type TinsnipsSelectionRequest = z.infer<typeof tinsnipsSelectionRequestSchema>

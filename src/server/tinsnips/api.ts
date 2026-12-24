@@ -152,10 +152,11 @@ export class TinsnipsApi {
           ...(refused ? { live_actions_enabled: false, live_actions_notice: refused } : {}),
           cards,
           counts: {
-            recommended: cards.filter(card => card.bucket === 'recommended').length,
-            gathering: cards.filter(card => card.bucket === 'gathering').length,
-            needs_input: cards.filter(card => card.bucket === 'needs_input').length,
+            recommended: cards.filter(card => !card.topic && card.bucket === 'recommended').length,
+            gathering: cards.filter(card => !card.topic && card.bucket === 'gathering').length,
+            needs_input: cards.filter(card => !card.topic && card.bucket === 'needs_input').length,
           },
+          topics: snapshot.answer.topics,
           age_ms: snapshot.answer.age_ms ?? Math.max(0, Date.now() - Date.parse(snapshot.answer.taken_at)),
         }, { headers })
       }
