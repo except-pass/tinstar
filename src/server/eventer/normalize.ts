@@ -438,17 +438,19 @@ function scalarFieldsFrom(raw: Record<string, unknown>): Record<string, boolean 
   const change = raw.change as Record<string, unknown> | undefined
   if (change && typeof change === 'object') {
     if (typeof change.field === 'string') addScalar('changed_field', change.field)
-    if (change.after !== null && typeof change.after === 'object' && !Array.isArray(change.after)) {
-      for (const [k, v] of Object.entries(change.after as Record<string, unknown>)) {
-        addScalar(k, v)
+    if (raw.event_type !== 'ticket.comment.created') {
+      if (change.after !== null && typeof change.after === 'object' && !Array.isArray(change.after)) {
+        for (const [k, v] of Object.entries(change.after as Record<string, unknown>)) {
+          addScalar(k, v)
+        }
+      } else if (typeof change.field === 'string') {
+        addScalar(change.field, change.after)
       }
-    } else if (typeof change.field === 'string') {
-      addScalar(change.field, change.after)
     }
   }
   const ref = (raw.evidence as Record<string, unknown> | undefined)?.source_reference as Record<string, unknown> | undefined
   if (ref && typeof ref === 'object') {
-    for (const key of ['repo', 'repository', 'issue_key', 'issue_id', 'base_branch', 'tag', 'task_id', 'spawn_gen']) {
+    for (const key of ['repo', 'repository', 'issue_key', 'issue_id', 'comment_id', 'base_branch', 'tag', 'task_id', 'spawn_gen']) {
       if (Object.hasOwn(ref, key)) addScalar(key === 'repository' ? 'repo' : key, ref[key])
     }
     if (typeof ref.number === 'number') addScalar('pr_number', ref.number)

@@ -154,7 +154,7 @@ Reading or replaying the feed never sends, retries, or acknowledges deliveries.
 
 ## Cutover Guards and Storage
 
-Set `journalPath` to the local publisher journal and `relayName` to the matching relay to show [relay accounting](../../event-publisher/jetstream.md#facts-and-recovery) in `tinstar events sources`. Configure `broker` to consume incoming facts and states.
+Set `journalPath` to the local publisher journal and `relayName` to the matching relay to show [relay accounting](../../event-publisher/jetstream.md#facts-and-recovery) in `tinstar events sources`. Configure `broker` to consume incoming facts and states. A received `ticket.comment.created` fact keeps `comment_id` in its fields so a subscriber can match one comment; the comment text and author stay out, and a restricted comment still has no fields.
 
 - **Single shared JetStream consumer per stream**: uses one pull consumer per upstream stream (`eventer-facts`, `eventer-states`, `eventer-workflows`), never per-subscription consumers.
 - **Atomic SQLite reservation**: one-time match reservations and delivery rows commit in a single `BEGIN IMMEDIATE` transaction (`PRAGMA synchronous = FULL`), so deadlines cannot cancel an already-reserved delivery.
