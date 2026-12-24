@@ -29,6 +29,13 @@ export interface ApproveItem {
   packetVersion: string
 }
 
+export interface ApproveProgress {
+  done: number
+  total: number
+  /** The last look at the server failed. The acceptance itself goes on. */
+  lost: boolean
+}
+
 export interface TinSnipsClient {
   readonly sample: boolean
   loadQueue(onCount?: (count: number) => void, wait?: boolean): Promise<QueueAnswer>
@@ -41,8 +48,10 @@ export interface TinSnipsClient {
     snapshotId: string,
     intent: ApproveIntent,
     purpose: 'single' | 'batch' | 'topic',
+    onProgress?: (progress: ApproveProgress) => void,
   ): Promise<CardReceipt[]>
-  readOperation?(operationId: string): Promise<CardReceipt[] | null>
+  /** Waits for an acceptance that was sent before. Null when the server does not know it. */
+  followOperation?(operationId: string, onProgress: (progress: ApproveProgress) => void): Promise<CardReceipt[] | null>
 }
 
 export class SelectionChanged extends Error {

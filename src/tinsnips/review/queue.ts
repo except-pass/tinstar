@@ -21,8 +21,7 @@ export function visibleCards(
   const term = search.trim().toLowerCase()
   const needs = needsInput(answer.cards)
   const rec = recommended(answer.cards)
-  const taken = new Set((answer.takenOut ?? []).map(card => card.id))
-  const pool = (filter === 'all' ? [...needs, ...rec] : filter === 'needs' ? needs : rec).filter(card => !card.topic && !taken.has(card.id))
+  const pool = (filter === 'all' ? [...needs, ...rec] : filter === 'needs' ? needs : rec).filter(card => !card.topic)
   const matches = pool.filter((card) => matchesSearch(card, term))
   if (!term) return matches
   return matches.concat(answer.cards.filter(card => card.group === 'gathering' && !card.topic &&

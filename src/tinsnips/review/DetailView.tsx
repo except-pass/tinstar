@@ -457,10 +457,10 @@ export function DetailView({
         <h2 id="title">{card.title}</h2>
         {card.ownerNote ? (
           <div className="owner-note">
-            <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div>
+            {card.ownerNote.askedFor ? <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div> : null}
             <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div>
             {card.ownerNote.notPerfect ? <div><strong>Still open</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
-            <p className="owner-question">{card.ownerNote.question}</p>
+            {card.ownerNote.question ? <p className="owner-question">{card.ownerNote.question}</p> : null}
           </div>
         ) : gathering && !fromTopic ? <p className="notice">This card is still being prepared.</p> : null}
         <details open={moreOpen} onToggle={event => setMoreOpen((event.target as HTMLDetailsElement).open)}>
@@ -538,8 +538,8 @@ export function DetailView({
             )}
             {!fromTopic && card.finding.questionIncomplete && <p className="subtitle">{QUESTION_INCOMPLETE}</p>}
             {!fromTopic && card.finding.requestNote ? <p className="subtitle">Evidence requested · {prose(card.finding.requestNote)}</p> : null}
-            {card.finding.nextStep && <FindingText onLeave={leaveForEvidence} text={card.finding.nextStep} />}
-            {card.finding.testGap ? (
+            {!fromTopic && card.finding.nextStep && <FindingText onLeave={leaveForEvidence} text={card.finding.nextStep} />}
+            {!fromTopic && card.finding.testGap ? (
               <div className="testnote">
                 <h3>
                   Test gap <span>· Non-blocking</span>
@@ -568,7 +568,7 @@ export function DetailView({
                     <p><small>Worker report</small><br />{prose(item.workerReport)}</p>
                     <p><small>Independent result</small><br />{prose(item.independentResult)}</p>
                   </>
-                ) : <p>{prose(item.workerReport || item.independentResult || 'No result is recorded.')}</p>}
+                ) : <p>{prose(item.workerReport || item.independentResult || (fromTopic ? '' : 'No result is recorded.'))}</p>}
                 <small className={item.statusLabel === 'Verified' ? 'mint' : 'gold'}>{item.statusLabel}</small>
                 {item.gap && item.gap !== item.workerReport && item.gap !== item.independentResult ? <p>{prose(item.gap)}</p> : null}
                 {sourceStateLabel(item.sourceState) ? (

@@ -3,6 +3,8 @@ export function newOperationId(): string {
 }
 
 const NEVER_ARRIVED = 'No connection. Nothing was changed. Try again.'
+/** For a read. It says nothing about an action that was sent before. */
+const NOT_READ = 'No connection. The review page could not be read. Try again.'
 const MAY_HAVE_ARRIVED = 'No answer. It may have been saved. Check the card before trying again.'
 
 export function neverArrived(err: unknown): boolean {
@@ -17,4 +19,4 @@ export function errorMessage(err: unknown, fallback: string): string {
   return err instanceof Error && err.message ? err.message : fallback
 }
 
-export { NEVER_ARRIVED, MAY_HAVE_ARRIVED }
+export { NEVER_ARRIVED, NOT_READ, MAY_HAVE_ARRIVED }
