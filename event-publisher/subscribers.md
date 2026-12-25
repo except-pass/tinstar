@@ -89,6 +89,9 @@ on the bus. Three routes forward additional fields.
   `key`, `url`, `from_status`, `to_status`, `owner`, `assignee`,
   `waiting_for_type`, `waiting_for_target_id`, `unblocks_when`, `parent_epic`,
   `reason`, `detail`, and optional `related_key` and `flagged`.
+  The daily `review_list` wake has no `key` or `url`. It carries `to_status`,
+  `reason`, `detail`, and `cards`, each with `key`, `url`, `owner`, and
+  `assignee`.
   Use `"topics": ["tinstar.fact.jira.tend.*"]` on `TINSTAR_FACTS` when
   switching a tend webhook subscriber from raw `tinstar.fact.jira.ticket.>`
   facts to deterministic tend wakes.

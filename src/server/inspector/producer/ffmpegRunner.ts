@@ -239,14 +239,14 @@ export function isDirectlyRangePlayable(pathOrUrl: string | null | undefined): b
   return ext === '.mp4' || ext === '.webm'
 }
 
-export function writeFileAtomic(targetPath: string, content: string): void {
+export function writeFileAtomic(targetPath: string, content: string, mode = 0o666): void {
   mkdirSync(dirname(targetPath), { recursive: true })
   const tempPath = join(
     dirname(targetPath),
     `.tmp-${process.pid}-${randomUUID()}-${basename(targetPath)}`,
   )
   try {
-    writeFileSync(tempPath, content, 'utf8')
+    writeFileSync(tempPath, content, { encoding: 'utf8', mode })
     renameSync(tempPath, targetPath)
   } finally {
     if (existsSync(tempPath)) {

@@ -406,4 +406,31 @@ test('webhook forwards enriched tend wake fields only for ticket.tend.wake', asy
     reason: 'review_needed',
     detail: 'Ready for Review with no named reviewer',
   })
+
+  const card = { key: 'PROJ-12', url: 'https://example.atlassian.net/browse/PROJ-12', owner: 'team-alpha', assignee: null }
+  const listTopic = tendWakeTopic('jira:review-list:cloud-1:10001')
+  const list = {
+    ...wakeEvent, event_id: tendWakeEventId(['cloud-1', 'review_list', '2026-12-19']), topic: listTopic,
+    subject: { type: 'ticket', id: 'jira:review-list:cloud-1:10001' },
+    change: { field: 'tend', after: {
+      to_status: 'Ready for Review', reason: 'review_list', detail: '1 card is Ready for Review without a named reviewer',
+      cards: [{ ...card, summary: 'must-not-leak', owner_id: 'must-not-leak' }, { key: 7, assignee: 'Owner Name' }, null, 'must-not-leak'],
+    } },
+  }
+  await deliverMessage(subJournal, subConfig, delivery(list, { subject: listTopic, seq: 2 }), 'test-token')
+  equal(requests.length, 2)
+  deepEqual(requests[1], {
+    schema: 'tinstar.webhook.v1',
+    event_id: list.event_id,
+    topic: listTopic,
+    event_type: tendWakeEventType,
+    kind: 'fact',
+    observed_at: '2026-12-19T12:00:00Z',
+    occurred_at: '2026-12-19T11:59:50Z',
+    subject: list.subject,
+    to_status: 'Ready for Review',
+    reason: 'review_list',
+    detail: '1 card is Ready for Review without a named reviewer',
+    cards: [card, { assignee: 'Owner Name' }],
+  })
 })

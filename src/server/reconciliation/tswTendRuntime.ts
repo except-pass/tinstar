@@ -3,6 +3,8 @@ import { connect, nkeyAuthenticator } from '@nats-io/transport-node'
 import { jetstream } from '@nats-io/jetstream'
 import type { ReconciliationSources } from './index'
 import { InspectorReader } from '../inspector'
+import { getConfigRoot } from '../configRoot'
+import { TendReviewList } from './tendReviewList'
 import { isInConfiguredProject, parseTendEvent, TswTendDebouncer, TswTendHandler } from './tswTend'
 import { log } from '../logger'
 
@@ -36,18 +38,31 @@ export function startTswTend(
   const info = (message: string, detail?: Record<string, unknown>) => log.info('tsw-tend', message, detail)
   const warn = (message: string, detail?: Record<string, unknown>) => log.warn('tsw-tend', message, detail)
 
+  let js: ReturnType<typeof jetstream> | undefined
+  const publish = async (wake: { topic: string; event_id: string }) => {
+    if (!js) throw new Error('Jira tend broker is not connected')
+    await js.publish(wake.topic, Buffer.from(JSON.stringify(wake)), {
+      msgID: wake.event_id,
+      expect: { streamName: settings.stream },
+    })
+  }
+  const reviewList = new TendReviewList({ jira, config: settings, configRoot: getConfigRoot(), publish, log: info, warn })
+  const reviewListTimer = setInterval(() => {
+    // Without the broker the list cannot go out, so Jira is not asked either.
+    if (!js) return
+    void reviewList.sendIfDue().catch(error => {
+      warn(`Daily review list failed; will retry: ${error instanceof Error ? error.message : String(error)}`)
+    })
+  }, 60_000)
+  reviewListTimer.unref()
+
   const loop = async () => {
-    let js: ReturnType<typeof jetstream>
     const inspector = settings.assembleReviewPacket ? new InspectorReader(jira, sources.workflow) : undefined
     const handler = new TswTendHandler({
       jira,
       config: settings,
-      publishWake: async wake => {
-        await js.publish(wake.topic, Buffer.from(JSON.stringify(wake)), {
-          msgID: wake.event_id,
-          expect: { streamName: settings.stream },
-        })
-      },
+      publishWake: publish,
+      recordReviewArrival: occurredAt => reviewList.recordArrival(occurredAt),
       isCardWaitClaimedByEventer: sources.isCardWaitClaimedByEventer,
       ...(inspector ? {
         onReadyForReview: async issue => {
@@ -84,8 +99,10 @@ export function startTswTend(
               info(`Processed ${result.key ?? burst.issueId} (${result.fromStatus ?? '?'} -> ${result.effectiveToStatus})`, {
                 actions: result.actions.map(a => `${a.action}:${a.key}`).join(', '),
                 wakes: result.wakes.length,
+                ...(result.recheckInMs ? { recheckInMs: result.recheckInMs } : {}),
               })
             }
+            return result.recheckInMs
           },
           (error, burst) => {
             warn(`Jira tend evaluation failed for ${burst.issueKey ?? burst.issueId}; will retry: ${error instanceof Error ? error.message : String(error)}`)
@@ -125,7 +142,7 @@ export function startTswTend(
               },
               nak: delay => message.nak(delay),
               working: () => message.working(),
-            })
+            }, await handler.isRecheck(tendEvent))
           }
         } finally {
           signal.removeEventListener('abort', stop)
@@ -137,6 +154,7 @@ export function startTswTend(
         }
       } finally {
         await debouncer?.close({ nakPending: true })
+        js = undefined
         await nc?.close()
       }
       if (!signal.aborted) await sleep(backoff, undefined, { signal }).catch(() => {})
@@ -144,5 +162,8 @@ export function startTswTend(
     }
   }
   void loop().catch(() => warn('Jira tend service exited'))
-  return () => controller.abort()
+  return () => {
+    clearInterval(reviewListTimer)
+    controller.abort()
+  }
 }

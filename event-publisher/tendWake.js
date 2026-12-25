@@ -48,5 +48,13 @@ export function extractTendWakeWebhookFields(event) {
     if (Object.keys(parent).length) fields.parent_epic = parent
   }
   if (typeof wake.flagged === 'boolean') fields.flagged = wake.flagged
+  if (Array.isArray(wake.cards)) {
+    fields.cards = wake.cards.filter(card => card && typeof card === 'object' && !Array.isArray(card)).map(card => ({
+      ...(typeof card.key === 'string' ? { key: card.key } : {}),
+      ...(typeof card.url === 'string' ? { url: card.url } : {}),
+      ...(nullableString(card.owner) !== undefined ? { owner: card.owner } : {}),
+      ...(nullableString(card.assignee) !== undefined ? { assignee: card.assignee } : {}),
+    }))
+  }
   return fields
 }

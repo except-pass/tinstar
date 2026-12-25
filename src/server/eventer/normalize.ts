@@ -345,6 +345,9 @@ function summarizeFact(input: {
   }
 
   if (eventType === 'ticket.tend.wake') {
+    if (after?.reason === 'review_list' && Array.isArray(after.cards)) {
+      return `${after.cards.length} ${after.cards.length === 1 ? 'card' : 'cards'} ready for review`
+    }
     const ticket = issueKey ?? 'Ticket'
     const reason = nonEmptyString(after?.reason)
     if (reason) return `${ticket}: ${humanizeReason(reason)}`
