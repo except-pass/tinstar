@@ -1578,7 +1578,9 @@ describe('missing unblock condition waits five minutes', () => {
       debouncer = new TswTendDebouncer(20_000, async burst => (await current.evaluateAndHandle(burst)).recheckInMs)
     }
     boot()
+    const events = new Map<string, TendEvent>()
     const deliver = async (event: TendEvent) => {
+      events.set(event.event_id, event)
       open.add(event.event_id)
       debouncer.enqueue(event, {
         ack: async () => { open.delete(event.event_id) },
@@ -1598,7 +1600,8 @@ describe('missing unblock condition waits five minutes', () => {
     const minutes = (count: number) => vi.advanceTimersByTimeAsync(count * 60_000)
     const reasons = () => wakes.map(wake => wake.change.after.reason)
     const restart = async () => { await debouncer.close(); boot() }
-    return { issue, adapter, calls, wakes, publishWake, open, naks, move, edit, minutes, reasons, restart }
+    const redeliver = (id: string) => deliver(events.get(id)!)
+    return { crash: boot, redeliver, issue, adapter, calls, wakes, publishWake, open, naks, move, edit, minutes, reasons, restart }
   }
 
   it('labels at once and wakes exactly once when the condition is still blank', async () => {
@@ -1665,6 +1668,26 @@ describe('missing unblock condition waits five minutes', () => {
     await t.restart()
     await t.minutes(30)
     expect(t.reasons()).toEqual([...(teammate ? ['teammate_wait'] : []), 'missing_unblock_condition'])
+    expect(t.open.size).toBe(0)
+  })
+
+  it('comes once at five minutes when the process stops after the label write', async () => {
+    const t = setup()
+    const save = t.adapter.setTendLabel
+    // The label is saved, but the first look never gets to hand the event back.
+    t.adapter.setTendLabel = async (...args) => { await save(...args); return new Promise(() => {}) }
+    await t.move('In Progress', 'Waiting For', 'enter')
+    await t.minutes(1)
+    expect(t.issue.labels).toEqual(['missing-unblock-condition'])
+    t.adapter.setTendLabel = save
+    t.crash()
+    await t.redeliver('enter')
+    await t.minutes(3.9)
+    expect(t.wakes).toEqual([])
+    await t.minutes(0.2)
+    expect(t.reasons()).toEqual(['missing_unblock_condition'])
+    await t.minutes(30)
+    expect(t.wakes).toHaveLength(1)
     expect(t.open.size).toBe(0)
   })
 
