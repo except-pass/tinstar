@@ -94,6 +94,7 @@ const tswTendSchema = z.object({
   }).default({}),
   teammates: z.array(z.string().trim().min(1)).default([]),
   ownerReviewers: z.array(z.string().trim().min(1)).default([]),
+  reviewListHourUtc: z.number().int().min(0).max(23).default(13),
   neverQueue: z.array(z.string().trim().min(1)).default([]),
   holdOwners: z.array(z.string().trim().min(1)).default([]),
   holdPhrases: z.array(z.string().trim().min(1)).default([]),

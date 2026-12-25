@@ -2108,11 +2108,13 @@ describe('Eventer card wait integration (Criteria 1-7)', () => {
         transitions: { epicClose: { name: 'Close' }, resolveWait: { name: 'Resolve Wait' } },
         teammates: [],
         ownerReviewers: [],
+        reviewListHourUtc: 13,
         neverQueue: [],
         holdOwners: [],
         holdPhrases: [],
       },
       publishWake: async () => {},
+      recordReviewArrival: () => {},
       isCardWaitClaimedByEventer: (cardId, generation) => s.eventer.isCardWaitClaimed(cardId, generation),
       now: s.getNow,
     })

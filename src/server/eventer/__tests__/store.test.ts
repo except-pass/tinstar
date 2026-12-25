@@ -1873,6 +1873,36 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
           state: { value: 'ok' },
         },
       },
+      {
+        subject: `tinstar.fact.jira.tend.${subjectToken('jira:review-list:demo:10001')}`,
+        expectedSummary: '2 cards ready for review',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          kind: 'fact',
+          event_id: 'evt-readable-review-list',
+          event_type: 'ticket.tend.wake',
+          source: { provider: 'jira', source_id: 'jira:cloud:demo:project:10001' },
+          subject: { type: 'ticket', id: 'jira:review-list:demo:10001' },
+          observed_at: iso(now),
+          occurred_at: iso(now),
+          change: { field: 'tend', after: { to_status: 'Ready for Review', reason: 'review_list', detail: 'Two cards', cards: [{ key: 'DEMO-12' }, { key: 'DEMO-13' }] } },
+        },
+      },
+      {
+        subject: `tinstar.fact.jira.tend.${subjectToken('jira:ticket:demo:13')}`,
+        expectedSummary: 'DEMO-13: Review needed',
+        payload: {
+          schema: 'event-publisher.event.v1',
+          kind: 'fact',
+          event_id: 'evt-readable-stored-review',
+          event_type: 'ticket.tend.wake',
+          source: { provider: 'jira', source_id: 'jira:cloud:demo:project:10001' },
+          subject: { type: 'ticket', id: 'jira:ticket:demo:13' },
+          observed_at: iso(now),
+          occurred_at: iso(now),
+          change: { field: 'tend', after: { key: 'DEMO-13', to_status: 'Ready for Review', reason: 'review_needed' } },
+        },
+      },
     ]
 
     for (const sample of samples) {

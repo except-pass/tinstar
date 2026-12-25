@@ -441,6 +441,7 @@ With [Jira work mode](#private-server-configuration) enabled, add `reconciliatio
       },
       "teammates": ["teammate-a", "teammate-b"],
       "ownerReviewers": ["Owner Name"],
+      "reviewListHourUtc": 13,
       "neverQueue": ["PROJ-999"],
       "holdOwners": ["Hold Owner"],
       "holdPhrases": ["park", "not today"]
@@ -453,9 +454,9 @@ Provision an explicit-ack pull consumer matching the configured stream, durable 
 
 Tend groups `ticket.status.changed` events by issue until the debounce window passes without another status change. It takes the starting status from the first event and reads the current status from Jira. If a late burst reports a move that tend already evaluated from Jira’s live status, tend logs `already_evaluated` and skips the rules and PM wake. This per-issue history survives broker reconnects but resets when the handler restarts.
 
-Tend evaluates a return to a previous status if it observed the intervening status. For example, if a burst shows a card leaving Ready for Review and Jira already shows it back in Ready for Review, tend checks again whether to request review. Separate Unblocks When edits (`ticket.blockerCondition.changed`) always trigger label validation without resetting the timer.
+Tend evaluates a return to a previous status if it observed the intervening status. For example, if a burst shows a card leaving Ready for Review and Jira already shows it back in Ready for Review, tend checks again whether it needs a reviewer. Separate Unblocks When edits (`ticket.blockerCondition.changed`) always trigger label validation without resetting the timer.
 
-- **Waiting For** with blank Unblocks When causes tend to add the label named by `missingUnblockLabel` (default `missing-unblock-condition`). Reserve this label for validation. Tend wakes the PM agent with `missing_unblock_condition` when it confirms the addition. New events for an already labelled card do not repeat that wake. Filling in Unblocks When or leaving Waiting For removes only this label without a validation wake.
+- **Waiting For** with blank Unblocks When causes tend to add the label named by `missingUnblockLabel` (default `missing-unblock-condition`). Reserve this label for validation. It sets the label at once and hands the event back to the broker until five minutes after the change. Then it reads the card again and wakes the PM agent with `missing_unblock_condition` only if the card is still in Waiting For with a blank Unblocks When. The second look runs no other rule, and new events for an already labelled card do not repeat the wake. Filling in Unblocks When or leaving Waiting For removes only this label without a validation wake.
 - **Done or Canceled** closes an open parent Epic with a summary comment when all its children are Done or Canceled.
 - **Done, Canceled, Ready for Review, Verify in Prod and Waiting for Prod Release** trigger a search for Waiting For cards referencing the issue or its pull requests. Tend skips [waits claimed by Eventer](eventer-service.md#cutover-guards-and-storage) and leaves marker-based waits to WorkWaits. A native blocker must reach Done.
 
@@ -471,7 +472,9 @@ Write the instructions before a distinct success condition in the description, f
 
 For an unheld satisfied wait, tend checks that Resolve Wait to Queued is available before clearing fields. If the transition is unavailable, clearing is unconfirmed or the transition fails after clearing, a `resolve_failed` wake carries the original wait fields, flag when known, triggering key and error.
 
-Tend also requests review from the PM agent for Ready for Review cards with no assignee or an assignee in `ownerReviewers`. It requests teammate messaging when a configured teammate owns a Queued card or is the target on entry to Waiting For. Routine In Progress, Decision and To Do changes produce no wake.
+Ready for Review cards with no assignee or an assignee in `ownerReviewers` go out as one list a day instead of one wake per card. Tend records the arrival in `tsw-tend-review-list.json` in the config directory. At `reviewListHourUtc` (0 to 23, default 13) it reads the cards that are in Ready for Review at that moment and sends one wake with reason `review_list` and `cards`, a list of `key`, `url`, `owner` and `assignee`. It sends nothing if no such review arrived since the last list or if no card is left. A review that arrives after the hour waits for the next day. A server that was down at the hour sends the list when it is back, and that list counts as the one for that day. If sending fails, tend tries again every minute.
+
+Tend requests teammate messaging when a configured teammate owns a Queued card or is the target on entry to Waiting For. Routine In Progress, Decision and To Do changes produce no wake.
 
 By default, `dryRun` logs intended actions and acknowledges processed events without writing to Jira or publishing wakes. Switching to `false` applies to subsequent deliveries. Live writes use JiraWork provenance and operation receipts. Configure the [webhook subscriber](../../event-publisher/subscribers.md#webhook) separately to deliver `ticket.tend.wake` facts to the PM agent.
 

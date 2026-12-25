@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -8,6 +8,7 @@ import { loadReconciliationConfig, type JiraWorkConfig, type TswTendConfig } fro
 import { ReconciliationSources } from '../index'
 import { JiraWork, type TendIssue } from '../jiraWork'
 import { jiraText } from '../jira'
+import { TendReviewList, type TendReviewListFact } from '../tendReviewList'
 import {
   classifyDependentMatch,
   isInConfiguredProject,
@@ -55,6 +56,7 @@ function makeConfig(overrides: Partial<TswTendConfig> = {}): TswTendConfig {
     },
     teammates: ['teammate-a', 'teammate-b'],
     ownerReviewers: ['Owner Name'],
+    reviewListHourUtc: 13,
     neverQueue: ['PROJ-999'],
     holdOwners: [],
     holdPhrases: [],
@@ -202,6 +204,7 @@ describe('tswTend config', () => {
     expect(cfg.tswTend).toMatchObject({
       enabled: true,
       dryRun: true,
+      reviewListHourUtc: 13,
       server: 'nats://127.0.0.1:4222',
       stream: 'TINSTAR_FACTS',
       durable: 'tsw-tend',
@@ -346,7 +349,7 @@ describe('TswTendDebouncer and project filtering', () => {
     const issue = makeIssue({ status: 'Waiting For', externalBlocker: { type: 'Actor', target: 'teammate-a', unblocks_when: '' } })
     const { adapter, calls } = makeAdapter(new Map([[issue.issueId, issue]]))
     const publishWake = vi.fn()
-    const handler = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake })
+    const handler = new TswTendHandler({ recordReviewArrival: () => {}, jira: adapter, config: makeConfig(), publishWake })
     const settled: SettledStatusBurst[] = []
     const debouncer = new TswTendDebouncer(2000, async burst => {
       settled.push(burst)
@@ -455,6 +458,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     ]))
     const wakes: TendWakeFact[] = []
     const handler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: adapter,
       config: makeConfig(),
       publishWake: async wake => { wakes.push(wake) },
@@ -479,6 +483,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     // Already-labelled card does not re-write or re-wake
     blankWait.labels.push('missing-unblock-condition')
     const freshHandler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: adapter,
       config: makeConfig(),
       publishWake: async wake => { wakes.push(wake) },
@@ -505,7 +510,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
       externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: labelled ? 'Ready' : '' } })
     const { adapter } = makeAdapter(new Map([[issue.issueId, issue]]))
     adapter.setTendLabel = async () => ({ outcome: 'partially-saved', code: 'unconfirmed' })
-    const handler = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake: vi.fn() })
+    const handler = new TswTendHandler({ recordReviewArrival: () => {}, jira: adapter, config: makeConfig(), publishWake: vi.fn() })
     await expect(handler.evaluateAndHandle(makeBurst(issue, 'Queued', issue.status))).rejects.toThrow('unconfirmed')
   })
 
@@ -515,7 +520,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const { adapter } = makeAdapter(new Map([[issue.issueId, issue]]))
     adapter.setTendLabel = async () => ({ outcome: 'not-saved', code: 'invalid-work', message: 'Rejected' })
     const log = vi.fn()
-    const handler = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake: vi.fn(), log })
+    const handler = new TswTendHandler({ recordReviewArrival: () => {}, jira: adapter, config: makeConfig(), publishWake: vi.fn(), log })
     const result = await handler.evaluateAndHandle(makeBurst(issue, 'Queued', issue.status))
     expect(result.actions.map(action => action.action)).toEqual(['emit_wake'])
     expect(result.wakes.map(w => w.change.after.reason)).toEqual(['teammate_wait'])
@@ -539,6 +544,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const wakes: TendWakeFact[] = []
     const logs: string[] = []
     const handler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: adapter,
       config: makeConfig({ dryRun: true }),
       publishWake: async wake => { wakes.push(wake) },
@@ -576,6 +582,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
       ]),
     })
     const handler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: adapter,
       config: makeConfig(),
       publishWake: async () => {},
@@ -596,6 +603,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
 
     adapter.closeTendEpic = async () => ({ outcome: 'not-saved', message: 'Unavailable' })
     const retryHandler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: adapter,
       config: makeConfig(),
       publishWake: async () => {},
@@ -617,7 +625,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
         ]],
       ]),
     })
-    const handler2 = new TswTendHandler({ jira: adapter2, config: makeConfig(), publishWake: async () => {} })
+    const handler2 = new TswTendHandler({ recordReviewArrival: () => {}, jira: adapter2, config: makeConfig(), publishWake: async () => {} })
     const res2 = await handler2.evaluateAndHandle(makeBurst(childNotFinished, 'In Progress', 'Done'))
     expect(calls2).toHaveLength(0)
     expect(res2.actions).toHaveLength(0)
@@ -630,12 +638,12 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const children = vi.spyOn(adapter, 'epicChildren').mockResolvedValue([{ id: trigger.issueId, key: trigger.key, status: 'Done', issueTypeId: null }])
     const close = vi.spyOn(adapter, 'closeTendEpic').mockResolvedValue({ outcome: 'not-saved', code: 'invalid-work' })
     const scan = vi.spyOn(adapter, 'waitingForTendCards')
-    const handler = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake: vi.fn() })
+    const handler = new TswTendHandler({ recordReviewArrival: () => {}, jira: adapter, config: makeConfig(), publishWake: vi.fn() })
     const burst = makeBurst(trigger, 'In Progress', 'Done')
     await handler.evaluateAndHandle(burst)
     expect(children).not.toHaveBeenCalled()
     parent.key = 'PROJ-50'
-    const handlerAfterKeyFix = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake: vi.fn() })
+    const handlerAfterKeyFix = new TswTendHandler({ recordReviewArrival: () => {}, jira: adapter, config: makeConfig(), publishWake: vi.fn() })
     expect((await handlerAfterKeyFix.evaluateAndHandle(burst)).actions).toEqual([])
     expect(close).toHaveBeenCalledTimes(1)
     expect(scan).toHaveBeenCalledTimes(2)
@@ -650,7 +658,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
         target_key: trigger.key, target_id: trigger.issueId }],
     })
     const { adapter, calls } = makeAdapter(new Map([trigger, wait].map(item => [item.issueId, item])))
-    const handler = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake: vi.fn() })
+    const handler = new TswTendHandler({ recordReviewArrival: () => {}, jira: adapter, config: makeConfig(), publishWake: vi.fn() })
     const result = await handler.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done'))
     expect(result.wakes.map(wake => wake.change.after)).toMatchObject([{
       reason: 'ambiguous_dependent', key: wait.key, related_key: trigger.key, waiting_for_target_id: 'release-window',
@@ -705,6 +713,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const { adapter, calls } = makeAdapter(map)
     const wakes: TendWakeFact[] = []
     const handler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: adapter,
       config: makeConfig(),
       publishWake: async wake => { wakes.push(wake) },
@@ -739,6 +748,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const claimed = vi.fn(() => true)
     const publishWake = vi.fn(async () => {})
     const run = () => new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: adapter, config: makeConfig(), publishWake, isCardWaitClaimedByEventer: claimed,
     }).evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done'))
     await run()
@@ -768,6 +778,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const readComments = vi.spyOn(adapter, 'readTendComments')
     const wakes: TendWakeFact[] = []
     const handler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: adapter,
       config: makeConfig({ holdPhrases: ['park'] }),
       publishWake: async wake => { wakes.push(wake) },
@@ -798,6 +809,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const readComments = vi.spyOn(adapter, 'readTendComments')
     const wakes: TendWakeFact[] = []
     const handler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: adapter,
       config: makeConfig({ holdPhrases: ['park'] }),
       publishWake: async wake => { wakes.push(wake) },
@@ -829,6 +841,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const readComments = vi.spyOn(adapter, 'readTendComments')
     const wakes: TendWakeFact[] = []
     const handler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: adapter,
       config: makeConfig({ holdOwners: ['Hold Owner'], holdPhrases: ['park'] }),
       publishWake: async wake => { wakes.push(wake) },
@@ -859,6 +872,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const { adapter, calls } = makeAdapter(new Map([trigger, noCheckIn].map(i => [i.issueId, i])))
     const wakes: TendWakeFact[] = []
     const handler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: adapter,
       config: makeConfig(),
       publishWake: async wake => { wakes.push(wake) },
@@ -877,6 +891,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     noCheckIn.nextCheckInAt = '2026-12-26T15:00:00+0000'
     wakes.length = 0
     const handlerWithCheckIn = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: adapter,
       config: makeConfig(),
       publishWake: async wake => { wakes.push(wake) },
@@ -900,6 +915,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const { adapter, calls } = makeAdapter(new Map([trigger, epicWait].map(i => [i.issueId, i])))
     const wakes: TendWakeFact[] = []
     const handler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: adapter,
       config: makeConfig(),
       publishWake: async wake => { wakes.push(wake) },
@@ -947,6 +963,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const { adapter, calls } = makeAdapter(new Map([trigger, openInwardRelates, openOutwardRelates, closedRelates].map(i => [i.issueId, i])))
     const wakes: TendWakeFact[] = []
     const handler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: adapter,
       config: makeConfig(),
       publishWake: async wake => { wakes.push(wake) },
@@ -989,6 +1006,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const readComments = vi.spyOn(adapter, 'readTendComments')
     const wakes: TendWakeFact[] = []
     const handler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: adapter,
       config: makeConfig({ holdPhrases: ['park', 'not today'] }),
       publishWake: async wake => { wakes.push(wake) },
@@ -1028,6 +1046,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     })
     const wakes: TendWakeFact[] = []
     const handler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: adapter,
       config: makeConfig({ holdOwners: ['Hold Owner'], holdPhrases: ['park', 'design', 'not today'] }),
       publishWake: async wake => { wakes.push(wake) },
@@ -1052,7 +1071,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
       return { outcome: 'not-saved', code: 'invalid-work', message: 'rejected' }
     })
     const wakes: TendWakeFact[] = []
-    const handler = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake: async wake => { wakes.push(wake) } })
+    const handler = new TswTendHandler({ recordReviewArrival: () => {}, jira: adapter, config: makeConfig(), publishWake: async wake => { wakes.push(wake) } })
     const result = handler.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done'))
     if (failure === 'clear failure') {
       await expect(result).rejects.toThrow('jira-unavailable')
@@ -1085,7 +1104,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
       message: 'Readback failed token=sample-error https://example.test/log?signature=sample-log',
     })
     const wakes: TendWakeFact[] = []
-    const handler = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake: async wake => { wakes.push(wake) } })
+    const handler = new TswTendHandler({ recordReviewArrival: () => {}, jira: adapter, config: makeConfig(), publishWake: async wake => { wakes.push(wake) } })
     const result = await handler.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Done'))
     expect(calls.some(call => call.method === 'transition')).toBe(false)
     expect(result.actions.map(action => action.action)).toEqual(['emit_wake'])
@@ -1111,12 +1130,12 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     }))
     const { adapter } = makeAdapter(new Map([trigger, ...waits].map(item => [item.issueId, item])))
     const transition = vi.spyOn(adapter, 'transition').mockResolvedValueOnce({ outcome: 'not-saved', code: 'invalid-work' })
-    const handler = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake: vi.fn() })
+    const handler = new TswTendHandler({ recordReviewArrival: () => {}, jira: adapter, config: makeConfig(), publishWake: vi.fn() })
     const burst = makeBurst(trigger, 'In Progress', 'Done')
     const result = await handler.evaluateAndHandle(burst)
     expect(result.actions.map(action => action.action)).toEqual(['emit_wake', 'resolve_wait'])
     transition.mockResolvedValueOnce({ outcome: 'partially-saved', code: 'unconfirmed' })
-    const retryHandler = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake: vi.fn() })
+    const retryHandler = new TswTendHandler({ recordReviewArrival: () => {}, jira: adapter, config: makeConfig(), publishWake: vi.fn() })
     await expect(retryHandler.evaluateAndHandle(burst)).rejects.toThrow('unconfirmed')
   })
 
@@ -1146,7 +1165,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     })
     const { adapter, calls } = makeAdapter(new Map([trigger, wait].map(item => [item.issueId, item])))
     const publishWake = vi.fn()
-    const handler = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake })
+    const handler = new TswTendHandler({ recordReviewArrival: () => {}, jira: adapter, config: makeConfig(), publishWake })
     await handler.evaluateAndHandle(makeBurst(trigger, 'In Progress', 'Canceled'))
     expect(calls).toEqual([])
     expect(publishWake).toHaveBeenCalledWith(expect.objectContaining({
@@ -1219,20 +1238,19 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const issue = makeIssue({ status })
     const { adapter, calls } = makeAdapter(new Map([[issue.issueId, issue]]))
     const publishWake = vi.fn()
-    const handler = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake })
+    const handler = new TswTendHandler({ recordReviewArrival: () => {}, jira: adapter, config: makeConfig(), publishWake })
     expect((await handler.evaluateAndHandle(makeBurst(issue, 'Queued', status))).dropped).toBe(dropped)
     expect(calls).toEqual([])
     expect(publishWake).not.toHaveBeenCalled()
   })
 
-  it('wakes PM Bot with enriched payload for Ready for Review (no reviewer or owner reviewer) and teammate Queued/Waiting For', async () => {
+  it('records reviews without a named reviewer and wakes PM Bot with enriched payload for teammate Queued/Waiting For', async () => {
     const reviewNoAssignee = makeIssue({
       issueId: '301',
       key: 'PROJ-301',
       status: 'Ready for Review',
       owner: 'team-alpha',
       assignee: null,
-      parent: { id: '50', key: 'PROJ-50', projectId, issueTypeId: '10101', issueTypeName: 'Epic', status: 'In Progress' },
     })
     const reviewOwnerReviewer = makeIssue({
       issueId: '302',
@@ -1255,6 +1273,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
       owner: 'team-alpha',
       externalBlocker: { type: 'Actor', target: 'Teammate A', unblocks_when: 'Waiting for Teammate A to verify.' },
       externalPresent: true,
+      parent: { id: '50', key: 'PROJ-50', projectId, issueTypeId: '10101', issueTypeName: 'Epic', status: 'In Progress' },
     })
     const teammateQueued = makeIssue({
       issueId: '305',
@@ -1266,7 +1285,9 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const map = new Map([reviewNoAssignee, reviewOwnerReviewer, reviewPeerReviewer, teammateWait, teammateQueued].map(i => [i.issueId, i]))
     const { adapter } = makeAdapter(map)
     const wakes: TendWakeFact[] = []
+    const arrivals: string[] = []
     const handler = new TswTendHandler({
+      recordReviewArrival: at => { arrivals.push(at) },
       jira: adapter,
       config: makeConfig(),
       publishWake: async wake => { wakes.push(wake) },
@@ -1279,34 +1300,30 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     await handler.evaluateAndHandle(makeBurst(teammateQueued, 'To Do', 'Queued', 'e-305'))
 
     expect(peerRes.dropped).toBe('review_assigned')
-    expect(wakes).toHaveLength(4)
+    expect(arrivals).toHaveLength(2)
+    expect(wakes).toHaveLength(2)
     expect(wakes[0]).toMatchObject({
       schema: 'event-publisher.event.v1',
       kind: 'fact',
       event_type: tendWakeEventType,
-      topic: tendWakeTopic(`jira:ticket:${cloudId}:301`),
+      topic: tendWakeTopic(`jira:ticket:${cloudId}:304`),
       change: {
         field: 'tend',
         after: {
-          key: 'PROJ-301',
+          key: 'PROJ-304',
           from_status: 'In Progress',
-          to_status: 'Ready for Review',
+          to_status: 'Waiting For',
           owner: 'team-alpha',
           assignee: null,
           parent_epic: { key: 'PROJ-50', status: 'In Progress' },
-          reason: 'review_needed',
+          reason: 'teammate_wait',
+          waiting_for_type: 'Actor',
+          waiting_for_target_id: 'Teammate A',
+          unblocks_when: 'Waiting for Teammate A to verify.',
         },
       },
     })
-    expect(wakes[1]!.change.after.reason).toBe('review_needed')
-    expect(wakes[2]!.change.after).toMatchObject({
-      key: 'PROJ-304',
-      reason: 'teammate_wait',
-      waiting_for_type: 'Actor',
-      waiting_for_target_id: 'Teammate A',
-      unblocks_when: 'Waiting for Teammate A to verify.',
-    })
-    expect(wakes[3]!.change.after).toMatchObject({
+    expect(wakes[1]!.change.after).toMatchObject({
       key: 'PROJ-305',
       from_status: 'To Do',
       to_status: 'Queued',
@@ -1328,8 +1345,10 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const scan = vi.spyOn(adapter, 'waitingForTendCards')
     const setLabel = vi.spyOn(adapter, 'setTendLabel')
     const wakes: TendWakeFact[] = []
+    const recordReviewArrival = vi.fn()
     const results: Array<Awaited<ReturnType<TswTendHandler['evaluateAndHandle']>>> = []
     const handler = new TswTendHandler({
+      recordReviewArrival,
       jira: adapter,
       config: makeConfig(),
       publishWake: async wake => { wakes.push(wake) },
@@ -1347,7 +1366,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     await vi.advanceTimersByTimeAsync(20_000)
 
     expect(results).toHaveLength(2)
-    expect(results[0]!.dropped).toBeNull()
+    expect(results[0]!.dropped).toBe('review_listed')
     expect(results[0]!.effectiveToStatus).toBe('Ready for Review')
     expect(results[1]).toMatchObject({
       key: 'PROJ-310',
@@ -1358,13 +1377,8 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
       wakes: [],
       dropped: 'already_evaluated',
     })
-    expect(wakes).toHaveLength(1)
-    expect(wakes[0]!.change.after).toMatchObject({
-      key: 'PROJ-310',
-      from_status: 'Queued',
-      to_status: 'Ready for Review',
-      reason: 'review_needed',
-    })
+    expect(wakes).toHaveLength(0)
+    expect(recordReviewArrival).toHaveBeenCalledTimes(1)
     expect(scan).toHaveBeenCalledTimes(1)
     expect(setLabel).not.toHaveBeenCalled()
     expect(calls).toEqual([])
@@ -1382,8 +1396,10 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     })
     const { adapter } = makeAdapter(new Map([[issue.issueId, issue]]))
     const wakes: TendWakeFact[] = []
+    const recordReviewArrival = vi.fn()
     const results: Array<Awaited<ReturnType<TswTendHandler['evaluateAndHandle']>>> = []
     const handler = new TswTendHandler({
+      recordReviewArrival,
       jira: adapter,
       config: makeConfig(),
       publishWake: async wake => { wakes.push(wake) },
@@ -1406,19 +1422,16 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     debouncer.enqueue(makeStatusEvent('311', 'PROJ-311', 'In Progress', 'Ready for Review', 'evt-cb'))
     await vi.advanceTimersByTimeAsync(20_000)
 
-    expect(results.map(r => r.dropped)).toEqual([null, 'routine_in_progress', null])
-    expect(wakes).toHaveLength(2)
-    expect(wakes.map(w => w.change.after)).toMatchObject([
-      { key: 'PROJ-311', from_status: 'Queued', to_status: 'Ready for Review', reason: 'review_needed' },
-      { key: 'PROJ-311', from_status: 'In Progress', to_status: 'Ready for Review', reason: 'review_needed' },
-    ])
+    expect(results.map(r => r.dropped)).toEqual(['review_listed', 'routine_in_progress', 'review_listed'])
+    expect(wakes).toHaveLength(0)
+    expect(recordReviewArrival).toHaveBeenCalledTimes(2)
     await debouncer.close()
   })
 
   it.each([
-    ['Ready for Review', 'review_needed'],
-    ['Waiting For', 'teammate_wait'],
-  ])('wakes once for a live return to %s before the return event arrives', async (status, reason) => {
+    ['Ready for Review', 2, []],
+    ['Waiting For', 0, ['teammate_wait', 'teammate_wait']],
+  ])('handles a live return to %s once before the return event arrives', async (status, arrivals, reasons) => {
     const config = makeConfig()
     const issue = makeIssue({
       status,
@@ -1426,22 +1439,24 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     })
     const { adapter } = makeAdapter(new Map([[issue.issueId, issue]]))
     const wakes: TendWakeFact[] = []
-    const handler = new TswTendHandler({ jira: adapter, config, publishWake: async wake => { wakes.push(wake) } })
+    const recordReviewArrival = vi.fn()
+    const handler = new TswTendHandler({ recordReviewArrival, jira: adapter, config, publishWake: async wake => { wakes.push(wake) } })
 
     await handler.evaluateAndHandle(makeBurst(issue, 'Queued', status, 'entry'))
     const returned = await handler.evaluateAndHandle(makeBurst(issue, status, 'In Progress', 'departure'))
     const late = await handler.evaluateAndHandle(makeBurst(issue, 'In Progress', status, 'return'))
 
-    expect(returned.dropped).toBeNull()
+    expect(returned.dropped).not.toBe('already_evaluated')
     expect(late.dropped).toBe('already_evaluated')
-    expect(wakes.map(wake => wake.change.after.reason)).toEqual([reason, reason])
+    expect(wakes.map(wake => wake.change.after.reason)).toEqual(reasons)
+    expect(recordReviewArrival).toHaveBeenCalledTimes(arrivals)
   })
 
   it('removes the label added by a blocker edit during a brief wait', async () => {
     const issue = makeIssue()
     const config = makeConfig()
     const { adapter, calls } = makeAdapter(new Map([[issue.issueId, issue]]))
-    const handler = new TswTendHandler({ jira: adapter, config, publishWake: async () => {} })
+    const handler = new TswTendHandler({ recordReviewArrival: () => {}, jira: adapter, config, publishWake: async () => {} })
     const debouncer = new TswTendDebouncer(config.debounceMs, async burst => {
       await handler.evaluateAndHandle(burst)
     })
@@ -1473,6 +1488,7 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     const wakes: TendWakeFact[] = []
     const results: Array<Awaited<ReturnType<TswTendHandler['evaluateAndHandle']>>> = []
     const handler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: adapter,
       config: makeConfig(),
       publishWake: async wake => { wakes.push(wake) },
@@ -1528,6 +1544,376 @@ describe('TswTendHandler mechanical rules, drops, and wakes', () => {
     expect(wakes).toHaveLength(3)
     expect(calls).toHaveLength(3)
     await debouncer.close()
+  })
+})
+
+describe('missing unblock condition waits five minutes', () => {
+  const start = Date.parse('2026-12-19T12:00:00Z')
+
+  /** A broker double: unacknowledged messages come back after their delay, also to a new handler. */
+  function setup(overrides: Partial<TendIssue> = {}) {
+    vi.useFakeTimers()
+    vi.setSystemTime(start)
+    const issue = makeIssue({ status: 'Waiting For', externalBlocker: { type: 'Event', target: 'PROJ-10', unblocks_when: '' }, ...overrides })
+    const { adapter, calls } = makeAdapter(new Map([[issue.issueId, issue]]))
+    const receipts = new Set<string>()
+    adapter.writeDispatched = async (_actor, id) => receipts.has(id)
+    adapter.setTendLabel = async (_card, id, label, present) => {
+      const replay = receipts.has(id)
+      if (issue.labels.includes(label) === present) return { outcome: 'saved', code: replay ? 'confirmed' : 'already-saved' }
+      receipts.add(id)
+      issue.labels = present ? [...issue.labels, label] : issue.labels.filter(item => item !== label)
+      calls.push({ method: present ? 'add' : 'remove', args: [id] })
+      return { outcome: 'saved' }
+    }
+    const wakes: TendWakeFact[] = []
+    const publishWake = vi.fn(async (wake: TendWakeFact) => { wakes.push(wake) })
+    const open = new Set<string>()
+    const naks: number[] = []
+    let handler: TswTendHandler
+    let debouncer: TswTendDebouncer
+    const boot = () => {
+      handler = new TswTendHandler({ jira: adapter, config: makeConfig(), publishWake, recordReviewArrival: () => {} })
+      const current = handler
+      debouncer = new TswTendDebouncer(20_000, async burst => (await current.evaluateAndHandle(burst)).recheckInMs)
+    }
+    boot()
+    const events = new Map<string, TendEvent>()
+    const deliver = async (event: TendEvent) => {
+      events.set(event.event_id, event)
+      open.add(event.event_id)
+      debouncer.enqueue(event, {
+        ack: async () => { open.delete(event.event_id) },
+        nak: (delay = 0) => { naks.push(delay); setTimeout(() => { void deliver(event) }, delay) },
+      }, await handler.isRecheck(event))
+    }
+    const at = () => new Date().toISOString()
+    const move = (before: string, after: string, id: string) => {
+      issue.status = after
+      return deliver({ ...makeStatusEvent(issue.issueId, issue.key, before, after, id), occurred_at: at() })
+    }
+    const edit = (condition: string, id: string) => {
+      issue.externalBlocker.unblocks_when = condition
+      return deliver(parseTendEvent({ ...makeStatusEvent(issue.issueId, issue.key, '', '', id), occurred_at: at(),
+        event_type: 'ticket.blockerCondition.changed', change: { field: 'blockerCondition', after: condition } })!)
+    }
+    const minutes = (count: number) => vi.advanceTimersByTimeAsync(count * 60_000)
+    const reasons = () => wakes.map(wake => wake.change.after.reason)
+    const restart = async () => { await debouncer.close(); boot() }
+    const redeliver = (id: string) => deliver(events.get(id)!)
+    return { crash: boot, redeliver, issue, adapter, calls, wakes, publishWake, open, naks, move, edit, minutes, reasons, restart }
+  }
+
+  it('labels at once and wakes exactly once when the condition is still blank', async () => {
+    const t = setup()
+    await t.move('In Progress', 'Waiting For', 'enter')
+    await t.minutes(1)
+    expect(t.issue.labels).toEqual(['missing-unblock-condition'])
+    expect(t.wakes).toEqual([])
+    expect(t.open).toEqual(new Set(['enter']))
+    await t.minutes(3.9)
+    expect(t.wakes).toEqual([])
+    await t.minutes(0.2)
+    expect(t.wakes.map(wake => wake.change.after)).toMatchObject([
+      { key: 'PROJ-101', from_status: 'In Progress', to_status: 'Waiting For', reason: 'missing_unblock_condition' },
+    ])
+    await t.minutes(60)
+    expect(t.wakes).toHaveLength(1)
+    expect(t.open.size).toBe(0)
+    expect(t.naks).toHaveLength(1)
+  })
+
+  it('sends no wake when the condition is filled or the card has left Waiting For', async () => {
+    const filled = setup()
+    await filled.move('In Progress', 'Waiting For', 'enter')
+    await filled.minutes(2)
+    await filled.edit('PROJ-10 is Done', 'fill')
+    await filled.minutes(10)
+    expect(filled.wakes).toEqual([])
+    expect(filled.issue.labels).toEqual([])
+    expect(filled.open.size).toBe(0)
+
+    const left = setup()
+    await left.move('In Progress', 'Waiting For', 'enter')
+    await left.minutes(2)
+    await left.move('Waiting For', 'In Progress', 'leave')
+    await left.minutes(10)
+    expect(left.wakes).toEqual([])
+    expect(left.issue.labels).toEqual([])
+    expect(left.open.size).toBe(0)
+  })
+
+  it('checks only the condition on the second look', async () => {
+    const t = setup({ externalBlocker: { type: 'Actor', target: 'teammate-a', unblocks_when: '' } })
+    await t.move('In Progress', 'Waiting For', 'enter')
+    await t.minutes(1)
+    expect(t.reasons()).toEqual(['teammate_wait'])
+    const scan = vi.spyOn(t.adapter, 'waitingForTendCards')
+    const epic = vi.spyOn(t.adapter, 'epicChildren')
+    t.issue.status = 'Done'
+    await t.minutes(5)
+    expect(t.reasons()).toEqual(['teammate_wait'])
+    expect(scan).not.toHaveBeenCalled()
+    expect(epic).not.toHaveBeenCalled()
+    // The move itself is still evaluated in full.
+    await t.move('Waiting For', 'Done', 'finish')
+    await t.minutes(1)
+    expect(scan).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([false, true])('comes once after a restart in between (teammate target: %s)', async teammate => {
+    const t = setup(teammate ? { externalBlocker: { type: 'Actor', target: 'teammate-a', unblocks_when: '' } } : {})
+    await t.move('In Progress', 'Waiting For', 'enter')
+    await t.minutes(2)
+    await t.restart()
+    await t.minutes(30)
+    expect(t.reasons()).toEqual([...(teammate ? ['teammate_wait'] : []), 'missing_unblock_condition'])
+    expect(t.open.size).toBe(0)
+  })
+
+  it('comes once at five minutes when the process stops after the label write', async () => {
+    const t = setup()
+    const save = t.adapter.setTendLabel
+    // The label is saved, but the first look never gets to hand the event back.
+    t.adapter.setTendLabel = async (...args) => { await save(...args); return new Promise(() => {}) }
+    await t.move('In Progress', 'Waiting For', 'enter')
+    await t.minutes(1)
+    expect(t.issue.labels).toEqual(['missing-unblock-condition'])
+    t.adapter.setTendLabel = save
+    t.crash()
+    await t.redeliver('enter')
+    await t.minutes(3.9)
+    expect(t.wakes).toEqual([])
+    await t.minutes(0.2)
+    expect(t.reasons()).toEqual(['missing_unblock_condition'])
+    await t.minutes(30)
+    expect(t.wakes).toHaveLength(1)
+    expect(t.open.size).toBe(0)
+  })
+
+  it.each([false, true])('leaves one wake when the card leaves and returns before the check (restart: %s)', async restart => {
+    const t = setup()
+    await t.move('In Progress', 'Waiting For', 'enter')
+    await t.minutes(1)
+    await t.move('Waiting For', 'In Progress', 'leave')
+    await t.minutes(1)
+    await t.move('In Progress', 'Waiting For', 'return')
+    await t.minutes(1)
+    if (restart) await t.restart()
+    await t.minutes(30)
+    expect(t.reasons()).toEqual(['missing_unblock_condition'])
+    expect(t.open.size).toBe(0)
+  })
+
+  it('keeps the wake when the check falls into a short absence', async () => {
+    const t = setup()
+    await t.move('In Progress', 'Waiting For', 'enter')
+    await t.minutes(4.9)
+    await t.move('Waiting For', 'In Progress', 'leave')
+    await vi.advanceTimersByTimeAsync(10_000)
+    await t.move('In Progress', 'Waiting For', 'return')
+    await t.minutes(30)
+    expect(t.reasons()).toEqual(['missing_unblock_condition'])
+    expect(t.wakes[0]!.occurred_at).toBe('2026-12-19T12:05:04.000Z')
+  })
+
+  it('keeps the wake when a condition is filled at the check and cleared again', async () => {
+    const t = setup()
+    await t.move('In Progress', 'Waiting For', 'enter')
+    await t.minutes(4.9)
+    t.issue.externalBlocker.unblocks_when = 'PROJ-10 is Done'
+    await t.minutes(0.2)
+    await t.edit('', 'clear')
+    await t.minutes(30)
+    expect(t.reasons()).toEqual(['missing_unblock_condition'])
+  })
+
+  it('retries a failed wake with the same event ID and wakes at once for an event that is already old', async () => {
+    const t = setup()
+    t.publishWake.mockRejectedValueOnce(new Error('publish failed'))
+    await t.move('In Progress', 'Waiting For', 'enter')
+    await t.minutes(6)
+    expect(t.publishWake.mock.calls.map(([wake]) => wake.event_id)).toEqual([t.wakes[0]!.event_id, t.wakes[0]!.event_id])
+
+    const old = setup()
+    old.issue.status = 'Waiting For'
+    const pending = old.move('In Progress', 'Waiting For', 'enter')
+    vi.setSystemTime(start + 10 * 60_000)
+    await pending
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(old.reasons()).toEqual(['missing_unblock_condition'])
+    expect(old.naks).toEqual([])
+  })
+
+  it('returns only the last event of a burst to the broker', async () => {
+    const t = setup()
+    await t.move('To Do', 'In Progress', 'first')
+    await t.move('In Progress', 'Waiting For', 'last')
+    await t.minutes(1)
+    expect(t.open).toEqual(new Set(['last']))
+    await t.minutes(5)
+    expect(t.reasons()).toEqual(['missing_unblock_condition'])
+  })
+})
+
+describe('daily review list', () => {
+  function setup(config: Partial<TswTendConfig> = {}) {
+    vi.useFakeTimers()
+    const configRoot = mkdtempSync(join(tmpdir(), 'tsw-tend-list-'))
+    tempDirs.push(configRoot)
+    const path = join(configRoot, 'tsw-tend-review-list.json')
+    const issues = new Map<string, TendIssue>()
+    const add = (issueId: string, overrides: Partial<TendIssue> = {}) => {
+      const issue = makeIssue({ issueId, key: `PROJ-${issueId}`, status: 'Ready for Review', ...overrides })
+      issues.set(issueId, issue)
+      return issue
+    }
+    const read = vi.fn(async (options?: { waitingStatus?: string }) =>
+      [...issues.values()].filter(issue => issue.status === options?.waitingStatus))
+    const { adapter } = makeAdapter(issues)
+    const jira = { ...adapter, waitingForTendCards: read }
+    const publish = vi.fn<(list: TendReviewListFact) => Promise<void>>().mockResolvedValue(undefined)
+    const warn = vi.fn()
+    const log = vi.fn()
+    const boot = () => new TendReviewList({ jira, config: makeConfig(config), configRoot, publish, warn, log })
+    let list = boot()
+    const arrive = (issue: TendIssue) => new TswTendHandler({
+      jira: adapter, config: makeConfig(config), publishWake: async () => { throw new Error('No single wake expected') },
+      recordReviewArrival: at => list.recordArrival(at),
+    }).evaluateAndHandle({ ...makeBurst(issue, 'In Progress', issue.status), occurredAt: new Date().toISOString() })
+    const look = (time: string) => { vi.setSystemTime(new Date(time)); return list.sendIfDue() }
+    const keys = () => publish.mock.calls.map(([wake]) => wake.change.after.cards.map(card => card.key))
+    return { path, add, read, publish, warn, log, arrive, look, keys, restart: () => { list = boot() }, at: (time: string) => vi.setSystemTime(new Date(time)) }
+  }
+
+  it('sends several arrivals as one list of the live cards that still need a reviewer', async () => {
+    const t = setup()
+    t.at('2026-12-19T09:00:00Z')
+    const reviewed = t.add('3'), moved = t.add('4')
+    for (const issue of [t.add('12'), t.add('2', { assignee: 'Owner Name' }), reviewed, moved, t.add('5', { projectKey: 'OTHER' })]) await t.arrive(issue)
+    reviewed.assignee = 'Peer Reviewer'
+    moved.status = 'Done'
+    await t.look('2026-12-19T12:59:00Z')
+    expect(t.read).not.toHaveBeenCalled()
+    await t.look('2026-12-19T13:00:00Z')
+    await t.look('2026-12-19T13:01:00Z')
+    expect(t.read).toHaveBeenCalledTimes(1)
+    expect(t.publish).toHaveBeenCalledTimes(1)
+    const wake = t.publish.mock.calls[0]![0]
+    expect(wake.change.after).toEqual({
+      to_status: 'Ready for Review', reason: 'review_list',
+      detail: '2 cards are Ready for Review without a named reviewer',
+      cards: [
+        { key: 'PROJ-2', url: `${site}/browse/PROJ-2`, owner: 'team-alpha', assignee: 'Owner Name' },
+        { key: 'PROJ-12', url: `${site}/browse/PROJ-12`, owner: 'team-alpha', assignee: null },
+      ],
+    })
+    expect(wake).toMatchObject({ schema: 'event-publisher.event.v1', event_type: tendWakeEventType, topic: tendWakeTopic(wake.subject.id) })
+    expect(wake.topic).toMatch(/^tinstar\.fact\.jira\.tend\.[\w-]+$/)
+    expect(statSync(t.path).mode & 0o777).toBe(0o600)
+  })
+
+  it('holds a second arrival of the same day for the next day and stays silent without arrivals', async () => {
+    const t = setup()
+    await t.look('2026-12-19T13:05:00Z')
+    expect(t.read).not.toHaveBeenCalled()
+    await t.arrive(t.add('1'))
+    await t.look('2026-12-19T23:59:00Z')
+    await t.look('2026-12-20T12:59:00Z')
+    expect(t.publish).not.toHaveBeenCalled()
+    await t.look('2026-12-20T13:00:00Z')
+    t.at('2026-12-20T14:00:00Z')
+    await t.arrive(t.add('2'))
+    await t.look('2026-12-20T18:00:00Z')
+    expect(t.publish).toHaveBeenCalledTimes(1)
+    await t.look('2026-12-21T13:00:00Z')
+    await t.look('2026-12-22T13:00:00Z')
+    expect(t.keys()).toEqual([['PROJ-1'], ['PROJ-1', 'PROJ-2']])
+    const ids = t.publish.mock.calls.map(([wake]) => wake.event_id)
+    expect(new Set(ids).size).toBe(2)
+  })
+
+  it('uses the configured hour and sends nothing when no card is left', async () => {
+    const t = setup({ reviewListHourUtc: 6 })
+    t.at('2026-12-19T05:00:00Z')
+    const issue = t.add('1')
+    await t.arrive(issue)
+    issue.status = 'Done'
+    await t.look('2026-12-19T06:00:00Z')
+    await t.look('2026-12-19T06:01:00Z')
+    expect(t.read).toHaveBeenCalledTimes(1)
+    expect(t.publish).not.toHaveBeenCalled()
+  })
+
+  it('keeps the arrival when Jira or the broker fails and retries with the same event ID', async () => {
+    const t = setup()
+    t.at('2026-12-19T12:00:00Z')
+    await t.arrive(t.add('1'))
+    t.read.mockRejectedValueOnce(new Error('Jira unavailable'))
+    await expect(t.look('2026-12-19T13:00:00Z')).rejects.toThrow('Jira unavailable')
+    t.publish.mockRejectedValueOnce(new Error('publish failed'))
+    await expect(t.look('2026-12-19T13:01:00Z')).rejects.toThrow('publish failed')
+    t.restart()
+    await t.look('2026-12-20T00:01:00Z')
+    expect(t.publish).toHaveBeenCalledTimes(2)
+    expect(t.publish.mock.calls[1]![0].event_id).toBe(t.publish.mock.calls[0]![0].event_id)
+  })
+
+  it('survives a restart before the hour, catches up after a missed hour, and still sends one list a day', async () => {
+    const t = setup()
+    t.at('2026-12-19T12:00:00Z')
+    await t.arrive(t.add('1'))
+    t.restart()
+    await t.look('2026-12-19T12:30:00Z')
+    expect(t.publish).not.toHaveBeenCalled()
+    t.restart()
+    await t.look('2026-12-20T02:00:00Z')
+    expect(t.publish).toHaveBeenCalledTimes(1)
+    await t.arrive(t.add('2'))
+    t.restart()
+    await t.look('2026-12-20T13:00:00Z')
+    await t.look('2026-12-21T00:00:00Z')
+    expect(t.publish).toHaveBeenCalledTimes(1)
+    await t.look('2026-12-21T13:00:00Z')
+    expect(t.publish).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a review that arrives while the list is being read', async () => {
+    const t = setup()
+    t.at('2026-12-19T12:00:00Z')
+    const first = t.add('1')
+    await t.arrive(first)
+    t.read.mockImplementationOnce(async () => { await t.arrive(t.add('2')); return [first] })
+    await t.look('2026-12-19T13:00:00Z')
+    await t.look('2026-12-20T13:00:00Z')
+    expect(t.keys()).toEqual([['PROJ-1'], ['PROJ-1', 'PROJ-2']])
+  })
+
+  it.each(['{', '{"arrived":true}', 'null'])('treats a damaged record as empty with a warning: %s', async content => {
+    const t = setup()
+    writeFileSync(t.path, content)
+    t.restart()
+    expect(t.warn).toHaveBeenCalledTimes(1)
+    await t.look('2026-12-19T13:00:00Z')
+    expect(t.read).not.toHaveBeenCalled()
+    await t.arrive(t.add('1'))
+    expect(JSON.parse(readFileSync(t.path, 'utf8'))).toEqual({ arrived: '2026-12-19T13:00:00.000Z', lastListDate: null })
+  })
+
+  it('does not finish the event when the arrival cannot be recorded', async () => {
+    const t = setup()
+    mkdirSync(t.path)
+    t.restart()
+    await expect(t.arrive(t.add('1'))).rejects.toThrow()
+  })
+
+  it('only logs the list in dry-run mode', async () => {
+    const t = setup({ dryRun: true })
+    t.at('2026-12-19T12:00:00Z')
+    await t.arrive(t.add('1'))
+    await t.look('2026-12-19T13:00:00Z')
+    expect(t.publish).not.toHaveBeenCalled()
+    expect(t.log).toHaveBeenCalledWith(expect.stringContaining('dry-run'), { cards: 1 })
   })
 })
 
@@ -1699,6 +2085,7 @@ describe('JiraWork tend integration', () => {
     const jiraWork = new JiraWork(jiraConfig, dir, fetcher)
     const wakes: TendWakeFact[] = []
     const handler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: jiraWork,
       config: makeConfig({ dryRun: false }),
       publishWake: async wake => { wakes.push(wake) },
@@ -1776,7 +2163,7 @@ describe('JiraWork tend integration', () => {
       ...fields, issuetype: { id: '10109', name: 'Bug' }, customfield_11005: 'Wait until PROJ-101 is Done',
     } }
     await handler.evaluateAndHandle(burst)
-    expect(wakes.map(wake => wake.change.after.reason)).toEqual([...unsupported.map(() => 'ambiguous_dependent'), 'review_needed'])
+    expect(wakes.map(wake => wake.change.after.reason)).toEqual(unsupported.map(() => 'ambiguous_dependent'))
     expect(requests.filter(request => /issue\/9\d(?:\/|$)/.test(request))).toEqual([])
     expect(fields.status.name).toBe('Queued')
   })
@@ -1903,7 +2290,7 @@ describe('JiraWork tend integration', () => {
     const { jiraWork, db, requests } = setup()
     db['102'].fields.customfield_11005 = null
     const publishWake = vi.fn<(wake: TendWakeFact) => Promise<void>>().mockResolvedValue(undefined).mockRejectedValueOnce(new Error('publish failed'))
-    const handler = new TswTendHandler({ jira: jiraWork, config: makeConfig({ dryRun: false }), publishWake })
+    const handler = new TswTendHandler({ recordReviewArrival: () => {}, jira: jiraWork, config: makeConfig({ dryRun: false }), publishWake })
     const edit = { ...makeBurst(makeIssue({ issueId: '102', key: 'PROJ-102' }), null, 'Waiting For'), toStatus: null }
     await expect(handler.evaluateAndHandle(edit)).rejects.toThrow('publish failed')
     await handler.evaluateAndHandle(edit)
@@ -1995,6 +2382,7 @@ describe('JiraWork tend integration', () => {
     db['101'].fields.parent = null
     db['102'].comments = [{ body: jiraText('Park this card.'), visibility: { type: 'role', value: 'Managers' } }]
     const handler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: jiraWork,
       config: makeConfig({ dryRun: false, holdPhrases: ['park'] }),
       publishWake: async wake => { wakes.push(wake) },
@@ -2047,6 +2435,7 @@ describe('JiraWork tend integration', () => {
 
     const wakes: TendWakeFact[] = []
     const handler = new TswTendHandler({
+      recordReviewArrival: () => {},
       jira: jiraWork,
       config: makeConfig({ dryRun: false, holdPhrases: ['park'] }),
       publishWake: async wake => { wakes.push(wake) },

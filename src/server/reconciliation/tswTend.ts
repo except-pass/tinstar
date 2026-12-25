@@ -9,6 +9,9 @@ import { jiraWorkReadback } from './workReadback'
 
 export const TEND_ACTOR = 'Tin Star Tend'
 
+/** A blank Unblocks When often gets filled right after the move, so its wake waits this long. */
+export const MISSING_CONDITION_GRACE_MS = 5 * 60_000
+
 const TERMINAL_STATUSES = new Set(['Done', 'Canceled'])
 const DEPENDENT_TRIGGER_STATUSES = new Set([
   'Done',
@@ -19,7 +22,6 @@ const DEPENDENT_TRIGGER_STATUSES = new Set([
 ])
 
 export type TendWakeReason =
-  | 'review_needed'
   | 'teammate_wait'
   | 'teammate_queued'
   | 'missing_unblock_condition'
@@ -36,6 +38,7 @@ export type TendDropReason =
   | 'routine_backlog'
   | 'waiting_for_validated'
   | 'review_assigned'
+  | 'review_listed'
   | 'routine_queued'
   | 'routine_terminal'
   | 'routine_no_op'
@@ -75,6 +78,8 @@ export interface SettledStatusBurst {
   lastEventId: string
   occurredAt: string
   eventCount: number
+  /** Second look at an event handed back for a missing unblock condition. */
+  recheck?: boolean
 }
 
 export interface TendWakeFact {
@@ -132,6 +137,8 @@ export interface TendEvaluationResult {
   actions: TendActionRecord[]
   wakes: TendWakeFact[]
   dropped: TendDropReason | null
+  /** Hand the event back to the broker and look again after this delay. */
+  recheckInMs?: number
 }
 
 type TendWriteResult = { outcome: string; code?: string; message?: string }
@@ -190,6 +197,8 @@ export interface TendRuntimeDependencies {
   jira: TendJiraAdapter
   config: TswTendConfig
   publishWake: (wake: TendWakeFact) => Promise<void>
+  /** Must be durable on return: the event is acknowledged afterwards. */
+  recordReviewArrival: (occurredAt: string) => void
   onReadyForReview?: (issue: TendIssue) => Promise<void>
   isCardWaitClaimedByEventer?: (cardId: string, generation: string) => boolean
   log?: (message: string, detail?: Record<string, unknown>) => void
@@ -220,6 +229,10 @@ export function matchesConfiguredName(value: string | null | undefined, configur
   })
 }
 
+export function lacksNamedReviewer(issue: Pick<TendIssue, 'assignee'>, config: Pick<TswTendConfig, 'ownerReviewers'>): boolean {
+  return !issue.assignee || matchesConfiguredName(issue.assignee, config.ownerReviewers)
+}
+
 export function isNeverQueueCard(issue: Pick<TendIssue, 'key' | 'issueId'>, neverQueue: readonly string[]): boolean {
   if (!neverQueue.length) return false
   const keyUpper = issue.key.toUpperCase()
@@ -240,6 +253,14 @@ function ticketSubjectId(cloudId: string, issueId: string): string {
 function parseIssueIdFromSubject(subjectId: string): string | null {
   const match = /^jira:ticket:[^:]+:([1-9]\d*)$/.exec(subjectId)
   return match?.[1] ?? null
+}
+
+function eventIssueId(event: TendEvent): string | null {
+  return event.evidence?.source_reference?.issue_id ?? parseIssueIdFromSubject(event.subject.id)
+}
+
+function lacksUnblockCondition(issue: TendIssue): boolean {
+  return issue.status === 'Waiting For' && !issue.externalBlocker.unblocks_when.trim()
 }
 
 export function parseTendEvent(raw: unknown): TendEvent | null {
@@ -514,6 +535,10 @@ export class TswTendHandler {
   private readonly now: () => number
   private readonly log: (message: string, detail?: Record<string, unknown>) => void
   private readonly lastEvaluatedStatus = new Map<string, string>()
+  /** Event ID to the time of its second look, or null while its first look has not finished. */
+  private readonly rechecks = new Map<string, number | null>()
+  /** Issue ID to the event that sends its missing-condition wake, or null once that wait ended without one. */
+  private readonly missingConditionOwner = new Map<string, string | null>()
 
   constructor(private readonly deps: TendRuntimeDependencies) {
     this.now = deps.now ?? Date.now
@@ -614,18 +639,23 @@ export class TswTendHandler {
     return true
   }
 
+  /** Returns whether this event has to see to the missing-condition wake. */
   private async handleWaitingForLabel(
     issue: TendIssue,
     burst: SettledStatusBurst,
     actions: TendActionRecord[],
-    wakes: TendWakeFact[],
-  ) {
+  ): Promise<boolean> {
     const { config, jira } = this.deps
     const label = config.missingUnblockLabel
     const hasLabel = issue.labels.includes(label)
-    const shouldHaveLabel = issue.status === 'Waiting For' && !issue.externalBlocker.unblocks_when.trim()
+    const shouldHaveLabel = lacksUnblockCondition(issue)
     const operationId = tendOperationId('label', issue.issueId, burst.lastEventId, shouldHaveLabel ? 'add' : 'remove')
-    if (hasLabel === shouldHaveLabel && (config.dryRun || !await jira.writeDispatched(TEND_ACTOR, operationId))) return
+    if (hasLabel === shouldHaveLabel) {
+      // A second look can find the wait over before the event that ended it removes the label.
+      if (shouldHaveLabel && this.missingConditionOwner.get(issue.issueId) === null) return true
+      if (config.dryRun || !await jira.writeDispatched(TEND_ACTOR, operationId)) return false
+    }
+    if (shouldHaveLabel) this.rechecks.set(burst.lastEventId, null)
     const action = shouldHaveLabel ? 'add_label' : 'remove_label'
     const detail = shouldHaveLabel
       ? `Added ${label} (Unblocks When is blank)`
@@ -642,24 +672,69 @@ export class TswTendHandler {
         shouldHaveLabel,
         TEND_ACTOR,
       )
-      if (!this.confirmedWrite(result, issue.key, action) || result.code === 'already-saved') return
+      if (!this.confirmedWrite(result, issue.key, action) || result.code === 'already-saved') return false
     }
     actions.push({ action, key: issue.key, dryRun: config.dryRun, detail })
-    if (shouldHaveLabel) {
-      await this.emitOrLogWake(
-        this.buildWakeFact(
-          issue,
-          burst.fromStatus,
-          issue.status,
-          'missing_unblock_condition',
-          `Waiting For card is missing Unblocks When (label: ${label})`,
-          burst.lastEventId,
-          burst.occurredAt,
-        ),
-        actions,
-        wakes,
-      )
+    if (!shouldHaveLabel) this.missingConditionOwner.set(issue.issueId, null)
+    return shouldHaveLabel
+  }
+
+  private async wakeForMissingCondition(
+    issue: TendIssue,
+    burst: SettledStatusBurst,
+    actions: TendActionRecord[],
+    wakes: TendWakeFact[],
+  ) {
+    await this.emitOrLogWake(
+      this.buildWakeFact(
+        issue,
+        burst.fromStatus,
+        issue.status,
+        'missing_unblock_condition',
+        `Waiting For card is missing Unblocks When (label: ${this.deps.config.missingUnblockLabel})`,
+        burst.lastEventId,
+        burst.occurredAt,
+      ),
+      actions,
+      wakes,
+    )
+  }
+
+  /** Whether a delivered event already had its first look and only waits for the missing-condition check. */
+  async isRecheck(event: TendEvent): Promise<boolean> {
+    const known = this.rechecks.get(event.event_id)
+    if (known !== undefined) return known !== null
+    // After a restart only the label receipt shows that the first look finished: the label is its last step.
+    const issueId = eventIssueId(event)
+    const occurredAt = Date.parse(event.occurred_at ?? event.observed_at ?? '')
+    if (!issueId || !(occurredAt + MISSING_CONDITION_GRACE_MS <= this.now())) return false
+    return this.deps.jira.writeDispatched(TEND_ACTOR, tendOperationId('label', issueId, event.event_id, 'add')).catch(() => false)
+  }
+
+  private async recheckMissingCondition(burst: SettledStatusBurst): Promise<TendEvaluationResult> {
+    const { config, jira } = this.deps
+    const result: TendEvaluationResult = {
+      key: burst.issueKey, fromStatus: burst.fromStatus, toStatus: burst.toStatus,
+      effectiveToStatus: burst.toStatus ?? 'Unknown', actions: [], wakes: [], dropped: null,
     }
+    const wait = (this.rechecks.get(burst.lastEventId) ?? 0) - this.now()
+    if (wait > 0) return { ...result, recheckInMs: wait }
+
+    const issue = await jira.readTendIssue(burst.issueId, { flaggedField: config.fields.flagged })
+    if (!issue || !config.projectKeys.includes(issue.projectKey)) return { ...result, dropped: 'non_project' }
+    result.key = issue.key
+    result.effectiveToStatus = issue.status
+    const owner = this.missingConditionOwner.get(issue.issueId)
+    if (owner !== undefined && owner !== burst.lastEventId) return { ...result, dropped: 'already_evaluated' }
+    if (!lacksUnblockCondition(issue)) {
+      this.missingConditionOwner.set(issue.issueId, null)
+      // The card may be back in Waiting For before its move away is evaluated.
+      if (this.lastEvaluatedStatus.get(issue.issueId) !== issue.status) this.lastEvaluatedStatus.delete(issue.issueId)
+      return { ...result, dropped: issue.status === 'Waiting For' ? 'waiting_for_validated' : 'routine_no_op' }
+    }
+    this.missingConditionOwner.set(issue.issueId, burst.lastEventId)
+    await this.wakeForMissingCondition(issue, burst, result.actions, result.wakes)
+    return result
   }
 
   private async handleFinishedEpic(issue: TendIssue, lastEventId: string, actions: TendActionRecord[]) {
@@ -806,6 +881,7 @@ export class TswTendHandler {
   }
 
   async evaluateAndHandle(burst: SettledStatusBurst): Promise<TendEvaluationResult> {
+    if (burst.recheck) return this.recheckMissingCondition(burst)
     const { config, jira } = this.deps
     const actions: TendActionRecord[] = []
     const wakes: TendWakeFact[] = []
@@ -839,16 +915,27 @@ export class TswTendHandler {
       }
     }
 
-    await this.handleWaitingForLabel(issue, burst, actions, wakes)
-    if (burst.toStatus === null) {
-      return {
-        key: issue.key, fromStatus: null, toStatus: null, effectiveToStatus: effectiveTo, actions, wakes,
-        dropped: wakes.length ? null : effectiveTo === 'Waiting For' ? 'waiting_for_validated' : 'routine_no_op',
-      }
+    // Adding the label comes last, so that its receipt means the rest of this look is done.
+    const missingCondition = lacksUnblockCondition(issue)
+    if (!missingCondition) await this.handleWaitingForLabel(issue, burst, actions)
+    const result: TendEvaluationResult = burst.toStatus === null
+      ? {
+          key: issue.key, fromStatus: null, toStatus: null, effectiveToStatus: effectiveTo, actions, wakes,
+          dropped: effectiveTo === 'Waiting For' ? 'waiting_for_validated' : 'routine_no_op',
+        }
+      : await this.evaluateStatusBurst(issue, burst, effectiveTo, actions, wakes)
+    const ownsWake = missingCondition && await this.handleWaitingForLabel(issue, burst, actions)
+    if (burst.toStatus !== null) this.lastEvaluatedStatus.set(issue.issueId, effectiveTo)
+    if (ownsWake) {
+      const now = this.now()
+      const occurredAt = Date.parse(burst.occurredAt)
+      const due = Math.min(now, Number.isFinite(occurredAt) ? occurredAt : now) + MISSING_CONDITION_GRACE_MS
+      this.missingConditionOwner.set(issue.issueId, burst.lastEventId)
+      this.rechecks.set(burst.lastEventId, due)
+      result.dropped = null
+      if (due > now) result.recheckInMs = due - now
+      else await this.wakeForMissingCondition(issue, burst, actions, wakes)
     }
-
-    const result = await this.evaluateStatusBurst(issue, burst, effectiveTo, actions, wakes)
-    this.lastEvaluatedStatus.set(issue.issueId, effectiveTo)
     return result
   }
 
@@ -882,17 +969,9 @@ export class TswTendHandler {
           this.log(`Inspector packet assembly skipped for ${issue.key}: ${error instanceof Error ? error.message : String(error)}`)
         })
       }
-      const noNamedReviewer = !issue.assignee || matchesConfiguredName(issue.assignee, config.ownerReviewers)
-      if (noNamedReviewer) {
-        const detail = issue.assignee
-          ? `Ready for Review assigned to owner reviewer (${issue.assignee})`
-          : 'Ready for Review with no named reviewer'
-        await this.emitOrLogWake(
-          this.buildWakeFact(issue, burst.fromStatus, effectiveTo, 'review_needed', detail, burst.lastEventId, burst.occurredAt),
-          actions,
-          wakes,
-        )
-        return { key: issue.key, fromStatus: burst.fromStatus, toStatus: burst.toStatus, effectiveToStatus: effectiveTo, actions, wakes, dropped: null }
+      if (lacksNamedReviewer(issue, config)) {
+        this.deps.recordReviewArrival(burst.occurredAt)
+        return { key: issue.key, fromStatus: burst.fromStatus, toStatus: burst.toStatus, effectiveToStatus: effectiveTo, actions, wakes, dropped: wakes.length ? null : 'review_listed' }
       }
       return { key: issue.key, fromStatus: burst.fromStatus, toStatus: burst.toStatus, effectiveToStatus: effectiveTo, actions, wakes, dropped: wakes.length ? null : 'review_assigned' }
     }
@@ -962,7 +1041,8 @@ export class TswTendDebouncer {
 
   constructor(
     private readonly debounceMs: number,
-    private readonly onSettled: (burst: SettledStatusBurst) => Promise<void>,
+    /** Resolves to a delay when the last event has to come back for a second look. */
+    private readonly onSettled: (burst: SettledStatusBurst) => Promise<number | void>,
     private readonly onError: (error: unknown, burst: SettledStatusBurst) => void = () => {},
     maxWaitMs?: number,
   ) {
@@ -991,12 +1071,13 @@ export class TswTendDebouncer {
   enqueue(
     event: TendEvent,
     handle: Delivery = { ack: async () => {}, nak: () => {} },
+    recheck = false,
   ) {
     if (this.closed) {
       notifyBroker(handle, 1000)
       return
     }
-    const issueId = event.evidence?.source_reference?.issue_id ?? parseIssueIdFromSubject(event.subject.id)
+    const issueId = eventIssueId(event)
     if (!issueId) {
       void handle.ack().catch(() => {})
       return
@@ -1007,7 +1088,16 @@ export class TswTendDebouncer {
     if (event.event_type === 'ticket.blockerCondition.changed') {
       void this.dispatch({
         subjectId, issueId, issueKey, occurredAt, lastEventId: event.event_id, eventCount: 1,
-        fromStatus: null, toStatus: null,
+        fromStatus: null, toStatus: null, recheck,
+      }, [handle])
+      return
+    }
+    // An old event must not join, and rename, a newer burst.
+    if (recheck) {
+      void this.dispatch({
+        subjectId, issueId, issueKey, occurredAt, lastEventId: event.event_id, eventCount: 1,
+        fromStatus: typeof event.change.before === 'string' ? event.change.before : null,
+        toStatus: event.change.after, recheck,
       }, [handle])
       return
     }
@@ -1062,8 +1152,11 @@ export class TswTendDebouncer {
     const run = (async () => {
       if (previous) await previous
       try {
-        await this.onSettled(burst)
-        await Promise.all(handles.map(h => h.ack()))
+        const recheckInMs = await this.onSettled(burst)
+        // The last handle belongs to lastEventId, which names the wake.
+        const returned = recheckInMs === undefined ? undefined : handles.at(-1)
+        await Promise.all(handles.filter(h => h !== returned).map(h => h.ack()))
+        if (returned) notifyBroker(returned, recheckInMs!)
       } catch (error) {
         this.onError(error, burst)
         for (const handle of handles) notifyBroker(handle, 5_000)

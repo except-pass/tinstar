@@ -1915,6 +1915,7 @@ describe('Ready for Review event hook', () => {
       transitions: { epicClose: { name: 'Close' }, resolveWait: { name: 'Resolve Wait' } },
       teammates: [],
       ownerReviewers: [],
+      reviewListHourUtc: 13,
       neverQueue: [],
       holdOwners: [],
       holdPhrases: [],
@@ -1979,6 +1980,7 @@ describe('Ready for Review event hook', () => {
       jira: jiraAdapter,
       config: baseConfig,
       publishWake: async () => {},
+      recordReviewArrival: () => {},
       onReadyForReview: onReadyOff,
     })
     await handlerOff.evaluateAndHandle(burst)
@@ -1989,6 +1991,7 @@ describe('Ready for Review event hook', () => {
       jira: jiraAdapter,
       config: { ...baseConfig, assembleReviewPacket: true },
       publishWake: async () => {},
+      recordReviewArrival: () => {},
       onReadyForReview: onReadyOn,
     })
     await handlerOn.evaluateAndHandle(burst)
