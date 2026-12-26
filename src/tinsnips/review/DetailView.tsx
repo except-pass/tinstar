@@ -42,6 +42,7 @@ interface DetailViewProps {
   onApprove: () => void
   onStageApproval: () => void
   onRefreshEvidence: () => void
+  onOpenEvidence?: () => void
   onLeaveForEvidence: (snapshot: PlaybackSnapshot) => void
   onRestoreUsed: () => void
   remainingApprovals: number
@@ -84,6 +85,7 @@ export function DetailView({
   onApprove,
   onStageApproval,
   onRefreshEvidence,
+  onOpenEvidence,
   onLeaveForEvidence,
   onRestoreUsed,
   remainingApprovals,
@@ -339,7 +341,9 @@ export function DetailView({
         </div>
       </nav>
       {pendingBanner}
-      <section className="wrap body">
+      <section className="wrap body" onClickCapture={event => {
+        if ((event.target as Element).closest('button, summary, video')) onOpenEvidence?.()
+      }}>
         {changedMeanwhile ? (
           <p className="question">This card changed. Take a fresh look before you decide.</p>
         ) : null}

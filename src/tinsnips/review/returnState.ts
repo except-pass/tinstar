@@ -27,13 +27,13 @@ export interface PlaybackReturn extends ReadingPlace {
 const KEY = 'tinsnips.review.return'
 
 export function saveReturnState(state: PlaybackReturn): void {
-  sessionStorage.setItem(KEY, JSON.stringify(state))
+  try { sessionStorage.setItem(KEY, JSON.stringify(state)) } catch {}
 }
 
 export function loadReturnState(): PlaybackReturn | null {
-  const raw = sessionStorage.getItem(KEY)
-  if (!raw) return null
   try {
+    const raw = sessionStorage.getItem(KEY)
+    if (!raw) return null
     const parsed = JSON.parse(raw) as PlaybackReturn
     if (!parsed || typeof parsed.cardId !== 'string') return null
     return parsed
@@ -43,5 +43,5 @@ export function loadReturnState(): PlaybackReturn | null {
 }
 
 export function clearReturnState(): void {
-  sessionStorage.removeItem(KEY)
+  try { sessionStorage.removeItem(KEY) } catch {}
 }

@@ -571,20 +571,112 @@ describe('accept and immediate advance', () => {
     expect(readPendingDecisions(false).map(entry => entry.intent)).toEqual(client.approveCalls.map(call => call.intent))
   })
 
-  it('warns while saving in memory when session storage is full', async () => {
-    const { a, queue, details } = threeCards()
+  it('opens, sends and advances in memory when browser storage is denied', async () => {
+    const { a, b, queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    const denied = () => { throw new DOMException('Unavailable', 'SecurityError') }
+    const storage = (['getItem', 'setItem', 'removeItem', 'clear', 'key'] as const)
+      .map(method => vi.spyOn(Storage.prototype, method).mockImplementation(denied))
+    try {
+      render(<TinSnipsApp client={client} />)
+      fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+      fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+      const next = await screen.findByRole('dialog', { name: b.row.title })
+      expect(within(next).getByText(/Keep this page open until this is saved/)).toBeVisible()
+      expect(client.approveCalls).toHaveLength(1)
+      expect(client.approveCalls[0]!.items[0]!.id).toBe(a.row.id)
+    } finally {
+      storage.forEach(mock => mock.mockRestore())
+    }
+  })
+
+  it('drops a retried card ahead when a complete list confirms it has gone', async () => {
+    const { a, b, c, queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('heading', { name: b.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+    await act(async () => client.approveCalls[0]!.resolve([receipt(b.row.id, 'failed')]))
+    fireEvent.click(await screen.findByRole('button', { name: 'Queue' }))
+    fireEvent.click(screen.getByRole('heading', { name: a.row.title }))
+    const dialog = await screen.findByRole('dialog', { name: a.row.title })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Try again' }))
+    client.queue = makeQueue([c.row, a.row])
+    await act(async () => client.approveCalls[1]!.resolve([receipt(b.row.id, 'accepted')]))
+    expect(within(dialog).getByText('1 of 2')).toBeVisible()
+    afterDoubleTap()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }))
+    expect(await screen.findByRole('dialog', { name: c.row.title })).toBeVisible()
+  })
+
+  it('takes a changed card out of its new topic before opening it for review', async () => {
+    const { a, b, queue, details } = threeCards()
     const client = new ControlledClient(queue, details)
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
-    const approve = await screen.findByRole('button', { name: 'Approve' })
-    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Full') })
-    try {
-      fireEvent.click(approve)
-      expect(await screen.findByText(/Keep this page open until this is saved/)).toBeVisible()
-      expect(client.approveCalls).toHaveLength(1)
-    } finally {
-      write.mockRestore()
-    }
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+    await act(async () => client.approveCalls[0]!.reject(new SelectionChanged()))
+    const row = { ...a.row, topic: 'Checkout', group: 'gathering' as const, textVersion: 'new-text' }
+    client.details[row.id] = { ...a.detail, gathering: true, textVersion: row.textVersion }
+    client.queue = makeQueue([row, b.row], {
+      topics: [{ name: 'Checkout', cards: [{ ...row, destination: 'Done', line: 'Updated checkout line' }] }],
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Look again' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Updated checkout line' })
+    expect(readPendingDecisions(false)).toEqual([])
+    afterDoubleTap()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve' }))
+    expect(client.approveCalls[1]).toMatchObject({ purpose: 'topic', items: [{ id: row.id, textVersion: row.textVersion }] })
+  })
+
+  it('retains a missing recovery target until a complete list confirms its absence', async () => {
+    const { a, b, queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+    await act(async () => client.approveCalls[0]!.reject(new SelectionChanged()))
+    client.queue = makeQueue([b.row], { coverageReason: 'Incomplete sample list' })
+    fireEvent.click(await screen.findByRole('button', { name: 'Look again' }))
+    expect(await screen.findByText(/Could not open Sample card A/)).toBeVisible()
+    expect(readPendingDecisions(false)).toHaveLength(1)
+    client.queue = makeQueue([b.row])
+    fireEvent.click(screen.getByRole('button', { name: 'Look again' }))
+    expect(await screen.findByText(/Sample card A is no longer in the review queue/)).toBeVisible()
+    expect(readPendingDecisions(false)).toEqual([])
+    expect(screen.getByRole('dialog', { name: b.row.title })).toBeVisible()
+  })
+
+  it('keeps evidence open when Look again finishes after More opens', async () => {
+    const { a, b, queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+    await act(async () => client.approveCalls[0]!.reject(new SelectionChanged()))
+    let finish!: (answer: QueueAnswer) => void
+    client.loadQueueImpl = () => new Promise(resolve => { finish = resolve })
+    const dialog = await screen.findByRole('dialog', { name: b.row.title })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Look again' }))
+    fireEvent.click(within(dialog).getByText('more'))
+    await act(async () => finish(queue))
+    expect(within(dialog).getByText(/Checks and evidence/)).toBeVisible()
+    expect(within(dialog).getByRole('button', { name: 'Look again' })).toBeVisible()
+  })
+
+  it('shows the final send-back reason alongside the saved approval', async () => {
+    const { a, b, details } = threeCards()
+    const client = new ControlledClient(makeQueue([a.row, b.row]), details)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+    await act(async () => client.approveCalls[0]!.resolve([receipt(a.row.id, 'accepted')]))
+    fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
+    fireEvent.click(screen.getByRole('button', { name: /Send back/ }))
+    fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Fix checkout spacing' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send back' }))
+    expect(await screen.findByText(/DEMO-302 moved to Queued in Jira with your reason: Fix checkout spacing/)).toBeVisible()
+    expect(screen.getByText(/Saved · DEMO-301 moved to Done/)).toBeVisible()
   })
 
   it('moves past a loading detail without approving it', async () => {

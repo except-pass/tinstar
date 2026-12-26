@@ -2,10 +2,9 @@
 import { chromium } from '@playwright/test'
 
 const baseArg = process.argv[2] ?? 'http://127.0.0.1:8454'
-const delayMs = Number(process.env.TINSNIPS_TRACE_DELAY_MS ?? '5000')
+const delayMs = 5000
 const detailDelayMs = Number(process.env.TINSNIPS_TRACE_DETAIL_DELAY_MS ?? '0')
-const tapsPerFlow = Number(process.env.TINSNIPS_TRACE_TAPS ?? '20')
-const cardCount = tapsPerFlow + 1
+const cardCount = 21
 
 function buildTargetUrl(raw) {
   const url = new URL(raw)
@@ -314,60 +313,56 @@ function percentile95(values) {
   return sorted[index] ?? 0
 }
 
-async function measureFlow(page, cards) {
+async function measureFlow(page, cards, opCounts) {
   const results = []
-  const approve = page.locator('dialog.reading footer button.green')
   for (const [index, card] of cards.entries()) {
     const next = cards[index + 1]
+    const approve = page.getByRole('dialog', { name: card.line ?? card.title, exact: true }).locator('footer button.green')
     await page.evaluate(({ title, content }) => {
-      const dialog = document.querySelector('dialog.reading')
-      window.traceTap = null
-      const capture = event => {
-        if (!event.target.closest('footer button.green')) return
-        const start = performance.now()
-        requestAnimationFrame(() => {
-          if (dialog.isConnected) return
-          document.removeEventListener('click', capture, true)
-          const tap = { start, loading: false }
-          window.traceTap = tap
-          const check = () => {
-            const detail = document.querySelector('dialog.reading[open]')
-            if (!title) {
-              tap.status = document.querySelector('main [role="status"]')?.textContent
-              return
-            }
-            const usable = element => element?.checkVisibility() && !element.disabled && getComputedStyle(element).pointerEvents !== 'none'
-            const heading = detail?.querySelector('h2#title')
-            const copy = detail?.querySelector('.card-copy .owner-note p')
-            if (usable(heading) && heading.textContent.trim() === title &&
-                usable(copy) && copy.textContent.includes(content) &&
-                usable(detail.querySelector('nav button')) && usable(detail.querySelector('.card-copy summary')) &&
-                usable(detail.querySelector('.body > details > summary')) && !detail.querySelector('button.refresh:disabled') &&
-                usable(detail.querySelector('footer button.btn:not(.green)')) &&
-                [...detail.querySelectorAll('footer button:not(.green)')].every(usable)) {
-              tap.elapsed = performance.now() - start
-              return
-            }
-            tap.loading = true
-            requestAnimationFrame(check)
+      const dialog = document.querySelector('dialog.reading[open]')
+      const button = dialog.querySelector('footer button.green')
+      button.addEventListener('click', () => {
+        const tap = { start: performance.now(), loading: false }
+        window.traceTap = tap
+        const check = () => {
+          if (window.traceTap !== tap) return
+          tap.busy = !dialog.isConnected || button.disabled || dialog.matches('[aria-busy="true"]')
+          if (!title && !dialog.isConnected) {
+            tap.status = document.querySelector('main [role="status"]')?.textContent ?? ''
+            return
           }
-          check()
-        })
-      }
-      document.addEventListener('click', capture, true)
+          const detail = document.querySelector('dialog.reading[open]')
+          const usable = element => element?.checkVisibility() && !element.disabled && getComputedStyle(element).pointerEvents !== 'none'
+          const heading = detail?.querySelector('h2#title')
+          const copy = detail?.querySelector('.card-copy .owner-note p')
+          if (usable(heading) && heading.textContent.trim() === title &&
+              usable(copy) && copy.textContent.includes(content) &&
+              usable(detail.querySelector('nav button')) && usable(detail.querySelector('.card-copy > details > summary')) &&
+              usable(detail.querySelector('footer button.btn:not(.green)')) &&
+              [...detail.querySelectorAll('footer button:not(.green)')].every(usable)) {
+            tap.elapsed = performance.now() - tap.start
+            return
+          }
+          if (!dialog.isConnected) tap.loading = true
+          requestAnimationFrame(check)
+        }
+        requestAnimationFrame(check)
+      }, true)
     }, { title: next?.line ?? next?.title, content: next?.title })
     const deadline = Date.now() + 15000
-    do {
+    while (true) {
       await approve.tap({ timeout: 5000 })
-      if (Date.now() > deadline) throw new Error(`Accept never advanced from ${card.key}`)
-    } while (!await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve(Boolean(window.traceTap))))))
-    if (next) await page.waitForFunction(() => window.traceTap.elapsed !== undefined, null, { timeout: 15000 })
+      const busy = await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve(window.traceTap.busy))))
+      const requests = opCounts.get(card.key)
+      if (busy || requests?.selection || requests?.approve) break
+      if (Date.now() > deadline) throw new Error(`Accept never started for ${card.key}`)
+    }
+    await page.waitForFunction(() => window.traceTap.elapsed !== undefined || window.traceTap.status !== undefined, null, { timeout: 15000 })
     const tap = await page.evaluate(() => window.traceTap)
     if (index) results[index - 1].accept = tap.start - results[index - 1].start
     results.push(tap)
   }
   const last = results.pop()
-  if (!last.status?.includes('Saving ')) throw new Error(`Missing pending status: ${last.status}`)
   await page.waitForFunction(() => !document.body.innerText.includes('Saving '), null, { timeout: delayMs + 8000 })
   return { results, status: last.status }
 }
@@ -522,7 +517,7 @@ async function run() {
     await page.locator('dialog.reading h2#title').waitFor({ state: 'visible' })
     await page.locator('dialog.reading footer button.green').waitFor({ state: 'visible' })
 
-    const single = await measureFlow(page, state.singleCards)
+    const single = await measureFlow(page, state.singleCards, state.opCounts)
 
     const takenOutPayload = Object.fromEntries(state.topicCards.map(c => [c.key, {
       textVersion: c.title,
@@ -538,11 +533,12 @@ async function run() {
     await page.waitForTimeout(250)
     await page.locator('.taken-out').getByText(state.topicCards[0].line, { exact: true }).click()
     await page.locator('dialog.reading footer button.green').waitFor({ state: 'visible' })
-    const topic = await measureFlow(page, state.topicCards)
+    const topic = await measureFlow(page, state.topicCards, state.opCounts)
 
     console.log(`Target: ${targetUrl} (approval=${delayMs}ms, detail=${detailDelayMs}ms, viewport=360x780)`)
     printFlow('Single', single)
     printFlow('Topic', topic)
+    if (![single, topic].every(flow => flow.status.includes('Saving '))) throw new Error('Missing immediate pending status')
     console.log('\nOperations per card:')
     const allCards = [...state.singleCards, ...state.topicCards]
     for (const c of allCards) {

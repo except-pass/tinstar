@@ -55,9 +55,13 @@ export function writePendingDecisions(sample: boolean, list: PendingDecision[]):
 
 export const selectionVersion = (card: QueueCard | TopicCard | CardDetail | PendingDecision['item']) => JSON.stringify([card.reviewCycleId, card.packetVersion, card.textVersion, card.resultVersion, card.commentMarks ?? [], card.verdictAt, card.ownerQuestion])
 
+export function completeList(answer: QueueAnswer, fresh: boolean) {
+  return !answer.refreshing && (fresh || !answer.ageMs) && !answer.coverageReason && !answer.topicsReading &&
+    !answer.topicUnread?.length && !answer.topics.some(group => group.reading)
+}
+
 export function reconcileSaved(list: PendingDecision[], answer: QueueAnswer, fresh: boolean) {
-  if (answer.refreshing || (!fresh && answer.ageMs) || answer.coverageReason || answer.topicsReading ||
-      answer.topicUnread?.length || answer.topics.some(group => group.reading)) return list
+  if (!completeList(answer, fresh)) return list
   return list.filter(entry => {
     if (entry.state !== 'saved') return true
     const row = answer.cards.find(card => card.id === entry.cardId)
