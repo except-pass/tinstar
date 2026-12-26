@@ -1,6 +1,11 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { z } from 'zod'
 import { zodToJsonSchema } from 'zod-to-json-schema'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
+import type { InspectorCardTarget } from '../inspector/reader'
+import { extractPosterFrame, type ClipJobRunOptions } from '../inspector/producer'
 import {
   DEFAULT_REVIEWER_MODEL,
   DEFAULT_REVIEWER_TIMEOUT_MS,
@@ -10,6 +15,9 @@ import {
   type TokenUsage,
 } from '../inspector/reviewer/runner'
 import type { OpenedImageAttachment, OpenedTextAttachment } from '../inspector/reviewer/types'
+import { isRecording } from './chapters/plan'
+import { isTextFile } from './chapters/written'
+import type { CardSource } from './source'
 
 export const secondLookDraftSchema = z.object({
   criteria: z.array(z.object({
@@ -63,9 +71,136 @@ export interface RunSecondLookOptions {
   invokeModel?: SecondLookInvoker
   images?: OpenedImageAttachment[]
   textFiles?: OpenedTextAttachment[]
+  unopenedProof?: Array<{ evidenceId: string; filename: string; reason: string }>
   cardDescription?: string | null
   topic?: string | null
   line?: string | null
+}
+
+const IMAGE_MIME = /^image\/(png|jpe?g|webp|gif)$/i
+const MAX_SL_TEXT_CHARS = 16_000
+
+export interface OpenedSecondLookProof {
+  textFiles: OpenedTextAttachment[]
+  images: OpenedImageAttachment[]
+  unopenedProof: Array<{ evidenceId: string; filename: string; reason: string }>
+  cleanup: () => void
+}
+
+/**
+ * Opens the card's actual proof files (text attachments, pictures, and frames of recordings)
+ * fresh for the independent second look. Any file that cannot be opened is recorded so its
+ * criteria are never marked confirmed.
+ */
+export async function openSecondLookProof(
+  source: CardSource,
+  target: InspectorCardTarget,
+  packet: ReviewPacket,
+  clipJobs?: ClipJobRunOptions,
+): Promise<OpenedSecondLookProof> {
+  const workDir = mkdtempSync(join(tmpdir(), 'tinsnips-sl-proof-'))
+  const textFiles: OpenedTextAttachment[] = []
+  const images: OpenedImageAttachment[] = []
+  const unopenedProof: Array<{ evidenceId: string; filename: string; reason: string }> = []
+  const cleanup = () => rmSync(workDir, { recursive: true, force: true })
+
+  if (!source.openMedia) {
+    return { textFiles, images, unopenedProof, cleanup }
+  }
+
+  const seenIds = new Set<string>()
+  const descriptors: Awaited<ReturnType<NonNullable<CardSource['listMedia']>>> = []
+  for (const list of [
+    await source.listMedia?.(target, packet).catch(() => []) ?? [],
+    await source.playbackMedia?.(target).catch(() => []) ?? [],
+  ]) {
+    for (const item of list) {
+      if (seenIds.has(item.media_id)) continue
+      seenIds.add(item.media_id)
+      descriptors.push(item)
+    }
+  }
+
+  for (const item of descriptors) {
+    if (item.card_key !== packet.card_key) continue
+    const matchingEv = packet.evidence.find(ev =>
+      ev.source.id === item.media_id || ev.evidence_id === item.media_id || ev.media.some(m => m.caption === item.filename))
+    const evidenceId = matchingEv?.evidence_id ?? item.media_id
+    if (item.access !== 'available') {
+      unopenedProof.push({ evidenceId, filename: item.filename, reason: item.access_reason ?? 'Proof file is not accessible.' })
+      continue
+    }
+    try {
+      const opened = await source.openMedia(target, item.media_id)
+      if (opened.closedReason || !opened.body || opened.status >= 400) {
+        unopenedProof.push({ evidenceId, filename: item.filename, reason: opened.closedReason ?? 'Proof file could not be opened.' })
+        continue
+      }
+      const bytes = Buffer.isBuffer(opened.body)
+        ? opened.body
+        : Buffer.from(await new Response(opened.body as unknown as ReadableStream).arrayBuffer())
+      const capturedAt = typeof item.captured_at === 'string' ? item.captured_at : null
+      if (isTextFile(item)) {
+        const fullText = bytes.toString('utf8')
+        const shownText = fullText.slice(0, MAX_SL_TEXT_CHARS)
+        textFiles.push({
+          attachmentId: item.media_id,
+          number: textFiles.length + 1,
+          filename: item.filename,
+          createdAt: capturedAt,
+          author: null,
+          bytes: bytes.length,
+          totalChars: fullText.length,
+          shownChars: shownText.length,
+          truncatedNotice: fullText.length > MAX_SL_TEXT_CHARS ? `Truncated to ${MAX_SL_TEXT_CHARS} chars.` : null,
+          content: shownText,
+          evidenceId,
+        })
+      } else if (IMAGE_MIME.test(item.mime_type) || /\.(?:png|jpe?g|webp|gif)$/i.test(item.filename)) {
+        const safeName = item.media_id.replace(/[^\w.-]/g, '_')
+        const ext = item.filename.match(/(\.[a-z0-9]{1,8})$/i)?.[1] ?? '.png'
+        const filePath = join(workDir, `${safeName}${ext}`)
+        mkdirSync(workDir, { recursive: true })
+        writeFileSync(filePath, bytes)
+        images.push({
+          attachmentId: item.media_id,
+          number: images.length + 1,
+          filename: item.filename,
+          createdAt: capturedAt,
+          mimeType: IMAGE_MIME.test(item.mime_type) ? item.mime_type : 'image/png',
+          bytes: bytes.length,
+          path: filePath,
+          evidenceId,
+        })
+      } else if (isRecording(item)) {
+        const safeName = item.media_id.replace(/[^\w.-]/g, '_')
+        const ext = item.filename.match(/(\.[a-z0-9]{1,8})$/i)?.[1] ?? '.mp4'
+        const vidPath = join(workDir, `${safeName}${ext}`)
+        const framePath = join(workDir, `${safeName}-frame.png`)
+        mkdirSync(workDir, { recursive: true })
+        writeFileSync(vidPath, bytes)
+        try {
+          await extractPosterFrame({ sourcePath: vidPath, timeS: 0.2, outputPath: framePath, ...clipJobs })
+          images.push({
+            attachmentId: item.media_id,
+            number: images.length + 1,
+            filename: `${item.filename} (frame)`,
+            createdAt: capturedAt,
+            mimeType: 'image/png',
+            bytes: bytes.length,
+            path: framePath,
+            evidenceId,
+          })
+        } catch {
+          unopenedProof.push({ evidenceId, filename: item.filename, reason: 'Recording frame could not be extracted.' })
+        }
+      }
+    } catch (error) {
+      unopenedProof.push({ evidenceId, filename: item.filename, reason: error instanceof Error ? error.message : 'Proof read failed.' })
+    }
+  }
+
+  return { textFiles, images, unopenedProof, cleanup }
 }
 
 /**
@@ -81,6 +216,7 @@ export function buildSecondLookPrompt(input: {
   line?: string | null
   textFiles?: OpenedTextAttachment[]
   images?: OpenedImageAttachment[]
+  unopenedProof?: Array<{ evidenceId: string; filename: string; reason: string }>
 }, nonce = 'second-look-v1'): string {
   const verdict = input.verdict as ReviewerVerdictRef & {
     plan?: ReviewPacket['plan']
@@ -117,6 +253,7 @@ export function buildSecondLookPrompt(input: {
       filename: img.filename,
       mime_type: img.mimeType,
     })), nonce)] : []),
+    ...(input.unopenedProof?.length ? ['', wrapUntrustedCardData('unopened_proof_files', input.unopenedProof, nonce)] : []),
     '',
     wrapUntrustedCardData('card_and_proof', {
       card_key: input.packet.card_key,
@@ -148,6 +285,7 @@ export async function runSecondLook(input: {
   line?: string | null
   textFiles?: OpenedTextAttachment[]
   images?: OpenedImageAttachment[]
+  unopenedProof?: Array<{ evidenceId: string; filename: string; reason: string }>
 }, options: RunSecondLookOptions = {}): Promise<SecondLookResult> {
   const model = options.model ?? DEFAULT_REVIEWER_MODEL
   const env = buildSanitizedReviewerEnv(options.env ?? process.env)
@@ -162,6 +300,7 @@ export async function runSecondLook(input: {
   }
   const onUsage = (usage: TokenUsage) => { recordedTokens = usage }
 
+  const slImages = input.images ?? options.images
   const raw = options.invokeModel
     ? await options.invokeModel({
       model,
@@ -169,7 +308,7 @@ export async function runSecondLook(input: {
       schema,
       env,
       timeoutMs,
-      images: options.images,
+      images: slImages,
       cardKey: input.packet.card_key,
       onUsage,
     })
@@ -180,7 +319,7 @@ export async function runSecondLook(input: {
       schema,
       env,
       timeoutMs,
-      images: options.images,
+      images: slImages,
       kind: 'second_look',
       cardKey: input.packet.card_key,
       onUsage,
@@ -192,6 +331,22 @@ export async function runSecondLook(input: {
     })
 
   const draft = secondLookDraftSchema.parse(raw)
+  const unopened = input.unopenedProof ?? options.unopenedProof ?? []
+  if (unopened.length > 0) {
+    const unopenedIds = new Set(unopened.map(u => u.evidenceId))
+    const plan = (input.verdict as { plan?: ReviewPacket['plan'] }).plan ?? input.packet.plan
+    const findings = (input.verdict as { findings?: ReviewPacket['findings'] }).findings ?? input.packet.findings
+    for (const entry of draft.criteria) {
+      const evIds = new Set([
+        ...findings.filter(f => f.criterion_id === entry.criterion_id).flatMap(f => f.evidence_ids),
+        ...input.packet.evidence.filter(e => e.criterion_ids.includes(entry.criterion_id)).map(e => e.evidence_id),
+      ])
+      if (plan.some(c => c.criterion_id === entry.criterion_id) && ([...evIds].some(id => unopenedIds.has(id)) || evIds.size === 0)) {
+        entry.confirmed = false
+        entry.note = unopened[0]!.reason || 'Proof file could not be opened.'
+      }
+    }
+  }
   return secondLookResultSchema.parse({
     ...draft,
     card_key: input.packet.card_key,

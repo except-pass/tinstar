@@ -12,7 +12,7 @@ import { loadTinsnipsConfigSync } from '../config'
 import { verifyClipPlan } from '../chapters/clipJob'
 import { IntakeWorker } from '../intake'
 import { MemoryCardSource, type OpenedMedia } from '../source'
-import { TinsnipsStore, intakeVersionKey } from '../store'
+import { TinsnipsStore } from '../store'
 import { TinsnipsApi } from '../api'
 import type { JiraWork } from '../../reconciliation/jiraWork'
 
@@ -571,8 +571,10 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
         return { tokens: { input: 10, output: 10, total: 20 }, output: { kind: 'before_after', title: 'X', sentences: [{ text: 'No file.', media_id: null }] } }
       },
     })
-    storeAlt.enqueueIntakeJob({ version_key: intakeVersionKey(pA), card_key: 'DEMO-A', review_cycle_id: 'rA', packet_version: 'pA', text_version: pA.card_title, comments_hash: 'h', nowIso: '2026-12-27T10:00:00Z' })
-    storeAlt.enqueueIntakeJob({ version_key: intakeVersionKey(pB), card_key: 'DEMO-B', review_cycle_id: 'rB', packet_version: 'pB', text_version: pB.card_title, comments_hash: 'h', nowIso: '2026-12-27T10:00:01Z' })
+    altWorker.observeListed(
+      [{ id: 'pA', key: 'DEMO-A', title: pA.card_title }, { id: 'pB', key: 'DEMO-B', title: pB.card_title }],
+      new Map([['DEMO-A', pA], ['DEMO-B', pB]]),
+    )
     storeAlt.enqueueClipJob({ card_key: 'DEMO-A', review_cycle_id: 'rA', packet_version: 'pA', result_version: 'cA', priority: 1, nowIso: '2026-12-27T10:00:02Z' })
     storeAlt.enqueueClipJob({ card_key: 'DEMO-B', review_cycle_id: 'rB', packet_version: 'pB', result_version: 'cB', priority: 1, nowIso: '2026-12-27T10:00:03Z' })
     altWorker.wake()

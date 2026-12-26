@@ -16,7 +16,7 @@ import type { TestIdentity } from './config'
 import { testActor, writeAs } from './testIdentity'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed } from './identity'
 import { approvalDestination } from './hold'
-import { cardHold, cardReadComplete, clipResult, rankCard, resultVersion, resolveCardTarget, reviewedPacket, staleReason } from './queue'
+import { cardHold, clipResult, isCardReadComplete, rankCard, resultVersion, resolveCardTarget, reviewedPacket, staleReason } from './queue'
 import { textVersion } from './savedInput'
 import { cardReady } from './ready'
 import { Reviews, type Reviewer } from './review'
@@ -275,7 +275,7 @@ export class Actions {
     const rule = evaluateBulkRule({
       packet: raw,
       readStatus: 'found',
-      readComplete: cardReadComplete(raw) && hold?.kind !== 'unreadable',
+      readComplete: isCardReadComplete(raw, hold),
       hold,
       verdict,
       secondLook: intakeRecord.second_look,
@@ -370,7 +370,7 @@ export class Actions {
       const rule = evaluateBulkRule({
         packet,
         readStatus: 'found',
-        readComplete: cardReadComplete(packet) && !hold,
+        readComplete: isCardReadComplete(packet, hold),
         hold,
         verdict,
         secondLook: intakeRecord.second_look,
@@ -479,7 +479,8 @@ export class Actions {
             || (ref.result_version !== undefined && ref.result_version !== row.result_version)
             || (ref.text_version !== undefined && ref.text_version !== row.text_version)
             || (ref.comment_marks && !sameComments(row.comment_marks, ref.comment_marks))
-            || row.verdict_at !== ref.verdict_at || (row.owner_question ?? null) !== ref.question || row.packet_version !== ref.packet_version || !destination || row.hold || row.read_status !== 'found'
+            || row.verdict_at !== ref.verdict_at || (row.owner_question ?? null) !== ref.question || row.packet_version !== ref.packet_version || !destination
+            || (row.hold && (request.purpose === 'batch' || row.hold.kind !== 'decision')) || row.read_status !== 'found'
             || (!row.eligible && (request.purpose === 'batch' || row.bucket !== 'needs_input'))) {
             if (request.purpose === 'batch') {
               rejectBatchItem(`${ref.card_key}: ${changed}`)

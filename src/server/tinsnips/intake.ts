@@ -7,9 +7,9 @@ import { runClipJobForCard, type ClipPlannerInvoker } from './chapters/clipJob'
 import { ChapterService } from './chapters/service'
 import type { Speak } from './chapters/voice'
 import { inspect, type InspectOptions } from './review'
-import { runSecondLook, type RunSecondLookOptions, type SecondLookInvoker } from './secondLook'
+import { openSecondLookProof, runSecondLook, type RunSecondLookOptions, type SecondLookInvoker } from './secondLook'
 import { evaluateBulkRule } from './bulkRule'
-import { cardHold, cardReadComplete, resultVersion, withSourceRead } from './queue'
+import { cardHold, hiddenTestCard, isCardReadComplete, resultVersion, withSourceRead } from './queue'
 import { readTopics } from './topics'
 import type { CardFacts, CardListResult, CardSource } from './source'
 import { commentsMarksHash, intakeVersionKey, type ClipJobRecord, type IntakeJobRecord, type TinsnipsStore } from './store'
@@ -17,6 +17,7 @@ import { textVersion } from './savedInput'
 import { getConfigRoot } from '../configRoot'
 
 export const DEFAULT_INTAKE_RETRY_DELAYS_MS = [10_000, 30_000, 90_000] as const
+export const DEFAULT_INTAKE_QUOTA_DELAYS_MS = [300_000, 1_800_000, 7_200_000] as const
 
 export interface IntakeWorkerOptions {
   root?: string
@@ -31,8 +32,25 @@ export interface IntakeWorkerOptions {
   clipJobs?: ClipJobRunOptions
   snipsPerDay?: number
   retryDelaysMs?: readonly number[]
+  quotaDelaysMs?: readonly number[]
   now?: () => number
   onResult?: (cardKey: string) => void
+}
+
+type IntakeVerdictShape = ReviewerVerdictRef & {
+  tokens?: TokenUsage
+  topic?: string
+  line?: string
+  card_kind?: 'visual' | 'hard' | 'simple'
+}
+
+function hasRequiredModelFields(verdict: IntakeVerdictShape): boolean {
+  const topicOk = typeof verdict.topic === 'string' && verdict.topic.trim().length > 0
+  const lineText = typeof verdict.line === 'string' ? verdict.line.trim() : ''
+  const lineWords = lineText ? lineText.split(/\s+/).filter(Boolean).length : 0
+  const lineOk = lineWords > 0 && lineWords <= 20
+  const kindOk = verdict.card_kind === 'visual' || verdict.card_kind === 'hard' || verdict.card_kind === 'simple'
+  return topicOk && lineOk && kindOk
 }
 
 function readFactsSafe(source: CardSource, target: InspectorCardTarget): Promise<CardFacts | null> {
@@ -49,6 +67,7 @@ export class IntakeWorker {
   private retryTimer: ReturnType<typeof setTimeout> | null = null
   private idleWaiters: Array<() => void> = []
   private readonly retryDelaysMs: readonly number[]
+  private readonly quotaDelaysMs: readonly number[]
   private readonly nowMs: () => number
   private lastJobKind: 'review' | 'clip' | null = null
   private readonly chapters: ChapterService
@@ -59,6 +78,7 @@ export class IntakeWorker {
     private readonly options: IntakeWorkerOptions = {},
   ) {
     this.retryDelaysMs = options.retryDelaysMs ?? DEFAULT_INTAKE_RETRY_DELAYS_MS
+    this.quotaDelaysMs = options.quotaDelaysMs ?? DEFAULT_INTAKE_QUOTA_DELAYS_MS
     this.nowMs = options.now ?? (() => Date.now())
     const nowIso = new Date(this.nowMs()).toISOString()
     this.store.resetRunningIntakeJobs(nowIso)
@@ -67,11 +87,20 @@ export class IntakeWorker {
     this.chapters = options.chapters ?? new ChapterService({ dir: `${root}/tinsnips/chapters`, speak: options.speak, clipJobs: options.clipJobs })
   }
 
+  private scopeTargets(targets: CardListResult['targets']): CardListResult['targets'] {
+    const cfg = loadTinsnipsConfigSync(this.options.root ?? getConfigRoot())
+    if (cfg.testIdentity?.cards) {
+      const allowed = new Set(cfg.testIdentity.cards)
+      return targets.filter(target => allowed.has(target.key))
+    }
+    return targets.filter(target => !hiddenTestCard(target.title, target.key, cfg.liveActionCards))
+  }
+
   /** Accepts targets already listed by the queue reader without polling the board again. */
   observeListed(targets: CardListResult['targets'], packets?: Map<string, ReviewPacket>) {
     if (this.stopped) return
     const next = new Map<string, CardListResult['targets'][number]>()
-    for (const target of targets) {
+    for (const target of this.scopeTargets(targets)) {
       next.set(target.key, target)
       const pkt = packets?.get(target.key)
       if (pkt) this.cachedPackets.set(target.key, pkt)
@@ -117,10 +146,20 @@ export class IntakeWorker {
 
   private scheduleRetryCheck() {
     if (this.stopped || this.retryTimer) return
-    const jobs = this.store.allIntakeJobs().filter(job => job.state === 'retry_wait' && job.next_retry_at)
-    if (jobs.length === 0) return
-    const earliest = Math.min(...jobs.map(job => Date.parse(job.next_retry_at!)).filter(Number.isFinite))
-    if (!Number.isFinite(earliest)) return
+    const candidates: number[] = []
+    for (const job of this.store.allIntakeJobs()) {
+      if (job.state === 'retry_wait' && job.next_retry_at) {
+        const ms = Date.parse(job.next_retry_at)
+        if (Number.isFinite(ms)) candidates.push(ms)
+      }
+    }
+    const quotaUntil = this.store.getQuotaPausedUntil()
+    if (quotaUntil) {
+      const ms = Date.parse(quotaUntil)
+      if (Number.isFinite(ms)) candidates.push(ms)
+    }
+    if (candidates.length === 0) return
+    const earliest = Math.min(...candidates)
     const delayMs = Math.max(10, earliest - this.nowMs())
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null
@@ -129,16 +168,31 @@ export class IntakeWorker {
     this.retryTimer.unref?.()
   }
 
-  /** Synchronize observed targets into version-keyed SQLite jobs without reading the board list. */
+  /** Synchronize observed targets into version-keyed SQLite jobs without re-reading unchanged cards. */
   async syncObservedTargets(): Promise<number> {
     let enqueued = 0
+    const nowIso = new Date(this.nowMs()).toISOString()
     for (const [cardKey, target] of [...this.latestTargets.entries()]) {
       if (this.stopped) break
-      const freshPacket = this.cachedPackets.get(cardKey)
-        ?? await withSourceRead(cardKey, () => this.source.readPacket(target), false).catch(() => null)
+      const cached = this.cachedPackets.get(cardKey)
       this.cachedPackets.delete(cardKey)
+      const seen = this.store.getIntakeSeen(cardKey)
+      if (!cached && seen && (!target.lastEdited || seen.last_edited === target.lastEdited)) {
+        continue
+      }
+      const freshPacket = cached
+        ?? await withSourceRead(cardKey, () => this.source.readPacket(target), false).catch(() => null)
       if (!freshPacket) continue
       const versionKey = intakeVersionKey(freshPacket)
+      this.store.saveIntakeSeen({
+        cardKey,
+        lastEdited: target.lastEdited ?? null,
+        versionKey,
+        nowIso,
+      })
+      if (this.store.hasOwnActionOnPacket(freshPacket.card_key, freshPacket.review_cycle_id, freshPacket.packet_version)) {
+        continue
+      }
       const { inserted } = this.store.enqueueIntakeJob({
         version_key: versionKey,
         card_key: freshPacket.card_key,
@@ -147,7 +201,7 @@ export class IntakeWorker {
         text_version: textVersion(freshPacket),
         comments_hash: commentsMarksHash(freshPacket),
         last_edited: target.lastEdited ?? null,
-        nowIso: new Date(this.nowMs()).toISOString(),
+        nowIso,
       })
       if (inserted) enqueued++
     }
@@ -175,6 +229,7 @@ export class IntakeWorker {
         await this.syncObservedTargets()
         const nowIso = new Date(this.nowMs()).toISOString()
         const dayKey = nowIso.slice(0, 10)
+        this.store.requeueFollowUpsOnNewDay(dayKey, nowIso)
         const nextClip = this.store.nextRunnableClipJob(dayKey, this.snipsPerDayLimit())
         let nextReview = null as IntakeJobRecord | null
         if (!nextClip || this.lastJobKind !== 'review') {
@@ -288,19 +343,11 @@ export class IntakeWorker {
 
   private async processJob(job: IntakeJobRecord): Promise<void> {
     const listedTarget = this.latestTargets.get(job.card_key)
-    const target = listedTarget ?? await this.source.resolveCard?.(job.card_key) ?? null
-    if (!target) {
-      this.store.failIntakeJobToFollowUp({
-        versionKey: job.version_key,
-        cardKey: job.card_key,
-        reviewCycleId: job.review_cycle_id,
-        packetVersion: job.packet_version,
-        kind: 'unreadable',
-        reason: 'The card is no longer listed in the review queue.',
-        nowIso: new Date(this.nowMs()).toISOString(),
-      })
+    if (!listedTarget) {
+      this.store.cancelIntakeJob(job.version_key, new Date(this.nowMs()).toISOString())
       return
     }
+    const target = listedTarget
 
     let inspectorTokens: TokenUsage = { input: 0, output: 0, total: 0 }
     let secondLookTokens = 0
@@ -365,11 +412,33 @@ export class IntakeWorker {
           }
         },
       }
-      const rawVerdict = await inspectFn(this.source, target, packet, inspectOpts)
-      const verdictWithTokens = rawVerdict as ReviewerVerdictRef & { tokens?: TokenUsage; topic?: string; line?: string }
-      if (verdictWithTokens.tokens && inspectorTokens.total === 0) {
-        inspectorTokens = verdictWithTokens.tokens
+      const runFirstLook = async () => {
+        let seenCallbacks = 0
+        const raw = await inspectFn(this.source, target, packet, {
+          ...inspectOpts,
+          onModelUsage: usage => {
+            seenCallbacks++
+            inspectOpts.onModelUsage?.(usage)
+          },
+        }) as IntakeVerdictShape
+        if (seenCallbacks === 0 && raw.tokens) {
+          inspectorTokens = {
+            input: inspectorTokens.input + raw.tokens.input,
+            output: inspectorTokens.output + raw.tokens.output,
+            ...(raw.tokens.cached !== undefined ? { cached: (inspectorTokens.cached ?? 0) + raw.tokens.cached } : {}),
+            total: inspectorTokens.total + raw.tokens.total,
+          }
+        }
+        return raw
       }
+      let rawVerdict = await runFirstLook()
+      if (!hasRequiredModelFields(rawVerdict)) {
+        rawVerdict = await runFirstLook()
+        if (!hasRequiredModelFields(rawVerdict)) {
+          throw new Error('Model response omitted required topic, card_kind, or 20-word line.')
+        }
+      }
+      const verdictWithTokens = rawVerdict
 
       // Check whether the card changed while the first look ran.
       const afterFirst = await this.source.readPacket(target)
@@ -382,13 +451,14 @@ export class IntakeWorker {
           packet_version: afterFirst.packet_version,
           text_version: textVersion(afterFirst),
           comments_hash: commentsMarksHash(afterFirst),
-          last_edited: listedTarget?.lastEdited ?? null,
+          last_edited: listedTarget.lastEdited ?? null,
           nowIso: new Date(this.nowMs()).toISOString(),
         })
         return
       }
 
-      // Run independent second look in fresh context to try to refute the first result.
+      // Run independent second look in fresh context to open actual proof files and try to refute the first result.
+      const slProof = await openSecondLookProof(this.source, target, afterFirst, this.options.clipJobs)
       const secondOptions: RunSecondLookOptions = {
         modelCommand: this.options.modelCommand,
         invokeModel: this.options.invokeSecondLook,
@@ -397,13 +467,22 @@ export class IntakeWorker {
         line: verdictWithTokens.line ?? null,
       }
       const facts = await readFactsSafe(this.source, target)
-      const secondLook = await runSecondLook({
-        packet,
-        verdict: rawVerdict,
-        cardDescription: facts?.description ?? null,
-        topic: verdictWithTokens.topic ?? null,
-        line: verdictWithTokens.line ?? null,
-      }, secondOptions)
+      const secondLook = await (async () => {
+        try {
+          return await runSecondLook({
+            packet: afterFirst,
+            verdict: rawVerdict,
+            cardDescription: facts?.description ?? null,
+            topic: verdictWithTokens.topic ?? null,
+            line: verdictWithTokens.line ?? null,
+            textFiles: slProof.textFiles,
+            images: slProof.images,
+            unopenedProof: slProof.unopenedProof,
+          }, secondOptions)
+        } finally {
+          slProof.cleanup()
+        }
+      })()
       secondLookTokens = secondLook.tokens.total
 
       // Check again whether the card changed while the second look ran.
@@ -417,7 +496,7 @@ export class IntakeWorker {
           packet_version: afterSecond.packet_version,
           text_version: textVersion(afterSecond),
           comments_hash: commentsMarksHash(afterSecond),
-          last_edited: listedTarget?.lastEdited ?? null,
+          last_edited: listedTarget.lastEdited ?? null,
           nowIso: new Date(this.nowMs()).toISOString(),
         })
         return
@@ -425,7 +504,7 @@ export class IntakeWorker {
 
       const ownHold = await this.source.readHold?.(target).catch(() => ({ kind: 'unreadable' as const, text: 'Card hold could not be read' })) ?? null
       const hold = cardHold(afterSecond, ownHold)
-      const readComplete = cardReadComplete(afterSecond) && hold?.kind !== 'unreadable'
+      const readComplete = isCardReadComplete(afterSecond, hold)
       const skip = this.store.skip(job.card_key, afterSecond.review_cycle_id, afterSecond.packet_version)
       const classification = evaluateBulkRule({
         packet: afterSecond,
@@ -467,6 +546,20 @@ export class IntakeWorker {
       if (!latest || latest.state === 'superseded') return
       const message = error instanceof Error ? error.message : String(error)
       const quota = error instanceof QuotaRefusalError || isQuotaRefusalText(message)
+      if (quota) {
+        const pauseIdx = Math.min(latest.quota_pauses ?? 0, this.quotaDelaysMs.length - 1)
+        const delayMs = this.quotaDelaysMs[pauseIdx]!
+        const nowIso = new Date(this.nowMs()).toISOString()
+        const untilIso = new Date(this.nowMs() + delayMs).toISOString()
+        this.store.pauseIntakeForQuota(
+          job.version_key,
+          untilIso,
+          message,
+          nowIso,
+          { inspector: inspectorTokens.total, secondLook: secondLookTokens },
+        )
+        return
+      }
       const retryIndex = latest.attempts - 1
       if (retryIndex < this.retryDelaysMs.length) {
         const delayMs = this.retryDelaysMs[retryIndex]!
@@ -486,9 +579,7 @@ export class IntakeWorker {
         reviewCycleId: job.review_cycle_id,
         packetVersion: job.packet_version,
         kind: 'run_failed',
-        reason: quota
-          ? 'Automatic review stopped on a model limit after three retries.'
-          : 'Automatic review could not finish after three retries.',
+        reason: 'Automatic review could not finish after three retries.',
         nowIso: new Date(this.nowMs()).toISOString(),
         inspectorTokens: inspectorTokens.total,
         secondLookTokens,

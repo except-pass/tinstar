@@ -55,6 +55,8 @@ export interface IntakeJobRecord {
   last_edited: string | null
   state: IntakeJobState
   attempts: number
+  quota_pauses?: number
+  follow_up_day?: string | null
   next_retry_at: string | null
   last_error: string | null
   inspector_tokens: number
@@ -196,6 +198,8 @@ export class TinsnipsStore {
         last_edited TEXT,
         state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'retry_wait', 'completed', 'follow_up', 'superseded')),
         attempts INTEGER NOT NULL DEFAULT 0,
+        quota_pauses INTEGER NOT NULL DEFAULT 0,
+        follow_up_day TEXT,
         next_retry_at TEXT,
         last_error TEXT,
         inspector_tokens INTEGER NOT NULL DEFAULT 0,
@@ -224,6 +228,16 @@ export class TinsnipsStore {
         second_look_json TEXT
       );
       CREATE INDEX IF NOT EXISTS intake_verdicts_card ON intake_verdicts (card_key, logged_at);
+      CREATE TABLE IF NOT EXISTS intake_seen (
+        card_key TEXT PRIMARY KEY,
+        last_edited TEXT,
+        version_key TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS intake_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS follow_ups (
         card_key TEXT NOT NULL,
         version_key TEXT NOT NULL,
@@ -256,15 +270,83 @@ export class TinsnipsStore {
         CREATE UNIQUE INDEX IF NOT EXISTS snip_requests_op ON snip_requests (operation_id);
       `)
     }
+    const jobCols = (this.db.prepare(`PRAGMA table_info(intake_jobs)`).all() as Array<{ name: string }>).map(c => c.name)
+    if (!jobCols.includes('quota_pauses')) this.db.exec(`ALTER TABLE intake_jobs ADD COLUMN quota_pauses INTEGER NOT NULL DEFAULT 0;`)
+    if (!jobCols.includes('follow_up_day')) this.db.exec(`ALTER TABLE intake_jobs ADD COLUMN follow_up_day TEXT;`)
   }
 
-  /** Restarts jobs that were in flight when the server stopped. */
+  /** Restarts jobs that were in flight when the server stopped. Also grants one extra try after restart for run_failed jobs. */
   resetRunningIntakeJobs(nowIso = new Date().toISOString()): number {
-    const res = this.db.prepare(`
+    const running = this.db.prepare(`
       UPDATE intake_jobs SET state = 'queued', updated_at = ?
       WHERE state = 'running'
     `).run(nowIso)
+    // One extra try after a server restart for non-quota run_failed follow-ups (attempts capped so one restart gives 1 extra try).
+    const todayKey = nowIso.slice(0, 10)
+    this.db.prepare(`
+      UPDATE intake_jobs SET state = 'queued', next_retry_at = NULL, follow_up_day = ?, updated_at = ?
+      WHERE state = 'follow_up'
+        AND version_key IN (SELECT version_key FROM follow_ups WHERE kind = 'run_failed' AND resolved_at IS NULL)
+        AND attempts <= 4
+    `).run(todayKey, nowIso)
+    return Number(running.changes)
+  }
+
+  requeueFollowUpsOnNewDay(dayKey: string, nowIso = new Date().toISOString()): number {
+    const res = this.db.prepare(`
+      UPDATE intake_jobs SET state = 'queued', next_retry_at = NULL, follow_up_day = ?, updated_at = ?
+      WHERE state = 'follow_up'
+        AND version_key IN (SELECT version_key FROM follow_ups WHERE kind = 'run_failed' AND resolved_at IS NULL)
+        AND (follow_up_day IS NULL OR follow_up_day < ?)
+    `).run(dayKey, nowIso, dayKey)
     return Number(res.changes)
+  }
+
+  getIntakeSeen(cardKey: string): { card_key: string; last_edited: string | null; version_key: string; updated_at: string } | null {
+    const row = this.db.prepare('SELECT card_key, last_edited, version_key, updated_at FROM intake_seen WHERE card_key = ?').get(cardKey) as
+      | { card_key: string; last_edited: string | null; version_key: string; updated_at: string }
+      | undefined
+    return row ?? null
+  }
+
+  saveIntakeSeen(input: { cardKey: string; lastEdited: string | null; versionKey: string; nowIso?: string }) {
+    const nowIso = input.nowIso ?? new Date().toISOString()
+    this.db.prepare(`
+      INSERT INTO intake_seen (card_key, last_edited, version_key, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(card_key) DO UPDATE SET last_edited = excluded.last_edited, version_key = excluded.version_key, updated_at = excluded.updated_at
+    `).run(input.cardKey, input.lastEdited, input.versionKey, nowIso)
+  }
+
+  getQuotaPausedUntil(): string | null {
+    const row = this.db.prepare("SELECT value FROM intake_meta WHERE key = 'quota_paused_until'").get() as { value: string } | undefined
+    return row?.value ?? null
+  }
+
+  setQuotaPausedUntil(untilIso: string | null) {
+    if (!untilIso) {
+      this.db.prepare("DELETE FROM intake_meta WHERE key = 'quota_paused_until'").run()
+    } else {
+      this.db.prepare(`
+        INSERT INTO intake_meta (key, value) VALUES ('quota_paused_until', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      `).run(untilIso)
+    }
+  }
+
+  cancelIntakeJob(versionKey: string, nowIso = new Date().toISOString()) {
+    this.db.prepare(`
+      UPDATE intake_jobs SET state = 'superseded', updated_at = ?
+      WHERE version_key = ? AND state IN ('queued', 'running', 'retry_wait')
+    `).run(nowIso, versionKey)
+  }
+
+  hasOwnActionOnPacket(cardKey: string, reviewCycleId: string, packetVersion: string): boolean {
+    if (this.skip(cardKey, reviewCycleId, packetVersion)) return true
+    const row = this.db.prepare(`
+      SELECT 1 AS found FROM snip_requests WHERE card_key = ? AND review_cycle_id = ? LIMIT 1
+    `).get(cardKey, reviewCycleId) as { found: number } | undefined
+    return Boolean(row?.found)
   }
 
   intakeJob(versionKey: string): IntakeJobRecord | null {
@@ -308,11 +390,20 @@ export class TinsnipsStore {
   }): { inserted: boolean; job: IntakeJobRecord } {
     const nowIso = input.nowIso ?? new Date().toISOString()
     this.supersedeOtherIntakeJobs(input.card_key, input.version_key, nowIso)
+    const existing = this.intakeJob(input.version_key)
+    if (existing?.state === 'superseded' && !this.intakeVerdict(input.version_key)) {
+      this.db.prepare(`
+        UPDATE intake_jobs SET state = 'queued', attempts = 0, next_retry_at = NULL, last_error = NULL,
+          last_edited = COALESCE(?, last_edited), updated_at = ?
+        WHERE version_key = ?
+      `).run(input.last_edited ?? null, nowIso, input.version_key)
+      return { inserted: true, job: this.intakeJob(input.version_key)! }
+    }
     const inserted = this.db.prepare(`
       INSERT INTO intake_jobs (
         version_key, card_key, review_cycle_id, packet_version, text_version, comments_hash,
-        last_edited, state, attempts, next_retry_at, last_error, inspector_tokens, second_look_tokens, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, NULL, NULL, 0, 0, ?, ?)
+        last_edited, state, attempts, quota_pauses, follow_up_day, next_retry_at, last_error, inspector_tokens, second_look_tokens, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, NULL, NULL, NULL, 0, 0, ?, ?)
       ON CONFLICT(version_key) DO NOTHING
     `).run(
       input.version_key, input.card_key, input.review_cycle_id, input.packet_version, input.text_version,
@@ -322,6 +413,9 @@ export class TinsnipsStore {
   }
 
   claimNextIntakeJob(nowIso = new Date().toISOString()): IntakeJobRecord | null {
+    const pausedUntil = this.getQuotaPausedUntil()
+    if (pausedUntil && pausedUntil > nowIso) return null
+    if (pausedUntil && pausedUntil <= nowIso) this.setQuotaPausedUntil(null)
     const running = this.db.prepare("SELECT version_key FROM intake_jobs WHERE state = 'running' LIMIT 1").get()
     if (running) return null
     const candidate = this.db.prepare(`
@@ -353,6 +447,16 @@ export class TinsnipsStore {
     `).run(nextRetryAt, errorMessage.slice(0, 500), tokens?.inspector ?? 0, tokens?.secondLook ?? 0, nowIso, versionKey)
   }
 
+  /** Pauses the whole intake line at a quota refusal without counting an attempt on this card. */
+  pauseIntakeForQuota(versionKey: string, pauseUntilIso: string, errorMessage: string, nowIso = new Date().toISOString(), tokens?: { inspector?: number; secondLook?: number }) {
+    this.setQuotaPausedUntil(pauseUntilIso)
+    this.db.prepare(`
+      UPDATE intake_jobs SET state = 'queued', attempts = MAX(0, attempts - 1), quota_pauses = quota_pauses + 1,
+        next_retry_at = ?, last_error = ?, inspector_tokens = inspector_tokens + ?, second_look_tokens = second_look_tokens + ?, updated_at = ?
+      WHERE version_key = ? AND state != 'superseded'
+    `).run(pauseUntilIso, errorMessage.slice(0, 500), tokens?.inspector ?? 0, tokens?.secondLook ?? 0, nowIso, versionKey)
+  }
+
   failIntakeJobToFollowUp(input: {
     versionKey: string
     cardKey: string
@@ -368,10 +472,10 @@ export class TinsnipsStore {
     const current = this.intakeJob(input.versionKey)
     if (current?.state === 'superseded') return
     this.db.prepare(`
-      UPDATE intake_jobs SET state = 'follow_up', last_error = ?,
+      UPDATE intake_jobs SET state = 'follow_up', follow_up_day = ?, last_error = ?,
         inspector_tokens = inspector_tokens + ?, second_look_tokens = second_look_tokens + ?, updated_at = ?
       WHERE version_key = ? AND state != 'superseded'
-    `).run(input.reason.slice(0, 500), input.inspectorTokens ?? 0, input.secondLookTokens ?? 0, nowIso, input.versionKey)
+    `).run(nowIso.slice(0, 10), input.reason.slice(0, 500), input.inspectorTokens ?? 0, input.secondLookTokens ?? 0, nowIso, input.versionKey)
     this.saveFollowUp({
       card_key: input.cardKey,
       version_key: input.versionKey,

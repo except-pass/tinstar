@@ -2192,10 +2192,8 @@ export async function reviewSinglePacket(
   const normalizeLine = (value: unknown) => {
     const clean = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : ''
     if (!clean) return undefined
-    const words = clean.split(' ').filter(Boolean)
-    if (words.length <= 20) return clean.slice(0, 400)
-    const clipped = words.slice(0, 20).join(' ').replace(/[,;:\s]+$/, '')
-    return (/[.!?]$/.test(clipped) ? clipped : `${clipped}.`).slice(0, 400)
+    // Never slice or guess over-limit lines; preserve full text so callers can re-ask or fail.
+    return clean.slice(0, 400)
   }
   const topicText = normalizeTopic((draft as { topic?: unknown }).topic, context.existingTopics)
   const lineText = normalizeLine((draft as { line?: unknown }).line)

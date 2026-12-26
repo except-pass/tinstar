@@ -227,6 +227,14 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
 
   const holdBlocking = Boolean(hold && hold.kind !== 'decision')
   const decision = ownerDecision(verdict)
+  const ownerQuestionText = decision?.question ?? (hold?.kind === 'decision' ? hold.text : verdictExt.open_question ?? verdict.recommendation.remaining_question ?? null)
+  const withQuestionSuffix = (reason: string) => {
+    const base = oneSentence(reason, reason)
+    if (!ownerQuestionText || base.includes(ownerQuestionText)) return base
+    const qClean = oneSentence(ownerQuestionText, '')
+    return qClean ? `${base.replace(/[.!?]+$/, '')} — Question: ${qClean}` : base
+  }
+
   const hasOwnerQuestion = Boolean(
     hold?.kind === 'decision'
     || decision
@@ -238,42 +246,46 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
   )
   const needsJudgmentKind = verdictExt.card_kind === 'visual' || verdictExt.card_kind === 'hard'
 
-  // If Inspector proposed accept (or secondLook raised an explicit concern), secondLook disagreement/concern sends to follow-up.
-  if (secondLook) {
-    const slCheck = secondLookPassed(packet, verdict, secondLook)
-    if (!slCheck.ok && (verdict.recommendation.action === 'accept' || secondLook.concerns.length > 0 || !secondLook.line_supported)) {
-      return {
-        bucket: 'follow_up',
-        eligible: false,
-        destination: null,
-        followUp: { kind: slCheck.kind, reason: slCheck.reason },
-      }
+  // Point 8: an intake-reviewed card without a stored second look must not be shown (also visual/hard).
+  if (!secondLook) {
+    return { bucket: 'in_work', eligible: false, destination: null, followUp: null }
+  }
+
+  // Point 7: second look not confirmed counts whatever Inspector proposed, before owner question.
+  const slCheck = secondLookPassed(packet, verdict, secondLook)
+  if (!slCheck.ok) {
+    return {
+      bucket: 'follow_up',
+      eligible: false,
+      destination: null,
+      followUp: { kind: slCheck.kind, reason: withQuestionSuffix(slCheck.reason) },
     }
   }
 
-  // Faults reported by Inspector (`return`) belong on the follow-up list unless waiting on a real owner decision.
-  if (verdict.recommendation.action === 'return' && !hasOwnerQuestion && !input.openPointDecision) {
+  // Point 7: Fault reported by Inspector goes to follow-up BEFORE any owner question.
+  if (verdict.recommendation.action === 'return' && !input.openPointDecision) {
     return {
       bucket: 'follow_up',
       eligible: false,
       destination: null,
       followUp: {
         kind: 'fault',
-        reason: oneSentence(verdict.recommendation.blockers[0] ?? verdict.recommendation.intent, 'Inspector found a fault that needs to be fixed.'),
+        reason: withQuestionSuffix(oneSentence(verdict.recommendation.blockers[0] ?? verdict.recommendation.intent, 'Inspector found a fault that needs to be fixed.')),
       },
     }
   }
 
-  // Missing proof (`gathering` or blocked evidence requests without an owner question) -> follow-up.
+  // Point 7: Missing proof goes to follow-up BEFORE any owner question.
   const hasOpenOrBlockedEvidence = packet.evidence_requests.some(item => item.state === 'open' || item.state === 'blocked')
-  if ((verdict.recommendation.action === 'gathering' || hasOpenOrBlockedEvidence) && !hasOwnerQuestion && !input.openPointDecision) {
+  const proved = inspectorProvedAll(packet, verdict, null)
+  if ((verdict.recommendation.action === 'gathering' || hasOpenOrBlockedEvidence || (!proved && verdict.recommendation.action === 'accept')) && !input.openPointDecision) {
     return {
       bucket: 'follow_up',
       eligible: false,
       destination: null,
       followUp: {
         kind: 'missing_proof',
-        reason: oneSentence(verdict.recommendation.blockers[0] ?? verdict.recommendation.remaining_question ?? verdict.recommendation.intent, 'Proof is missing for one or more criteria.'),
+        reason: withQuestionSuffix(oneSentence(verdict.recommendation.blockers[0] ?? verdict.recommendation.remaining_question ?? verdict.recommendation.intent, 'Proof is missing for one or more criteria.')),
       },
     }
   }
@@ -286,43 +298,38 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
       destination: null,
       followUp: {
         kind: 'hold',
-        reason: oneSentence(hold?.text, 'The card is on hold and cannot move yet.'),
+        reason: withQuestionSuffix(oneSentence(hold?.text, 'The card is on hold and cannot move yet.')),
       },
     }
   }
 
-  // Real owner question or visual/hard change needing owner judgment -> Individual.
+  // Point 7 & 8: Real owner question (with complete proof) or verified visual/hard card -> Individual.
   if (hasOwnerQuestion || needsJudgmentKind) {
     const dest = (input.openPointDecision?.destination ?? approvalDestination(verdict.recommendation.destination)) as 'Done' | 'Waiting for Prod Release' | null
     return {
       bucket: 'individual',
       eligible: false,
       destination: dest,
-      ownerQuestion: decision?.question ?? (hold?.kind === 'decision' ? hold.text : verdictExt.open_question ?? verdict.recommendation.remaining_question ?? null),
+      ownerQuestion: ownerQuestionText,
       openText: input.openPointDecision?.text ?? null,
       reason: oneSentence(verdict.recommendation.intent, packet.card_title),
       followUp: null,
     }
   }
 
-  // Check every remaining Bulk requirement: Inspector accept + proved all + Second Look confirmed + clean destination
+  // Point 8: never guess topic, line, or card_kind; missing fields fail instead of defaulting.
+  const topic = verdictExt.topic?.trim()
+  const rawLine = verdictExt.line?.replace(/\s+/g, ' ').trim() ?? ''
+  const lineWords = rawLine.split(' ').filter(Boolean).length
   const destination = approvalDestination(verdict.recommendation.destination) as 'Done' | 'Waiting for Prod Release' | null
-  const slCheck = secondLookPassed(packet, verdict, secondLook)
-  if (!slCheck.ok) {
-    return {
-      bucket: 'follow_up',
-      eligible: false,
-      destination: null,
-      followUp: { kind: slCheck.kind, reason: slCheck.reason },
-    }
-  }
-
-  const proved = inspectorProvedAll(packet, verdict, hold?.text ?? null)
   if (
     verdict.recommendation.action !== 'accept'
     || !verdict.recommendation.eligible
     || !destination
     || !proved
+    || !topic
+    || !rawLine
+    || lineWords > 20
     || Boolean(verdictExt.doubt)
     || Boolean(verdictExt.open_question)
     || Boolean(verdict.recommendation.remaining_question)
@@ -333,13 +340,12 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
       destination: null,
       followUp: {
         kind: 'missing_proof',
-        reason: oneSentence(verdict.recommendation.blockers[0] ?? verdict.recommendation.intent, 'The proof does not establish every criterion for bulk acceptance.'),
+        reason: withQuestionSuffix(oneSentence(verdict.recommendation.blockers[0] ?? verdict.recommendation.intent, 'The proof does not establish every criterion for bulk acceptance.')),
       },
     }
   }
 
-  const topic = verdictExt.topic?.trim() || 'General fixes'
-  const line = oneSentence(verdictExt.line || verdict.recommendation.intent, packet.card_title)
+  const line = /[.!?]$/.test(rawLine) ? rawLine : `${rawLine}.`
   return {
     bucket: 'bulk',
     eligible: true,

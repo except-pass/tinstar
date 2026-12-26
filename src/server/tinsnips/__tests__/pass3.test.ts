@@ -357,54 +357,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     let failCount302 = 0
     const seenTopicsPrompts: Array<string[] | undefined> = []
 
-    const makeWorker = (s: TinsnipsStore) => new IntakeWorker(source, s, {
-      root: dir,
-      retryDelaysMs: [15, 25, 35],
-      runInspector: async (_src, _target, packet, opts) => {
-        inspectorCalls++
-        seenTopicsPrompts.push(opts?.existingTopics)
-        if (packet.card_key === 'DEMO-302') {
-          failCount302++
-          throw new Error('429 quota exceeded')
-        }
-        if (packet.card_key === 'DEMO-303' && packet.packet_version === 'pkt-303-1') {
-          // Simulate edit arriving mid-run before completion
-          entries.set('DEMO-303', pktEditV2)
-          syncEntries()
-        }
-        return makeVerdict(packet, {
-          topic: packet.card_key === 'DEMO-301' || packet.card_key === 'DEMO-303' ? 'Queue sorting' : 'Concern area',
-          tokens: { input: 100, output: 40, total: 140 },
-        })
-      },
-      invokeSecondLook: async ({ cardKey, prompt }) => {
-        expect(prompt).not.toContain('Jira write')
-        if (cardKey === 'DEMO-304') {
-          return {
-            criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'Checked' }],
-            line_supported: true,
-            line_concern: null,
-            concerns: ['Missing error path check.'],
-            summary: 'One concern found.',
-          }
-        }
-        return {
-          criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'Confirmed' }],
-          line_supported: true,
-          line_concern: null,
-          concerns: [],
-          summary: 'Verified cleanly.',
-        }
-      },
-    })
-
     const whois = async () => ({ Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } })
-    const api = new TinsnipsApi(source, new MemoryCardSource('isolated', []), store1, dir, new TinsnipsStore(join(dir, 'isolated.sqlite')), undefined, {
-      whois,
-      intake: undefined,
-    })
-    // Wait: instantiate an Api wired cleanly with custom intake options:
-    const worker = makeWorker(store1)
     const apiWithIntake = new TinsnipsApi(source, new MemoryCardSource('isolated', []), store1, dir, new TinsnipsStore(join(dir, 'isolated.sqlite')), undefined, {
       whois,
       intake: {
@@ -414,7 +367,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
           seenTopicsPrompts.push(opts?.existingTopics)
           if (packet.card_key === 'DEMO-302') {
             failCount302++
-            throw new Error('429 quota exceeded')
+            throw new Error('network timeout during inspection')
           }
           if (packet.card_key === 'DEMO-303' && packet.packet_version === 'pkt-303-1') {
             entries.set('DEMO-303', pktEditV2)
@@ -434,11 +387,8 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
         }),
       },
     })
-    worker.stop()
-    void api
-
     // Initial queue fetch triggers intake without released.json/topics.json, and shows no 'gathering' cards
-    const q1 = await invokeApi(apiWithIntake, 'GET', '/api/tinsnips/queue?scope=live')
+    const q1 = await invokeApi(apiWithIntake, 'GET', '/api/tinsnips/queue?scope=live&wait=1')
     expect(q1.status).toBe(200)
     const q1Data = q1.json.data as TinsnipsQueueAnswer
     expect(q1Data.cards).toEqual([])
@@ -456,7 +406,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     expect(followItems.map(i => `${i.card_key}:${i.kind}`).sort()).toEqual(['DEMO-302:run_failed', 'DEMO-304:concern'])
 
     // Queue shows ONLY DEMO-301 and DEMO-303 v2 in Bulk topic 'Queue sorting', NO released.json/topics.json needed
-    const q2 = await invokeApi(apiWithIntake, 'GET', '/api/tinsnips/queue?scope=live')
+    const q2 = await invokeApi(apiWithIntake, 'GET', '/api/tinsnips/queue?scope=live&wait=1')
     const q2Data = q2.json.data as TinsnipsQueueAnswer
     expect(q2Data.topics?.map(t => t.name)).toEqual(['Queue sorting'])
     expect(q2Data.topics?.[0]?.cards.map(c => c.card_key).sort()).toEqual(['DEMO-301', 'DEMO-303'])
@@ -464,7 +414,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
 
     // Duplicate queue read creates 0 new jobs
     const callsBeforeDup = inspectorCalls
-    await invokeApi(apiWithIntake, 'GET', '/api/tinsnips/queue?scope=live')
+    await invokeApi(apiWithIntake, 'GET', '/api/tinsnips/queue?scope=live&wait=1')
     await apiWithIntake.intake!.waitForIdle()
     expect(inspectorCalls).toBe(callsBeforeDup)
 
@@ -488,6 +438,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     expect(store1.intakeJob(crashVersionKey)?.state).toBe('running')
 
     apiWithIntake.intake!.stop()
+    await apiWithIntake.intake!.waitForIdle()
     store1.close()
 
     const store2 = new TinsnipsStore(dbPath)
@@ -541,13 +492,560 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     expect((approved.json.data as { items: Array<{ result: string }> }).items[0]?.result).toBe('accepted')
 
     apiRestarted.intake!.stop()
+    await apiRestarted.intake!.waitForIdle()
     store2.close()
-  })
+  }, 20_000)
 
   it('keeps prompt helper passing existingTopics cleanly', () => {
     const packet = makePacket()
     const prompt = buildReviewerPrompt({ packet, existingTopics: ['Queue sorting', 'Audio clips'] })
     expect(prompt).toContain('Queue sorting')
     expect(prompt).toContain('card_kind')
+  })
+
+  it('repair 1: opens text, picture, and unopened proof fresh for second look and refuses contradicting text or unopened proof', async () => {
+    const dir = makeRoot()
+    const pkt = makePacket({
+      card_key: 'DEMO-101',
+      evidence: [
+        {
+          evidence_id: 'ev-txt',
+          criterion_ids: ['AC-01'],
+          role: 'inspector',
+          environment: 'isolated',
+          reported_by: 'inspector:gpt-6.3-astra',
+          captured_at: '2026-12-26T10:05:00Z',
+          build_revision: 'rev-301',
+          source: { kind: 'jira_attachment', id: 'att-txt', url: null },
+          access: { status: 'available', reason: null },
+          media: [{ kind: 'file', url: 'https://example.invalid/check.log', caption: 'check.log' }],
+        },
+        {
+          evidence_id: 'ev-img',
+          criterion_ids: ['AC-01'],
+          role: 'inspector',
+          environment: 'isolated',
+          reported_by: 'inspector:gpt-6.3-astra',
+          captured_at: '2026-12-26T10:05:00Z',
+          build_revision: 'rev-301',
+          source: { kind: 'jira_attachment', id: 'att-img', url: null },
+          access: { status: 'available', reason: null },
+          media: [{ kind: 'image', url: 'https://example.invalid/screen.png', caption: 'screen.png' }],
+        },
+      ],
+    })
+    const source = new MemoryCardSource('live', [pkt])
+    const tinyPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64',
+    )
+    source.listMedia = async () => [
+      { media_id: 'att-txt', card_key: 'DEMO-101', kind: 'attachment', filename: 'check.log', mime_type: 'text/plain', access: 'available', access_reason: null, poster_url: null, media_url: '/m/att-txt', duration_s: null, size_bytes: 48, captured_at: '2026-12-26T10:05:00Z', current: true },
+      { media_id: 'att-img', card_key: 'DEMO-101', kind: 'attachment', filename: 'screen.png', mime_type: 'image/png', access: 'available', access_reason: null, poster_url: null, media_url: '/m/att-img', duration_s: null, size_bytes: tinyPng.length, captured_at: '2026-12-26T10:05:00Z', current: true },
+    ]
+    source.openMedia = async (_t, id) => {
+      if (id === 'att-txt') return { status: 200, headers: { 'content-type': 'text/plain' }, body: Buffer.from('FAIL: reload dropped sort order back to default'), closedReason: null }
+      return { status: 200, headers: { 'content-type': 'image/png' }, body: tinyPng, closedReason: null }
+    }
+
+    const store = new TinsnipsStore(join(dir, 'tinsnips.sqlite'))
+    let seenPrompt = ''
+    let seenImageCount = 0
+    const worker = new IntakeWorker(source, store, {
+      root: dir,
+      runInspector: async (_s, _t, p) => makeVerdict(p),
+      invokeSecondLook: async ({ prompt, images }) => {
+        seenPrompt = prompt
+        seenImageCount = images?.length ?? 0
+        if (prompt.includes('FAIL: reload dropped sort order')) {
+          return {
+            criteria: [{ criterion_id: 'AC-01', confirmed: false, note: 'check.log shows FAIL: reload dropped sort order' }],
+            line_supported: false,
+            line_concern: 'Log proof contradicts the summary.',
+            concerns: [],
+            summary: 'Contradicted by log proof.',
+          }
+        }
+        return { criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }
+      },
+    })
+    worker.observeListed([{ id: 'p-101', key: 'DEMO-101', title: pkt.card_title }])
+    await worker.waitForIdle()
+    expect(seenPrompt).toContain('FAIL: reload dropped sort order back to default')
+    expect(seenImageCount).toBe(1)
+    expect(store.followUps().filter(f => !f.resolved_at).map(f => `${f.card_key}:${f.kind}`)).toEqual(['DEMO-101:disagreement'])
+    worker.stop()
+    store.close()
+
+    // Unopened proof forces confirmed: false on the criterion citing that proof
+    const dir2 = makeRoot()
+    const pkt2 = makePacket({
+      card_key: 'DEMO-102',
+      evidence: [
+        {
+          evidence_id: 'ev-unopen',
+          criterion_ids: ['AC-01'],
+          role: 'inspector',
+          environment: 'isolated',
+          reported_by: 'inspector:gpt-6.3-astra',
+          captured_at: '2026-12-26T10:05:00Z',
+          build_revision: 'rev-301',
+          source: { kind: 'jira_attachment', id: 'att-bad', url: null },
+          access: { status: 'available', reason: null },
+          media: [{ kind: 'file', url: 'https://example.invalid/bad.log', caption: 'bad.log' }],
+        },
+      ],
+    })
+    const source2 = new MemoryCardSource('live', [pkt2])
+    source2.listMedia = async () => [
+      { media_id: 'att-bad', card_key: 'DEMO-102', kind: 'attachment', filename: 'bad.log', mime_type: 'text/plain', access: 'available', access_reason: null, poster_url: null, media_url: '/m/att-bad', duration_s: null, size_bytes: 10, captured_at: '2026-12-26T10:05:00Z', current: true },
+    ]
+    source2.openMedia = async () => ({ status: 404, headers: {}, body: null, closedReason: 'attachment missing' })
+    const store2 = new TinsnipsStore(join(dir2, 'tinsnips.sqlite'))
+    const worker2 = new IntakeWorker(source2, store2, {
+      root: dir2,
+      runInspector: async (_s, _t, p) => makeVerdict(p),
+      invokeSecondLook: async () => ({
+        criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'Blindly confirmed' }],
+        line_supported: true,
+        line_concern: null,
+        concerns: [],
+        summary: 'ok',
+      }),
+    })
+    worker2.observeListed([{ id: 'p-102', key: 'DEMO-102', title: pkt2.card_title }])
+    await worker2.waitForIdle()
+    expect(store2.followUps().filter(f => !f.resolved_at).map(f => `${f.card_key}:${f.kind}`)).toEqual(['DEMO-102:disagreement'])
+    worker2.stop()
+    store2.close()
+  })
+
+  it('repair 2: reads 120 listed cards only once per unchanged lastEdited across polls and restarts', async () => {
+    const dir = makeRoot()
+    const packets = Array.from({ length: 120 }, (_, i) =>
+      makePacket({ card_key: `DEMO-${1000 + i}`, review_cycle_id: `rc-${i}`, packet_version: `pkt-${i}-1`, card_title: `Card ${i}` }))
+    const source = new MemoryCardSource('live', packets)
+    let readCalls = 0
+    const origReadPacket = source.readPacket.bind(source)
+    source.readPacket = async target => {
+      readCalls++
+      return origReadPacket(target)
+    }
+
+    const dbPath = join(dir, 'tinsnips.sqlite')
+    const store = new TinsnipsStore(dbPath)
+    let ranJobs = 0
+    const worker = new IntakeWorker(source, store, {
+      root: dir,
+      runInspector: async (_s, _t, p) => {
+        ranJobs++
+        return makeVerdict(p)
+      },
+      invokeSecondLook: async () => ({ criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }),
+    })
+
+    const targets = packets.map((p, i) => ({ id: `id-${i}`, key: p.card_key, title: p.card_title, lastEdited: '2026-12-26T10:00:00Z' }))
+    worker.observeListed(targets.slice(0, 1))
+    await worker.waitForIdle()
+    expect(ranJobs).toBe(1)
+
+    readCalls = 0
+    // Poll all 120 targets once -> initial sync reads each unseen card at most once + reads during job execution.
+    worker.observeListed(targets)
+    await worker.waitForIdle()
+    const afterFirstFullDrain = readCalls
+    expect(afterFirstFullDrain).toBeLessThan(600)
+
+    // Repeat observeListed 5 times with unchanged lastEdited -> 0 extra source.readPacket calls!
+    readCalls = 0
+    for (let n = 0; n < 5; n++) {
+      worker.observeListed(targets)
+      await worker.waitForIdle()
+    }
+    expect(readCalls).toBe(0)
+    worker.stop()
+    store.close()
+
+    // Simulate server restart: unchanged lastEdited still causes 0 readPacket calls.
+    const store2 = new TinsnipsStore(dbPath)
+    const worker2 = new IntakeWorker(source, store2, {
+      root: dir,
+      runInspector: async (_s, _t, p) => makeVerdict(p),
+      invokeSecondLook: async () => ({ criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }),
+    })
+    readCalls = 0
+    worker2.observeListed(targets)
+    await worker2.waitForIdle()
+    expect(readCalls).toBe(0)
+    worker2.stop()
+    store2.close()
+  }, 30_000)
+
+  it('repair 3: quota pauses line without counting attempt or follow-up; normal errors get 1 extra try on restart or new day', async () => {
+    const dir = makeRoot()
+    const pkt = makePacket({ card_key: 'DEMO-350' })
+    const source = new MemoryCardSource('live', [pkt])
+    const dbPath = join(dir, 'tinsnips.sqlite')
+    const store1 = new TinsnipsStore(dbPath)
+    let nowMs = Date.parse('2026-12-26T10:00:00Z')
+    let quotaHits = 0
+    const worker1 = new IntakeWorker(source, store1, {
+      root: dir,
+      quotaDelaysMs: [300_000, 1_800_000, 7_200_000],
+      now: () => nowMs,
+      runInspector: async (_s, _t, p) => {
+        quotaHits++
+        if (quotaHits === 1) throw new Error('429 quota exceeded')
+        return makeVerdict(p)
+      },
+      invokeSecondLook: async () => ({ criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }),
+    })
+    worker1.observeListed([{ id: 'p-350', key: 'DEMO-350', title: pkt.card_title }])
+    await worker1.waitForIdle()
+    const vKey = intakeVersionKey(pkt)
+    expect(quotaHits).toBe(1)
+    expect(store1.intakeJob(vKey)?.state).toBe('queued')
+    expect(store1.intakeJob(vKey)?.attempts).toBe(0)
+    expect(store1.intakeJob(vKey)?.quota_pauses).toBe(1)
+    expect(store1.followUps().filter(f => !f.resolved_at)).toEqual([])
+    expect(Date.parse(store1.getQuotaPausedUntil()!)).toBe(nowMs + 300_000)
+
+    // Advancing past pause lets the queued card complete cleanly.
+    nowMs += 300_001
+    worker1.wake()
+    await worker1.waitForIdle()
+    expect(store1.intakeJob(vKey)?.state).toBe('completed')
+    worker1.stop()
+
+    // Normal failure exhausts 3 retries -> follow_up, then restart and new UTC day each grant one more try.
+    const pktFail = makePacket({ card_key: 'DEMO-351', review_cycle_id: 'rc-351', packet_version: 'pkt-351-1' })
+    source.replace([pkt, pktFail])
+    let failAttempts = 0
+    const workerFail = new IntakeWorker(source, store1, {
+      root: dir,
+      retryDelaysMs: [5, 5, 5],
+      now: () => nowMs,
+      runInspector: async (_s, _t, p) => {
+        failAttempts++
+        if (failAttempts <= 4) throw new Error('transient model error')
+        return makeVerdict(p)
+      },
+      invokeSecondLook: async () => ({ criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }),
+    })
+    workerFail.observeListed([{ id: 'p-351', key: 'DEMO-351', title: pktFail.card_title }])
+    for (let i = 0; i < 4; i++) {
+      await workerFail.waitForIdle()
+      nowMs += 10
+      workerFail.wake()
+    }
+    await workerFail.waitForIdle()
+    const failKey = intakeVersionKey(pktFail)
+    expect(failAttempts).toBe(4)
+    expect(store1.intakeJob(failKey)?.state).toBe('follow_up')
+    workerFail.stop()
+    store1.close()
+
+    // Reopen next day: requeueFollowUpsOnNewDay gives one more try and completes.
+    const storeNext = new TinsnipsStore(dbPath)
+    const nextDayWorker = new IntakeWorker(source, storeNext, {
+      root: dir,
+      now: () => nowMs + 86_400_000,
+      runInspector: async (_s, _t, p) => makeVerdict(p),
+      invokeSecondLook: async () => ({ criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }),
+    })
+    nextDayWorker.observeListed([{ id: 'p-351', key: 'DEMO-351', title: pktFail.card_title }])
+    await nextDayWorker.waitForIdle()
+    expect(storeNext.intakeJob(failKey)?.state).toBe('completed')
+    nextDayWorker.stop()
+    storeNext.close()
+  })
+
+  it('repairs 4, 5, 6: test_identity scopes cards, hidden TEST CARD skipped on live, A->B->A resurrects, delisted card cancelled', async () => {
+    // Point 4a: test_identity.cards limits intake
+    const dirTest = makeRoot({ tinsnips: { test_identity: { name: 'bot', cards: ['TEST-901'] } } })
+    const testPkt = makePacket({ card_key: 'TEST-901', card_title: 'TEST CARD alpha' })
+    const realPkt = makePacket({ card_key: 'REAL-902', card_title: 'Real customer card' })
+    const storeTest = new TinsnipsStore(join(dirTest, 't.sqlite'))
+    const reviewedKeys: string[] = []
+    const workerTest = new IntakeWorker(new MemoryCardSource('live', [testPkt, realPkt]), storeTest, {
+      root: dirTest,
+      runInspector: async (_s, _t, p) => { reviewedKeys.push(p.card_key); return makeVerdict(p) },
+      invokeSecondLook: async () => ({ criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }),
+    })
+    workerTest.observeListed([
+      { id: '1', key: 'TEST-901', title: testPkt.card_title },
+      { id: '2', key: 'REAL-902', title: realPkt.card_title },
+    ])
+    await workerTest.waitForIdle()
+    expect(reviewedKeys).toEqual(['TEST-901'])
+    workerTest.stop()
+    storeTest.close()
+
+    // Point 4b: normal live server skips hidden TEST CARD unless listed in live_action_cards
+    const dirLive = makeRoot()
+    const hiddenPkt = makePacket({ card_key: 'HIDDEN-903', card_title: 'TEST CARD hidden' })
+    const visiblePkt = makePacket({ card_key: 'VIS-904', card_title: 'Visible card' })
+    const storeLive = new TinsnipsStore(join(dirLive, 'l.sqlite'))
+    const liveKeys: string[] = []
+    const workerLive = new IntakeWorker(new MemoryCardSource('live', [hiddenPkt, visiblePkt]), storeLive, {
+      root: dirLive,
+      runInspector: async (_s, _t, p) => { liveKeys.push(p.card_key); return makeVerdict(p) },
+      invokeSecondLook: async () => ({ criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }),
+    })
+    workerLive.observeListed([
+      { id: '1', key: 'HIDDEN-903', title: hiddenPkt.card_title },
+      { id: '2', key: 'VIS-904', title: visiblePkt.card_title },
+    ])
+    await workerLive.waitForIdle()
+    expect(liveKeys).toEqual(['VIS-904'])
+    workerLive.stop()
+    storeLive.close()
+
+    // Point 5: A -> B -> A resurrects superseded A without verdict
+    const dirRes = makeRoot()
+    const storeRes = new TinsnipsStore(join(dirRes, 'r.sqlite'))
+    const pA = makePacket({ card_key: 'DEMO-RES', review_cycle_id: 'rc-1', packet_version: 'vA' })
+    const pB = makePacket({ card_key: 'DEMO-RES', review_cycle_id: 'rc-1', packet_version: 'vB' })
+    const kA = intakeVersionKey(pA)
+    const kB = intakeVersionKey(pB)
+    storeRes.enqueueIntakeJob({ version_key: kA, card_key: 'DEMO-RES', review_cycle_id: 'rc-1', packet_version: 'vA', text_version: pA.card_title, comments_hash: 'h' })
+    storeRes.enqueueIntakeJob({ version_key: kB, card_key: 'DEMO-RES', review_cycle_id: 'rc-1', packet_version: 'vB', text_version: pB.card_title, comments_hash: 'h' })
+    expect(storeRes.intakeJob(kA)?.state).toBe('superseded')
+    storeRes.enqueueIntakeJob({ version_key: kA, card_key: 'DEMO-RES', review_cycle_id: 'rc-1', packet_version: 'vA', text_version: pA.card_title, comments_hash: 'h' })
+    expect(storeRes.intakeJob(kA)?.state).toBe('queued')
+    expect(storeRes.intakeJob(kB)?.state).toBe('superseded')
+    storeRes.close()
+
+    // Point 6: card leaves current list before processJob -> cancelled, 0 model runs, 0 follow-up
+    const dirDel = makeRoot()
+    const delPkt = makePacket({ card_key: 'DEMO-DEL' })
+    const delSrc = new MemoryCardSource('live', [delPkt])
+    const storeDel = new TinsnipsStore(join(dirDel, 'd.sqlite'))
+    let delRuns = 0
+    const workerDel = new IntakeWorker(delSrc, storeDel, {
+      root: dirDel,
+      runInspector: async (_s, _t, p) => { delRuns++; return makeVerdict(p) },
+      invokeSecondLook: async () => ({ criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }),
+    })
+    storeDel.enqueueIntakeJob({ version_key: intakeVersionKey(delPkt), card_key: 'DEMO-DEL', review_cycle_id: delPkt.review_cycle_id, packet_version: delPkt.packet_version, text_version: delPkt.card_title, comments_hash: 'h' })
+    workerDel.observeListed([])
+    await workerDel.waitForIdle()
+    expect(delRuns).toBe(0)
+    expect(storeDel.followUps().filter(f => !f.resolved_at)).toEqual([])
+    expect(storeDel.intakeJob(intakeVersionKey(delPkt))?.state).toBe('superseded')
+    workerDel.stop()
+    storeDel.close()
+  })
+
+  it('repairs 7 & 8: missing proof/fault before owner question, missing topic/kind or >20-word line re-asks then fails, visual without secondLook hidden', async () => {
+    // Point 7: return or gathering + owner question -> follow_up naming question
+    const pktReturnQ = makePacket({
+      card_key: 'DEMO-701',
+      findings: [{ criterion_id: 'AC-01', state: 'fail', basis: 'independent', verifier: 'inspector:a', checked_at: '2026-12-26T10:06:00Z', evidence_ids: [], note: 'Sort button fails on Safari.' }],
+      recommendation: { action: 'return', destination: 'Queued', eligible: false, blockers: ['Sort fails'], remaining_question: 'Keep old sort fallback?', intent: 'Return for fix.', unmet_criterion_ids: ['AC-01'] },
+    })
+    const verdictReturnQ = makeVerdict(pktReturnQ, { recommendation: pktReturnQ.recommendation, open_question: 'Keep old sort fallback?' })
+    const slReturnQ = makeSecondLook(pktReturnQ, verdictReturnQ)
+    const ruleReturn = evaluateBulkRule({
+      packet: pktReturnQ, readStatus: 'found', readComplete: true, hold: null, verdict: verdictReturnQ, secondLook: slReturnQ, skip: null, snipState: null,
+    })
+    expect(ruleReturn.bucket).toBe('follow_up')
+    if (ruleReturn.bucket === 'follow_up') {
+      expect(ruleReturn.followUp.reason).toContain('Keep old sort fallback?')
+    }
+
+    const pktGatherQ = makePacket({
+      card_key: 'DEMO-702',
+      recommendation: { action: 'gathering', destination: null, eligible: false, blockers: ['Missing Safari screenshot.'], remaining_question: 'Should we warn the user?', intent: 'Need screenshot.', unmet_criterion_ids: ['AC-01'] },
+    })
+    const verdictGatherQ = makeVerdict(pktGatherQ, { recommendation: pktGatherQ.recommendation })
+    const ruleGather = evaluateBulkRule({
+      packet: pktGatherQ, readStatus: 'found', readComplete: true, hold: null, verdict: verdictGatherQ, secondLook: makeSecondLook(pktGatherQ, verdictGatherQ), skip: null, snipState: null,
+    })
+    expect(ruleGather.bucket).toBe('follow_up')
+    if (ruleGather.bucket === 'follow_up') {
+      expect(ruleGather.followUp.reason).toContain('Should we warn the user?')
+    }
+
+    // Second look not confirmed on needs_owner -> still follow_up
+    const pktSlFail = makePacket({
+      card_key: 'DEMO-703',
+      recommendation: { action: 'needs_owner', destination: 'Done', eligible: false, blockers: [], remaining_question: 'Pick layout A or B?', intent: 'Choice.', unmet_criterion_ids: [] },
+    })
+    const vSlFail = makeVerdict(pktSlFail, { recommendation: pktSlFail.recommendation })
+    const slFail = makeSecondLook(pktSlFail, vSlFail, { criteria: [{ criterion_id: 'AC-01', confirmed: false, note: 'Proof does not cover AC-01.' }] })
+    expect(evaluateBulkRule({
+      packet: pktSlFail, readStatus: 'found', readComplete: true, hold: null, verdict: vSlFail, secondLook: slFail, skip: null, snipState: null,
+    })).toMatchObject({ bucket: 'follow_up' })
+
+    // Point 8: visual/hard/simple with no secondLook -> hidden ('in_work')
+    const pktVisual = makePacket({ card_key: 'DEMO-801' })
+    const vVisual = makeVerdict(pktVisual, { card_kind: 'visual' })
+    expect(evaluateBulkRule({
+      packet: pktVisual, readStatus: 'found', readComplete: true, hold: null, verdict: vVisual, secondLook: null, skip: null, snipState: null,
+    })).toMatchObject({ bucket: 'in_work', eligible: false })
+
+    // Point 8: missing topic or >20-word line asks once more; still invalid fails run instead of guessing/truncating
+    const dir = makeRoot()
+    const pktBad = makePacket({ card_key: 'DEMO-802' })
+    const store = new TinsnipsStore(join(dir, 't.sqlite'))
+    let badCalls = 0
+    const worker = new IntakeWorker(new MemoryCardSource('live', [pktBad]), store, {
+      root: dir,
+      retryDelaysMs: [60_000, 60_000, 60_000],
+      runInspector: async (_s, _t, p) => {
+        badCalls++
+        const tooLong = Array.from({ length: 24 }, (_, idx) => `word${idx + 1}`).join(' ')
+        return makeVerdict(p, { topic: undefined, card_kind: undefined, line: tooLong })
+      },
+      invokeSecondLook: async () => ({ criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }),
+    })
+    worker.observeListed([{ id: 'p-802', key: 'DEMO-802', title: pktBad.card_title }])
+    await worker.waitForIdle()
+    expect(badCalls).toBe(2)
+    expect(store.intakeJob(intakeVersionKey(pktBad))?.state).toBe('retry_wait')
+    worker.stop()
+    store.close()
+  })
+
+  it('repairs 9 & 10: prepareApproval allows hold.kind decision for single; Skip/Snip/SendBack cause 0 model runs and skipped card stays at end', async () => {
+    const dir = makeRoot({
+      ask: { ownerLogins: ['owner@example.ts.net'] },
+      tinsnips: {
+        intake: true,
+        liveActions: true,
+        no_write_hosts: ['demo-computer'],
+        live_action_cards: ['DEMO-901', 'DEMO-902', 'DEMO-903', 'DEMO-904', 'DEMO-905'],
+      },
+    })
+    const pktDecision = makePacket({ card_key: 'DEMO-901', card_title: 'Owner choice card' })
+    const pktSkip = makePacket({ card_key: 'DEMO-902', card_title: 'Skip me card' })
+    const source = Object.assign(new MemoryCardSource('live', [pktDecision, pktSkip]), {
+      jiraTarget: fakeTargetWork(),
+      readFacts: async (target: { key: string }) => ({ area: 'Review', card_url: `https://example.invalid/browse/${target.key}`, parent: null, has_blocker: false }),
+    })
+    source.readHold = async target => target.key === 'DEMO-901' ? { kind: 'decision', text: 'Ship with banner?' } : null
+    const store = new TinsnipsStore(join(dir, 't.sqlite'))
+    let modelRuns = 0
+    const whois = async () => ({ Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } })
+    const api = new TinsnipsApi(source, new MemoryCardSource('isolated', []), store, dir, new TinsnipsStore(join(dir, 'iso.sqlite')), undefined, {
+      whois,
+      intake: {
+        runInspector: async (_s, _t, p) => { modelRuns++; return makeVerdict(p) },
+        invokeSecondLook: async () => ({ criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }),
+      },
+    })
+
+    // Seed initial queue -> both cards reviewed once
+    await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')
+    await api.intake!.waitForIdle()
+    const initialModelRuns = modelRuns
+    expect(initialModelRuns).toBe(2)
+
+    const q = (await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')).json.data as TinsnipsQueueAnswer
+    const decisionRow = q.cards.find(c => c.card_key === 'DEMO-901')!
+    expect(decisionRow.bucket).toBe('needs_input')
+    expect(decisionRow.hold).toEqual({ kind: 'decision', text: 'Ship with banner?' })
+
+    // Repair 9: prepareApproval single succeeds on hold.kind === 'decision'
+    const sel = await invokeApi(api, 'POST', '/api/tinsnips/selection', {
+      scope: 'live',
+      snapshot_id: q.snapshot_id,
+      operation_id: 'sel-901',
+      purpose: 'single',
+      filter: null,
+      items: [{
+        card_key: decisionRow.card_key,
+        packet_version: decisionRow.packet_version,
+        text_version: decisionRow.text_version,
+        result_version: decisionRow.result_version,
+        comment_marks: decisionRow.comment_marks,
+        verdict_at: decisionRow.verdict_at,
+        question: decisionRow.owner_question ?? null,
+      }],
+    })
+    expect(sel.status).toBe(200)
+    const apr = await invokeApi(api, 'POST', '/api/tinsnips/approve', {
+      scope: 'live',
+      operation_id: 'apr-901',
+      selection_id: (sel.json.data as { selection_id: string }).selection_id,
+      confirmed: true,
+    })
+    expect(apr.status).toBe(200)
+    expect((apr.json.data as { items: Array<{ result: string }> }).items[0]?.result).toBe('accepted')
+
+    // Repair 10: Skip a card -> 0 new model runs and card stays in Individual (skipped at end)
+    const skipRow = q.cards.find(c => c.card_key === 'DEMO-902')!
+    modelRuns = 0
+    const skipRes = await invokeApi(api, 'POST', '/api/tinsnips/skip', {
+      scope: 'live',
+      operation_id: 'skip-902',
+      card_key: 'DEMO-902',
+      path: 'later',
+      review_cycle_id: skipRow.review_cycle_id!,
+      packet_version: skipRow.packet_version!,
+      result_version: skipRow.result_version,
+    })
+    expect(skipRes.status).toBe(200)
+    const qAfterSkip = (await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live')).json.data as TinsnipsQueueAnswer
+    await api.intake!.waitForIdle()
+    expect(modelRuns).toBe(0)
+    expect(qAfterSkip.cards.at(-1)).toMatchObject({ card_key: 'DEMO-902', bucket: 'skipped' })
+
+    // Also on a fresh unseen card with Skip, Make Snip, and Send Back: 0 model runs
+    const pktOwn = makePacket({ card_key: 'DEMO-903', card_title: 'Unreviewed skipped card', review_cycle_id: 'rc-903', packet_version: 'pkt-903-1' })
+    const pktSnip = makePacket({ card_key: 'DEMO-904', card_title: 'Unreviewed snip card', review_cycle_id: 'rc-904', packet_version: 'pkt-904-1' })
+    source.replace([pktOwn, pktSnip])
+    await invokeApi(api, 'POST', '/api/tinsnips/skip', {
+      scope: 'live',
+      operation_id: 'skip-903',
+      card_key: 'DEMO-903',
+      path: 'later',
+      review_cycle_id: pktOwn.review_cycle_id,
+      packet_version: pktOwn.packet_version,
+      result_version: 'rv-any',
+    })
+    await invokeApi(api, 'POST', '/api/tinsnips/snip', {
+      scope: 'live',
+      card_key: 'DEMO-904',
+      operation_id: 'snip-904',
+      review_cycle_id: pktSnip.review_cycle_id,
+      packet_version: pktSnip.packet_version,
+    })
+    await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')
+    await api.intake!.waitForIdle()
+    expect(modelRuns).toBe(0)
+
+    // Send Back with its note on reviewed card causes 0 model runs even if board still lists packet
+    const sbRow = q.cards.find(c => c.card_key === 'DEMO-901')!
+    const pktBack = makePacket({ card_key: 'DEMO-905', card_title: 'Send back card', review_cycle_id: 'rc-905', packet_version: 'pkt-905-1' })
+    const vBack = makeVerdict(pktBack)
+    source.replace([pktBack])
+    store.saveVerdict('DEMO-905', vBack)
+    const qBack = (await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')).json.data as TinsnipsQueueAnswer
+    const rowBack = qBack.cards.find(c => c.card_key === 'DEMO-905')
+    if (rowBack?.review_cycle_id && rowBack.packet_version) {
+      await invokeApi(api, 'POST', '/api/tinsnips/skip', {
+        scope: 'live',
+        operation_id: 'sb-905',
+        card_key: 'DEMO-905',
+        path: 'request_changes',
+        reason: 'Button still overlaps on mobile.',
+        review_cycle_id: rowBack.review_cycle_id,
+        packet_version: rowBack.packet_version,
+        result_version: rowBack.result_version,
+        verdict_at: rowBack.verdict_at,
+        text_version: rowBack.text_version,
+        comment_marks: rowBack.comment_marks,
+      })
+      modelRuns = 0
+      await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')
+      await api.intake!.waitForIdle()
+      expect(modelRuns).toBe(0)
+    }
+    void sbRow
+
+    api.intake!.stop()
+    store.close()
   })
 })

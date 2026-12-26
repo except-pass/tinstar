@@ -129,9 +129,12 @@ export function cardReadComplete(packet: ReviewPacket): boolean {
   return true
 }
 
+export const isCardReadComplete = (packet: ReviewPacket | null | undefined, hold: TinsnipsHold | null): boolean =>
+  Boolean(packet && cardReadComplete(packet) && hold?.kind !== 'unreadable')
+
 /** Jira names no web address and no blocker state when it refused the facts. */
 const readComplete = (packet: ReviewPacket, hold: TinsnipsHold | null, facts: CardFacts | null, source: CardSource) =>
-  cardReadComplete(packet) && hold?.kind !== 'unreadable' && (!source.jiraTarget || !source.readFacts
+  isCardReadComplete(packet, hold) && (!source.jiraTarget || !source.readFacts
     || Boolean(facts?.card_url) || facts?.has_blocker !== undefined)
 
 /** Clips help to read a card. Without them the card stays open. */
