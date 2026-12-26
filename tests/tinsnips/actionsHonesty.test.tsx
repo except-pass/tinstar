@@ -120,7 +120,8 @@ describe('TinSnips action honesty', () => {
       throw new Error('This card is on hold.')
     }
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     const nextDialog = await screen.findByRole('dialog', { name: 'Hold sample checkout until production verification' })
     expect(within(nextDialog).getByText('This card is on hold.')).toBeInTheDocument()
@@ -147,7 +148,8 @@ describe('TinSnips action honesty', () => {
       release = () => reject(new UnknownOutcome('The write answer was lost.'))
     })
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     expect(await screen.findByRole('dialog', { name: 'Hold sample checkout until production verification' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled()
@@ -163,8 +165,12 @@ describe('TinSnips action honesty', () => {
     expect(client.approveCalls[1]).toEqual(first)
   })
 
-  it('moves on from a card before refusal, keeps failed cards out of accepted, and counts batch receipts by result', async () => {
-    const queue = liveQueue()
+  it('moves on from a card before refusal, keeps failed cards out of accepted, and shows Retry per failed topic card', async () => {
+    const queue = liveQueue({
+      cards: SAMPLE_QUEUE.cards.map(card =>
+        card.id === 'DEMO-202' || card.id === 'DEMO-203' ? { ...card, topic: 'Export' } : { ...card },
+      ),
+    })
     const client = new FakeClient(queue, detailsFromQueue(queue))
     client.approveImpl = async (items) => {
       if (items.length === 1) return [receipt(items[0]!.id, 'failed', 'The review cycle changed.')]
@@ -174,22 +180,17 @@ describe('TinSnips action honesty', () => {
       ]
     }
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     expect(await screen.findByText('The review cycle changed.')).toBeInTheDocument()
-    expect(screen.getByRole('dialog', { name: 'Hold sample checkout until production verification' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /Queue/ }))
 
-    fireEvent.click(screen.getByRole('button', { name: /Approve 2/ }))
-    afterDoubleTap()
-    const confirm = screen.getAllByRole('button', { name: /Approve 2/ }).at(-1)!
-    fireEvent.click(confirm)
-    expect(await screen.findByText('1 accepted, 1 skipped')).toBeInTheDocument()
-    const receipts = screen.getByRole('dialog', { name: /accepted, 1 skipped/ })
-    expect(within(receipts).getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
-    expect(within(receipts).getByText('Hold sample checkout until production verification')).toBeInTheDocument()
-    expect(within(receipts).getByText(/Card changed after selection/)).toBeInTheDocument()
-    expect(screen.queryByText('DEMO-202 DEMO-202')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /^Bulk/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Accept 2 cards' }))
+    expect(await screen.findByText('1 of 5 accepted · 0 saving')).toBeInTheDocument()
+    expect(screen.getByText('DEMO-203 didn’t save')).toBeInTheDocument()
+    expect(screen.queryByText('DEMO-202 didn’t save')).toBeNull()
   })
 
   it('hides actions until the opened card matches the progress counter', async () => {
@@ -205,7 +206,8 @@ describe('TinSnips action honesty', () => {
       return client.cardAnswer(cardId)
     }
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     expect(await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
     expect(await screen.findByText('2 of 2')).toBeInTheDocument()
@@ -236,7 +238,8 @@ describe('TinSnips action honesty', () => {
       return client.cardAnswer(cardId)
     }
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     await waitFor(() => expect(queueReads).toBeGreaterThan(1))
     expect(await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })).toBeInTheDocument()
     expect(screen.queryByText('This card changed. Take a fresh look before you decide.')).toBeNull()
@@ -249,7 +252,8 @@ describe('TinSnips action honesty', () => {
     let list = (_next: QueueAnswer) => {}
     client.loadQueue = (async (_count?: unknown, fresh?: boolean) => fresh ? new Promise<QueueAnswer>(resolve => { list = resolve }) : queue) as typeof client.loadQueue
     render(<TinSnipsApp client={client} />)
-    const row = await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' })
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    const row = await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ })
     await act(async () => { fireEvent.click(row) })
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Queue' })) })
     let read = () => {}
@@ -274,7 +278,8 @@ describe('TinSnips action honesty', () => {
       throw Object.assign(new Error('Card DEMO-202 is not in the current queue'), { status: 404 })
     }
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     expect(await screen.findByText('Card DEMO-202 is not in the current queue')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull()
   })
@@ -285,10 +290,11 @@ describe('TinSnips action honesty', () => {
     details['DEMO-202'] = detailFor('DEMO-202', { packetVersion: 'pkt-demo-202-changed' })
     const client = new FakeClient(queue, details)
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     expect(await screen.findByText('This card changed. Take a fresh look before you decide.')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /Queue/ }))
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     expect(await screen.findByText('This card changed. Take a fresh look before you decide.')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
     expect(client.approveCalls).toHaveLength(0)
@@ -300,7 +306,8 @@ describe('TinSnips action honesty', () => {
     const client = new FakeClient(queue, detailsFromQueue(queue))
     client.approveImpl = async () => { throw new SelectionChanged() }
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     expect(await screen.findByText('This card changed. Take a fresh look before you decide.')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Look again' })).toBeInTheDocument()
@@ -312,7 +319,8 @@ describe('TinSnips action honesty', () => {
     const client = new FakeClient(queue, detailsFromQueue(queue))
     client.skipImpl = async (input) => ({ ...receipt(input.cardId, 'skipped'), reason: 'Make the third row clearer.' })
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
     fireEvent.click(screen.getByRole('button', { name: /Send back/ }))
     fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Make the third row clearer.' } })
@@ -331,37 +339,42 @@ describe('TinSnips action honesty', () => {
     details['DEMO-202'] = detailFor('DEMO-202', { destination: null })
     const client = new FakeClient(queue, details)
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     expect(await screen.findByText('No destination recorded.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
     expect(screen.queryByText('Done')).not.toBeInTheDocument()
   })
 
-  it('disables Approve when live actions are off and shows the notice in the batch dialog', async () => {
+  it('disables Approve when live actions are off and shows the notice in Bulk', async () => {
     const queue = liveQueue({
       liveActionsEnabled: false,
       liveActionsNotice: 'Live actions are switched off.',
+      cards: SAMPLE_QUEUE.cards.map(card =>
+        card.id === 'DEMO-202' || card.id === 'DEMO-203' ? { ...card, topic: 'Export' } : { ...card },
+      ),
     })
     const client = new FakeClient(queue, detailsFromQueue(queue))
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
-    const detail = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })
+    expect(await screen.findByText('Live actions are switched off.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Accept 2 cards' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
+    const detail = await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
     expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Skip' })).not.toBeInTheDocument()
     fireEvent.pointerDown(detail, { pointerType: 'touch', clientX: 200, clientY: 100 })
     fireEvent.pointerUp(detail, { pointerType: 'touch', clientX: 10, clientY: 100 })
-    expect(screen.queryByText('Skip DEMO-202?')).not.toBeInTheDocument()
+    expect(screen.queryByText('Skip DEMO-201?')).not.toBeInTheDocument()
     expect(within(detail).getByText('Live actions are switched off.')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /Queue/ }))
-    expect(screen.queryByRole('button', { name: /Approve 2/ })).not.toBeInTheDocument()
-    expect(screen.getByText('Live actions are switched off.')).toBeInTheDocument()
   })
 
   it('shows why this device may not decide in place of the buttons', async () => {
     const notice = "Decisions are only possible from the owner's own phone or computer. This one is demo-computer."
     const queue = liveQueue({ liveActionsEnabled: false, liveActionsNotice: notice })
     render(<TinSnipsApp client={new FakeClient(queue, detailsFromQueue(queue))} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     const detail = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })
     expect(within(detail).getByText(notice)).toBeInTheDocument()
     expect(within(detail).queryByText(/Approval moves this card/)).toBeNull()
@@ -369,9 +382,11 @@ describe('TinSnips action honesty', () => {
     expect(screen.queryByRole('button', { name: 'Skip' })).not.toBeInTheDocument()
   })
 
-  it('uses the eligible recommended list for the count, the button and the dialog', async () => {
+  it('uses the eligible recommended list for the topic count and button', async () => {
     const cards = SAMPLE_QUEUE.cards.map((card) =>
-      card.id === 'DEMO-203' ? { ...card, batchEligible: false } : { ...card },
+      card.id === 'DEMO-202' ? { ...card, topic: 'Export' }
+        : card.id === 'DEMO-203' ? { ...card, topic: 'Export', batchEligible: false }
+          : { ...card },
     )
     const queue = liveQueue({
       cards,
@@ -379,33 +394,31 @@ describe('TinSnips action honesty', () => {
     })
     const client = new FakeClient(queue, detailsFromQueue(queue))
     render(<TinSnipsApp client={client} />)
-    expect(await screen.findByRole('button', { name: /Approve 1/ })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /Approve 5/ })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /Approve 1/ }))
-    const dialog = screen.getByRole('dialog', { name: 'Approve 1 card?' })
-    expect(within(dialog).getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
-    expect(within(dialog).queryByText('Hold sample checkout until production verification')).not.toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Accept 1 card' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Accept 5 cards' })).not.toBeInTheDocument()
+    expect(screen.getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
+    expect(screen.queryByText('Hold sample checkout until production verification')).not.toBeInTheDocument()
   })
 
-  it('starts a new batch after removal and keeps batch rules for the last card', async () => {
-    const queue = liveQueue()
+  it('retries a failed topic card without resending already-accepted cards', async () => {
+    const queue = liveQueue({
+      cards: SAMPLE_QUEUE.cards.map(card =>
+        card.id === 'DEMO-202' || card.id === 'DEMO-203' ? { ...card, topic: 'Export' } : { ...card },
+      ),
+    })
     const client = new FakeClient(queue, detailsFromQueue(queue))
     client.approveImpl = async () => { throw new Error('Lost answer') }
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('button', { name: 'Approve 2' }))
-    const dialog = within(screen.getByRole('dialog'))
-    afterDoubleTap()
-    fireEvent.click(dialog.getByRole('button', { name: 'Approve 2' }))
-    await dialog.findByText('Lost answer')
-    fireEvent.click(dialog.getByText(/View selected/))
-    fireEvent.click(dialog.getAllByText('Remove')[0]!)
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept 2 cards' }))
+    expect(await screen.findByText('DEMO-202 didn’t save')).toBeInTheDocument()
+    expect(screen.getByText('DEMO-203 didn’t save')).toBeInTheDocument()
     client.approveImpl = async (items, _snapshot, _intent, purpose) => {
       expect(items.map(item => item.id)).toEqual(['DEMO-203'])
       expect(purpose).toBe('batch')
       return [receipt('DEMO-203', 'accepted')]
     }
-    fireEvent.click(dialog.getByRole('button', { name: 'Approve 1' }))
-    await dialog.findByText(/1 accepted/)
+    fireEvent.click(screen.getAllByRole('button', { name: 'Retry' })[1]!)
+    await waitFor(() => expect(screen.queryByText('DEMO-203 didn’t save')).toBeNull())
     expect(client.approveCalls[1]).not.toEqual(client.approveCalls[0])
   })
 
@@ -414,7 +427,8 @@ describe('TinSnips action honesty', () => {
     const client = new FakeClient(queue, detailsFromQueue(queue))
     client.skipImpl = async () => { throw new Error('Lost answer') }
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('button', { name: 'Review' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
     fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
     fireEvent.click(screen.getByText('Review later'))
     await screen.findByText('Lost answer')
@@ -431,7 +445,8 @@ describe('TinSnips action honesty', () => {
     const client = new FakeClient(queue, detailsFromQueue(queue))
     const reads = vi.spyOn(client, 'loadQueue')
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByText('Hold sample checkout until production verification'))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Hold sample checkout until production verification/ }))
     await screen.findByRole('button', { name: 'Approve' })
     client.queue = { ...queue, cards: queue.cards.filter(card => card.id !== 'DEMO-203') }
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
@@ -443,7 +458,8 @@ describe('TinSnips action honesty', () => {
     const queue = liveQueue()
     const client = new FakeClient(queue, detailsFromQueue(queue))
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByText('Hold sample checkout until production verification'))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Hold sample checkout until production verification/ }))
     client.loadQueue = async () => { throw new Error('Queue offline') }
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     await screen.findByText(/Could not refresh the list\./)
@@ -456,7 +472,8 @@ describe('TinSnips action honesty', () => {
     const details = detailsFromQueue(queue)
     const client = new FakeClient(queue, details)
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByText('Keep sample export jobs idempotent'))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     fireEvent.click(await screen.findByText('more'))
     fireEvent.click(await screen.findByText(/Checks and evidence/))
     const refresh = await screen.findByText('Refresh evidence')
@@ -485,8 +502,12 @@ describe('TinSnips action honesty', () => {
   })
 })
 
-it('keeps removed cards out of the selection after closing batch receipts', async () => {
-  const queue = liveQueue()
+it('moves unticked topic cards to Individual immediately when accepting the topic', async () => {
+  const queue = liveQueue({
+    cards: SAMPLE_QUEUE.cards.map(card =>
+      card.id === 'DEMO-202' || card.id === 'DEMO-203' ? { ...card, topic: 'Export' } : { ...card },
+    ),
+  })
   const client = new FakeClient(queue, detailsFromQueue(queue))
   client.approveImpl = async items => {
     expect(items.map(item => item.id)).toEqual(['DEMO-203'])
@@ -494,16 +515,11 @@ it('keeps removed cards out of the selection after closing batch receipts', asyn
     return [receipt('DEMO-203', 'accepted')]
   }
   render(<TinSnipsApp client={client} />)
-  fireEvent.click(await screen.findByRole('button', { name: 'Approve 2' }))
-  const dialog = within(screen.getByRole('dialog'))
-  fireEvent.click(dialog.getByText(/View selected/))
-  fireEvent.click(dialog.getAllByText('Remove')[0]!)
-  afterDoubleTap()
-  fireEvent.click(dialog.getByRole('button', { name: 'Approve 1' }))
-  await dialog.findByText('1 accepted')
-  fireEvent.click(dialog.getByText('Close'))
-  expect(await screen.findByRole('button', { name: 'Approve 0' })).toBeDisabled()
-  expect(screen.getByText('Select all 1 recommended cards')).toBeInTheDocument()
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Keep sample export jobs idempotent' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
+  expect(await screen.findByText('1 of 5 accepted · 0 saving')).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: /^Individual/ }))
+  expect(screen.getByRole('button', { name: /Keep sample export jobs idempotent/ })).toBeInTheDocument()
 })
 
 it('retries definite refusals with new ids and uncertain approvals and skips with the same ids', async () => {
@@ -511,7 +527,8 @@ it('retries definite refusals with new ids and uncertain approvals and skips wit
   const queue = liveQueue()
   const client = new FakeClient(queue, detailsFromQueue(queue))
   render(<TinSnipsApp client={client} />)
-  fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
   client.approveImpl = async items => [receipt(items[0]!.id, 'failed', 'Approval failed')]
   fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
   await screen.findByText('Approval failed')
@@ -548,8 +565,13 @@ it('retries definite refusals with new ids and uncertain approvals and skips wit
   sessionStorage.clear()
 })
 
-it('confirms the displayed batch when a refresh replaces a result with the same timestamp', async () => {
-  const queue = liveQueue({ snapshotId: 'original', refreshing: true })
+it('confirms the displayed topic selection when a refresh replaces a result with the same timestamp', async () => {
+  sessionStorage.clear()
+  localStorage.clear()
+  const baseCards = SAMPLE_QUEUE.cards.map(card =>
+    card.id === 'DEMO-202' || card.id === 'DEMO-203' ? { ...card, topic: 'Export' } : { ...card },
+  )
+  const queue = liveQueue({ snapshotId: 'original', refreshing: true, cards: baseCards })
   const card = queue.cards.find(item => item.id === 'DEMO-202')!
   card.resultVersion = 'original-result'
   const client = new FakeClient(queue, detailsFromQueue(queue))
@@ -558,42 +580,46 @@ it('confirms the displayed batch when a refresh replaces a result with the same 
   vi.spyOn(client, 'loadQueue').mockResolvedValueOnce(queue).mockReturnValue(pending)
   const approve = vi.spyOn(client, 'approve').mockRejectedValue(new SelectionChanged())
   render(<TinSnipsApp client={client} />)
-  fireEvent.click(await screen.findByRole('button', { name: 'Approve 2' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Accept 2 cards' }))
   await act(async () => refresh({ ...queue, snapshotId: 'replacement', refreshing: false,
     cards: queue.cards.map(row => row === card ? { ...row, resultVersion: 'replacement-result' } : row) }))
-  afterDoubleTap()
-  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Approve 2' }))
-  expect(await screen.findByText('The selection changed. Review the cards again.')).toBeInTheDocument()
+  expect(await screen.findByText('DEMO-202 didn’t save')).toBeInTheDocument()
   expect(approve).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({
     id: card.id, resultVersion: 'original-result',
   })]), 'original', expect.anything(), 'batch', expect.any(Function))
 })
 
-it('keeps skipped cards last and restores exactly the displayed skip', async () => {
+it('keeps skipped cards last in Individual and restores the displayed skip on open', async () => {
+  sessionStorage.clear()
+  localStorage.clear()
   const queue = liveQueue()
   const card = queue.cards.find(item => item.id === 'DEMO-202')!
   Object.assign(card, { group: 'skipped', skipId: 'later-202', batchEligible: false })
   const client = new FakeClient(queue, detailsFromQueue(queue))
   const restore = vi.spyOn(client, 'restoreSkip')
   render(<TinSnipsApp client={client} />)
-  expect(await screen.findByText('Skipped for now')).toBeInTheDocument()
-  expect(screen.getAllByRole('heading', { level: 3 }).at(-1)).toHaveTextContent(card.title)
-  expect(screen.getByRole('button', { name: 'Approve 1' })).toBeInTheDocument()
-  fireEvent.click(screen.getByRole('button', { name: 'Show it again' }))
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  const rows = screen.getAllByRole('button', { name: /Written review|Narrated Snip/ })
+  expect(rows.at(-1)).toHaveTextContent(card.title)
+  fireEvent.click(rows.at(-1)!)
   await waitFor(() => expect(restore).toHaveBeenCalledWith(card.id, 'later-202'))
 })
 
-it('takes no tap on the batch button right after the question opened', async () => {
-  const queue = liveQueue()
+it('locks the next topic Accept button against a double tap', async () => {
+  sessionStorage.clear()
+  localStorage.clear()
+  const cards = SAMPLE_QUEUE.cards.map(card =>
+    card.id === 'DEMO-202' ? { ...card, topic: 'Export' }
+      : card.id === 'DEMO-203' ? { ...card, topic: 'Checkout' }
+        : { ...card },
+  )
+  const queue = liveQueue({ cards })
   const client = new FakeClient(queue, detailsFromQueue(queue))
   render(<TinSnipsApp client={client} />)
-  fireEvent.click(await screen.findByRole('button', { name: 'Approve 2' }))
-  const confirm = within(screen.getByRole('dialog')).getByRole('button', { name: 'Approve 2' })
-  fireEvent.click(confirm)
-  expect(client.approveCalls).toHaveLength(0)
-  afterDoubleTap()
-  fireEvent.click(confirm)
-  await waitFor(() => expect(client.approveCalls).toHaveLength(1))
+  fireEvent.click(await screen.findByRole('button', { name: 'Accept 1 card' }))
+  const nextAccept = screen.getByRole('button', { name: 'Accept 1 card' })
+  expect(nextAccept).toBeDisabled()
+  expect(client.approveCalls).toHaveLength(1)
 })
 
 it('does not accept the next card with an impatient second tap', async () => {
@@ -602,7 +628,8 @@ it('does not accept the next card with an impatient second tap', async () => {
   const client = new FakeClient(queue, detailsFromQueue(queue))
   render(<TinSnipsApp client={client} />)
   // Two cards one after the other.
-  fireEvent.click(await screen.findByText(queue.cards.find(card => card.id === 'DEMO-202')!.title))
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  fireEvent.click(await screen.findByRole('button', { name: new RegExp(queue.cards.find(card => card.id === 'DEMO-202')!.title) }))
   await screen.findByText(/^1 of [2-9]/)
   fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
   await screen.findByText(/^2 of /)

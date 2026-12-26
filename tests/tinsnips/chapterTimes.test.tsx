@@ -8,7 +8,8 @@ import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 describe('TinSnips chapter times', () => {
   it('opens the clip and jumps to the original recording for a criterion', async () => {
     render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     const dialog = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })
     const video = dialog.querySelector('video')
     expect(video?.getAttribute('src')).toContain('/clip')
@@ -49,7 +50,8 @@ describe('TinSnips chapter times', () => {
       original_start_s: 32, original_end_s: 40, media_url: '/second.mp4', poster_url: '/second.png' })
     vi.spyOn(client, 'loadCard').mockResolvedValue(mapCardAnswer(answer))
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     const dialog = await screen.findByRole('dialog', { name: answer.packet.card_title })
     const video = dialog.querySelector('video')!
     const original = screen.getByRole('button', { name: 'Original recording' })
@@ -94,7 +96,8 @@ describe('TinSnips chapter times', () => {
     Object.assign(answer.chapters[0]!, { source_media_ids: ['blue', 'red'], original_url: '/blue.png', original_start_s: null })
     vi.spyOn(client, 'loadCard').mockResolvedValue(mapCardAnswer(answer))
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     const video = (await screen.findByRole('dialog', { name: answer.packet.card_title })).querySelector('video')!
     expect(screen.getByRole('link', { name: /Open original · blue.png/ })).toHaveAttribute('href', '/blue.png')
     video.currentTime = 18
@@ -115,7 +118,8 @@ describe('TinSnips chapter times', () => {
     }
     vi.spyOn(client, 'loadCard').mockResolvedValue(mapCardAnswer(answer))
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     const dialog = await screen.findByRole('dialog', { name: answer.packet.card_title })
     expect(dialog.querySelector('video')?.getAttribute('src')).toContain('/original')
     expect(screen.getByText(failed ? 'The saved clip needs to be refreshed.' : reason)).toBeVisible()

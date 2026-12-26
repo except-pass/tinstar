@@ -11,7 +11,7 @@ export interface PendingDecision {
   destination: string
   sample: boolean
   snapshotId: string
-  purpose: 'single' | 'topic'
+  purpose: 'single' | 'topic' | 'batch'
   item: ApproveItem & { reviewCycleId: string }
   intent: ApproveIntent
   state: PendingOutcome
@@ -21,6 +21,35 @@ export interface PendingDecision {
 }
 
 const storeKey = (sample: boolean) => sample ? 'tinsnips.pendingDecisions.sample' : 'tinsnips.pendingDecisions'
+const acceptedKey = (sample: boolean) => sample ? 'tinsnips.acceptedToday.sample' : 'tinsnips.acceptedToday'
+
+function localDayKey(now = new Date()): string {
+  const y = now.getFullYear()
+  const m = String(now.getMonth() + 1).padStart(2, '0')
+  const d = String(now.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+export function readAcceptedToday(sample: boolean): string[] {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(acceptedKey(sample)) ?? 'null')
+    if (!parsed || typeof parsed !== 'object') return []
+    const record = parsed as { day?: unknown; keys?: unknown }
+    if (record.day !== localDayKey() || !Array.isArray(record.keys)) return []
+    return record.keys.filter((item): item is string => typeof item === 'string')
+  } catch {
+    return []
+  }
+}
+
+export function recordAcceptedToday(sample: boolean, current: string[], keys: string[]): string[] {
+  const day = localDayKey()
+  const next = [...new Set([...current, ...keys])]
+  try {
+    localStorage.setItem(acceptedKey(sample), JSON.stringify({ day, keys: next }))
+  } catch { /* Then this tab keeps the count in memory. */ }
+  return next
+}
 
 function isValidDecision(value: unknown, sample: boolean): value is PendingDecision {
   if (!value || typeof value !== 'object') return false
@@ -30,7 +59,7 @@ function isValidDecision(value: unknown, sample: boolean): value is PendingDecis
     && typeof entry.destination === 'string'
     && entry.sample === sample
     && typeof entry.snapshotId === 'string'
-    && (entry.purpose === 'single' || entry.purpose === 'topic')
+    && (entry.purpose === 'single' || entry.purpose === 'topic' || entry.purpose === 'batch')
     && (entry.state === 'saving' || entry.state === 'failed' || entry.state === 'saved')
     && Boolean(entry.item && typeof entry.item.id === 'string' && typeof entry.item.packetVersion === 'string')
     && Boolean(entry.intent && typeof entry.intent.approveOperationId === 'string' && typeof entry.intent.selectionOperationId === 'string')
@@ -53,7 +82,8 @@ export function writePendingDecisions(sample: boolean, list: PendingDecision[]):
   } catch { return false }
 }
 
-export const selectionVersion = (card: QueueCard | TopicCard | CardDetail | PendingDecision['item']) => JSON.stringify([card.reviewCycleId, card.packetVersion, card.textVersion, card.resultVersion, card.commentMarks ?? [], card.verdictAt, card.ownerQuestion])
+export const selectionVersion = (card: QueueCard | TopicCard | CardDetail | PendingDecision['item']) =>
+  JSON.stringify([card.reviewCycleId, card.packetVersion, card.textVersion, card.resultVersion, card.commentMarks ?? [], card.verdictAt, card.ownerQuestion])
 
 export function completeList(answer: QueueAnswer, fresh: boolean) {
   return !answer.refreshing && (fresh || !answer.ageMs) && !answer.coverageReason && !answer.topicsReading &&
@@ -73,9 +103,13 @@ export function reconcileSaved(list: PendingDecision[], answer: QueueAnswer, fre
   })
 }
 
-export function hiddenDecisionIds(list: PendingDecision[], skipping: string[]) {
-  return new Set([...skipping, ...list.filter(entry => entry.state !== 'failed' || entry.failureKind === 'uncertain' || entry.failureKind === 'missing')
-    .map(entry => entry.cardId)])
+export function hiddenDecisionIds(list: PendingDecision[], skipping: string[], extra: ReadonlySet<string> = new Set()) {
+  return new Set([
+    ...skipping,
+    ...extra,
+    ...list.filter(entry => entry.state !== 'failed' || entry.failureKind === 'uncertain' || entry.failureKind === 'missing')
+      .map(entry => entry.cardId),
+  ])
 }
 
 export const savingDecisions = (list: PendingDecision[]) => list.filter(item => item.state === 'saving')

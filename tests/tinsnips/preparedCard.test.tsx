@@ -25,10 +25,10 @@ it('shows a prepared clip without empty labels, with its poster and no chapter b
   answer.card.media.caption = 'Prepared clip'
   vi.spyOn(client, 'loadQueue').mockResolvedValue(queue)
   vi.spyOn(client, 'loadCard').mockResolvedValue(answer)
-  const view = render(<TinSnipsApp client={client} />)
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
   expect(await screen.findByText(answer.card.title)).toBeInTheDocument()
-  expect(view.container.querySelector(`.thumb img[src="${row.poster}"]`)).toHaveAttribute('src', row.poster)
-  fireEvent.click(screen.getByRole('heading', { level: 3, name: answer.card.title }))
+  fireEvent.click(screen.getByRole('button', { name: new RegExp(answer.card.title) }))
   const dialog = await screen.findByRole('dialog', { name: answer.card.title })
   const video = dialog.querySelector('video')!
   expect(video).toHaveAttribute('src', '/api/tinsnips/media/DEMO-202/prepared')
@@ -52,7 +52,8 @@ it('hides decisions on a stale prepared clip', async () => {
   answer.card.chapters[0]!.id = 'prepared'
   vi.spyOn(client, 'loadCard').mockResolvedValue(answer)
   render(<TinSnipsApp client={client} />)
-  fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
   const dialog = await screen.findByRole('dialog', { name: answer.card.title })
   expect(dialog.querySelector('video')?.closest('.viewer')?.previousElementSibling).toHaveTextContent('This card changed after the clip was made.')
   expect(within(dialog).queryByRole('button', { name: /^(Approve|Skip)$/ })).toBeNull()
@@ -67,7 +68,8 @@ it('shows chapter buttons only when there are two or more chapters', async () =>
   ]
   vi.spyOn(client, 'loadCard').mockResolvedValue(answer)
   render(<TinSnipsApp client={client} />)
-  fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
   const dialog = await screen.findByRole('dialog', { name: answer.card.title })
   expect(within(dialog).getByRole('button', { name: /Second chapter/ })).toBeInTheDocument()
 })
@@ -79,7 +81,7 @@ it('shows the live-off notice once when a card is ready to decide', async () => 
   queue.liveActionsEnabled = false
   vi.spyOn(client, 'loadQueue').mockResolvedValue(queue)
   render(<TinSnipsApp client={client} />)
-  expect(await screen.findByText('Need your input')).toBeInTheDocument()
+  expect(await screen.findByRole('button', { name: /^Individual/ })).toBeInTheDocument()
   expect(screen.getAllByText('Live actions are switched off.')).toHaveLength(1)
   expect(screen.queryByText('Live actions off')).toBeNull()
 })

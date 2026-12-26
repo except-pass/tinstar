@@ -13,6 +13,14 @@ export interface SkipInput {
   operationId: string
 }
 
+export interface MakeSnipInput {
+  cardId: string
+  reviewCycleId: string
+  resultVersion?: string
+  packetVersion?: string | null
+  operationId: string
+}
+
 export interface ApproveIntent {
   selectionOperationId: string
   approveOperationId: string
@@ -44,6 +52,7 @@ export interface TinSnipsClient {
   refreshEvidence(cardId: string, operationId: string): Promise<CardAnswer>
   skip(input: SkipInput, onProgress?: (progress: ApproveProgress) => void): Promise<CardReceipt>
   restoreSkip(cardId: string, skipId: string): Promise<void>
+  makeSnip?(input: MakeSnipInput): Promise<{ state: 'preparing' | 'ready' }>
   approve(
     items: ApproveItem[],
     snapshotId: string,

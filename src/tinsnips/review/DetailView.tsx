@@ -5,7 +5,7 @@ import { TestRecordsBand } from './TestRecordsBand'
 import { FindingText } from './FindingText'
 import { FormatStage } from './FormatStage'
 import { readSwipe, swipeAllowed } from './gestures'
-import { Icon } from './icons'
+import { Icon, ProtoIcon } from './icons'
 import { ContextAnchor, LinkedText, isSafeHttpUrl, sameOriginMediaUrl, sourceStateLabel } from './links'
 import type { CardDetail, ChapterView } from './types'
 import type { ReadingPlace } from './returnState'
@@ -47,6 +47,7 @@ interface DetailViewProps {
   onRestoreUsed: () => void
   remainingApprovals: number
   onApproveRest: () => void
+  onMakeSnip?: () => void
   pendingBanner?: ReactNode
 }
 
@@ -90,6 +91,7 @@ export function DetailView({
   onRestoreUsed,
   remainingApprovals,
   onApproveRest,
+  onMakeSnip,
   pendingBanner = null,
 }: DetailViewProps) {
   const actionsEnabled = enabled && !gathering && !card.stale
@@ -125,6 +127,7 @@ export function DetailView({
   const originalSrc = sameOriginMediaUrl(recording ?? (still ? null : activeChapter ? activeChapter.originalSrc : card.media.originalSrc))
   const recordingIndex = recordings.findIndex(item => sameOriginMediaUrl(item.src) === originalSrc)
   const clipSrc = recording ? null : sameOriginMediaUrl(activeChapter ? activeChapter.clipSrc : card.media.clipSrc)
+  const hasAnyClip = Boolean(clipSrc || card.chapters.some(ch => Boolean(sameOriginMediaUrl(ch.clipSrc))))
   const mediaSrc = playback === 'clip' ? clipSrc ?? originalSrc : originalSrc ?? clipSrc
   useEffect(() => {
     setPlayer('initial')
@@ -499,6 +502,20 @@ export function DetailView({
             {card.ownerNote.question ? <p className="owner-question">{card.ownerNote.question}</p> : null}
           </div>
         ) : gathering && !fromTopic ? <p className="notice">This card is still being prepared.</p> : null}
+        {!hasAnyClip && !gathering && actionsEnabled && onMakeSnip ? (
+          <button
+            type="button"
+            className="snip detail-snip"
+            disabled={busy}
+            onClick={() => {
+              videoRef.current?.pause()
+              onMakeSnip()
+            }}
+          >
+            <ProtoIcon id="film" />
+            Make Snip
+          </button>
+        ) : null}
         <details open={moreOpen}>
           <summary onClick={event => { event.preventDefault(); setMoreOpen(open => !open) }}>more</summary>
         {moreOpen ? <>

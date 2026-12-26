@@ -1,0 +1,348 @@
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
+import { UnknownOutcome, type ApproveIntent, type ApproveItem, type ApproveProgress, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
+import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
+import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
+import type { CardAnswer, CardDetail, CardReceipt, QueueAnswer, QueueCard, TopicCard } from '../../src/tinsnips/review/types'
+import { SAMPLE_QUEUE } from './sampleClient'
+
+afterEach(() => {
+  vi.useRealTimers()
+  sessionStorage.clear()
+  localStorage.clear()
+})
+
+function makeDetail(id: string, title: string, hasClip = false): CardDetail {
+  const base = structuredClone(TINSNIPS_API_FIXTURE_V1.cards.find(card => card.packet.card_key === 'DEMO-202')!)
+  base.packet.card_key = id
+  base.packet.card_title = title
+  base.packet.packet_version = `pkt-${id}-1`
+  base.packet.review_cycle_id = `rc-${id}`
+  base.text_version = `txt-${id}-1`
+  base.result_version = `res-${id}-1`
+  if (!hasClip) {
+    base.chapters = []
+    base.media = []
+  }
+  const detail = mapCardAnswer(base).card
+  detail.destination = 'Done'
+  return detail
+}
+
+function topicCard(id: string, line: string): TopicCard {
+  return {
+    id,
+    title: line,
+    line,
+    destination: 'Done',
+    cardUrl: `https://example.test/browse/${id}`,
+    liveActionAllowed: true,
+    reviewCycleId: `rc-${id}`,
+    packetVersion: `pkt-${id}-1`,
+    textVersion: `txt-${id}-1`,
+    resultVersion: `res-${id}-1`,
+    commentMarks: [],
+    verdictAt: null,
+    ownerQuestion: null,
+  }
+}
+
+function queueRowFromTopic(card: TopicCard, topic: string): QueueCard {
+  return {
+    id: card.id,
+    area: '',
+    title: card.title,
+    preparedTitle: null,
+    group: 'gathering',
+    cardUrl: card.cardUrl,
+    readReason: null,
+    held: false,
+    commentMarks: [],
+    evidenceRequested: false,
+    destination: card.destination,
+    batchEligible: false,
+    poster: null,
+    textVersion: card.textVersion,
+    resultVersion: card.resultVersion,
+    verdictAt: null,
+    ownerQuestion: null,
+    reviewCycleId: card.reviewCycleId,
+    packetVersion: card.packetVersion,
+    liveActionAllowed: true,
+    topic,
+    hasClip: false,
+  }
+}
+
+class BulkTestClient implements TinSnipsClient {
+  readonly sample = false
+  queue: QueueAnswer
+  details: Record<string, CardDetail>
+  approveCalls: Array<{
+    items: ApproveItem[]
+    snapshotId: string
+    intent: ApproveIntent
+    purpose: 'single' | 'batch' | 'topic'
+    resolve: (receipts: CardReceipt[]) => void
+    reject: (err: unknown) => void
+  }> = []
+  followCalls: Array<{
+    operationId: string
+    resolve: (receipts: CardReceipt[] | null) => void
+    reject: (err: unknown) => void
+  }> = []
+
+  constructor(queue: QueueAnswer, details: Record<string, CardDetail>) {
+    this.queue = queue
+    this.details = details
+  }
+
+  async loadQueue(): Promise<QueueAnswer> {
+    return this.queue
+  }
+
+  async loadCard(cardId: string): Promise<CardAnswer> {
+    return {
+      snapshotId: this.queue.snapshotId,
+      sample: false,
+      liveActionsEnabled: true,
+      card: this.details[cardId]!,
+    }
+  }
+
+  async refreshEvidence(cardId: string): Promise<CardAnswer> {
+    return this.loadCard(cardId)
+  }
+
+  async skip(input: SkipInput): Promise<CardReceipt> {
+    return { id: input.cardId, title: input.cardId, destination: null, result: 'skipped', reason: input.note, receipt: 'ok' }
+  }
+
+  async restoreSkip(): Promise<void> {}
+
+  approve(
+    items: ApproveItem[],
+    snapshotId: string,
+    intent: ApproveIntent,
+    purpose: 'single' | 'batch' | 'topic',
+    _onProgress?: (progress: ApproveProgress) => void,
+  ): Promise<CardReceipt[]> {
+    return new Promise((resolve, reject) => {
+      this.approveCalls.push({ items, snapshotId, intent, purpose, resolve, reject })
+    })
+  }
+
+  followOperation(operationId: string): Promise<CardReceipt[] | null> {
+    return new Promise((resolve, reject) => {
+      this.followCalls.push({ operationId, resolve, reject })
+    })
+  }
+}
+
+function receipt(id: string, result: CardReceipt['result'], reason: string | null = null): CardReceipt {
+  return { id, title: id, destination: 'Done', result, reason, receipt: result === 'accepted' ? `${id} moved to Done in Jira.` : null }
+}
+
+describe('Bulk review queue (Part A points 3-6)', () => {
+  it('handles two topics, one unticked, one Make Snip, one-tap accept, double-tap lock, failure/Retry via followOperation, reload while saving, and late arrivals', async () => {
+    const c1 = topicCard('DEMO-101', 'First fleet fix')
+    const c2 = topicCard('DEMO-102', 'Unticked fleet fix')
+    const c3 = topicCard('DEMO-103', 'Make snip fleet fix')
+    const g1 = topicCard('DEMO-104', 'First firmware fix')
+    const g2 = topicCard('DEMO-105', 'Second firmware fix')
+    const late = topicCard('DEMO-106', 'Late fleet fix')
+
+    const queue: QueueAnswer = {
+      ...SAMPLE_QUEUE,
+      snapshotId: 'snap-bulk-1',
+      sample: false,
+      liveActionsEnabled: true,
+      liveActionsNotice: null,
+      counts: { needs: 0, recommended: 0, gathering: 5 },
+      cards: [
+        queueRowFromTopic(c1, 'Fleet portal'),
+        queueRowFromTopic(c2, 'Fleet portal'),
+        queueRowFromTopic(c3, 'Fleet portal'),
+        queueRowFromTopic(g1, 'Guardian firmware'),
+        queueRowFromTopic(g2, 'Guardian firmware'),
+      ],
+      topics: [
+        { name: 'Fleet portal', cards: [c1, c2, c3] },
+        { name: 'Guardian firmware', cards: [g1, g2] },
+      ],
+    }
+    const details = {
+      'DEMO-101': makeDetail('DEMO-101', c1.line),
+      'DEMO-102': makeDetail('DEMO-102', c2.line),
+      'DEMO-103': makeDetail('DEMO-103', c3.line),
+      'DEMO-104': makeDetail('DEMO-104', g1.line),
+      'DEMO-105': makeDetail('DEMO-105', g2.line),
+      'DEMO-106': makeDetail('DEMO-106', late.line),
+    }
+
+    const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+    const client = new BulkTestClient(queue, details)
+    const first = render(<TinSnipsApp client={client} />)
+
+    expect(await screen.findByText('Review queue')).toBeInTheDocument()
+    expect(screen.getByText('0 of 5 accepted · 0 saving')).toBeInTheDocument()
+    expect(screen.getByText('Inspector recommends 5 for bulk approval.')).toBeInTheDocument()
+    expect(screen.getByText('First fleet fix')).toBeInTheDocument()
+    expect(screen.queryByText('First firmware fix')).toBeNull()
+
+    // Untick DEMO-102 -> count updates at once.
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Unticked fleet fix' }))
+    expect(screen.getByText('2 of 3 selected')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Accept 2 cards' })).toBeEnabled()
+
+    // Make Snip on DEMO-103 -> removes from Bulk at once, shows under Preparing, notice appears on Bulk.
+    const row103 = screen.getByText('Make snip fleet fix').closest('.row') as HTMLElement
+    fireEvent.click(within(row103).getByRole('button', { name: 'Make Snip' }))
+    expect(screen.queryByText('Make snip fleet fix')).toBeNull()
+    expect(screen.getByText('Making 1 Snip…')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Bulk 4/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Preparing 1/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Accept 1 card' })).toBeEnabled()
+
+    // Tap Accept 1 card once -> topic closes, saving goes in background, unticked moves to Individual, next topic opens, page scrolls to top, button locked 650ms.
+    vi.useFakeTimers()
+    fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
+    expect(client.approveCalls).toHaveLength(1)
+    expect(client.approveCalls[0]!.items.map(i => i.id)).toEqual(['DEMO-101'])
+    expect(scrollTo).toHaveBeenCalledWith(0, 0)
+    expect(screen.getByText('0 of 5 accepted · 1 saving')).toBeInTheDocument()
+    expect(screen.getByText('First firmware fix')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Bulk 2/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Individual 1/ })).toBeInTheDocument()
+
+    // Double tap within 650ms does NOT fire Guardian firmware's Accept button.
+    const lockedAccept = screen.getByRole('button', { name: 'Accept 2 cards' })
+    expect(lockedAccept).toBeDisabled()
+    fireEvent.click(lockedAccept)
+    expect(client.approveCalls).toHaveLength(1)
+
+    // After 650ms, Accept unlocks.
+    await act(async () => { await vi.advanceTimersByTimeAsync(650) })
+    expect(screen.getByRole('button', { name: 'Accept 2 cards' })).toBeEnabled()
+
+    // Late arrival joins Fleet portal without joining the already-accepted selection.
+    client.queue = {
+      ...queue,
+      snapshotId: 'snap-bulk-2',
+      cards: [...queue.cards, queueRowFromTopic(late, 'Fleet portal')],
+      topics: [
+        { name: 'Fleet portal', cards: [c1, c2, c3, late] },
+        { name: 'Guardian firmware', cards: [g1, g2] },
+      ],
+    }
+
+    // First topic fails with UnknownOutcome (lost reply) -> shows DEMO-101 didn't save + Retry without interrupting Guardian firmware!
+    await act(async () => { client.approveCalls[0]!.reject(new UnknownOutcome('Lost reply')) })
+    expect(screen.getByText('DEMO-101 didn’t save')).toBeInTheDocument()
+    expect(screen.getByText('0 of 5 accepted · 0 saving')).toBeInTheDocument()
+    expect(screen.getByText('First firmware fix')).toBeInTheDocument()
+
+    // Retry follows operation ID first and settles without sending approve twice!
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(client.followCalls).toHaveLength(1)
+    expect(client.followCalls[0]!.operationId).toBe(client.approveCalls[0]!.intent.approveOperationId)
+    expect(client.approveCalls).toHaveLength(1)
+    await act(async () => { client.followCalls[0]!.resolve([receipt('DEMO-101', 'accepted')]) })
+    expect(screen.queryByText('DEMO-101 didn’t save')).toBeNull()
+    expect(screen.getByText('1 of 6 accepted · 0 saving')).toBeInTheDocument()
+    expect(screen.getByText('Fleet portal')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Bulk 3/ })).toBeInTheDocument()
+
+    // Accept Guardian firmware and reload while it is saving.
+    fireEvent.click(screen.getByRole('button', { name: 'Accept 2 cards' }))
+    expect(client.approveCalls).toHaveLength(2)
+    expect(screen.getByText('1 of 6 accepted · 2 saving')).toBeInTheDocument()
+    first.unmount()
+
+    vi.useRealTimers()
+    const reloadedQueue = {
+      ...client.queue,
+      cards: client.queue.cards.filter(c => !['DEMO-101', 'DEMO-104', 'DEMO-105'].includes(c.id)),
+      topics: [
+        { name: 'Fleet portal', cards: [c2, c3, late] },
+      ],
+    }
+    const reloaded = new BulkTestClient(reloadedQueue, details)
+    render(<TinSnipsApp client={reloaded} />)
+    expect(await screen.findByText('1 of 6 accepted · 2 saving')).toBeInTheDocument()
+    expect(reloaded.followCalls).toHaveLength(1)
+    expect(reloaded.followCalls[0]!.operationId).toBe(client.approveCalls[1]!.intent.approveOperationId)
+    // Make Snip card survived reload in Preparing.
+    expect(screen.getByRole('button', { name: /Preparing 1/ })).toBeInTheDocument()
+    // Late card is in Fleet portal, never joined the earlier selection.
+    expect(screen.getByText('Late fleet fix')).toBeInTheDocument()
+
+    await act(async () => { reloaded.followCalls[0]!.resolve([receipt('DEMO-104', 'accepted'), receipt('DEMO-105', 'accepted')]) })
+    expect(screen.getByText('3 of 6 accepted · 0 saving')).toBeInTheDocument()
+
+    // When clip arrives for DEMO-103, it moves to Individual automatically as Narrated Snip.
+    reloaded.queue = {
+      ...reloaded.queue,
+      cards: reloaded.queue.cards.map(c => c.id === 'DEMO-103' ? { ...c, hasClip: true, snipState: 'ready', topic: null } : c),
+    }
+    fireEvent.click(screen.getByRole('button', { name: /Preparing/ }))
+    await waitFor(() => expect(screen.getByText('Make snip fleet fix')).toBeInTheDocument())
+    expect(screen.getByRole('button', { name: /Make snip fleet fix/ })).toBeDisabled()
+
+    scrollTo.mockRestore()
+  })
+
+  it('shows Make Snip in the written single view and all three empty states', async () => {
+    const written = makeDetail('DEMO-201', 'Written card', false)
+    const row: QueueCard = {
+      ...SAMPLE_QUEUE.cards[0]!,
+      id: 'DEMO-201',
+      title: 'Written card',
+      group: 'needs_input',
+      hasClip: false,
+      topic: null,
+      reviewCycleId: written.reviewCycleId,
+      resultVersion: written.resultVersion,
+      packetVersion: written.packetVersion,
+    }
+    const queue: QueueAnswer = {
+      ...SAMPLE_QUEUE,
+      sample: false,
+      liveActionsEnabled: true,
+      liveActionsNotice: null,
+      topics: [],
+      cards: [row],
+      counts: { needs: 1, recommended: 0, gathering: 0 },
+    }
+    const client = new BulkTestClient(queue, { 'DEMO-201': written })
+    const { unmount } = render(<TinSnipsApp client={client} />)
+
+    // Empty Bulk state offers Review individual cards.
+    expect(await screen.findByText('Bulk review complete')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Review individual cards' }))
+
+    // Written card in Individual shows Written review and Make Snip inside detail view.
+    expect(screen.getByText('DEMO-201 · Written review')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Written card/ }))
+    const dialog = await screen.findByRole('dialog', { name: 'Written card' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Make Snip' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+
+    // Individual is now empty, Preparing has 1 card.
+    expect(screen.getByText('No individual reviews waiting')).toBeInTheDocument()
+    expect(screen.getByText('Making 1 Snip…')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'View' }))
+    expect(screen.getByRole('button', { name: /Written card/ })).toBeDisabled()
+    expect(screen.getByText('DEMO-201 · Preparing…')).toBeInTheDocument()
+
+    // Empty Preparing state when cleared.
+    unmount()
+    localStorage.clear()
+    const emptyClient = new BulkTestClient({ ...queue, cards: [], counts: { needs: 0, recommended: 0, gathering: 0 } }, {})
+    render(<TinSnipsApp client={emptyClient} />)
+    fireEvent.click(await screen.findByRole('button', { name: /Preparing 0/ }))
+    expect(screen.getByText('No Snips in progress')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Back to bulk' })).toBeInTheDocument()
+  })
+})

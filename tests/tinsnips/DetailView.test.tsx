@@ -5,9 +5,10 @@ import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 
 describe('TinSnips detail screen', () => {
-  it('opens the same detail view from a row and from Review', async () => {
+  it('opens the same detail view from a row', async () => {
     render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
     const opened = await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
     expect(within(opened).getByRole('button', { name: /Queue/ })).toBeInTheDocument()
     expect(screen.getByText('You asked for')).toBeVisible()
@@ -29,13 +30,7 @@ describe('TinSnips detail screen', () => {
     expect(screen.getByRole('button', { name: 'Approve' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /Queue/ }))
 
-    const options = screen.getByRole('region', { name: 'Review options' })
-    fireEvent.click(within(options).getByRole('button', { name: 'Review' }))
-    const reviewCard = await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
-    expect(within(reviewCard).getByText('1 of 3')).toBeInTheDocument()
-    fireEvent.click(within(reviewCard).getByRole('button', { name: /Queue/ }))
-
-    fireEvent.click(screen.getByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(screen.getByRole('button', { name: /Keep sample export jobs idempotent/ }))
     const detail = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })
     expect(within(detail).getByText('1 of 2')).toBeInTheDocument()
     expect(within(detail).getByRole('heading', { level: 2, name: 'Keep sample export jobs idempotent' })).toBeInTheDocument()
@@ -43,7 +38,8 @@ describe('TinSnips detail screen', () => {
 
   it('keeps worker reports and independent results separate and shows missing proof', async () => {
     render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
     fireEvent.click(await screen.findByText('more'))
     fireEvent.click(await screen.findByText(/Checks and evidence/))
     expect(screen.queryByText('Worker report')).not.toBeInTheDocument()
@@ -61,7 +57,8 @@ describe('TinSnips detail screen', () => {
     client.loadQueue = async () => queue
     client.loadCard = async () => answer
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Sample clip title' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Sample clip title/ }))
     expect(await screen.findByRole('heading', { level: 2, name: 'Sample clip title' })).toBeInTheDocument()
     expect(screen.queryByText('Keep sample export jobs idempotent')).toBeNull()
     fireEvent.click(screen.getByText('more'))
@@ -76,7 +73,8 @@ describe('TinSnips detail screen', () => {
       answer.card.readAt = '2026-12-24T09:20:00.000Z'
       client.loadCard = async () => answer
       render(<TinSnipsApp client={client} />)
-      fireEvent.click(await screen.findByRole('heading', { level: 3, name: answer.card.title }))
+      fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+      fireEvent.click(await screen.findByRole('button', { name: new RegExp(answer.card.title) }))
       fireEvent.click(await screen.findByText('more'))
       expect(screen.getByText('Last read 24 Dec, 14:50')).toBeVisible()
     } finally {

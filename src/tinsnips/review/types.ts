@@ -1,9 +1,9 @@
 import type { PresentationBlock } from '../presentation'
 
 export type QueueGroup = 'needs_input' | 'recommended' | 'gathering' | 'skipped'
-export type QueueFilter = 'all' | 'needs' | 'recommended'
 export type SourceState = 'available' | 'missing' | 'stale' | 'closed'
 export type ActionResult = 'accepted' | 'skipped' | 'failed' | 'uncertain'
+export type SnipState = 'preparing' | 'ready'
 
 export interface QueueCard {
   id: string
@@ -28,6 +28,8 @@ export interface QueueCard {
   packetVersion: string | null
   liveActionAllowed: boolean
   topic?: string | null
+  hasClip?: boolean
+  snipState?: SnipState | null
 }
 
 export interface TopicCard {
@@ -44,6 +46,7 @@ export interface TopicCard {
   commentMarks?: CardDetail['commentMarks']
   verdictAt?: string | null
   ownerQuestion?: string | null
+  purpose?: 'topic' | 'batch'
 }
 
 export interface TopicGroup {
@@ -201,6 +204,7 @@ export interface CardDetail {
   stale?: boolean
   commentMarks?: import('../../shared/reviewPacket').CommentMark[]
   reviewCycleId: string
+  snipState?: SnipState | null
 }
 
 export interface CardAnswer {

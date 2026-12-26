@@ -63,6 +63,8 @@ function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     ownerQuestion: card.owner_question ?? null,
     liveActionAllowed: card.live_action_allowed !== false,
     topic: card.topic ?? null,
+    hasClip: (card as { has_clip?: boolean }).has_clip ?? (card.media_status === 'available' || Boolean(card.prepared_title) || (card as { snip_state?: string }).snip_state === 'ready'),
+    snipState: ((card as { snip_state?: 'preparing' | 'ready' | null }).snip_state ?? null),
   }
 }
 
@@ -413,6 +415,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     approvalText: answer.approval_text,
     approvalBlocker: answer.approval_blocker,
     reviewCycleId: packet.review_cycle_id,
+    snipState: ((answer as { snip_state?: 'preparing' | 'ready' | null }).snip_state ?? null),
   }
 
   return {

@@ -19,9 +19,8 @@ export function writeTakenOut(sample: boolean, taken: TakenOut) {
 export const takenOutRecord = (card: TopicCard): TakenOut[string] =>
   ({ textVersion: card.textVersion ?? '', line: card.line, destination: card.destination })
 
-const same = (card: TopicCard, saved: TakenOut[string] | undefined) => {
-  const now = takenOutRecord(card)
-  return Boolean(saved && saved.textVersion === now.textVersion && saved.line === now.line && saved.destination === now.destination)
+const same = (card: { textVersion?: string; line: string; destination: string | null }, saved: TakenOut[string] | undefined) => {
+  return Boolean(saved && saved.textVersion === (card.textVersion ?? '') && saved.line === card.line && saved.destination === card.destination)
 }
 
 export const topicCard = (answer: QueueAnswer | null, id: string | undefined): TopicCard | undefined =>
@@ -31,15 +30,19 @@ export const topicCard = (answer: QueueAnswer | null, id: string | undefined): T
 export function stillTakenOut(taken: TakenOut, answer: QueueAnswer): TakenOut {
   return Object.fromEntries(Object.entries(taken).filter(([id, saved]) => {
     const card = topicCard(answer, id)
-    return card && same(card, saved)
+    if (card) return same(card, saved)
+    const row = answer.cards.find(item => item.id === id && item.topic && item.group === 'recommended' && item.batchEligible)
+    return Boolean(row && same({ textVersion: row.textVersion, line: row.preparedTitle ?? row.title, destination: row.destination }, saved))
   }))
 }
 
 /** The same answer with these cards beside the topics instead of in them. */
 export function withTakenOut(answer: QueueAnswer, taken: TakenOut): QueueAnswer {
   const takenOut: QueueCard[] = []
+  const takenIds = new Set<string>()
   const topics = answer.topics.map(group => ({ ...group, cards: group.cards.filter(card => {
     if (!same(card, taken[card.id])) return true
+    takenIds.add(card.id)
     const row = answer.cards.find(item => item.id === card.id)
     takenOut.push({
       id: card.id, area: row?.area ?? '', title: card.line, preparedTitle: null, group: 'needs_input', cardUrl: card.cardUrl, readReason: null,
@@ -47,11 +50,26 @@ export function withTakenOut(answer: QueueAnswer, taken: TakenOut): QueueAnswer 
       reviewCycleId: card.reviewCycleId ?? row?.reviewCycleId,
       textVersion: card.textVersion, resultVersion: card.resultVersion, verdictAt: card.verdictAt ?? null,
       ownerQuestion: card.ownerQuestion ?? null, packetVersion: card.packetVersion, liveActionAllowed: card.liveActionAllowed,
-      commentMarks: card.commentMarks, topic: null,
+      commentMarks: card.commentMarks, topic: null, hasClip: row?.hasClip, snipState: row?.snipState ?? null,
     })
     return false
   }) })).filter(group => group.cards.length || group.reading)
-  const cards = answer.cards.map(card => taken[card.id] ? { ...card, title: taken[card.id]!.line } : card)
+  const cards = answer.cards.map(card => {
+    if (!taken[card.id]) return card
+    if (!takenIds.has(card.id) && card.topic && card.group === 'recommended' && card.batchEligible
+      && same({ textVersion: card.textVersion, line: card.preparedTitle ?? card.title, destination: card.destination }, taken[card.id])) {
+      takenIds.add(card.id)
+      takenOut.push({
+        ...card,
+        title: taken[card.id]!.line,
+        group: 'needs_input',
+        batchEligible: false,
+        topic: null,
+      })
+      return { ...card, title: taken[card.id]!.line, topic: null, batchEligible: false }
+    }
+    return { ...card, title: taken[card.id]!.line }
+  })
   return { ...answer, cards, topics, takenOut }
 }
 

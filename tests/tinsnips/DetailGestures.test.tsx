@@ -7,7 +7,8 @@ const touch = { pointerType: 'touch' }
 
 async function openRecommendedCard() {
   render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
-  fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
   return screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })
 }
 

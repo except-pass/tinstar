@@ -40,12 +40,33 @@ export function Icon({ id, size = 19 }: { id: keyof typeof shapes; size?: number
   )
 }
 
-export function BrandMark() {
+const protoPaths = {
+  logo: 'M2 5h13l-4 5H2z M2 14h8l-4 5H2z M14 12l8-6v12z',
+  check: 'M5 12l5 5L20 7',
+  down: 'M6 9l6 6 6-6',
+  up: 'M6 15l6-6 6 6',
+  film: 'M3 5h13v14H3z M16 10l6-4v12l-6-4',
+  cloud: 'M7 18a5 5 0 1 1 .2-10A6 6 0 0 1 19 11a3.5 3.5 0 1 1 0 7z',
+  bolt: 'M14 2L4 14h7l-1 8 10-12h-7z',
+  phone: 'M7 2h10q2 0 2 2v16q0 2-2 2H7q-2 0-2-2V4q0-2 2-2 M11 19h2',
+  play: 'M6 3l14 9-14 9z',
+  shield: 'M12 2l9 4v6q-1 7-9 10-8-3-9-10V6z M8 12l3 3 5-6',
+} as const
+
+export type ProtoIconId = keyof typeof protoPaths
+
+export function ProtoIcon({ id }: { id: ProtoIconId }) {
   return (
-    <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
-      <path d="M5 6 20 2q4-1 5 3L6 10q-4 1-4 5V9q0-2 3-3Z" fill="#75e3bf" opacity=".55" />
-      <rect x="3" y="9" width="27" height="21" rx="6" fill="#75e3bf" />
-      <path d="M14 14l9 5.5-9 5.5z" fill="#101216" />
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill={id === 'logo' || id === 'play' ? 'currentColor' : 'none'}
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d={protoPaths[id]} />
     </svg>
   )
 }

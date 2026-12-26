@@ -47,7 +47,6 @@ describe('TinSnips playback restore', () => {
     expect(firstVideo).toBeTruthy()
     expect(firstVideo!.currentTime).toBe(12)
     expect(firstVideo!.getAttribute('src')).toContain('/clip')
-    expect(screen.getByRole('button', { name: 'Approve 1' })).toBeInTheDocument()
     expect(loadReturnState()).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))

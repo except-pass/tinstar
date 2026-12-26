@@ -180,7 +180,8 @@ describe('accept and immediate advance', () => {
     const client = new ControlledClient(makeQueue([a.row, b.row]), details)
     render(<TinSnipsApp client={client} />)
 
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Sample card A' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Sample card A/ }))
     await screen.findByRole('dialog', { name: 'Sample card A' })
     // Wait until B is preloaded.
     await waitFor(() => expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled())
@@ -212,7 +213,8 @@ describe('accept and immediate advance', () => {
     const client = new ControlledClient(queue, details)
     render(<TinSnipsApp client={client} />)
 
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Sample card A' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Sample card A/ }))
     await screen.findByRole('dialog', { name: 'Sample card A' })
     // Mutate queue snapshot AFTER A is shown? No, tap Approve on A, then mutate queue before anything else.
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
@@ -268,7 +270,8 @@ describe('accept and immediate advance', () => {
     const client = new ControlledClient(makeQueue([a.row, b.row]), details)
     const first = render(<TinSnipsApp client={client} />)
 
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Sample card A' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Sample card A/ }))
     await screen.findByRole('dialog', { name: 'Sample card A' })
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
 
@@ -284,9 +287,10 @@ describe('accept and immediate advance', () => {
     const second = render(<TinSnipsApp client={reloaded} />)
 
     // A stays out of the list; followOperation is called FIRST with the saved operationId (and approve is NOT called yet).
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     expect(await screen.findByText('Sample card B')).toBeInTheDocument()
     expect(screen.queryByText('Sample card A')).toBeNull()
-    expect(screen.getByText('Saving 1 card…')).toBeInTheDocument()
+    expect(screen.getByText('0 of 2 accepted · 1 saving')).toBeInTheDocument()
     expect(reloaded.followCalls).toHaveLength(1)
     expect(reloaded.followCalls[0]!.operationId).toBe(savedIntent.approveOperationId)
     expect(reloaded.approveCalls).toHaveLength(0)
@@ -295,10 +299,9 @@ describe('accept and immediate advance', () => {
       reloaded.followCalls[0]!.resolve(null)
     })
     expect(reloaded.approveCalls).toHaveLength(0)
-    expect(screen.getByText('Not saved yet.')).toBeInTheDocument()
-    expect(screen.getByText(a.row.title)).toBeInTheDocument()
-    expect(screen.queryByRole('heading', { name: a.row.title })).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(screen.getByText('DEMO-301 didn’t save')).toBeInTheDocument()
+    expect(screen.queryByText(a.row.title)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     expect(reloaded.approveCalls).toHaveLength(1)
     expect(reloaded.approveCalls[0]!.intent).toEqual(savedIntent)
     expect(reloaded.approveCalls[0]!.snapshotId).toBe('snap-1')
@@ -307,6 +310,7 @@ describe('accept and immediate advance', () => {
     // Case 2: Reload again while pending, and this time server KNOWS the operation -> no resend!
     const thirdClient = new ControlledClient(makeQueue([a.row, b.row]), details)
     render(<TinSnipsApp client={thirdClient} />)
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     await screen.findByText('Sample card B')
     expect(thirdClient.followCalls).toHaveLength(1)
     expect(thirdClient.followCalls[0]!.operationId).toBe(savedIntent.approveOperationId)
@@ -323,7 +327,8 @@ describe('accept and immediate advance', () => {
     const client = new ControlledClient(queue, details)
     render(<TinSnipsApp client={client} />)
 
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Sample card A' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Sample card A/ }))
     await screen.findByRole('dialog', { name: 'Sample card A' })
     const approveA = screen.getByRole('button', { name: 'Approve' })
     // Rapid double tap: second tap lands immediately on B's Approve button.
@@ -348,7 +353,8 @@ describe('accept and immediate advance', () => {
     render(<TinSnipsApp client={client} />)
 
     // Approve A (will get SelectionChanged), B (will get timeout), then stay on C.
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Sample card A' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Sample card A/ }))
     await screen.findByRole('dialog', { name: 'Sample card A' })
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
 
@@ -405,21 +411,22 @@ describe('accept and immediate advance', () => {
       verdictAt: null,
       ownerQuestion: null,
     }
-    const queue = makeQueue([a.row, b.row, c.row], {
+    const queue = makeQueue([a.row, b.row, { ...c.row, topic: 'Export' }], {
       topics: [{ name: 'Checkout', cards: [topicCard] }],
     })
     const client = new ControlledClient(queue, details)
     render(<TinSnipsApp client={client} />)
 
     // Accept A (stays pending).
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Sample card A' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Sample card A/ }))
     await screen.findByRole('dialog', { name: 'Sample card A' })
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
     await screen.findByRole('dialog', { name: 'Sample card B' })
 
     // Send back B while A is still pending.
     client.skipImpl = async input => {
-      client.queue = makeQueue([a.row, c.row], { topics: [{ name: 'Checkout', cards: [topicCard] }] })
+      client.queue = makeQueue([a.row, { ...c.row, topic: 'Export' }], { topics: [{ name: 'Checkout', cards: [topicCard] }] })
       return receipt(input.cardId, 'skipped')
     }
     fireEvent.click(screen.getByRole('button', { name: 'Skip' }))
@@ -428,27 +435,28 @@ describe('accept and immediate advance', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Send back' }))
     await waitFor(() => expect(client.skipCalls).toHaveLength(1))
 
-    // Close to queue and run batch on remaining recommended card C (A is excluded while pending).
+    // Close to queue and accept topics in Bulk on remaining cards while A is still pending.
     await waitFor(() => expect(screen.queryByRole('dialog', { name: /Skip/ })).toBeNull())
-    fireEvent.click(await screen.findByRole('button', { name: /Queue/ }))
-    fireEvent.click(await screen.findByRole('button', { name: /Approve 1/ }))
-    afterDoubleTap()
-    fireEvent.click(within(screen.getByRole('dialog', { name: 'Approve 1 card?' })).getByRole('button', { name: 'Approve 1' }))
-    const batchCall = client.approveCalls.find(call => call.purpose === 'batch')!
-    expect(batchCall.items.map(item => item.id)).toEqual(['DEMO-303'])
-    await act(async () => {
-      batchCall.resolve([receipt('DEMO-303', 'accepted')])
-    })
-    fireEvent.click(within(screen.getByRole('dialog', { name: /1 accepted/ })).getAllByRole('button', { name: 'Close' })[0]!)
+    fireEvent.click(await screen.findByRole('button', { name: 'Back to queue' }))
+    fireEvent.click(screen.getByRole('button', { name: /^Bulk/ }))
+    vi.useFakeTimers()
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
+      const topicCall = client.approveCalls.find(call => call.purpose === 'topic')!
+      expect(topicCall.items.map(item => item.id)).toEqual(['DEMO-401'])
+      await act(async () => {
+        topicCall.resolve([receipt('DEMO-401', 'accepted')])
+      })
 
-    // Topic-list acceptance also works while A is still pending.
-    fireEvent.click(screen.getByRole('button', { name: 'Look' }))
-    const topicDialog = within(screen.getByRole('dialog', { name: 'Checkout' }))
-    fireEvent.click(topicDialog.getByRole('button', { name: 'Accept 1 card' }))
-    afterDoubleTap()
-    fireEvent.click(topicDialog.getByRole('button', { name: 'Accept 1 card' }))
-    const topicCall = client.approveCalls.find(call => call.purpose === 'topic')!
-    expect(topicCall.items.map(item => item.id)).toEqual(['DEMO-401'])
+      // Next topic (Export, purpose 'batch') opens and accepts after the 650ms double-tap lock.
+      await act(async () => { await vi.advanceTimersByTimeAsync(700) })
+      fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
+      const batchCall = client.approveCalls.find(call => call.purpose === 'batch')!
+      expect(batchCall.items.map(item => item.id)).toEqual(['DEMO-303'])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('advances across multiple taken-out topic cards immediately without false changed-card closes', async () => {
@@ -475,6 +483,7 @@ describe('accept and immediate advance', () => {
     const client = new ControlledClient(queue, { 'DEMO-401': t1.detail, 'DEMO-402': t2.detail })
     render(<TinSnipsApp client={client} />)
 
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     fireEvent.click(await screen.findByText('Topic line 1'))
     await screen.findByRole('dialog', { name: 'Topic line 1' })
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
@@ -501,7 +510,8 @@ describe('accept and immediate advance', () => {
     }
     render(<TinSnipsApp client={client} />)
 
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Sample card A' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Sample card A/ }))
     await screen.findByRole('dialog', { name: 'Sample card A' })
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
 
@@ -525,7 +535,8 @@ describe('accept and immediate advance', () => {
     const { a, b, queue, details } = threeCards()
     const client = new ControlledClient(queue, details)
     const first = render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     const reads: boolean[] = []
     client.loadQueueImpl = async (_, wait) => {
@@ -537,37 +548,42 @@ describe('accept and immediate advance', () => {
     expect(readPendingDecisions(false)[0]).toMatchObject({ state: 'saved', item: { reviewCycleId: a.detail.reviewCycleId } })
     first.unmount()
     const second = render(<TinSnipsApp client={new ControlledClient(queue, details)} />)
-    await screen.findByRole('heading', { name: b.row.title })
-    expect(screen.queryByRole('heading', { name: a.row.title })).toBeNull()
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    await screen.findByText(b.row.title)
+    expect(screen.queryByText(a.row.title)).toBeNull()
     second.unmount()
     const changed = makeQueue([{ ...a.row, reviewCycleId: 'rc-next' }])
     render(<TinSnipsApp client={new ControlledClient(changed, details)} />)
-    expect(await screen.findByRole('heading', { name: a.row.title })).toBeVisible()
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    expect(await screen.findByText(a.row.title)).toBeVisible()
     expect(readPendingDecisions(false)).toEqual([])
   })
 
   it('keeps uncertain cards out of single, topic and batch selection', async () => {
-    const { a, b, queue, details } = threeCards()
-    const client = new ControlledClient(queue, details)
+    const { a, b, details } = threeCards()
+    const client = new ControlledClient(makeQueue([a.row, { ...b.row, topic: 'Export' }]), details)
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
-    client.queue = makeQueue([a.row, b.row], {
+    client.queue = makeQueue([a.row, { ...b.row, topic: 'Export' }], {
       topics: [{ name: 'Checkout', cards: [{ ...a.row, line: 'Unsettled topic card', destination: 'Done' }] }],
     })
     await act(async () => client.approveCalls[0]!.resolve([receipt(a.row.id, 'uncertain')]))
-    fireEvent.click(await screen.findByRole('button', { name: 'Queue' }))
-    expect(screen.queryByRole('heading', { name: a.row.title })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Look' })).toBeNull()
-    expect(screen.getByRole('button', { name: 'Approve 1' })).toBeEnabled()
-    expect(screen.getByRole('button', { name: 'Try again' })).toBeEnabled()
+    fireEvent.click(await screen.findByRole('button', { name: 'Back to queue' }))
+    expect(screen.queryByText(a.row.title)).toBeNull()
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: /^Bulk/ }))
+    expect(screen.queryByText('Checkout')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Accept 1 card' })).toBeEnabled()
   })
 
   it('keeps Look again pending if the reviewer moves on during its read', async () => {
     const { a, c, queue, details } = threeCards()
     const client = new ControlledClient(queue, details)
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     await act(async () => client.approveCalls[0]!.reject(new SelectionChanged()))
     let finish!: (queue: QueueAnswer) => void
@@ -589,7 +605,8 @@ describe('accept and immediate advance', () => {
       .map(method => vi.spyOn(Storage.prototype, method).mockImplementation(denied))
     try {
       render(<TinSnipsApp client={client} />)
-      fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+      fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
       fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
       const next = await screen.findByRole('dialog', { name: b.row.title })
       expect(within(next).getByText(/Keep this page open until this is saved/)).toBeVisible()
@@ -604,11 +621,12 @@ describe('accept and immediate advance', () => {
     const { a, b, c, queue, details } = threeCards()
     const client = new ControlledClient(queue, details)
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { name: b.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(b.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     await act(async () => client.approveCalls[0]!.resolve([receipt(b.row.id, 'failed')]))
     fireEvent.click(await screen.findByRole('button', { name: 'Queue' }))
-    fireEvent.click(screen.getByRole('heading', { name: a.row.title }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     const dialog = await screen.findByRole('dialog', { name: a.row.title })
     fireEvent.click(within(dialog).getByRole('button', { name: 'Try again' }))
     client.queue = makeQueue([c.row, a.row])
@@ -623,7 +641,8 @@ describe('accept and immediate advance', () => {
     const { a, b, queue, details } = threeCards()
     const client = new ControlledClient(queue, details)
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     await act(async () => client.approveCalls[0]!.reject(new SelectionChanged()))
     const row = { ...a.row, topic: 'Checkout', group: 'gathering' as const, textVersion: 'new-text' }
@@ -643,7 +662,8 @@ describe('accept and immediate advance', () => {
     const { a, b, queue, details } = threeCards()
     const client = new ControlledClient(queue, details)
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     await act(async () => client.approveCalls[0]!.reject(new SelectionChanged()))
     client.queue = makeQueue([b.row], { coverageReason: 'Incomplete sample list' })
@@ -661,7 +681,8 @@ describe('accept and immediate advance', () => {
     const { a, b, queue, details } = threeCards()
     const client = new ControlledClient(queue, details)
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     await act(async () => client.approveCalls[0]!.reject(new SelectionChanged()))
     client.loadQueueImpl = async () => { throw new Error('List unavailable') }
@@ -683,7 +704,8 @@ describe('accept and immediate advance', () => {
     let finish!: (answer: QueueAnswer) => void
     client.loadQueueImpl = async (_, wait) => wait ? new Promise<QueueAnswer>(resolve => { finish = resolve }) : partial
     render(<TinSnipsApp client={client} />)
-    const row = await screen.findByRole('heading', { name: c.row.title })
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    const row = await screen.findByRole('button', { name: new RegExp(c.row.title) })
     expect(screen.queryByText(/no longer in the queue/)).toBeNull()
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(loadReturnState()?.cardId).toBe(a.row.id)
@@ -707,7 +729,8 @@ describe('accept and immediate advance', () => {
     const { a, b, c, queue, details } = threeCards()
     const client = new ControlledClient(queue, details)
     const first = render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     await screen.findByRole('dialog', { name: a.row.title })
     window.dispatchEvent(new Event('pagehide'))
     first.unmount()
@@ -729,7 +752,8 @@ describe('accept and immediate advance', () => {
     const { a, b, queue, details } = threeCards()
     const client = new ControlledClient(queue, details)
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     if (action !== 'immediate close') {
       fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
       await screen.findByRole('dialog', { name: b.row.title })
@@ -753,7 +777,8 @@ describe('accept and immediate advance', () => {
     render(<TinSnipsApp client={client} />)
     const two = outcome === 'two saved'
     for (const item of two ? [a, b] : [a]) {
-      fireEvent.click(await screen.findByRole('heading', { name: item.row.title }))
+      fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+      fireEvent.click(screen.getByRole('button', { name: new RegExp(item.row.title) }))
       fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
       fireEvent.click(screen.getByRole('button', { name: /Send back/ }))
       fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Fix spacing' } })
@@ -763,7 +788,7 @@ describe('accept and immediate advance', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Queue' }))
     }
     const open = two ? c : b
-    fireEvent.click(screen.getByRole('heading', { name: open.row.title }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(open.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
     vi.useFakeTimers()
     await act(async () => {
@@ -798,7 +823,8 @@ describe('accept and immediate advance', () => {
     let finish!: (result: CardReceipt) => void
     client.skipImpl = () => new Promise(resolve => { finish = resolve })
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
     fireEvent.click(screen.getByRole('button', { name: /Send back/ }))
     fireEvent.change(screen.getByLabelText('Review note'), { target: { value: 'Fix spacing' } })
@@ -814,8 +840,8 @@ describe('accept and immediate advance', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Queue' }))
     }
     expect(screen.queryByRole('dialog')).toBeNull()
-    expect(screen.queryByRole('heading', { name: a.row.title })).toBeNull()
-    fireEvent.click(screen.getByRole('heading', { name: b.row.title }))
+    expect(screen.queryByText(a.row.title)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(b.row.title) }))
     expect(await screen.findByRole('button', { name: 'Skip' })).toBeEnabled()
     if (action === 'Back') {
       fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
@@ -837,7 +863,8 @@ describe('accept and immediate advance', () => {
     const client = new ControlledClient(makeQueue([a.row]), details)
     client.skipImpl = () => new Promise(() => {})
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     await screen.findByRole('dialog', { name: a.row.title })
     const answer = await client.loadCard(a.row.id)
     let finish!: (answer: CardAnswer) => void
@@ -863,7 +890,8 @@ describe('accept and immediate advance', () => {
     const play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Blocked'))
     try {
       render(<TinSnipsApp client={new ControlledClient(queue, details)} />)
-      fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+      fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
       const dialog = await screen.findByRole('dialog', { name: a.row.title })
       const video = dialog.querySelector('video')!
       const button = () => within(dialog).queryByRole('button', { name: 'Play clip with sound' })
@@ -889,7 +917,8 @@ describe('accept and immediate advance', () => {
     const { a, details } = threeCards()
     const client = new ControlledClient(makeQueue([a.row]), details)
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     const approve = await screen.findByRole('button', { name: 'Approve' })
     vi.useFakeTimers()
     fireEvent.click(approve)
@@ -911,7 +940,8 @@ describe('accept and immediate advance', () => {
     const { a, b, queue, details } = threeCards()
     const client = new ControlledClient(queue, details)
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     await act(async () => client.approveCalls[0]!.reject(new SelectionChanged()))
     let finish!: (answer: QueueAnswer) => void
@@ -928,7 +958,8 @@ describe('accept and immediate advance', () => {
     const { a, b, details } = threeCards()
     const client = new ControlledClient(makeQueue([a.row, b.row]), details)
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     await act(async () => client.approveCalls[0]!.resolve([receipt(a.row.id, 'accepted')]))
     fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
@@ -945,7 +976,8 @@ describe('accept and immediate advance', () => {
     const read = client.loadCardImpl
     client.loadCardImpl = id => id === b.row.id ? new Promise(() => {}) : read(id)
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     fireEvent.click(screen.getByRole('button', { name: 'Next card' }))
     expect(await screen.findByRole('dialog', { name: c.row.title })).toBeVisible()
@@ -968,7 +1000,8 @@ describe('accept and immediate advance', () => {
     try {
       render(<TinSnipsApp client={client} />)
       await act(async () => { await vi.advanceTimersByTimeAsync(0) })
-      fireEvent.click(screen.getByRole('heading', { name: 'Sample 1' }))
+      fireEvent.click(screen.getByRole('button', { name: /^Individual/ }))
+      fireEvent.click(screen.getByRole('button', { name: /Sample 1/ }))
       await act(async () => { await vi.advanceTimersByTimeAsync(999) })
       expect(reads).toEqual(['DEMO-502'])
       await act(async () => { await vi.advanceTimersByTimeAsync(2001) })

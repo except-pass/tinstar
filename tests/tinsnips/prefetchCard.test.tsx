@@ -18,6 +18,7 @@ it('loads ready card details once after the queue and opens the clip from that c
     return real(cardId)
   })
   render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
   expect(await screen.findByText(opened.title)).toBeInTheDocument()
   await waitFor(() => {
     for (const card of ready) expect(read).toHaveBeenCalledWith(card.id)
@@ -26,7 +27,7 @@ it('loads ready card details once after the queue and opens the clip from that c
   expect(read.mock.calls.length).toBe(ready.length)
   if (gathering) expect(read.mock.calls.map(([id]) => id)).not.toContain(gathering.id)
   holdRefresh = true
-  fireEvent.click(screen.getByRole('heading', { level: 3, name: opened.title }))
+  fireEvent.click(screen.getByRole('button', { name: new RegExp(opened.title) }))
   const dialog = await screen.findByRole('dialog', { name: opened.title })
   expect(screen.queryByText('The details are still loading.')).toBeNull()
   expect(dialog.querySelector('video, img')).toBeTruthy()
@@ -59,7 +60,8 @@ it('keeps extra pictures and recordings of a prepared clip behind more', async (
   if (answer.card.ownerNote) answer.card.ownerNote.notPerfect = 'The footer still sits a little low.'
   vi.spyOn(client, 'loadCard').mockResolvedValue(answer)
   render(<TinSnipsApp client={client} />)
-  fireEvent.click(await screen.findByRole('heading', { level: 3, name: answer.card.title }))
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  fireEvent.click(await screen.findByRole('button', { name: new RegExp(answer.card.title) }))
   const dialog = await screen.findByRole('dialog', { name: answer.card.title })
   const copy = dialog.querySelector('.card-copy')!
   expect(dialog.querySelector('video')).toHaveAttribute('src', '/api/tinsnips/media/DEMO-202/prepared')
@@ -83,7 +85,8 @@ it('keeps extra pictures and recordings of a prepared clip behind more', async (
 it('shows Still open instead of Not perfect on a card that has an open point', async () => {
   const client = new SampleTinSnipsClient()
   render(<TinSnipsApp client={client} />)
-  fireEvent.click(await screen.findByText('Review'))
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
   const dialog = await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
   expect(within(dialog).getByText('Still open')).toBeVisible()
   expect(within(dialog).getByText('The footer still sits a little low.')).toBeVisible()
