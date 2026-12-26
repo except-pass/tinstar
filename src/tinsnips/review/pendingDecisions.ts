@@ -1,8 +1,9 @@
+import { topicCard } from './takenOut'
 import type { ApproveIntent, ApproveItem } from './client'
-import type { QueueAnswer } from './types'
+import type { CardDetail, QueueAnswer, QueueCard, TopicCard } from './types'
 
-export type PendingOutcome = 'saving' | 'failed'
-export type FailureKind = 'changed' | 'retryable' | 'uncertain'
+export type PendingOutcome = 'saving' | 'failed' | 'saved'
+export type FailureKind = 'changed' | 'retryable' | 'uncertain' | 'missing'
 
 export interface PendingDecision {
   cardId: string
@@ -11,7 +12,7 @@ export interface PendingDecision {
   sample: boolean
   snapshotId: string
   purpose: 'single' | 'topic'
-  item: ApproveItem
+  item: ApproveItem & { reviewCycleId: string }
   intent: ApproveIntent
   state: PendingOutcome
   error?: string
@@ -30,7 +31,7 @@ function isValidDecision(value: unknown, sample: boolean): value is PendingDecis
     && entry.sample === sample
     && typeof entry.snapshotId === 'string'
     && (entry.purpose === 'single' || entry.purpose === 'topic')
-    && (entry.state === 'saving' || entry.state === 'failed')
+    && (entry.state === 'saving' || entry.state === 'failed' || entry.state === 'saved')
     && Boolean(entry.item && typeof entry.item.id === 'string' && typeof entry.item.packetVersion === 'string')
     && Boolean(entry.intent && typeof entry.intent.approveOperationId === 'string' && typeof entry.intent.selectionOperationId === 'string')
 }
@@ -44,30 +45,45 @@ export function readPendingDecisions(sample: boolean): PendingDecision[] {
   }
 }
 
-export function writePendingDecisions(sample: boolean, list: PendingDecision[]): void {
+export function writePendingDecisions(sample: boolean, list: PendingDecision[]): boolean {
   try {
     if (list.length === 0) sessionStorage.removeItem(storeKey(sample))
     else sessionStorage.setItem(storeKey(sample), JSON.stringify(list))
-  } catch { /* Holds until the tab closes. */ }
+    return true
+  } catch { return false }
 }
 
-export function upsertPending(list: PendingDecision[], entry: PendingDecision): PendingDecision[] {
-  return [...list.filter(item => item.cardId !== entry.cardId), entry]
+export const selectionVersion = (card: QueueCard | TopicCard | CardDetail | PendingDecision['item']) => JSON.stringify([card.reviewCycleId, card.packetVersion, card.textVersion, card.resultVersion, card.commentMarks ?? [], card.verdictAt, card.ownerQuestion])
+
+export function reconcileSaved(list: PendingDecision[], answer: QueueAnswer, fresh: boolean) {
+  if (answer.refreshing || (!fresh && answer.ageMs) || answer.coverageReason || answer.topicsReading ||
+      answer.topicUnread?.length || answer.topics.some(group => group.reading)) return list
+  return list.filter(entry => {
+    if (entry.state !== 'saved') return true
+    const row = answer.cards.find(card => card.id === entry.cardId)
+    const card = topicCard(answer, entry.cardId) ?? row
+    if (!card) return false
+    if (!card.packetVersion) return true
+    const reviewCycleId = card.reviewCycleId ?? row?.reviewCycleId ?? entry.item.reviewCycleId
+    return selectionVersion({ ...card, reviewCycleId }) === selectionVersion(entry.item) && card.destination === entry.destination
+  })
 }
 
-export function removePending(list: PendingDecision[], cardId: string): PendingDecision[] {
-  return list.filter(item => item.cardId !== cardId)
+export function hiddenDecisionIds(list: PendingDecision[]) {
+  return new Set(list.filter(entry => entry.state !== 'failed' || entry.failureKind === 'uncertain' || entry.failureKind === 'missing')
+    .map(entry => entry.cardId))
 }
 
 export const savingDecisions = (list: PendingDecision[]) => list.filter(item => item.state === 'saving')
 
 export const failedDecisions = (list: PendingDecision[]) => list.filter(item => item.state === 'failed')
 
-export function savingSummary(saving: PendingDecision[]): string {
+export function savingSummary(saving: PendingDecision[], persisted: boolean): string {
   const base = saving.length === 1 ? 'Saving 1 card' : `Saving ${saving.length} cards`
-  return saving.some(item => item.lost)
+  const message = saving.some(item => item.lost)
     ? `${base} · No connection. Still checking what was done.`
     : `${base}…`
+  return persisted ? message : `${message} Keep this page open until this is saved.`
 }
 
 export function withPending(answer: QueueAnswer, hiddenIds: ReadonlySet<string>): QueueAnswer {
@@ -82,6 +98,7 @@ export function withPending(answer: QueueAnswer, hiddenIds: ReadonlySet<string>)
     ...answer,
     cards,
     topics,
+    topicUnread: answer.topicUnread?.filter(card => !hiddenIds.has(card.id)),
     ...(takenOut ? { takenOut } : {}),
     counts: {
       needs: single.filter(card => card.group === 'needs_input').length,

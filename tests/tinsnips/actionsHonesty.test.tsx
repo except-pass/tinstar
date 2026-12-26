@@ -1,7 +1,7 @@
 import { afterDoubleTap } from './taps'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { SelectionChanged, type ApproveIntent, type ApproveItem, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
+import { SelectionChanged, UnknownOutcome, type ApproveIntent, type ApproveItem, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
 import { SAMPLE_QUEUE } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
@@ -87,6 +87,8 @@ class FakeClient implements TinSnipsClient {
 
   async restoreSkip(): Promise<void> {}
 
+  async followOperation() { return null }
+
   approve(
     items: ApproveItem[],
     snapshotId: string,
@@ -142,7 +144,7 @@ describe('TinSnips action honesty', () => {
     const client = new FakeClient(queue, detailsFromQueue(queue))
     let release: (() => void) | undefined
     client.approveImpl = () => new Promise((_, reject) => {
-      release = () => reject(new Error('The write answer was lost.'))
+      release = () => reject(new UnknownOutcome('The write answer was lost.'))
     })
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))

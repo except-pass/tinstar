@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { tinsnipsSelectionRequestSchema } from '../../src/shared/tinsnipsApi'
+import { UnknownOutcome } from '../../src/tinsnips/review/client'
 import { LiveTinSnipsClient } from '../../src/tinsnips/review/liveClient'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 
@@ -379,5 +380,5 @@ it('reports may-have-arrived when an approve AbortError cannot be settled by ope
     'snap-demo-1',
     { selectionOperationId: 'op-select-abort', approveOperationId: 'op-approve-abort' },
     'single',
-  )).rejects.toThrow('No answer. It may have been saved.')
+  )).rejects.toBeInstanceOf(UnknownOutcome)
 })

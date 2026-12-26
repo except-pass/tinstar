@@ -1731,8 +1731,7 @@ export class JiraWork extends JiraClient {
       }
       const dispatched = prior?.jiraWork?.dispatched === true
       if (outcome && !(dispatched && outcome.outcome === 'partially-saved' && verb === 'transition'
-        && 'verb' in input && (input.verb === 'Reject Review' || input.verb === 'Accept Review' || input.verb === 'Accept Final')
-        && actor.startsWith('tinsnips-') && outcome.card_id === cardId)) return outcome
+        && 'verb' in input && input.verb === 'Reject Review' && actor.startsWith('tinsnips-') && outcome.card_id === cardId)) return outcome
       let waitChangeReason = prior?.jiraWork?.waitChangeReason
       let destination = prior?.jiraWork?.destination
       let history = prior?.jiraWork?.history
@@ -1836,7 +1835,7 @@ export class JiraWork extends JiraClient {
 
   private transitionAudit(input: JiraTransition, actor: string) {
     if ((actor.startsWith('tinsnips-owner:') || actor.startsWith('tinsnips-test:')) && input.evidence
-      && (input.evidence.startsWith('Accepted on the review page') || input.verb === 'Reject Review')) {
+      && (input.evidence.startsWith('Accepted on the review page.') || input.verb === 'Reject Review')) {
       return input.evidence
     }
     const details = [
@@ -2754,7 +2753,7 @@ export class JiraWork extends JiraClient {
           throw new JiraWorkUnconfirmed('Jira ticket was canceled before the audit comment could be posted')
         }
       } catch (error) {
-        if (error instanceof JiraAuditRejected && (input.verb === 'Reject Review' || input.verb === 'Accept Review' || input.verb === 'Accept Final') && options.beforeAudit)
+        if (error instanceof JiraAuditRejected && input.verb === 'Reject Review' && options.beforeAudit)
           return attempt.confirm(saved, error.message)
         throw error
       }

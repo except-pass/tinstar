@@ -48,6 +48,7 @@ export function withTakenOut(answer: QueueAnswer, taken: TakenOut): QueueAnswer 
     takenOut.push({
       id: card.id, area: row?.area ?? '', title: card.line, preparedTitle: null, group: 'needs_input', cardUrl: card.cardUrl, readReason: null,
       held: false, evidenceRequested: false, destination: card.destination, batchEligible: false, poster: row?.poster ?? null,
+      reviewCycleId: card.reviewCycleId ?? row?.reviewCycleId,
       textVersion: card.textVersion, resultVersion: card.resultVersion, verdictAt: card.verdictAt ?? null,
       ownerQuestion: card.ownerQuestion ?? null, packetVersion: card.packetVersion, liveActionAllowed: card.liveActionAllowed,
       commentMarks: card.commentMarks, topic: null,

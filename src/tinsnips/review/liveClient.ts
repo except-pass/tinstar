@@ -1,5 +1,5 @@
 import { apiFetch } from '../../apiClient'
-import { SelectionChanged } from './client'
+import { SelectionChanged, UnknownOutcome } from './client'
 import {
   TINSNIPS_API_BASE,
   tinsnipsCardOkSchema,
@@ -28,7 +28,7 @@ function isLostAnswer(err: unknown): boolean {
   const name = err && typeof err === 'object' && 'name' in err ? (err as { name?: unknown }).name : undefined
   if (name === 'AbortError' || name === 'TimeoutError') return true
   const status = err && typeof err === 'object' && 'status' in err ? (err as { status?: number }).status : undefined
-  return status === 408 || status === 502 || status === 503 || status === 504
+  return status === 408 || (typeof status === 'number' && status >= 500)
 }
 
 function isRetryableRead(err: unknown): boolean {
@@ -67,7 +67,7 @@ const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 const sent = new Set<string>()
 
 async function writeWithReadBack<T>(id: string, post: () => Promise<T>, read: () => Promise<T | null>): Promise<T> {
-  if (offlineNow()) throw new Error(sent.has(id) ? MAY_HAVE_ARRIVED : NEVER_ARRIVED)
+  if (offlineNow()) throw sent.has(id) ? new UnknownOutcome(MAY_HAVE_ARRIVED) : new Error(NEVER_ARRIVED)
   sent.add(id)
   try {
     return await post()
@@ -81,7 +81,7 @@ async function writeWithReadBack<T>(id: string, post: () => Promise<T>, read: ()
       if (!isLostAnswer(again)) throw again
       const againFound = await read()
       if (againFound) return againFound
-      throw new Error(MAY_HAVE_ARRIVED)
+      throw new UnknownOutcome(MAY_HAVE_ARRIVED)
     }
   }
 }
@@ -231,7 +231,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
   }
 
   async restoreSkip(cardId: string, skipId: string): Promise<void> {
-    if (offlineNow()) throw new Error(sent.has('restore ' + skipId) ? MAY_HAVE_ARRIVED : NEVER_ARRIVED)
+    if (offlineNow()) throw sent.has('restore ' + skipId) ? new UnknownOutcome(MAY_HAVE_ARRIVED) : new Error(NEVER_ARRIVED)
     sent.add('restore ' + skipId)
     const post = async () => {
       const response = await apiFetch(`${TINSNIPS_API_BASE}/restore-skip`, {
@@ -253,7 +253,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
           && !queue.topics.some(group => group.name === card.topic && group.reading)
         if (read && card.skipId !== skipId) return
       } catch {}
-      throw new Error(MAY_HAVE_ARRIVED)
+      throw new UnknownOutcome(MAY_HAVE_ARRIVED)
     }
   }
 
@@ -368,7 +368,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     // A refusal stays one, however often the page asks.
     if (response.status === 400 || response.status === 403) {
       const body = await response.json().catch(() => null) as { error?: { message?: string } } | null
-      throw new Error(refusedAnswer(body?.error?.message ?? 'The server refused to answer.'))
+      throw new UnknownOutcome(refusedAnswer(body?.error?.message ?? 'The server refused to answer.'))
     }
     try {
       return (await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))).data

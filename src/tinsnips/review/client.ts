@@ -55,6 +55,8 @@ export interface TinSnipsClient {
   followOperation?(operationId: string, onProgress: (progress: ApproveProgress) => void): Promise<CardReceipt[] | null>
 }
 
+export class UnknownOutcome extends Error {}
+
 export class SelectionChanged extends Error {
   constructor() {
     super('The selection changed. Check the cards and destinations again before approving.')

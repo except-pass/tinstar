@@ -177,19 +177,7 @@ it('confirms an unclear approval after live actions were switched off, without a
   const { start, switchLive, other } = await setup(true)
   const call = await start()
   const selection = await select(call, 'live', 'DEMO-202')
-  const target = other.jiraTarget as unknown as { fetcher: (url: string, init?: RequestInit) => Promise<Response> }
-  const fetcher = target.fetcher
-  let commented = false
-  let lost = false
-  target.fetcher = async (url, init) => {
-    const response = await fetcher(url, init)
-    if (init?.method === 'POST' && url.endsWith('/comment')) commented = true
-    else if (commented && !lost && (!init?.method || init.method === 'GET')) {
-      lost = true
-      throw new Error('Simulated lost readback')
-    }
-    return response
-  }
+  other.loseReadback.add('DEMO-202')
   const answer = tinsnipsOperationOkSchema.parse(await call('approve', { operation_id: 'approve', selection_id: selection.selection_id, confirmed: true })).data
   expect(answer.items[0]?.result).toBe('uncertain')
   await switchLive(false)
@@ -289,35 +277,4 @@ it('repairs an HTTP 429 rejection of the return reason without repeating the mov
   expect((await send()).reconciled).toBe(true)
   expect(attempts).toBe(2)
   expect(source.writes).toEqual([request.card_key])
-})
-
-it('treats a missing acceptance note like a send-back and repairs it without repeating the move', async () => {
-  const { start, source } = await setup()
-  const call = await start()
-  const target = source.jiraTarget as unknown as { fetcher: (url: string, init?: RequestInit) => Promise<Response> }
-  const fetcher = target.fetcher
-  let attempts = 0
-  target.fetcher = async (url, init) => {
-    if (init?.method === 'POST' && url.endsWith('/comment') && ++attempts === 1) return Response.json({}, { status: 429 })
-    return fetcher(url, init)
-  }
-  const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated&wait=1')).data
-  const row = queue.cards.find(card => card.card_key === 'DEMO-202')!
-  const selection = tinsnipsSelectionOkSchema.parse(await call('selection', {
-    operation_id: 'op-sel-missing-note', scope: 'isolated', snapshot_id: queue.snapshot_id, purpose: 'single',
-    items: [{ card_key: row.card_key, packet_version: row.packet_version, verdict_at: row.verdict_at, question: row.owner_question }],
-  })).data
-  const first = tinsnipsOperationOkSchema.parse(await call('approve', {
-    operation_id: 'op-apr-missing-note', selection_id: selection.selection_id, confirmed: true,
-  })).data
-  expect(first.reconciled).toBe(false)
-  expect(first.items[0]).toMatchObject({ card_key: 'DEMO-202', result: 'uncertain', reason: expect.stringContaining('note is not on it') })
-  expect(source.status('DEMO-202')).toBe('Done')
-  expect(attempts).toBe(1)
-
-  const read = tinsnipsOperationOkSchema.parse(await call('operation/op-apr-missing-note')).data
-  expect(read.reconciled).toBe(true)
-  expect(read.items[0]).toMatchObject({ card_key: 'DEMO-202', result: 'accepted' })
-  expect(attempts).toBe(2)
-  expect(source.writes).toEqual(['DEMO-202'])
 })

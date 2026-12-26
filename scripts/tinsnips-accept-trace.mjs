@@ -3,6 +3,7 @@ import { chromium } from '@playwright/test'
 
 const baseArg = process.argv[2] ?? 'http://127.0.0.1:8454'
 const delayMs = Number(process.env.TINSNIPS_TRACE_DELAY_MS ?? '5000')
+const detailDelayMs = Number(process.env.TINSNIPS_TRACE_DETAIL_DELAY_MS ?? '0')
 const tapsPerFlow = Number(process.env.TINSNIPS_TRACE_TAPS ?? '20')
 const cardCount = tapsPerFlow + 1
 
@@ -154,8 +155,8 @@ function makeCardAnswer(key, title, revision, topic) {
     eligible: false,
     destination: 'Done',
     hold: null,
-    decision: topic ? null : { answerable: true, question: `Approve ${key}?`, details: [], what_was_done: `${title} updated.`, approved: null, open_points: [], to_fix: null },
-    coverage: { complete: true, listed: cardCount * 2, read: cardCount * 2, missing: 0, reason: null },
+    decision: topic ? null : { answerable: true, asks: 'owner', question: `Approve ${key}?`, details: [], what_was_done: `${title} updated.`, approved: null, open_points: [], to_fix: null },
+    coverage: { complete: true, expected: cardCount * 2, read: cardCount * 2, reason: null },
     chapters: [],
     media: [],
     history: [],
@@ -242,7 +243,7 @@ function createIsolatedState() {
         review_cycle_id: c.detail.packet.review_cycle_id,
         packet_version: c.detail.packet.packet_version,
         build_revision: c.detail.packet.build.revision,
-        bucket: 'needs_input',
+        bucket: 'gathering',
         eligible: false,
         destination: 'Done',
         remaining_question: null,
@@ -267,7 +268,7 @@ function createIsolatedState() {
       snapshot_id: 'snap-trace-1',
       taken_at: new Date().toISOString(),
       scope: 'isolated',
-      coverage: { complete: true, listed: rows.length, read: rows.length, missing: 0, reason: null },
+      coverage: { complete: true, expected: rows.length, read: rows.length, reason: null },
       counts: { needs_input: activeSingle.length, recommended: 0, gathering: 0 },
       live_actions_enabled: true,
       live_actions_notice: null,
@@ -283,6 +284,8 @@ function createIsolatedState() {
           card_url: `/tinsnips.html?scope=isolated#${c.key}`,
           packet_version: c.detail.packet.packet_version,
           text_version: c.title,
+          result_version: c.detail.result_version,
+          review_cycle_id: c.detail.packet.review_cycle_id,
           comment_marks: [],
           verdict_at: null,
           owner_question: null,
@@ -311,87 +314,70 @@ function percentile95(values) {
   return sorted[index] ?? 0
 }
 
-async function measureTapToNext(page, expectedTitle, mode) {
-  const started = await page.evaluate(() => {
-    window.__traceClickAt = null
-    window.__sawSpinner = false
-    const onCapture = () => {
-      if (window.__traceClickAt === null) window.__traceClickAt = performance.now()
-    }
-    window.__traceCleanup?.()
-    document.addEventListener('click', onCapture, { capture: true, once: true })
-    const obs = new MutationObserver(() => {
-      if (document.body.innerText.includes('Opening this card.')) window.__sawSpinner = true
-    })
-    obs.observe(document.body, { childList: true, subtree: true, characterData: true })
-    window.__traceCleanup = () => {
-      document.removeEventListener('click', onCapture, { capture: true })
-      obs.disconnect()
-    }
-    return performance.now()
-  })
-
-  await page.locator('dialog.reading footer button.green').click()
-
-  const result = await page.evaluate(async ({ title, expectMode }) => {
-    const start = window.__traceClickAt ?? performance.now()
-    return await new Promise((resolve) => {
-      const check = () => {
-        if (expectMode === 'detail') {
-          const h2 = document.querySelector('dialog.reading h2#title')
-          const copy = document.querySelector('dialog.reading .card-copy')
-          const approve = document.querySelector('dialog.reading footer button.green')
-          const skip = document.querySelector('dialog.reading footer button.btn:not(.green)')
-          const ready = Boolean(
-            h2 && h2.textContent?.trim() === title
-            && copy && copy.textContent && copy.textContent.trim().length > 0
-            && approve && !approve.disabled
-            && skip && !skip.disabled,
-          )
-          if (ready) {
-            requestAnimationFrame(() => {
-              const elapsed = performance.now() - start
-              const sawSpinner = Boolean(window.__sawSpinner)
-              window.__traceCleanup?.()
-              resolve({ elapsed, sawSpinner, openedDirectly: true })
-            })
-            return
+async function measureFlow(page, cards) {
+  const results = []
+  const approve = page.locator('dialog.reading footer button.green')
+  for (const [index, card] of cards.entries()) {
+    const next = cards[index + 1]
+    await page.evaluate(({ title, content }) => {
+      const dialog = document.querySelector('dialog.reading')
+      window.traceTap = null
+      const capture = event => {
+        if (!event.target.closest('footer button.green')) return
+        const start = performance.now()
+        requestAnimationFrame(() => {
+          if (dialog.isConnected) return
+          document.removeEventListener('click', capture, true)
+          const tap = { start, loading: false }
+          window.traceTap = tap
+          const check = () => {
+            const detail = document.querySelector('dialog.reading[open]')
+            if (!title) {
+              tap.status = document.querySelector('main [role="status"]')?.textContent
+              return
+            }
+            const usable = element => element?.checkVisibility() && !element.disabled && getComputedStyle(element).pointerEvents !== 'none'
+            const heading = detail?.querySelector('h2#title')
+            const copy = detail?.querySelector('.card-copy .owner-note p')
+            if (usable(heading) && heading.textContent.trim() === title &&
+                usable(copy) && copy.textContent.includes(content) &&
+                usable(detail.querySelector('nav button')) && usable(detail.querySelector('.card-copy summary')) &&
+                usable(detail.querySelector('.body > details > summary')) && !detail.querySelector('button.refresh:disabled') &&
+                usable(detail.querySelector('footer button.btn:not(.green)')) &&
+                [...detail.querySelectorAll('footer button:not(.green)')].every(usable)) {
+              tap.elapsed = performance.now() - start
+              return
+            }
+            tap.loading = true
+            requestAnimationFrame(check)
           }
-        } else {
-          // Topic flow: accept either immediate detail advance OR queue return (old build).
-          const h2 = document.querySelector('dialog.reading h2#title')
-          const copy = document.querySelector('dialog.reading .card-copy')
-          const approve = document.querySelector('dialog.reading footer button.green')
-          const skip = document.querySelector('dialog.reading footer button.btn:not(.green)')
-          if (h2 && h2.textContent?.trim() === title && copy?.textContent?.trim() && approve && !approve.disabled && skip && !skip.disabled) {
-            requestAnimationFrame(() => {
-              const elapsed = performance.now() - start
-              const sawSpinner = Boolean(window.__sawSpinner)
-              window.__traceCleanup?.()
-              resolve({ elapsed, sawSpinner, openedDirectly: true })
-            })
-            return
-          }
-          const dialogClosed = !document.querySelector('dialog.reading')
-          const queueHeading = Array.from(document.querySelectorAll('.taken-out h3')).find(el => el.textContent?.trim() === title)
-          if (dialogClosed && queueHeading) {
-            requestAnimationFrame(() => {
-              const elapsed = performance.now() - start
-              const sawSpinner = Boolean(window.__sawSpinner)
-              window.__traceCleanup?.()
-              resolve({ elapsed, sawSpinner, openedDirectly: false })
-            })
-            return
-          }
-        }
-        requestAnimationFrame(check)
+          check()
+        })
       }
-      requestAnimationFrame(check)
-    })
-  }, { title: expectedTitle, expectMode: mode })
+      document.addEventListener('click', capture, true)
+    }, { title: next?.line ?? next?.title, content: next?.title })
+    const deadline = Date.now() + 15000
+    do {
+      await approve.tap({ timeout: 5000 })
+      if (Date.now() > deadline) throw new Error(`Accept never advanced from ${card.key}`)
+    } while (!await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve(Boolean(window.traceTap))))))
+    if (next) await page.waitForFunction(() => window.traceTap.elapsed !== undefined, null, { timeout: 15000 })
+    const tap = await page.evaluate(() => window.traceTap)
+    if (index) results[index - 1].accept = tap.start - results[index - 1].start
+    results.push(tap)
+  }
+  const last = results.pop()
+  if (!last.status?.includes('Saving ')) throw new Error(`Missing pending status: ${last.status}`)
+  await page.waitForFunction(() => !document.body.innerText.includes('Saving '), null, { timeout: delayMs + 8000 })
+  return { results, status: last.status }
+}
 
-  void started
-  return result
+function printFlow(name, { results, status }) {
+  results.forEach(({ elapsed, accept, loading }, i) =>
+    console.log(`${name} tap ${i + 1}: detail ${elapsed.toFixed(1)} ms, successful Accept ${accept.toFixed(1)} ms, loading frame=${loading}`))
+  console.log(`${name} detail p95 (100 ms goal): ${percentile95(results.map(r => r.elapsed)).toFixed(1)} ms`)
+  console.log(`${name} successful Accept p95: ${percentile95(results.map(r => r.accept)).toFixed(1)} ms`)
+  console.log(`${name} last card immediate status: ${status}`)
 }
 
 async function run() {
@@ -423,6 +409,7 @@ async function run() {
       }
       if (req.method() === 'GET' && path.startsWith('card/')) {
         const key = decodeURIComponent(path.slice(5))
+        if (detailDelayMs) await new Promise(resolve => setTimeout(resolve, detailDelayMs))
         const card = state.details.get(key)
         if (!card) return route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ ok: false, error: { code: 'NOT_FOUND', message: 'Not found' } }) })
         return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, data: card }) })
@@ -528,7 +515,6 @@ async function run() {
       return route.continue()
     })
 
-    // Flow 1: Single review (20 taps across 21 cards)
     await page.goto(targetUrl, { waitUntil: 'domcontentloaded' })
     await page.getByRole('button', { name: 'Review' }).waitFor({ state: 'visible' })
     await page.waitForTimeout(250)
@@ -536,24 +522,8 @@ async function run() {
     await page.locator('dialog.reading h2#title').waitFor({ state: 'visible' })
     await page.locator('dialog.reading footer button.green').waitFor({ state: 'visible' })
 
-    const singleResults = []
-    for (let i = 0; i < tapsPerFlow; i++) {
-      // Wait just past tapGuard (700ms) while 5s approvals remain pending.
-      await page.waitForTimeout(760)
-      const nextTitle = state.singleCards[i + 1].title
-      const res = await measureTapToNext(page, nextTitle, 'detail')
-      singleResults.push(res)
-    }
+    const single = await measureFlow(page, state.singleCards)
 
-    // Last card of single flow: tap Approve and check pending immediately.
-    await page.waitForTimeout(760)
-    await page.locator('dialog.reading footer button.green').click()
-    const singleLastStatus = await page.locator('main [role="status"]').textContent()
-
-    // Wait for all single approvals to finish.
-    await page.waitForFunction(() => !document.body.innerText.includes('Saving '), null, { timeout: delayMs + 8000 })
-
-    // Flow 2: Topic review (21 taken-out cards from Checkout)
     const takenOutPayload = Object.fromEntries(state.topicCards.map(c => [c.key, {
       textVersion: c.title,
       line: c.line,
@@ -566,48 +536,18 @@ async function run() {
     await page.goto(targetUrl, { waitUntil: 'domcontentloaded' })
     await page.getByRole('region', { name: 'Taken out of a topic' }).waitFor({ state: 'visible' })
     await page.waitForTimeout(250)
-    await page.getByRole('button', { name: new RegExp(state.topicCards[0].line) }).click()
-    await page.locator('dialog.reading h2#title').waitFor({ state: 'visible' })
+    await page.locator('.taken-out').getByText(state.topicCards[0].line, { exact: true }).click()
     await page.locator('dialog.reading footer button.green').waitFor({ state: 'visible' })
+    const topic = await measureFlow(page, state.topicCards)
 
-    const topicResults = []
-    for (let i = 0; i < tapsPerFlow; i++) {
-      await page.waitForTimeout(760)
-      const nextLine = state.topicCards[i + 1].line
-      const res = await measureTapToNext(page, nextLine, 'topic')
-      topicResults.push(res)
-      if (!res.openedDirectly) {
-        await page.getByRole('button', { name: new RegExp(nextLine) }).click()
-        await page.locator('dialog.reading h2#title').waitFor({ state: 'visible' })
-        await page.locator('dialog.reading footer button.green').waitFor({ state: 'visible' })
-      }
-    }
-
-    await page.waitForTimeout(760)
-    await page.locator('dialog.reading footer button.green').click()
-    const topicLastStatus = await page.locator('main [role="status"]').textContent()
-    await page.waitForFunction(() => !document.body.innerText.includes('Saving '), null, { timeout: delayMs + 8000 })
-
-    const singleMs = singleResults.map(r => Number(r.elapsed.toFixed(1)))
-    const topicMs = topicResults.map(r => Number(r.elapsed.toFixed(1)))
-    const singleP95 = Number(percentile95(singleMs).toFixed(1))
-    const topicP95 = Number(percentile95(topicMs).toFixed(1))
-
-    console.log(`Target: ${targetUrl} (delay=${delayMs}ms, viewport=360x780)`)
-    console.log('\nSingle review taps (ms):')
-    singleResults.forEach((r, idx) => console.log(`  tap ${idx + 1}: ${r.elapsed.toFixed(1)} ms (spinner=${r.sawSpinner})`))
-    console.log(`Single p95: ${singleP95} ms`)
-    console.log(`Single last card immediate status: ${singleLastStatus?.trim()}`)
-
-    console.log('\nTopic review taps (ms):')
-    topicResults.forEach((r, idx) => console.log(`  tap ${idx + 1}: ${r.elapsed.toFixed(1)} ms (spinner=${r.sawSpinner}, direct=${r.openedDirectly})`))
-    console.log(`Topic p95: ${topicP95} ms`)
-    console.log(`Topic last card immediate status: ${topicLastStatus?.trim()}`)
-
+    console.log(`Target: ${targetUrl} (approval=${delayMs}ms, detail=${detailDelayMs}ms, viewport=360x780)`)
+    printFlow('Single', single)
+    printFlow('Topic', topic)
     console.log('\nOperations per card:')
     const allCards = [...state.singleCards, ...state.topicCards]
     for (const c of allCards) {
       const counts = state.opCounts.get(c.key) ?? { selection: 0, approve: 0, operationReads: 0 }
+      if (counts.approve !== 1 || counts.selection !== 1) throw new Error(`Expected one approval for ${c.key}`)
       console.log(`  ${c.key}: selection=${counts.selection} approve=${counts.approve} total_writes=${counts.selection + counts.approve} operation_polls=${counts.operationReads}`)
     }
   } finally {

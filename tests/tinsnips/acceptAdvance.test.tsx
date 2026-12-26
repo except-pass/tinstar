@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
-import { SelectionChanged, type ApproveIntent, type ApproveItem, type ApproveProgress, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
+import { SelectionChanged, UnknownOutcome, type ApproveIntent, type ApproveItem, type ApproveProgress, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
 import { readPendingDecisions } from '../../src/tinsnips/review/pendingDecisions'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
@@ -45,6 +45,7 @@ function makeCard(id: string, title: string, group: QueueCard['group'] = 'recomm
     resultVersion: detail.resultVersion,
     verdictAt: detail.verdictAt ?? null,
     ownerQuestion: detail.ownerQuestion ?? null,
+    reviewCycleId: detail.reviewCycleId,
     packetVersion: detail.packetVersion,
     liveActionAllowed: true,
     topic: null,
@@ -287,10 +288,14 @@ describe('accept and immediate advance', () => {
     expect(reloaded.followCalls[0]!.operationId).toBe(savedIntent.approveOperationId)
     expect(reloaded.approveCalls).toHaveLength(0)
 
-    // Case 1: Server does not know the operation (404 -> null), so resend with the SAME operation IDs.
     await act(async () => {
       reloaded.followCalls[0]!.resolve(null)
     })
+    expect(reloaded.approveCalls).toHaveLength(0)
+    expect(screen.getByText('Not saved yet.')).toBeInTheDocument()
+    expect(screen.getByText(a.row.title)).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: a.row.title })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
     expect(reloaded.approveCalls).toHaveLength(1)
     expect(reloaded.approveCalls[0]!.intent).toEqual(savedIntent)
     expect(reloaded.approveCalls[0]!.snapshotId).toBe('snap-1')
@@ -354,7 +359,7 @@ describe('accept and immediate advance', () => {
     // A fails with SelectionChanged; B fails with TimeoutError. Reviewing C stays uninterrupted.
     await act(async () => {
       callA!.reject(new SelectionChanged())
-      callB!.reject(new DOMException('Timed out', 'TimeoutError'))
+      callB!.reject(new UnknownOutcome('Timed out'))
     })
     const dialogC = screen.getByRole('dialog', { name: 'Sample card C' })
     expect(within(dialogC).getByRole('button', { name: 'Approve' })).toBeEnabled()
@@ -490,17 +495,143 @@ describe('accept and immediate advance', () => {
     await screen.findByRole('dialog', { name: 'Sample card A' })
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
 
-    // B is not loaded yet: shows title, area, destination, Queue button, and never sends Accept before B's detail is shown.
     const loading = screen.getByRole('dialog')
     expect(within(loading).getByRole('heading', { name: 'Sample card B' })).toBeInTheDocument()
     expect(within(loading).getByText(/Sample storefront · DEMO-302/)).toBeInTheDocument()
     expect(within(loading).getByText(/Approval moves this card to/)).toBeInTheDocument()
-    expect(within(loading).getByRole('button', { name: 'Queue' })).toBeEnabled()
+    expect(within(loading).getByText('The details are still loading.')).toBeVisible()
+    expect(within(loading).getByRole('button', { name: 'Back' })).toBeEnabled()
     expect(within(loading).queryByRole('button', { name: 'Approve' })).toBeNull()
     expect(client.approveCalls).toHaveLength(1)
 
+    afterDoubleTap(1000)
     releaseB()
     const loadedB = await screen.findByRole('dialog', { name: 'Sample card B' })
-    expect(within(loadedB).getByRole('button', { name: 'Approve' })).toBeEnabled()
+    fireEvent.click(within(loadedB).getByRole('button', { name: 'Approve' }))
+    expect(client.approveCalls).toHaveLength(2)
+  })
+
+  it('keeps saved revisions through a refreshing wait response and reload until the review cycle changes', async () => {
+    const { a, b, queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    const first = render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+    const reads: boolean[] = []
+    client.loadQueueImpl = async (_, wait) => {
+      reads.push(Boolean(wait))
+      return reads.length === 1 ? makeQueue([b.row], { refreshing: true }) : queue
+    }
+    await act(async () => client.approveCalls[0]!.resolve([receipt(a.row.id, 'accepted')]))
+    expect(reads).toEqual([true, true])
+    expect(readPendingDecisions(false)[0]).toMatchObject({ state: 'saved', item: { reviewCycleId: a.detail.reviewCycleId } })
+    first.unmount()
+    const second = render(<TinSnipsApp client={new ControlledClient(queue, details)} />)
+    await screen.findByRole('heading', { name: b.row.title })
+    expect(screen.queryByRole('heading', { name: a.row.title })).toBeNull()
+    second.unmount()
+    const changed = makeQueue([{ ...a.row, reviewCycleId: 'rc-next' }])
+    render(<TinSnipsApp client={new ControlledClient(changed, details)} />)
+    expect(await screen.findByRole('heading', { name: a.row.title })).toBeVisible()
+    expect(readPendingDecisions(false)).toEqual([])
+  })
+
+  it('keeps uncertain cards out of single, topic and batch selection', async () => {
+    const { a, b, queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+    client.queue = makeQueue([a.row, b.row], {
+      topics: [{ name: 'Checkout', cards: [{ ...a.row, line: 'Unsettled topic card', destination: 'Done' }] }],
+    })
+    await act(async () => client.approveCalls[0]!.resolve([receipt(a.row.id, 'uncertain')]))
+    fireEvent.click(await screen.findByRole('button', { name: 'Queue' }))
+    expect(screen.queryByRole('heading', { name: a.row.title })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Look' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Approve 1' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeEnabled()
+  })
+
+  it('keeps Look again pending if the reviewer moves on during its read', async () => {
+    const { a, c, queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+    await act(async () => client.approveCalls[0]!.reject(new SelectionChanged()))
+    let finish!: (queue: QueueAnswer) => void
+    client.loadQueueImpl = () => new Promise(resolve => { finish = resolve })
+    fireEvent.click(await screen.findByRole('button', { name: 'Look again' }))
+    afterDoubleTap()
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    await act(async () => finish(queue))
+    expect(await screen.findByRole('dialog', { name: c.row.title })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Look again' })).toBeEnabled()
+    expect(readPendingDecisions(false).map(entry => entry.intent)).toEqual(client.approveCalls.map(call => call.intent))
+  })
+
+  it('warns while saving in memory when session storage is full', async () => {
+    const { a, queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    const approve = await screen.findByRole('button', { name: 'Approve' })
+    const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Full') })
+    try {
+      fireEvent.click(approve)
+      expect(await screen.findByText(/Keep this page open until this is saved/)).toBeVisible()
+      expect(client.approveCalls).toHaveLength(1)
+    } finally {
+      write.mockRestore()
+    }
+  })
+
+  it('moves past a loading detail without approving it', async () => {
+    const { a, b, c, queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    const read = client.loadCardImpl
+    client.loadCardImpl = id => id === b.row.id ? new Promise(() => {}) : read(id)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('heading', { name: a.row.title }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Next card' }))
+    expect(await screen.findByRole('dialog', { name: c.row.title })).toBeVisible()
+    expect(client.approveCalls).toHaveLength(1)
+  })
+
+  it('preloads three successive details serially and allows leaving a slow card', async () => {
+    const cards = Array.from({ length: 5 }, (_, i) => makeCard(`DEMO-${501 + i}`, `Sample ${i + 1}`))
+    const client = new ControlledClient(makeQueue(cards.map(c => c.row)), Object.fromEntries(cards.map(c => [c.row.id, c.detail])))
+    const read = client.loadCardImpl
+    const reads: string[] = []
+    client.loadCardImpl = async id => {
+      if (id !== 'DEMO-501') {
+        reads.push(id)
+        await new Promise(resolve => setTimeout(resolve, 1000))
+      }
+      return read(id)
+    }
+    vi.useFakeTimers()
+    try {
+      render(<TinSnipsApp client={client} />)
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      fireEvent.click(screen.getByRole('heading', { name: 'Sample 1' }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(999) })
+      expect(reads).toEqual(['DEMO-502'])
+      await act(async () => { await vi.advanceTimersByTimeAsync(2001) })
+      expect(reads).toEqual(['DEMO-502', 'DEMO-503', 'DEMO-504'])
+      for (const title of ['Sample 2', 'Sample 3', 'Sample 4']) {
+        fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+        expect(screen.getByRole('dialog', { name: title })).toBeVisible()
+        afterDoubleTap()
+      }
+      fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+      expect(screen.getByText('The details are still loading.')).toBeVisible()
+      fireEvent.click(screen.getByRole('button', { name: 'Back' }))
+      expect(screen.queryByRole('dialog')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
