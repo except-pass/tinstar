@@ -226,7 +226,8 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     }
     return writeWithReadBack(input.operationId, post, async () => {
       const found = await this.waitForOperation(input.operationId, onProgress)
-      return found ? skipReceiptFrom(found, input.cardId) : null
+      if (!found) throw new UnknownOutcome(MAY_HAVE_ARRIVED)
+      return skipReceiptFrom(found, input.cardId)
     })
   }
 

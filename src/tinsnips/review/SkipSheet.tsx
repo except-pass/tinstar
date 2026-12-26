@@ -30,7 +30,7 @@ export function SkipSheet({ cardId, busy, error, onCancel, onLater, onNote }: Sk
       aria-labelledby="skip-title"
       onCancel={(event) => {
         event.preventDefault()
-        if (!busy) onCancel()
+        onCancel()
       }}
     >
       <div className="space">
@@ -41,7 +41,7 @@ export function SkipSheet({ cardId, busy, error, onCancel, onLater, onNote }: Sk
               ? 'What proof is missing?'
               : 'What should the team change?'}
         </h2>
-        <button className="icon" type="button" aria-label="Close panel" onClick={onCancel} disabled={busy}>
+        <button className="icon" type="button" aria-label="Close panel" onClick={onCancel}>
           <Icon id="close" />
         </button>
       </div>
@@ -73,7 +73,7 @@ export function SkipSheet({ cardId, busy, error, onCancel, onLater, onNote }: Sk
             disabled={busy}
           />
           <div className="actions">
-            <button className="btn" type="button" onClick={onCancel} disabled={busy}>
+            <button className="btn" type="button" onClick={onCancel}>
               Cancel
             </button>
             <button

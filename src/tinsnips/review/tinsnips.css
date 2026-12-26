@@ -182,6 +182,7 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 .reading video{max-height:calc(100dvh - 168px)}
 }
 @media(max-width:760px){
+.reading video{max-height:30dvh}
 .reading .wrap{padding-inline:17px}
 .reading nav .wrap{min-height:50px}
 .reading .body{padding-block:17px}

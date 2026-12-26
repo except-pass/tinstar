@@ -16,14 +16,14 @@ export function reviewFlow(answer: QueueAnswer, id: string): QueueCard[] {
   return row.group === 'needs_input' ? needsInput(answer.cards) : recommended(answer.cards)
 }
 
-export function refreshFlow(items: QueueCard[], current: QueueCard, fromTopic: boolean, answer: QueueAnswer, complete: boolean) {
+export function refreshFlow(items: QueueCard[], current: QueueCard, answer: QueueAnswer, complete: boolean) {
   const pos = items.findIndex(item => item.id === current.id)
-  const ahead = fromTopic ? answer.takenOut ?? [] : current.group === 'needs_input'
-    ? needsInput(answer.cards) : recommended(answer.cards)
+  const singles = answer.cards.filter(card => !card.topic)
+  const eligible = [...(answer.takenOut ?? []), ...needsInput(singles), ...recommended(singles)]
   return items.flatMap((item, index) => {
     if (index < pos) return item
     if (index === pos) return answer.takenOut?.find(card => card.id === item.id) ?? answer.cards.find(card => card.id === item.id) ?? item
-    return ahead.find(card => card.id === item.id && !card.topic) ?? (complete ? [] : item)
+    return eligible.find(card => card.id === item.id) ?? (complete ? [] : item)
   })
 }
 

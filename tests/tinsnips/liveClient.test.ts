@@ -127,12 +127,14 @@ it('says there is no connection when a queue read never arrives, and nothing abo
   await expect(new LiveTinSnipsClient().loadQueue()).rejects.toThrow('No connection. The review page could not be read. Try again.')
 }, 15_000)
 
-it('says it is checking a write that may have arrived', async () => {
+it('reports a lost skip without resending when its operation is unknown', async () => {
+  let writes = 0
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input)
     if (url.includes('/operation/')) {
       return new Response(JSON.stringify({ ok: false, error: { message: 'Operation not found' } }), { status: 404 })
     }
+    writes++
     throw new TypeError('Failed to fetch')
   }))
   await expect(new LiveTinSnipsClient('isolated').skip({
@@ -147,6 +149,7 @@ it('says it is checking a write that may have arrived', async () => {
     note: null,
     operationId: 'op-skip-lost',
   })).rejects.toThrow('No answer. It may have been saved. Check the card before trying again.')
+  expect(writes).toBe(1)
 })
 
 it('treats a selection conflict as a changed card without confirming', async () => {

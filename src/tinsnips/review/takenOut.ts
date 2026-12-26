@@ -29,13 +29,9 @@ export const topicCard = (answer: QueueAnswer | null, id: string | undefined): T
 
 /** Without the cards that changed or that are in no topic any more. */
 export function stillTakenOut(taken: TakenOut, answer: QueueAnswer): TakenOut {
-  const reading = Boolean(answer.topicsReading) || answer.topics.some(group => group.reading)
   return Object.fromEntries(Object.entries(taken).filter(([id, saved]) => {
     const card = topicCard(answer, id)
-    if (card) return same(card, saved)
-    // The server does not know yet whether it is still in its topic.
-    return reading || Boolean(answer.topicUnread?.some(item => item.id === id))
-      || Boolean(answer.coverageReason && !answer.cards.some(item => item.id === id))
+    return card && same(card, saved)
   }))
 }
 

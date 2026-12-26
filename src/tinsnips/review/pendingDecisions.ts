@@ -73,9 +73,9 @@ export function reconcileSaved(list: PendingDecision[], answer: QueueAnswer, fre
   })
 }
 
-export function hiddenDecisionIds(list: PendingDecision[]) {
-  return new Set(list.filter(entry => entry.state !== 'failed' || entry.failureKind === 'uncertain' || entry.failureKind === 'missing')
-    .map(entry => entry.cardId))
+export function hiddenDecisionIds(list: PendingDecision[], skipping: string[]) {
+  return new Set([...skipping, ...list.filter(entry => entry.state !== 'failed' || entry.failureKind === 'uncertain' || entry.failureKind === 'missing')
+    .map(entry => entry.cardId)])
 }
 
 export const savingDecisions = (list: PendingDecision[]) => list.filter(item => item.state === 'saving')
