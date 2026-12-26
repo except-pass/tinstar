@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { acquireLock } from '../infra/lock'
 import { getConfigRoot } from '../configRoot'
-import { reviewSinglePacket, isQuotaRefusalText, QuotaRefusalError } from '../inspector/reviewer/runner'
+import { reviewSinglePacket, isQuotaRefusalText, QuotaRefusalError, type ReviewerRunnerOptions, type TokenUsage } from '../inspector/reviewer/runner'
 import { createReadOnlyEvidenceOpener, type EvidenceOpenerDeps } from '../inspector/reviewer/opener'
 import { cardProjects } from '../inspector/reviewer/history'
 import { retrievePlaybookLessons, seedDefaultPlaybook } from '../inspector/reviewer/playbook'
@@ -20,15 +20,24 @@ export interface ReviewerInput {
   deps: EvidenceOpenerDeps
 }
 
-export type Reviewer = (source: CardSource, target: InspectorCardTarget, packet: ReviewPacket) => Promise<ReviewerVerdictRef>
+export interface InspectOptions {
+  existingTopics?: string[]
+  modelCommand?: string
+  invokeModel?: ReviewerRunnerOptions['invokeModel']
+  invokePlanner?: ReviewerRunnerOptions['invokePlanner']
+  onModelUsage?: (usage: TokenUsage & { call: string }) => void
+  now?: () => string
+}
 
-export const inspect: Reviewer = async (source, target, packet) => {
+export type Reviewer = (source: CardSource, target: InspectorCardTarget, packet: ReviewPacket, options?: InspectOptions) => Promise<ReviewerVerdictRef>
+
+export const inspect: Reviewer = async (source, target, packet, options = {}) => {
   if (source.kind === 'isolated') {
     const ids = packet.evidence.filter(item => item.access.status === 'available' && item.build_revision === packet.build.revision)
       .map(item => item.evidence_id)
     const request = packet.evidence_requests.find(item => item.state === 'open')
     return { packet_version: packet.packet_version, review_cycle_id: packet.review_cycle_id,
-      logged_at: new Date().toISOString(), recommendation: packet.recommendation,
+      logged_at: options.now?.() ?? new Date().toISOString(), recommendation: packet.recommendation,
       findings: packet.findings, short_reason: 'Isolated check. ' + packet.recommendation.intent,
       evidence_request_resolution: request && { request_id: request.request_id, state: ids.length ? 'answered' : 'blocked',
         evidence_ids: ids, blocker: ids.length ? null : 'No current sample proof is available.' } }
@@ -43,17 +52,25 @@ export const inspect: Reviewer = async (source, target, packet) => {
     cardDescription: card?.description, recentComments: record?.comments, flagged: card?.flagged,
     contractIncomplete: Boolean(contract?.next_offset || record?.more_comments),
     contractText: contract?.chunks?.map(chunk => chunk.text).join(''),
+    existingTopics: options.existingTopics,
     playbookLessons: retrievePlaybookLessons(seedDefaultPlaybook(), {
       productScope: card?.area ?? target.key.split('-')[0]!, text: packet.card_title + ' ' + (card?.description ?? ''),
-      asOf: new Date().toISOString(),
+      asOf: options.now?.() ?? new Date().toISOString(),
     }),
     sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false,
       attachmentsServerAvailable: Boolean(deps.serverUrl || deps.attachmentReader) },
-  }, { independentCheck: async input => {
-    const result = await open(input)
-    if (result) opened.push(...result.newEvidence)
-    return result
-  } })
+  }, {
+    modelCommand: options.modelCommand,
+    invokeModel: options.invokeModel,
+    invokePlanner: options.invokePlanner,
+    onModelUsage: options.onModelUsage,
+    now: options.now,
+    independentCheck: async input => {
+      const result = await open(input)
+      if (result) opened.push(...result.newEvidence)
+      return result
+    },
+  })
   return { ...verdict, packet_version: packet.packet_version, opened_evidence: opened }
 }
 

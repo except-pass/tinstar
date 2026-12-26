@@ -150,6 +150,34 @@ export const tinsnipsQueueCountsSchema = z.object({
 }).passthrough()
 export type TinsnipsQueueCounts = z.infer<typeof tinsnipsQueueCountsSchema>
 
+export const tinsnipsFollowUpKindSchema = z.enum([
+  'missing_proof',
+  'fault',
+  'concern',
+  'disagreement',
+  'hold',
+  'unreadable',
+  'comments_cut',
+  'run_failed',
+])
+export type TinsnipsFollowUpKind = z.infer<typeof tinsnipsFollowUpKindSchema>
+
+export const tinsnipsFollowUpItemSchema = z.object({
+  card_key: shortLabel,
+  version_key: shortLabel,
+  review_cycle_id: shortLabel,
+  packet_version: shortLabel,
+  kind: tinsnipsFollowUpKindSchema,
+  reason: nonEmptyText,
+  recorded_at: isoDateTime,
+}).passthrough()
+export type TinsnipsFollowUpItem = z.infer<typeof tinsnipsFollowUpItemSchema>
+
+export const tinsnipsFollowUpListSchema = z.object({
+  items: z.array(tinsnipsFollowUpItemSchema),
+}).passthrough()
+export type TinsnipsFollowUpList = z.infer<typeof tinsnipsFollowUpListSchema>
+
 export const tinsnipsTopicCardSchema = z.object({
   card_key: shortLabel,
   title: nonEmptyText,

@@ -299,7 +299,9 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
     '11. Each finding has follow_up_card and follow_up_status: if a fault, gap, or open point for that criterion was moved, split, or tracked in another card, set follow_up_card to that card key and set follow_up_status to what the opened follow-up card shows about this fault ("unfixed", "reported_fixed", or "unclear"; use "unclear" if the follow-up card was not opened or could not be read); otherwise set both to null. If all failures are tracked on cards opened in this run and still "unfixed", keep the failures and propose gathering to wait for those cards. Return any separate untracked failure. If a follow-up shows "reported_fixed", "unclear", or was not opened, ask for independent proof of the fix or to open the card instead (proposed_action="gathering", question_for="worker").',
     '12. Ask ONLY for proof that could actually change your proposal: never request nice-to-have checks, older history, extra records that would not alter the decision, or the original/raw copy of an artifact, PR, CI run, linked card, or picture whose result is already confirmed in opened Inspector evidence. Keep open_question and key_question to at most one question in one plain sentence of at most 25 words, with no criterion or comment numbers; put details in per-criterion notes, and when several things are missing ask for the most decisive one and add "and N more, see the notes". Do not treat background facts as failed criteria. If a later comment by the same worker only corrects or narrows what was tested, verify whether the opened independent proof still covers the full criteria; if you reject or hold because of a comment, name the comment and what in it matters in the notes.',
     '13. For the owner, extract problem (what was wrong for the user) and asked_for (what was requested). For each, select one plain sentence of at most 200 characters verbatim from the card title, description or recorded owner words, and give its exact supporting quote containing that sentence. Use null when the card does not say it. Never use reviewer instructions, worker comments, or proof as sources.',
-    '14. Output valid JSON matching the schema only.',
+    '14. Provide topic (2 to 4 plain words naming the outcome area; prefer one of the existing topic names listed below when it fits), line (one plain sentence of at most 20 words saying what is now true for the user), and card_kind ("visual" for a visible UI change needing owner eyes, "hard" for a complex backend change needing a walkthrough, or "simple" for a routine verified fix).',
+    '15. Output valid JSON matching the schema only.',
+    ...(context.existingTopics?.length ? ['', `Existing topic names (prefer an existing name if it fits): ${JSON.stringify(context.existingTopics)}`] : []),
     '',
     'Playbook lessons (trusted, owner-confirmed):',
     JSON.stringify(lessons, null, 2),
@@ -444,9 +446,12 @@ export const modelVerdictDraftSchema = z.object({
   proposed_next_action: z.string().nullable(),
   playbook_refs_used: z.array(z.string()),
   prompt_injection_detected: z.boolean(),
+  topic: z.string().nullable(),
+  line: z.string().nullable(),
+  card_kind: z.enum(['visual', 'hard', 'simple']).nullable(),
 }).strict()
 export type ModelVerdictDraft = z.infer<typeof modelVerdictDraftSchema>
-type OptionalDraftFields = 'question_for' | 'question_kind' | 'omitted_sources' | 'problem' | 'asked_for'
+type OptionalDraftFields = 'question_for' | 'question_kind' | 'omitted_sources' | 'problem' | 'asked_for' | 'topic' | 'line' | 'card_kind'
 export type ModelVerdictDraftInput = Omit<ModelVerdictDraft, 'findings' | OptionalDraftFields> & Partial<Pick<ModelVerdictDraft, OptionalDraftFields>> & {
   findings: Array<
     Omit<ModelVerdictDraft['findings'][number], 'disclosed' | 'remaining_gap' | 'action_beyond_owner_words' | 'owner_decision_ref'> & {
@@ -475,13 +480,24 @@ export interface IndependentCheckAttemptResult {
   unavailableSources?: UnavailableSourceNotice[]
 }
 
+export interface TokenUsage {
+  input: number
+  output: number
+  cached?: number
+  total: number
+}
+
 interface ModelRequest {
+  command?: string
   model: string
   prompt: string
   schema: Record<string, unknown>
   env: Record<string, string>
   timeoutMs: number
   images?: OpenedImageAttachment[]
+  kind?: 'inspector' | 'second_look' | 'snip_plan' | 'planner'
+  cardKey?: string
+  onUsage?: (usage: TokenUsage) => void
 }
 
 export type HeadlessModelInvoker = (args: ModelRequest) => Promise<ModelVerdictDraftInput>
@@ -501,12 +517,14 @@ export type IndependentCheckHandler = (args: {
 
 export interface ReviewerRunnerOptions {
   model?: string
+  modelCommand?: string
   timeoutMs?: number
   exposedTools?: string[]
   env?: NodeJS.ProcessEnv
   now?: () => string
   invokeModel?: HeadlessModelInvoker
   invokePlanner?: (args: ModelRequest) => Promise<PlanDraft>
+  onModelUsage?: (usage: TokenUsage & { call: string }) => void
   independentCheck?: IndependentCheckHandler
 }
 
@@ -537,18 +555,52 @@ export function buildCodexExecArgs({
   ]
 }
 
+function parseTokenUsage(stdout: string, stderr: string, promptChars: number, outputChars: number, wrapperTokens?: unknown): TokenUsage {
+  if (wrapperTokens && typeof wrapperTokens === 'object') {
+    const t = wrapperTokens as Record<string, unknown>
+    const input = typeof t.input === 'number' && Number.isFinite(t.input) ? Math.max(0, Math.round(t.input)) : 0
+    const output = typeof t.output === 'number' && Number.isFinite(t.output) ? Math.max(0, Math.round(t.output)) : 0
+    const cached = typeof t.cached === 'number' && Number.isFinite(t.cached) ? Math.max(0, Math.round(t.cached)) : undefined
+    const total = typeof t.total === 'number' && Number.isFinite(t.total) ? Math.max(0, Math.round(t.total)) : input + output
+    return { input, output, ...(cached !== undefined ? { cached } : {}), total }
+  }
+  const combined = `${stderr}\n${stdout}`
+  const jsonLine = combined.match(/TINSNIPS_TOKENS=(\{[^\n]+\})/)
+  if (jsonLine) {
+    try {
+      return parseTokenUsage('', '', promptChars, outputChars, JSON.parse(jsonLine[1]!))
+    } catch { /* fallback below */ }
+  }
+  const codexTotal = combined.match(/tokens used\s+([\d,]+)/i)
+  if (codexTotal) {
+    const total = Number(codexTotal[1]!.replace(/,/g, ''))
+    if (Number.isFinite(total) && total > 0) {
+      const estOutput = Math.min(total, Math.max(1, Math.ceil(outputChars / 4)))
+      return { input: Math.max(0, total - estOutput), output: estOutput, total }
+    }
+  }
+  const input = Math.max(1, Math.ceil(promptChars / 4))
+  const output = Math.max(1, Math.ceil(outputChars / 4))
+  return { input, output, total: input + output }
+}
+
 /**
- * Invoke `codex exec --model gpt-6.3-astra` in an ephemeral read-only sandbox
- * with sanitized credentials and JSON schema enforcement.
+ * One small function that runs any structured model step through a command
+ * (`codex` by default, or a configured stand-in command for test copies),
+ * enforces read-only temp isolation, and returns parsed output plus token usage.
  */
-async function invokeStructuredModel({
+export async function runStructuredModelCommand({
+  command,
   model,
   prompt,
   schema,
   env,
   timeoutMs,
   images,
-}: ModelRequest): Promise<unknown> {
+  kind = 'inspector',
+  cardKey,
+  onUsage,
+}: ModelRequest): Promise<{ output: unknown; tokens: TokenUsage }> {
   const dir = mkdtempSync(join(tmpdir(), 'tinstar-inspector-'))
   const schemaPath = join(dir, 'schema.json')
   const outputPath = join(dir, 'verdict.json')
@@ -562,11 +614,26 @@ async function invokeStructuredModel({
     })
 
     const { code, stdout, stderr } = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-      const child = spawn('codex', codexArgs, {
-        env,
-        cwd: dir,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      })
+      const childEnv: Record<string, string> = {
+        ...env,
+        TINSNIPS_MODEL_KIND: kind,
+        TINSNIPS_MODEL_NAME: model,
+        TINSNIPS_SCHEMA_PATH: schemaPath,
+        TINSNIPS_OUTPUT_PATH: outputPath,
+        ...(cardKey ? { TINSNIPS_CARD_KEY: cardKey } : {}),
+        ...(images?.length ? { TINSNIPS_IMAGE_PATHS: JSON.stringify(images.map(img => img.path)) } : {}),
+      }
+      const child = command && command !== 'codex'
+        ? spawn('/bin/sh', ['-c', command, '--', model, schemaPath, outputPath], {
+          env: childEnv,
+          cwd: dir,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+        : spawn('codex', codexArgs, {
+          env: childEnv,
+          cwd: dir,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
       let out = ''
       let err = ''
       const timer = setTimeout(() => {
@@ -577,6 +644,7 @@ async function invokeStructuredModel({
       child.stderr.on('data', chunk => { err += String(chunk) })
       child.on('error', e => { clearTimeout(timer); reject(e) })
       child.on('close', exitCode => { clearTimeout(timer); resolve({ code: exitCode, stdout: out, stderr: err }) })
+      child.stdin.on('error', () => {})
       child.stdin.write(prompt)
       child.stdin.end()
     })
@@ -589,11 +657,33 @@ async function invokeStructuredModel({
       throw new Error(`codex exec exited with ${code}: ${combined.slice(-600)}`)
     }
 
-    const raw = readFileSync(outputPath, 'utf8').trim() || stdout.trim()
-    return JSON.parse(raw)
+    let raw = ''
+    try {
+      raw = readFileSync(outputPath, 'utf8').trim()
+    } catch { /* stand-in may write stdout */ }
+    if (!raw) raw = stdout.trim()
+    const parsed = JSON.parse(raw) as unknown
+    let output: unknown = parsed
+    let wrapperTokens: unknown
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'result' in parsed && 'tokens' in parsed) {
+      const wrapped = parsed as { result: unknown; tokens: unknown }
+      output = wrapped.result
+      wrapperTokens = wrapped.tokens
+    }
+    const tokens = parseTokenUsage(stdout, stderr, prompt.length, raw.length, wrapperTokens)
+    onUsage?.(tokens)
+    return { output, tokens }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+}
+
+/**
+ * Invoke `codex exec --model gpt-6.3-astra` in an ephemeral read-only sandbox
+ * with sanitized credentials and JSON schema enforcement.
+ */
+async function invokeStructuredModel(request: ModelRequest): Promise<unknown> {
+  return (await runStructuredModelCommand(request)).output
 }
 
 export const spawnCodexHeadlessReviewer: HeadlessModelInvoker = async request =>
@@ -839,7 +929,15 @@ export async function reviewSinglePacket(
   try {
     const overflow = context.packet.plan[0]?.free_text_overflow
     let packet = { ...context.packet, plan: withFreeTextOverflow(context.packet.plan.flatMap(cleanCardCriterion), overflow) }
-    const request = { model, env, timeoutMs: options.timeoutMs ?? DEFAULT_REVIEWER_TIMEOUT_MS }
+    const request = { model, env, timeoutMs: options.timeoutMs ?? DEFAULT_REVIEWER_TIMEOUT_MS, command: options.modelCommand, cardKey: packet.card_key }
+    const tokenUsage: TokenUsage = { input: 0, output: 0, total: 0 }
+    const recordTokens = (call: string, usage: TokenUsage) => {
+      tokenUsage.input += usage.input
+      tokenUsage.output += usage.output
+      if (usage.cached !== undefined) tokenUsage.cached = (tokenUsage.cached ?? 0) + usage.cached
+      tokenUsage.total += usage.total
+      options.onModelUsage?.({ ...usage, call })
+    }
     const recordedOwnerDecisions = extractRecordedOwnerDecisions(context.recentComments ?? [], context.cardUrl)
     const sources = { description: context.cardDescription ?? '', decisions: recordedOwnerDecisions }
     const placeholder = packet.plan.length === 1 && packet.plan[0]?.criterion_id === NO_CRITERIA_ID
@@ -857,7 +955,11 @@ export async function reviewSinglePacket(
         schema: zodToJsonSchema(planDraftSchema, { $refStrategy: 'none' }) as Record<string, unknown>,
       }
       modelCalls++
-      const draft = planDraftSchema.parse(await (options.invokePlanner ?? invokeStructuredModel)(planRequest))
+      const draft = planDraftSchema.parse(await (options.invokePlanner ?? invokeStructuredModel)({
+        ...planRequest,
+        kind: 'planner',
+        onUsage: usage => recordTokens('planner', usage),
+      }))
       promptInjectionDetected = draft.prompt_injection_detected
       const plan = foundCriteria(draft.criteria, sources)
       if (plan.length) {
@@ -1018,7 +1120,14 @@ export async function reviewSinglePacket(
       })
       modelCalls++
       judgingPasses++
-      const judgment = await invoker({ ...request, prompt, schema, images: attachedImages })
+      const judgment = await invoker({
+        ...request,
+        prompt,
+        schema,
+        images: attachedImages,
+        kind: 'inspector',
+        onUsage: usage => recordTokens(`inspector:${judgingPasses}`, usage),
+      })
       const result = filterReviewerOmissions(judgment, sources, packet.plan)
       promptInjectionDetected ||= result.prompt_injection_detected
       return result
@@ -2072,12 +2181,37 @@ export async function reviewSinglePacket(
     proposedNextAction = proposedVerb
   }
 
+  const normalizeTopic = (value: unknown, existing?: string[]) => {
+    const clean = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : ''
+    if (!clean) return undefined
+    const matched = existing?.find(name => name.trim().toLowerCase() === clean.toLowerCase())
+    if (matched) return matched.trim()
+    const words = clean.split(' ').filter(Boolean)
+    return words.slice(0, 4).join(' ').slice(0, 120) || undefined
+  }
+  const normalizeLine = (value: unknown) => {
+    const clean = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : ''
+    if (!clean) return undefined
+    const words = clean.split(' ').filter(Boolean)
+    if (words.length <= 20) return clean.slice(0, 400)
+    const clipped = words.slice(0, 20).join(' ').replace(/[,;:\s]+$/, '')
+    return (/[.!?]$/.test(clipped) ? clipped : `${clipped}.`).slice(0, 400)
+  }
+  const topicText = normalizeTopic((draft as { topic?: unknown }).topic, context.existingTopics)
+  const lineText = normalizeLine((draft as { line?: unknown }).line)
+  const cardKind = (draft as { card_kind?: unknown }).card_kind
+  const normalizedCardKind = cardKind === 'visual' || cardKind === 'hard' || cardKind === 'simple' ? cardKind : undefined
+
   const proofLinks = collectProofLinks(packet)
   const verdict = inspectorVerdictSchema.parse({
     schema: INSPECTOR_VERDICT_SCHEMA,
     plan: packet.plan,
     ...(problem && { problem: problem.sentence, problem_quote: problem.quote }),
     ...(askedFor && { asked_for: askedFor.sentence, asked_for_quote: askedFor.quote }),
+    ...(topicText ? { topic: topicText } : {}),
+    ...(lineText ? { line: lineText } : {}),
+    ...(normalizedCardKind ? { card_kind: normalizedCardKind } : {}),
+    ...(tokenUsage.total > 0 ? { tokens: tokenUsage } : {}),
     judging_passes: judgingPasses,
     model_calls: modelCalls,
     elapsed_seconds: Math.round(performance.now() - started) / 1000,

@@ -3,7 +3,7 @@ import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { ZodError } from 'zod'
 import { ok, fail } from '../api/envelope'
-import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsQueueQuerySchema, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
+import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsFollowUpListSchema, tinsnipsQueueQuerySchema, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders } from './identity'
 import { faultLine, TinsnipsNotFoundError, TinsnipsReadError } from './errors'
 import { cardHasReadyClip, clipResult, resolveCardTarget } from './queue'
@@ -11,8 +11,9 @@ import type { CardSource } from './source'
 import { IsolatedSource } from './isolated'
 import { CardKeeper, SnapshotKeeper } from './snapshot'
 import { TinsnipsStore } from './store'
-import { loadTinsnipsConfig, liveActionAllowed, releasedResults } from './config'
+import { loadTinsnipsConfig, loadTinsnipsConfigSync, liveActionAllowed, releasedResults } from './config'
 import type { TestIdentity } from './config'
+import { IntakeWorker, type IntakeWorkerOptions } from './intake'
 import { WriteGate, type Whois } from './writeGate'
 import { join } from 'node:path'
 import { getConfigRoot } from '../configRoot'
@@ -35,6 +36,7 @@ export class TinsnipsApi {
   private warmed = ''
   private readonly actions: Actions
   readonly clips: LiveClips
+  readonly intake: IntakeWorker | null
   private readonly posters: Posters
   private readonly refuseWrite: (req: IncomingMessage) => Promise<string | null>
 
@@ -45,7 +47,7 @@ export class TinsnipsApi {
     private readonly root?: string,
     isolatedStore = new TinsnipsStore(join(root ?? getConfigRoot(), 'tinsnips', 'isolated.sqlite')),
     reviewer?: Reviewer,
-    options: { test?: TestIdentity; whois?: Whois } = {},
+    options: { test?: TestIdentity; whois?: Whois; intake?: IntakeWorkerOptions } = {},
   ) {
     if (liveSource.kind !== 'live' || isolatedSource.kind !== 'isolated' || isolatedStore === store)
       throw new Error('Isolated review data must have its own source and store')
@@ -53,8 +55,20 @@ export class TinsnipsApi {
     const gate = new WriteGate(options.whois)
     this.refuseWrite = async req => options.test ? null : gate.refusal(req, (await loadTinsnipsConfig(root)).noWriteHosts)
     this.clips = new LiveClips(liveSource, store, root ?? getConfigRoot())
+    const cfg = loadTinsnipsConfigSync(root)
+    this.intake = cfg.intake || options.intake
+      ? new IntakeWorker(liveSource, store, {
+        root: root ?? getConfigRoot(),
+        ...options.intake,
+        onResult: key => {
+          this.forget('live', [key])
+          options.intake?.onResult?.(key)
+        },
+      })
+      : null
     this.snapshots = {
-      live: new SnapshotKeeper(store, async () => Boolean(liveSource.jiraTarget) && (await loadTinsnipsConfig(this.root)).liveActions, this.clips.service, root),
+      live: new SnapshotKeeper(store, async () => Boolean(liveSource.jiraTarget) && (await loadTinsnipsConfig(this.root)).liveActions, this.clips.service, root,
+        (targets, packets) => this.intake?.observeListed(targets, packets)),
       isolated: new SnapshotKeeper(isolatedStore, () => Boolean(isolatedSource.jiraTarget), undefined, root),
     }
     this.cards = {
@@ -95,7 +109,7 @@ export class TinsnipsApi {
       while (this.toWarm) {
         const { cards, snapshot_id } = this.toWarm
         this.toWarm = undefined
-        const ordered = [...cards].sort((a, b) => rank(a) - rank(b) || first(b) - first(a))
+        const ordered = [...cards].sort((a, b) => first(b) - first(a) || rank(a) - rank(b))
         await this.cards.live.warm(ordered, snapshot_id, () => Boolean(this.toWarm))
       }
     } finally { this.warming = false }
@@ -170,6 +184,10 @@ export class TinsnipsApi {
       }
       if (req.method === 'GET' && route.startsWith('operation/')) {
         return ok(res, await this.actions.read(decodeURIComponent(route.slice(10)), owner.login, req), { headers })
+      }
+      if (req.method === 'GET' && route === 'follow-ups') {
+        const scope = url.searchParams.get('scope') === 'isolated' ? 'isolated' : 'live'
+        return ok(res, tinsnipsFollowUpListSchema.parse({ items: this.actions.scopes[scope].store.followUps() }), { headers })
       }
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === `${BASE}/queue`) {
         const query = tinsnipsQueueQuerySchema.parse({

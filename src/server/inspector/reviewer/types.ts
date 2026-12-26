@@ -342,6 +342,15 @@ export const inspectorVerdictSchema = z.object({
   judging_passes: z.union([z.literal(1), z.literal(2)]).optional(),
   model_calls: z.number().int().positive().optional(),
   elapsed_seconds: z.number().nonnegative().optional(),
+  topic: z.string().trim().min(1).max(120).optional(),
+  line: z.string().trim().min(1).max(400).optional(),
+  card_kind: z.enum(['visual', 'hard', 'simple']).optional(),
+  tokens: z.object({
+    input: z.number().int().nonnegative(),
+    output: z.number().int().nonnegative(),
+    cached: z.number().int().nonnegative().optional(),
+    total: z.number().int().nonnegative(),
+  }).optional(),
   card_key: z.string().trim().min(1).max(128),
   review_cycle_id: z.string().trim().min(1).max(128),
   recommendation: reviewRecommendationSchema,
@@ -469,6 +478,9 @@ export interface ReviewerPacketContext {
     interpretation: EpisodeInterpretation
     summary: string
   }>
+  linkedUrls?: string[]
+  /** Existing topic names on the queue list so Inspector prefers an existing area name. */
+  existingTopics?: string[]
   sourceAvailability?: {
     browserAllowedToday: boolean
     externalCheckerAvailable: boolean

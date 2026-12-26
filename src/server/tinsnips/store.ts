@@ -1,10 +1,14 @@
+import { createHash } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
 import { getConfigRoot } from '../configRoot'
-import type { EvidenceRequest, ReviewerVerdictRef } from '../../shared/reviewPacket'
-import type { TinsnipsReviewRun, TinsnipsChapter, TinsnipsOperationAnswer, TinsnipsSkipRequest, TinsnipsSnipAnswer, TinsnipsSnipState } from '../../shared/tinsnipsApi'
+import type { EvidenceRequest, ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
+import type { TinsnipsFollowUpItem, TinsnipsFollowUpKind, TinsnipsReviewRun, TinsnipsChapter, TinsnipsOperationAnswer, TinsnipsSkipRequest, TinsnipsSnipAnswer, TinsnipsSnipState } from '../../shared/tinsnipsApi'
+import type { SecondLookResult } from './secondLook'
+import { textVersion } from './savedInput'
+import { hasAllComments } from './topics'
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
 
@@ -13,6 +17,62 @@ export function tinsnipsStorePath(root = getConfigRoot()): string {
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000
+
+export type IntakeJobState = 'queued' | 'running' | 'retry_wait' | 'completed' | 'follow_up' | 'superseded'
+
+export interface IntakeJobRecord {
+  version_key: string
+  card_key: string
+  review_cycle_id: string
+  packet_version: string
+  text_version: string
+  comments_hash: string
+  last_edited: string | null
+  state: IntakeJobState
+  attempts: number
+  next_retry_at: string | null
+  last_error: string | null
+  inspector_tokens: number
+  second_look_tokens: number
+  created_at: string
+  updated_at: string
+}
+
+export interface IntakeVerdictRecord {
+  version_key: string
+  card_key: string
+  review_cycle_id: string
+  packet_version: string
+  text_version: string
+  comments_hash: string
+  logged_at: string
+  model: string
+  topic: string | null
+  line: string | null
+  card_kind: 'visual' | 'hard' | 'simple' | null
+  inspector_tokens: { input: number; output: number; cached?: number; total: number } | null
+  verdict: ReviewerVerdictRef
+  second_look: SecondLookResult | null
+}
+
+export function commentsMarksHash(packet: ReviewPacket): string {
+  const marks = [...(packet.comment_marks ?? [])]
+    .map(item => [item.id, item.at, item.hash])
+    .sort((a, b) => a[0]!.localeCompare(b[0]!) || a[1]!.localeCompare(b[1]!))
+  return createHash('sha256')
+    .update(JSON.stringify({ marks, complete: hasAllComments(packet) }))
+    .digest('hex')
+}
+
+export function intakeVersionKey(packet: ReviewPacket): string {
+  return createHash('sha256').update(JSON.stringify([
+    packet.card_key,
+    packet.review_cycle_id,
+    packet.packet_version,
+    textVersion(packet),
+    commentsMarksHash(packet),
+  ])).digest('hex')
+}
 
 export class TinsnipsStore {
   readonly db: SqliteDatabase
@@ -77,7 +137,341 @@ export class TinsnipsStore {
         PRIMARY KEY (card_key, review_cycle_id, result_version)
       );
       CREATE UNIQUE INDEX IF NOT EXISTS snip_requests_op ON snip_requests (operation_id);
+      CREATE TABLE IF NOT EXISTS intake_jobs (
+        version_key TEXT PRIMARY KEY,
+        card_key TEXT NOT NULL,
+        review_cycle_id TEXT NOT NULL,
+        packet_version TEXT NOT NULL,
+        text_version TEXT NOT NULL,
+        comments_hash TEXT NOT NULL,
+        last_edited TEXT,
+        state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'retry_wait', 'completed', 'follow_up', 'superseded')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_retry_at TEXT,
+        last_error TEXT,
+        inspector_tokens INTEGER NOT NULL DEFAULT 0,
+        second_look_tokens INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS intake_jobs_card ON intake_jobs (card_key, updated_at);
+      CREATE TABLE IF NOT EXISTS intake_verdicts (
+        version_key TEXT PRIMARY KEY,
+        card_key TEXT NOT NULL,
+        review_cycle_id TEXT NOT NULL,
+        packet_version TEXT NOT NULL,
+        text_version TEXT NOT NULL,
+        comments_hash TEXT NOT NULL,
+        logged_at TEXT NOT NULL,
+        model TEXT NOT NULL,
+        topic TEXT,
+        line TEXT,
+        card_kind TEXT,
+        inspector_tokens_json TEXT,
+        verdict_json TEXT NOT NULL,
+        second_look_logged_at TEXT,
+        second_look_model TEXT,
+        second_look_tokens_json TEXT,
+        second_look_json TEXT
+      );
+      CREATE INDEX IF NOT EXISTS intake_verdicts_card ON intake_verdicts (card_key, logged_at);
+      CREATE TABLE IF NOT EXISTS follow_ups (
+        card_key TEXT NOT NULL,
+        version_key TEXT NOT NULL,
+        review_cycle_id TEXT NOT NULL,
+        packet_version TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        recorded_at TEXT NOT NULL,
+        resolved_at TEXT,
+        PRIMARY KEY (card_key, version_key)
+      );
     `)
+  }
+
+  /** Restarts jobs that were in flight when the server stopped. */
+  resetRunningIntakeJobs(nowIso = new Date().toISOString()): number {
+    const res = this.db.prepare(`
+      UPDATE intake_jobs SET state = 'queued', updated_at = ?
+      WHERE state = 'running'
+    `).run(nowIso)
+    return Number(res.changes)
+  }
+
+  intakeJob(versionKey: string): IntakeJobRecord | null {
+    const row = this.db.prepare('SELECT * FROM intake_jobs WHERE version_key = ?').get(versionKey) as IntakeJobRecord | undefined
+    return row ?? null
+  }
+
+  latestIntakeJob(cardKey: string): IntakeJobRecord | null {
+    const row = this.db.prepare(`
+      SELECT * FROM intake_jobs WHERE card_key = ? AND state != 'superseded'
+      ORDER BY created_at DESC, rowid DESC LIMIT 1
+    `).get(cardKey) as IntakeJobRecord | undefined
+    return row ?? null
+  }
+
+  allIntakeJobs(): IntakeJobRecord[] {
+    return this.db.prepare('SELECT * FROM intake_jobs ORDER BY created_at ASC, rowid ASC').all() as unknown as IntakeJobRecord[]
+  }
+
+  supersedeOtherIntakeJobs(cardKey: string, currentVersionKey: string, nowIso = new Date().toISOString()): number {
+    const res = this.db.prepare(`
+      UPDATE intake_jobs SET state = 'superseded', updated_at = ?
+      WHERE card_key = ? AND version_key != ? AND state IN ('queued', 'running', 'retry_wait')
+    `).run(nowIso, cardKey, currentVersionKey)
+    this.db.prepare(`
+      UPDATE follow_ups SET resolved_at = ?
+      WHERE card_key = ? AND version_key != ? AND resolved_at IS NULL
+    `).run(nowIso, cardKey, currentVersionKey)
+    return Number(res.changes)
+  }
+
+  enqueueIntakeJob(input: {
+    version_key: string
+    card_key: string
+    review_cycle_id: string
+    packet_version: string
+    text_version: string
+    comments_hash: string
+    last_edited?: string | null
+    nowIso?: string
+  }): { inserted: boolean; job: IntakeJobRecord } {
+    const nowIso = input.nowIso ?? new Date().toISOString()
+    this.supersedeOtherIntakeJobs(input.card_key, input.version_key, nowIso)
+    const inserted = this.db.prepare(`
+      INSERT INTO intake_jobs (
+        version_key, card_key, review_cycle_id, packet_version, text_version, comments_hash,
+        last_edited, state, attempts, next_retry_at, last_error, inspector_tokens, second_look_tokens, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, NULL, NULL, 0, 0, ?, ?)
+      ON CONFLICT(version_key) DO NOTHING
+    `).run(
+      input.version_key, input.card_key, input.review_cycle_id, input.packet_version, input.text_version,
+      input.comments_hash, input.last_edited ?? null, nowIso, nowIso,
+    ).changes === 1
+    return { inserted, job: this.intakeJob(input.version_key)! }
+  }
+
+  claimNextIntakeJob(nowIso = new Date().toISOString()): IntakeJobRecord | null {
+    const running = this.db.prepare("SELECT version_key FROM intake_jobs WHERE state = 'running' LIMIT 1").get()
+    if (running) return null
+    const candidate = this.db.prepare(`
+      SELECT * FROM intake_jobs
+      WHERE state = 'queued' OR (state = 'retry_wait' AND (next_retry_at IS NULL OR next_retry_at <= ?))
+      ORDER BY created_at ASC, rowid ASC LIMIT 1
+    `).get(nowIso) as IntakeJobRecord | undefined
+    if (!candidate) return null
+    const updated = this.db.prepare(`
+      UPDATE intake_jobs SET state = 'running', attempts = attempts + 1, next_retry_at = NULL, updated_at = ?
+      WHERE version_key = ? AND state IN ('queued', 'retry_wait')
+    `).run(nowIso, candidate.version_key)
+    return updated.changes === 1 ? this.intakeJob(candidate.version_key) : null
+  }
+
+  markIntakeJobRunning(versionKey: string, nowIso = new Date().toISOString()): IntakeJobRecord | null {
+    this.db.prepare(`
+      UPDATE intake_jobs SET state = 'running', attempts = attempts + 1, next_retry_at = NULL, updated_at = ?
+      WHERE version_key = ? AND state != 'superseded'
+    `).run(nowIso, versionKey)
+    return this.intakeJob(versionKey)
+  }
+
+  rescheduleIntakeJob(versionKey: string, nextRetryAt: string, errorMessage: string, nowIso = new Date().toISOString(), tokens?: { inspector?: number; secondLook?: number }) {
+    this.db.prepare(`
+      UPDATE intake_jobs SET state = 'retry_wait', next_retry_at = ?, last_error = ?,
+        inspector_tokens = inspector_tokens + ?, second_look_tokens = second_look_tokens + ?, updated_at = ?
+      WHERE version_key = ? AND state != 'superseded'
+    `).run(nextRetryAt, errorMessage.slice(0, 500), tokens?.inspector ?? 0, tokens?.secondLook ?? 0, nowIso, versionKey)
+  }
+
+  failIntakeJobToFollowUp(input: {
+    versionKey: string
+    cardKey: string
+    reviewCycleId: string
+    packetVersion: string
+    reason: string
+    kind?: TinsnipsFollowUpKind
+    nowIso?: string
+    inspectorTokens?: number
+    secondLookTokens?: number
+  }) {
+    const nowIso = input.nowIso ?? new Date().toISOString()
+    const current = this.intakeJob(input.versionKey)
+    if (current?.state === 'superseded') return
+    this.db.prepare(`
+      UPDATE intake_jobs SET state = 'follow_up', last_error = ?,
+        inspector_tokens = inspector_tokens + ?, second_look_tokens = second_look_tokens + ?, updated_at = ?
+      WHERE version_key = ? AND state != 'superseded'
+    `).run(input.reason.slice(0, 500), input.inspectorTokens ?? 0, input.secondLookTokens ?? 0, nowIso, input.versionKey)
+    this.saveFollowUp({
+      card_key: input.cardKey,
+      version_key: input.versionKey,
+      review_cycle_id: input.reviewCycleId,
+      packet_version: input.packetVersion,
+      kind: input.kind ?? 'run_failed',
+      reason: input.reason,
+      recorded_at: nowIso,
+    })
+  }
+
+  completeIntakeResult(input: {
+    versionKey: string
+    packet: ReviewPacket
+    verdict: ReviewerVerdictRef
+    secondLook: SecondLookResult | null
+    inspectorTokens: { input: number; output: number; cached?: number; total: number } | null
+    followUp?: { kind: TinsnipsFollowUpKind; reason: string } | null
+    nowIso?: string
+  }): boolean {
+    const nowIso = input.nowIso ?? new Date().toISOString()
+    const current = this.intakeJob(input.versionKey)
+    if (current?.state === 'superseded') return false
+    const verdictExt = input.verdict as ReviewerVerdictRef & {
+      topic?: string
+      line?: string
+      card_kind?: 'visual' | 'hard' | 'simple'
+      model?: string
+    }
+    const slTokens = input.secondLook?.tokens ?? null
+    this.db.prepare(`
+      UPDATE intake_jobs SET state = 'completed', last_error = NULL,
+        inspector_tokens = inspector_tokens + ?, second_look_tokens = second_look_tokens + ?, updated_at = ?
+      WHERE version_key = ? AND state != 'superseded'
+    `).run(input.inspectorTokens?.total ?? 0, slTokens?.total ?? 0, nowIso, input.versionKey)
+    this.db.prepare(`
+      INSERT INTO intake_verdicts (
+        version_key, card_key, review_cycle_id, packet_version, text_version, comments_hash,
+        logged_at, model, topic, line, card_kind, inspector_tokens_json, verdict_json,
+        second_look_logged_at, second_look_model, second_look_tokens_json, second_look_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(version_key) DO UPDATE SET
+        logged_at = excluded.logged_at,
+        model = excluded.model,
+        topic = excluded.topic,
+        line = excluded.line,
+        card_kind = excluded.card_kind,
+        inspector_tokens_json = excluded.inspector_tokens_json,
+        verdict_json = excluded.verdict_json,
+        second_look_logged_at = excluded.second_look_logged_at,
+        second_look_model = excluded.second_look_model,
+        second_look_tokens_json = excluded.second_look_tokens_json,
+        second_look_json = excluded.second_look_json
+    `).run(
+      input.versionKey,
+      input.packet.card_key,
+      input.packet.review_cycle_id,
+      input.packet.packet_version,
+      textVersion(input.packet),
+      commentsMarksHash(input.packet),
+      input.verdict.logged_at,
+      verdictExt.model ?? 'gpt-6.3-astra',
+      verdictExt.topic ?? null,
+      verdictExt.line ?? null,
+      verdictExt.card_kind ?? null,
+      input.inspectorTokens ? JSON.stringify(input.inspectorTokens) : null,
+      JSON.stringify(input.verdict),
+      input.secondLook?.checked_at ?? null,
+      input.secondLook?.model ?? null,
+      slTokens ? JSON.stringify(slTokens) : null,
+      input.secondLook ? JSON.stringify(input.secondLook) : null,
+    )
+    this.saveVerdict(input.packet.card_key, input.verdict)
+    if (input.followUp) {
+      this.saveFollowUp({
+        card_key: input.packet.card_key,
+        version_key: input.versionKey,
+        review_cycle_id: input.packet.review_cycle_id,
+        packet_version: input.packet.packet_version,
+        kind: input.followUp.kind,
+        reason: input.followUp.reason,
+        recorded_at: nowIso,
+      })
+    } else {
+      this.resolveFollowUps(input.packet.card_key, input.versionKey, nowIso)
+    }
+    return true
+  }
+
+  intakeVerdict(versionKey: string): IntakeVerdictRecord | null {
+    const row = this.db.prepare('SELECT * FROM intake_verdicts WHERE version_key = ?').get(versionKey) as {
+      version_key: string
+      card_key: string
+      review_cycle_id: string
+      packet_version: string
+      text_version: string
+      comments_hash: string
+      logged_at: string
+      model: string
+      topic: string | null
+      line: string | null
+      card_kind: 'visual' | 'hard' | 'simple' | null
+      inspector_tokens_json: string | null
+      verdict_json: string
+      second_look_json: string | null
+    } | undefined
+    if (!row) return null
+    return {
+      version_key: row.version_key,
+      card_key: row.card_key,
+      review_cycle_id: row.review_cycle_id,
+      packet_version: row.packet_version,
+      text_version: row.text_version,
+      comments_hash: row.comments_hash,
+      logged_at: row.logged_at,
+      model: row.model,
+      topic: row.topic,
+      line: row.line,
+      card_kind: row.card_kind,
+      inspector_tokens: row.inspector_tokens_json ? JSON.parse(row.inspector_tokens_json) : null,
+      verdict: JSON.parse(row.verdict_json) as ReviewerVerdictRef,
+      second_look: row.second_look_json ? JSON.parse(row.second_look_json) as SecondLookResult : null,
+    }
+  }
+
+  intakeVerdictForPacket(packet: ReviewPacket): IntakeVerdictRecord | null {
+    return this.intakeVerdict(intakeVersionKey(packet))
+  }
+
+  completedIntakeTopics(): string[] {
+    const rows = this.db.prepare(`
+      SELECT DISTINCT topic FROM intake_verdicts
+      WHERE topic IS NOT NULL AND trim(topic) != ''
+      ORDER BY logged_at ASC
+    `).all() as Array<{ topic: string }>
+    return rows.map(row => row.topic)
+  }
+
+  saveFollowUp(item: TinsnipsFollowUpItem) {
+    this.db.prepare(`
+      UPDATE follow_ups SET resolved_at = ?
+      WHERE card_key = ? AND version_key != ? AND resolved_at IS NULL
+    `).run(item.recorded_at, item.card_key, item.version_key)
+    this.db.prepare(`
+      INSERT INTO follow_ups (card_key, version_key, review_cycle_id, packet_version, kind, reason, recorded_at, resolved_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+      ON CONFLICT(card_key, version_key) DO UPDATE SET
+        kind = excluded.kind,
+        reason = excluded.reason,
+        recorded_at = excluded.recorded_at,
+        resolved_at = NULL
+    `).run(item.card_key, item.version_key, item.review_cycle_id, item.packet_version, item.kind, item.reason, item.recorded_at)
+  }
+
+  resolveFollowUps(cardKey: string, versionKey?: string, nowIso = new Date().toISOString()) {
+    if (versionKey) {
+      this.db.prepare('UPDATE follow_ups SET resolved_at = ? WHERE card_key = ? AND version_key = ? AND resolved_at IS NULL')
+        .run(nowIso, cardKey, versionKey)
+      return
+    }
+    this.db.prepare('UPDATE follow_ups SET resolved_at = ? WHERE card_key = ? AND resolved_at IS NULL').run(nowIso, cardKey)
+  }
+
+  followUps(): TinsnipsFollowUpItem[] {
+    const rows = this.db.prepare(`
+      SELECT card_key, version_key, review_cycle_id, packet_version, kind, reason, recorded_at
+      FROM follow_ups WHERE resolved_at IS NULL ORDER BY recorded_at DESC, rowid DESC
+    `).all() as unknown as TinsnipsFollowUpItem[]
+    return rows
   }
 
   snipRequest(cardKey: string, reviewCycleId: string, resultVersion: string): TinsnipsSnipAnswer | null {
@@ -158,6 +552,13 @@ export class TinsnipsStore {
     `).run({ cardKey, loggedAt, cycle, version })
   }
 
+  isIntakeVerdict(cardKey: string, loggedAt: string): boolean {
+    const row = this.db.prepare(`
+      SELECT 1 AS found FROM intake_verdicts WHERE card_key = ? AND logged_at = ? LIMIT 1
+    `).get(cardKey, loggedAt) as { found: number } | undefined
+    return Boolean(row?.found)
+  }
+
   latestVerdict(cardKey: string, cardId?: string, released?: Record<string, string>): ReviewerVerdictRef | null {
     const row = this.db.prepare(`
       SELECT payload FROM verdicts WHERE card_key = ? ORDER BY logged_at DESC LIMIT 1
@@ -168,7 +569,7 @@ export class TinsnipsStore {
       (_, id: string) => `/api/tinsnips/media/${encodeURIComponent(cardKey)}/${id}`)
     const verdict = JSON.parse(payload) as ReviewerVerdictRef
     // A key reused for another record must not inherit the saved review.
-    if (released && released[cardKey] !== verdict.logged_at) return null
+    if (released && released[cardKey] !== verdict.logged_at && !this.isIntakeVerdict(cardKey, verdict.logged_at)) return null
     if (cardId && verdict.saved_card_id && verdict.saved_card_id !== cardId) return null
     return verdict
   }

@@ -29,6 +29,7 @@ export const tinsnipsConfigSchema = z.object({
   no_write_hosts: z.array(z.string()).catch([]),
   test_identity: testIdentitySchema.optional().catch(undefined),
   results: z.string().trim().min(1).optional(),
+  intake: z.boolean().default(false),
 }).passthrough()
 export type TinsnipsConfig = z.infer<typeof tinsnipsConfigSchema>
 
@@ -43,6 +44,7 @@ export interface LoadedTinsnipsConfig {
   /** Only the test copy (pilot.ts) uses it. */
   testIdentity: TestIdentity | null
   results: string | null
+  intake: boolean
 }
 
 /** Live writes need the switch and a named card. An empty list keeps every card off. */
@@ -68,6 +70,7 @@ function parseLoadedConfig(raw: Record<string, unknown>): LoadedTinsnipsConfig {
     noWriteHosts: parsed.no_write_hosts,
     testIdentity: parsed.test_identity ?? null,
     results: parsed.results ?? null,
+    intake: parsed.intake === true,
   }
 }
 

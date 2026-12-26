@@ -45,6 +45,7 @@ import { loadTinsnipsConfigSync, liveActionAllowed } from './config'
 import { preparedChapter, preparedClip } from './prepared'
 import { belongsToTopic, groupTopics, topicsForScope, type TopicEntry } from './topics'
 import { IsolatedSource } from './isolated'
+import { evaluateBulkRule } from './bulkRule'
 
 interface Waiting { key: string; go: () => void }
 let sourceReads = 0
@@ -310,11 +311,16 @@ export async function buildQueueAnswer(input: {
   priorityTarget?: (target: CardListResult['targets'][number]) => boolean
   /** Invoked as each non-placeholder target settles, before the full queue finishes building. */
   onTargetRow?: (target: CardListResult['targets'][number], row: TinsnipsQueueCard) => void
+  /** When true, intake mode hides pending/unreviewed gathering cards and follow-ups from the page. */
+  intakeEnabled?: boolean
 }): Promise<TinsnipsQueueAnswer> {
   const root = input.root ?? getConfigRoot()
   const released = input.source.kind === 'live' ? input.released ?? releasedResults(root) : undefined
   const topicFile = input.topics ?? topicsForScope(input.source.kind, root,
     input.source instanceof IsolatedSource ? input.source.sampleTopics : undefined)
+  const intakeEnabled = input.intakeEnabled ?? (input.source.kind === 'live' && loadTinsnipsConfigSync(root).intake)
+  const intakeTopics = new Map<string, TopicEntry>()
+  const hiddenIntakeKeys = new Set<string>()
   const now = input.now ?? (() => new Date().toISOString())
   const listed = input.listed ?? await listCards(input.source)
   input.onListed?.(listed.targets.length)
@@ -324,7 +330,8 @@ export async function buildQueueAnswer(input: {
     if (kept) return kept
     const live = input.source.kind === 'live'
     const saved = input.store.latestVerdict(target.key, target.id, released)
-    const ready = cardReady(target.key, saved, released, live)
+    const isSavedIntake = Boolean(saved && input.store.isIntakeVerdict(target.key, saved.logged_at))
+    const ready = cardReady(target.key, saved, released, live, isSavedIntake)
     const allowed = input.source.kind === 'isolated' || (input.liveActionCards == null
       ? input.liveActions
       : input.liveActions && input.liveActionCards.includes(target.key))
@@ -332,6 +339,9 @@ export async function buildQueueAnswer(input: {
     const releasedResult = Boolean(live && released?.[target.key])
     const topicCopy = topicOnly ? input.topicCopy?.(target) : undefined
     if ((!ready && !topicCopy) || input.deferTarget?.(target)) {
+      if (intakeEnabled && !topicEntry && !releasedResult) {
+        hiddenIntakeKeys.add(target.key)
+      }
       return {
         card_key: target.key,
         card_title: target.title,
@@ -441,18 +451,68 @@ export async function buildQueueAnswer(input: {
       input.store.markSnipReady(target.key, snipReq.review_cycle_id, rv)
     }
     const snipState = snipReq ? (cardHasClip ? 'ready' : snipReq.state) : null
-    const inTopic = belongsToTopic({
-      packet, readStatus, hold, skipped, ownerQuestion: ranked.decision?.question ?? null,
-      released: releasedResult, snipRequested: Boolean(snipState), entry: topicEntry,
-    })
+    const intakeRecord = packet && !topicEntry && !releasedResult
+      ? input.store.intakeVerdictForPacket(packet)
+      : null
+    const intakeJob = !intakeRecord && !topicEntry && !releasedResult
+      ? input.store.latestIntakeJob(target.key)
+      : null
+    const intakeRule = intakeRecord
+      ? evaluateBulkRule({
+        packet,
+        readStatus,
+        readComplete: !failed && Boolean(packet && readComplete(packet, hold, facts, input.source)),
+        hold,
+        verdict,
+        secondLook: intakeRecord.second_look,
+        skip: skip || null,
+        snipState,
+        openPointDecision: packet && input.open?.[target.key]
+          ? openDecision(packet, verdict, input.open[target.key], hold?.text ?? null)
+          : null,
+      })
+      : intakeEnabled && !topicEntry && !releasedResult && !topicCopy
+        ? evaluateBulkRule({
+          packet,
+          readStatus,
+          readComplete: !failed && Boolean(packet && readComplete(packet, hold, facts, input.source)),
+          hold,
+          verdict: null,
+          secondLook: null,
+          skip: skip || null,
+          snipState,
+          inWork: intakeJob ? intakeJob.state === 'queued' || intakeJob.state === 'running' || intakeJob.state === 'retry_wait' : true,
+          intakeFailedReason: intakeJob?.state === 'follow_up' ? intakeJob.last_error : null,
+        })
+        : null
+
+    if (intakeRule?.bucket === 'bulk' && packet) {
+      intakeTopics.set(target.key, {
+        topic: intakeRule.topic,
+        line: intakeRule.line,
+        destination: intakeRule.destination,
+        text_version: textVersion(packet),
+        comment_marks: packet.comment_marks ?? [],
+      })
+    } else if (intakeRule && (intakeRule.bucket === 'follow_up' || intakeRule.bucket === 'in_work')) {
+      hiddenIntakeKeys.add(target.key)
+    }
+
+    const inTopic = intakeRule
+      ? intakeRule.bucket === 'bulk'
+      : belongsToTopic({
+        packet, readStatus, hold, skipped, ownerQuestion: ranked.decision?.question ?? null,
+        released: releasedResult, snipRequested: Boolean(snipState), entry: topicEntry,
+      })
+    const effectiveTopicLabel = topicEntry?.topic ?? intakeRecord?.topic ?? verdict?.topic ?? undefined
     const builtRow: TinsnipsQueueCard = {
       card_key: target.key,
       card_title: packet?.card_title ?? target.title,
       comment_marks: packet?.comment_marks ?? [],
       skip_id: skip?.path === 'later' ? skip.operation_id : undefined,
       text_version: packet ? textVersion(packet) : undefined,
-      topic: inTopic ? topicEntry!.topic : null,
-      ...(topicEntry ? { topic_label: topicEntry.topic } : {}),
+      topic: intakeRule?.bucket === 'bulk' ? intakeRule.topic : inTopic ? topicEntry!.topic : null,
+      ...(effectiveTopicLabel ? { topic_label: effectiveTopicLabel } : {}),
       contract_version: packet?.contract_version ?? null,
       target_id: target.id,
       verdict_at: verdict?.logged_at ?? null,
@@ -465,21 +525,31 @@ export async function buildQueueAnswer(input: {
       packet_version: packet?.packet_version ?? null,
       build_revision: packet?.build.revision ?? null,
       // A finished card has no result, but the owner can still skip it and show it again.
-      bucket: topicCopy && skip?.path === 'later' ? 'skipped'
+      bucket: intakeRule
+        ? (intakeRule.bucket === 'skipped' ? 'skipped'
+          : intakeRule.bucket === 'preparing' ? 'gathering'
+          : intakeRule.bucket === 'bulk' ? 'recommended'
+          : intakeRule.bucket === 'individual' ? 'needs_input'
+          : 'gathering')
+        : topicCopy && skip?.path === 'later' ? 'skipped'
         : hidden ? 'gathering'
         : skip?.path === 'later' ? 'skipped'
         : snipState === 'preparing' ? 'gathering'
         : snipState === 'ready' || skipped ? 'needs_input'
         : ranked.bucket,
-      eligible: !hidden && !skipped && !snipState && ranked.eligible,
+      eligible: intakeRule ? intakeRule.eligible : !hidden && !skipped && !snipState && ranked.eligible,
       snip_state: snipState,
       has_clip: cardHasClip,
-      destination: skip?.path === 'later' ? null : approvalDestination(ranked.destination),
-      remaining_question: hidden || ranked.openText ? null : ranked.decision?.answerable === false ? QUESTION_INCOMPLETE
+      destination: intakeRule
+        ? (intakeRule.bucket === 'bulk' || intakeRule.bucket === 'individual' ? approvalDestination(intakeRule.destination) : null)
+        : skip?.path === 'later' ? null : approvalDestination(ranked.destination),
+      remaining_question: intakeRule
+        ? (intakeRule.bucket === 'individual' ? (intakeRule.ownerQuestion ?? intakeRule.reason ?? null) : null)
+        : hidden || ranked.openText ? null : ranked.decision?.answerable === false ? QUESTION_INCOMPLETE
         : ranked.decision?.question ?? packet?.recommendation.remaining_question ?? readReason,
       approval_text: ranked.approvalText,
-      open_text: ranked.openText,
-      owner_question: ranked.decision?.question ?? null,
+      open_text: intakeRule?.bucket === 'individual' ? intakeRule.openText : ranked.openText,
+      owner_question: intakeRule?.bucket === 'individual' ? intakeRule.ownerQuestion : ranked.decision?.question ?? null,
       question_incomplete: ranked.decision?.answerable === false,
       hold: hidden ? null : hold,
       skip_path: hidden ? null : skip?.path ?? null,
@@ -497,9 +567,12 @@ export async function buildQueueAnswer(input: {
 
   for (const card of cards) input.rows?.set(card.card_key, card)
 
-  const visible = input.source.kind === 'live'
-    ? cards.filter(card => !hiddenTestCard(card.card_title, card.card_key, input.liveActionCards))
-    : cards
+  const visible = cards.filter(card => {
+    if (input.source.kind === 'live' && hiddenTestCard(card.card_title, card.card_key, input.liveActionCards)) return false
+    if (hiddenIntakeKeys.has(card.card_key)) return false
+    return true
+  })
+  const mergedTopics = intakeTopics.size ? { ...topicFile, ...Object.fromEntries(intakeTopics) } : topicFile
   const dropped = cards.length - visible.length
   const expected = listed.expected === null ? null : Math.max(0, listed.expected - dropped)
   const carried = new Set(input.carried?.map(target => target.key))
@@ -524,7 +597,7 @@ export async function buildQueueAnswer(input: {
       recommended: visible.filter(card => !card.topic && card.bucket === 'recommended').length,
       gathering: visible.filter(card => !card.topic && card.bucket === 'gathering').length,
     },
-    topics: topicAnswer(topicFile, visible),
+    topics: topicAnswer(mergedTopics, visible),
     live_actions_enabled: input.source.kind === 'isolated' ? input.liveActions
       : input.liveActions && Boolean(input.liveActionCards?.length),
     live_actions_notice: (input.source.kind === 'isolated' ? input.liveActions
@@ -573,11 +646,12 @@ export async function buildCardAnswer(input: {
   const live = input.source.kind === 'live'
   const saved = await matchSavedInput(input.source, input.store, target, raw, input.store.latestVerdict(target.key, target.id, released))
   const note = releasedNote(target.key, saved, released, live)
-  const verdict = live && !note ? null : saved
+  const intakeRecord = input.store.intakeVerdictForPacket(raw)
+  const verdict = live && !note && !intakeRecord ? null : saved
   const root = input.root ?? getConfigRoot()
   const topicEntry = live && released?.[target.key] ? undefined : topicsForScope(input.source.kind, root,
     input.source instanceof IsolatedSource ? input.source.sampleTopics : undefined)[target.key]
-  const holdNow = live && !note && !topicEntry ? null : cardHold(raw, await input.source.readHold?.(target))
+  const holdNow = live && !note && !topicEntry && !intakeRecord ? null : cardHold(raw, await input.source.readHold?.(target))
   const skipNow = input.store.skip(target.key, raw.review_cycle_id, raw.packet_version)
   const rankedNow = rankCard({
     packet: raw, readStatus: 'found', verdict, hold: holdNow?.text ?? null, release: input.open?.[target.key],
@@ -591,7 +665,7 @@ export async function buildCardAnswer(input: {
     ownerQuestion: rankedNow.decision?.question ?? null,
     released: false, entry: topicEntry,
   })
-  const hidden = live && !note && !topicMatches
+  const hidden = live && !note && !topicMatches && !intakeRecord
   const packet: ReviewPacket = hidden ? { ...raw, recommendation: { ...raw.recommendation, action: 'gathering',
     eligible: false, destination: null, remaining_question: null, intent: 'Still gathering evidence.', blockers: [] } }
     : reviewedPacket(raw, verdict, input.store.requests(target.key, raw.review_cycle_id))
@@ -641,13 +715,27 @@ export async function buildCardAnswer(input: {
     input.store.markSnipReady(target.key, raw.review_cycle_id, rv)
   }
   const snipState = snipReq ? (cardHasClip ? 'ready' : snipReq.state) : null
+  const intakeRule = !note && !topicEntry && intakeRecord
+    ? evaluateBulkRule({
+      packet,
+      readStatus: 'found',
+      readComplete: readComplete(raw, holdNow, facts, input.source),
+      hold,
+      verdict,
+      secondLook: intakeRecord.second_look,
+      skip: skip || null,
+      snipState,
+      openPointDecision: input.open?.[target.key] ? openDecision(packet, verdict, input.open[target.key], hold?.text ?? null) : null,
+    })
+    : null
+  const effectiveTopicLabel = topicEntry?.topic ?? intakeRecord?.topic ?? verdict?.topic
   const answer = tinsnipsCardAnswerSchema.parse({
     schema: TINSNIPS_API_SCHEMA,
     snapshot_id: input.snapshotId,
     record_kind: input.source.kind,
     record_label: input.source.label,
     packet,
-    ...(topicEntry ? { topic_label: topicEntry.topic } : {}),
+    ...(effectiveTopicLabel ? { topic_label: effectiveTopicLabel } : {}),
     area: facts?.area ? cardArea(facts.area) : '',
     presentation: buildPresentationOverlay({
       description: facts?.description,
@@ -663,13 +751,21 @@ export async function buildCardAnswer(input: {
     verdict,
     verdict_currency: ranked.verdict_currency,
     verdict_stale_reason: staleReason(packet, verdict),
-    bucket: hidden ? 'gathering'
+    bucket: intakeRule
+      ? (intakeRule.bucket === 'skipped' ? 'skipped'
+        : intakeRule.bucket === 'preparing' ? 'gathering'
+        : intakeRule.bucket === 'bulk' ? 'recommended'
+        : intakeRule.bucket === 'individual' ? 'needs_input'
+        : 'gathering')
+      : hidden ? 'gathering'
       : skip?.path === 'later' ? 'skipped'
       : snipState === 'preparing' ? 'gathering'
       : snipState === 'ready' || skipped ? 'needs_input'
       : ranked.bucket,
-    eligible: !hidden && !skipped && !snipState && ranked.eligible,
-    destination: skip?.path === 'later' ? null : topicMatches ? topicEntry!.destination : approvalDestination(ranked.destination),
+    eligible: intakeRule ? intakeRule.eligible : !hidden && !skipped && !snipState && ranked.eligible,
+    destination: intakeRule
+      ? (intakeRule.bucket === 'bulk' || intakeRule.bucket === 'individual' ? approvalDestination(intakeRule.destination) : null)
+      : skip?.path === 'later' ? null : topicMatches ? topicEntry!.destination : approvalDestination(ranked.destination),
     hold,
     decision: ranked.decision,
     owner_note: ranked.verdict_currency === 'current' ? note : null,
@@ -677,7 +773,7 @@ export async function buildCardAnswer(input: {
     comment_marks: packet.comment_marks ?? [],
     result_version: rv,
     approval_text: ranked.approvalText,
-    open_text: ranked.openText,
+    open_text: intakeRule?.bucket === 'individual' ? intakeRule.openText : ranked.openText,
     approval_blocker: hidden ? null : ranked.blocker,
     worker_findings: raw.findings.filter(item => item.basis === 'reported'),
     checks: verdict && ranked.verdict_currency === 'current' ? inspectorChecks({ ...packet, plan: raw.plan }, verdict, media) : [],

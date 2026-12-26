@@ -107,6 +107,7 @@ export class SnapshotKeeper {
     private readonly liveActions: () => Promise<boolean> | boolean,
     private readonly clips?: ChapterService,
     private readonly root?: string,
+    private readonly onTargetsListed?: (targets: CardListResult['targets'], packets?: Map<string, ReviewPacket>) => void,
   ) {}
 
   async queue(source: CardSource, options: { fresh?: boolean; wait?: boolean; onListed?: (count: number) => void } = {}): Promise<CachedSnapshot> {
@@ -254,6 +255,9 @@ export class SnapshotKeeper {
     const topics = topicsForScope(source.kind, this.root ?? getConfigRoot(),
       source instanceof IsolatedSource ? source.sampleTopics : undefined)
     const rawListed = await listCards(source)
+    if (source.kind === 'live') {
+      this.onTargetsListed?.(rawListed.targets)
+    }
     const topicRank = new Map(Object.keys(topics).map((key, index) => [key, index]))
     const prioritizedTargets = [...rawListed.targets].sort((a, b) => {
       const ta = topicRank.get(a.key)
@@ -263,8 +267,12 @@ export class SnapshotKeeper {
         if (tb === undefined) return -1
         return ta - tb
       }
-      const ra = cardReady(a.key, this.store.latestVerdict(a.key, a.id, released), released, source.kind === 'live') ? 0 : 1
-      const rb = cardReady(b.key, this.store.latestVerdict(b.key, b.id, released), released, source.kind === 'live') ? 0 : 1
+      const sa = this.store.latestVerdict(a.key, a.id, released)
+      const sb = this.store.latestVerdict(b.key, b.id, released)
+      const ia = Boolean(sa && this.store.isIntakeVerdict(a.key, sa.logged_at))
+      const ib = Boolean(sb && this.store.isIntakeVerdict(b.key, sb.logged_at))
+      const ra = cardReady(a.key, sa, released, source.kind === 'live', ia) ? 0 : 1
+      const rb = cardReady(b.key, sb, released, source.kind === 'live', ib) ? 0 : 1
       return ra - rb
     })
     const listed: CardListResult = { ...rawListed, targets: prioritizedTargets }
@@ -285,9 +293,12 @@ export class SnapshotKeeper {
     }
 
     const inputBase: ListInput = { listed, carried, rows: new Map(), liveActions, liveActionCards, released, topics }
-    const readableTargets = listed.targets.filter(target =>
-      !onlyInTopic(source, target.key, topics, released)
-      && cardReady(target.key, this.store.latestVerdict(target.key, target.id, released), released, source.kind === 'live'))
+    const readableTargets = listed.targets.filter(target => {
+      if (onlyInTopic(source, target.key, topics, released)) return false
+      const saved = this.store.latestVerdict(target.key, target.id, released)
+      const isIntake = Boolean(saved && this.store.isIntakeVerdict(target.key, saved.logged_at))
+      return cardReady(target.key, saved, released, source.kind === 'live', isIntake)
+    })
 
     if (!previous && onEarly && readableTargets.length > COLD_PARTIAL_MIN_READABLE) {
       const topicReadable = readableTargets.filter(target => Boolean(topics[target.key]))
@@ -402,6 +413,9 @@ export class SnapshotKeeper {
       now: held && (() => held.answer.taken_at),
     })
     answer.topics = this.readingTopics(answer.topics, topicVersion)
+    if (source.kind === 'live' && !from.deferTarget) {
+      this.onTargetsListed?.(input.listed.targets, packets)
+    }
     return { valid: true, answer, packets, copies, inputs, topicsFile: JSON.stringify(input.topics), built: { ...input, rows }, topicVersion }
   }
 
