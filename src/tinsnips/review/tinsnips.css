@@ -182,7 +182,6 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 .reading video{max-height:calc(100dvh - 168px)}
 }
 @media(max-width:760px){
-.reading video{max-height:30dvh}
 .reading .wrap{padding-inline:17px}
 .reading nav .wrap{min-height:50px}
 .reading .body{padding-block:17px}
@@ -212,7 +211,8 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 }
 .reading summary small{white-space:nowrap}
 
-.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#303740;border:1px solid #494e58;box-shadow:0 8px 32px #0006;padding:7px 16px;border-radius:13px;font-size:.94rem;width:max-content;max-width:92vw;z-index:10}
+.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#303740;border:1px solid #494e58;box-shadow:0 8px 32px #0006;padding:7px 16px;border-radius:13px;font-size:.94rem;width:max-content;max-width:92vw;max-height:45dvh;overflow:auto;z-index:10}
+.toast button,.empty [role=status] button{margin-left:10px;min-height:32px;color:var(--mint)}
 .reading .toast{bottom:calc(130px + env(safe-area-inset-bottom))}
 body,button,dialog{overflow-wrap:anywhere}
 .reading .story>*,.reading .demo>*,.reading .check>*,.reading .ehead>*,.row>*,.batch-row>*{min-width:0}

@@ -35,7 +35,7 @@ interface DetailViewProps {
   place?: ReadingPlace | null
   busy: boolean
   actionError: string | null
-  receiptMessage: string | null
+  receiptMessage: ReactNode
   refreshing: boolean
   onClose: () => void
   onSkip: () => void
@@ -337,7 +337,7 @@ export function DetailView({
         swipeStart.current = null
       }}
     >
-      {receiptMessage && <div className="toast" role="status">{receiptMessage}</div>}
+      {receiptMessage}
       <nav>
         {sample && <TestRecordsBand />}
         <div className="wrap">

@@ -61,6 +61,23 @@ function cardMissing(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && 'status' in err && (err as { status?: number }).status === 404)
 }
 
+type Message = { id: string; text: string; persistent: boolean }
+
+function MessageLine({ line, dismiss }: { line: Message; dismiss: (line: Message) => void }) {
+  useEffect(() => {
+    if (line.persistent) return
+    const timer = setTimeout(() => dismiss(line), 4500)
+    return () => clearTimeout(timer)
+  }, [line, dismiss])
+
+  return (
+    <div role="status">
+      {line.text}
+      {line.persistent && <button type="button" onClick={() => dismiss(line)}>Close</button>}
+    </div>
+  )
+}
+
 export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const [queue, setQueue] = useState<QueueAnswer | null>(null)
   const [taken, setTaken] = useState<TakenOut>(() => readTakenOut(client.sample))
@@ -84,7 +101,12 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const [topicRuns, setTopicRuns] = useState<TopicRun[]>([])
   const [topicTicks, setTopicTicks] = useState<Record<string, Record<string, boolean>>>({})
   const [selection, setSelection] = useState<Record<string, string | null> | null>(null)
-  const [message, setMessage] = useState<string | null>(null)
+  const [messages, setMessages] = useState<Message[]>([])
+  const addMessage = useCallback((text: string, persistent = false) => {
+    const line = { id: crypto.randomUUID(), text, persistent }
+    setMessages(lines => [...lines, line])
+  }, [])
+  const dismiss = useCallback((line: Message) => setMessages(lines => lines.filter(item => item !== line)), [])
   const [refreshing, setRefreshing] = useState(false)
   const [receipts, setReceipts] = useState<CardReceipt[] | null>(null)
   const [stagedApproval, setStagedApproval] = useState(false)
@@ -135,8 +157,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const current = flow[pos] ?? null
   const skipBusy = Boolean(current && skipping.includes(current.id))
   const modalBusy = batchBusy || skipBusy
-  const reviewRef = useRef({ card: current, flow, skipping, skipOpen })
-  reviewRef.current = { card: current, flow, skipping, skipOpen }
+  const reviewRef = useRef({ card: current, flow, skipping, skipOpen, finished })
+  reviewRef.current = { card: current, flow, skipping, skipOpen, finished }
   const currentHiddenIds = () => hiddenDecisionIds(pendingRef.current, reviewRef.current.skipping)
   const leavingHistory = useRef(false)
   const hiddenIds = useMemo(() => hiddenDecisionIds(pending, skipping), [pending, skipping])
@@ -472,13 +494,19 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
 
   useEffect(() => {
     if (!queue || !liveQueue || restored.current) return
-    restored.current = true
     const saved = loadReturnState()
-    if (!saved || (saved.sample !== undefined && saved.sample !== liveQueue.sample)) return
+    if (!saved || (saved.sample !== undefined && saved.sample !== liveQueue.sample)) {
+      restored.current = true
+      return
+    }
+    const rows = [...(liveQueue.takenOut ?? []), ...liveQueue.cards]
+    const complete = completeList(queue, listIsFresh.current)
+    const card = rows.find(item => item.id === saved.cardId && item.group !== 'skipped')
+    if (!complete && ((!card && !hiddenIds.has(saved.cardId)) ||
+      saved.flowIds?.some(id => !hiddenIds.has(id) && !rows.some(row => row.id === id)))) return
+    restored.current = true
     clearReturnState()
     if (hiddenIds.has(saved.cardId)) return
-    const rows = [...(liveQueue.takenOut ?? []), ...liveQueue.cards]
-    const card = rows.find(item => item.id === saved.cardId && item.group !== 'skipped')
     if (!card) {
       setQueueError('The card you were reviewing is no longer in the queue.')
       return
@@ -486,7 +514,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     const savedRows = saved.flowIds
       ? saved.flowIds.flatMap(id => rows.find(item => item.id === id) ?? [])
       : [card]
-    const items = refreshFlow(savedRows, card, liveQueue, completeList(queue, listIsFresh.current))
+    const items = refreshFlow(savedRows, card, liveQueue, complete)
     setFlow(items)
     setPos(Math.max(0, items.findIndex(item => item.id === card.id)))
     returning.current = saved
@@ -599,12 +627,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }
 
   useEffect(() => {
-    if (!message || finished) return
-    const timer = setTimeout(() => setMessage(null), 4500)
-    return () => clearTimeout(timer)
-  }, [message, finished])
-
-  useEffect(() => {
     if (finished?.navigation === undefined) return
     const stay = () => { navigation.current++ }
     document.addEventListener('pointerdown', stay, true)
@@ -621,11 +643,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     const timer = setTimeout(() => {
       if (finished.navigation !== navigation.current) return
       setFinished(null)
-      setMessage(receipt.text)
+      addMessage(receipt.text)
       setSavedReceipts([])
     }, 1500)
     return () => clearTimeout(timer)
-  }, [finished, pending, savedReceipts, skipping])
+  }, [finished, pending, savedReceipts, skipping, addMessage])
 
   useEffect(() => {
     if (!detail || detail.id !== current?.id || detail.reviewRun.state !== 'running') return
@@ -760,6 +782,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const openFlow = (cards: QueueCard[], index = 0) => {
     const target = cards[index]
     if (!target) return
+    if (!restored.current) {
+      restored.current = true
+      clearReturnState()
+    }
     navigation.current++
     listScroll.current = window.scrollY
     try { window.scrollTo(0, 0) } catch { /* jsdom has no scroll */ }
@@ -815,8 +841,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     openTakenOut.current = null
     closeDetail()
     dropCardHistory()
-    setMessage('This card changed.')
-  }, [taken, current?.id, current?.group, modalBusy, pending])
+    addMessage('This card changed.')
+  }, [taken, current?.id, current?.group, modalBusy, pending, addMessage])
 
   const advance = (fromApprove = false) => {
     const { flow } = reviewRef.current
@@ -901,7 +927,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           : `${item.id} moved to ${item.destination ?? decision.destination} in Jira. If this was a mistake, move it back to Ready for Review in Jira.`
         ).replace(/\.{2,}/g, '.')
         setSavedReceipts(prev => [...prev, { id: item.id, text }])
-        if (!reviewRef.current.card) setMessage(text)
+        if (!reviewRef.current.card && !reviewRef.current.finished) addMessage(text)
         void refreshQueue()
         return
       }
@@ -1013,7 +1039,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         return
       }
       forgetCard(cardId)
-      setMessage(null)
       replacePending(intent.approveOperationId, null)
       openFlow(items, index)
       if (reviewRef.current.card?.id === cardId) {
@@ -1040,8 +1065,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       if (onCard() && reviewRef.current.skipOpen) setSkipError(message)
       else {
         const text = `${savedLine ?? detail.preparedTitle ?? detail.title}: ${message}`
-        setMessage(text)
-        setFinished(now => now && { ...now, text: [now.text, text].filter(Boolean).join(' '), navigation: undefined })
+        addMessage(text, true)
+        setFinished(now => now && { ...now, navigation: undefined })
       }
     }
     setSkipping(ids => [...ids, detail.id])
@@ -1076,9 +1101,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       const text = sendBack
         ? `${detail.id} moved to Queued in Jira with your reason${savedReason ? `: ${savedReason}` : ''}. If this was a mistake, move it back to Ready for Review in Jira.`
         : `${detail.id} stays in Ready for Review. Show it again to put it back on your list.`
-      setMessage(text)
-      if (!onCard()) setFinished(now => now && { ...now, text: [now.text, text].filter(Boolean).join(' ') })
-      else if (!advance()) setFinished({ text, later: path === 'later' ? { cardId: detail.id, skipId: operationId } : undefined })
+      if (!onCard() || advance()) addMessage(text)
+      else setFinished({ text, later: path === 'later' ? { cardId: detail.id, skipId: operationId } : undefined })
       void refreshQueue()
     } catch (err: unknown) {
       void refreshQueue()
@@ -1117,7 +1141,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     navigation.current++
     setRestoring(ids => [...ids, skipId])
     void client.restoreSkip(cardId, skipId).then(async () => {
-      setMessage(null)
       awaitingList.current.add(skipId)
       await refreshQueue()
     }).catch(async (err: unknown) => {
@@ -1132,6 +1155,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const versions = (cards: QueueCard[]) => Object.fromEntries(cards.map(card => [card.id, selectionVersion(card)]))
   const remaining = selected.filter(card =>
     flow.some(item => item.id === card.id && selectionVersion(item) === selectionVersion(card)))
+  const messageList = messages.length && !skipOpen && !batch && !topic ? (
+    <div className={finished ? 'empty' : 'toast'}>
+      {messages.map(line => <MessageLine key={line.id} line={line} dismiss={dismiss} />)}
+    </div>
+  ) : null
   const detailPendingBanner = (savingDecisions(pending).length > 0 || failedDecisions(pending).length > 0) ? (
     <div className="pending-strip">
       <div className="wrap">
@@ -1172,11 +1200,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
                 restoreSkip(cardId, skipId)
               }}>{restoring.includes(finished.later.skipId) ? 'One moment' : 'Show it again'}</button>
             ) : null}
-            <button className="btn" type="button" onClick={() => { navigation.current++; setFinished(null); setMessage(null); setSavedReceipts([]) }}>Back to queue</button>
+            <button className="btn" type="button" onClick={() => { navigation.current++; setFinished(null); setSavedReceipts([]) }}>Back to queue</button>
           </main>
         )
       })() : null}
-      {!current && !finished && message && <div className="toast" role="status">{message}</div>}
+      {!current && messageList}
       {queueError && <p role="alert">{queueError} <button onClick={() => void refreshQueue()}>Try again</button></p>}
       <QueueView
         answer={liveQueue}
@@ -1241,7 +1269,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             </div>
           </nav>
           {detailPendingBanner}
-          {message && <div className="toast" role="status">{message}</div>}
+          {messageList}
           <section className="wrap body">
             <h2>{savedLine ?? current.preparedTitle ?? current.title}</h2>
             {current.area && current.area !== 'Not recorded' ? (
@@ -1282,7 +1310,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           place={reopenAt.current?.cardId === detail.id && reopenAt.current.revision === revision(detail) ? reopenAt.current : null}
           busy={modalBusy}
           actionError={cardError}
-          receiptMessage={message}
+          receiptMessage={messageList}
           refreshing={refreshing}
           pendingBanner={detailPendingBanner}
           onClose={() => {
@@ -1412,7 +1440,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               if (err instanceof SelectionChanged) {
                 batchIntent.current = null
                 setBatch(null)
-                setMessage('The selection changed. Review the cards again.')
+                addMessage('The selection changed. Review the cards again.')
                 if (current) {
                   setChangedMeanwhile(true)
                   await reloadBoth(current.id).catch(() => setQueueError('Could not refresh the queue.'))
