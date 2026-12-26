@@ -26,7 +26,7 @@ import { findHold } from './chapters/written'
 import { approvalDestination } from './hold'
 import { inspectorChecks } from './findings'
 import { inspectorPlan, inspectorProvedAll } from './inspectorPlan'
-import { openDecision, readReleases, type OpenRelease } from './openPoints'
+import { openApprovalText, openDecision, readReleases, type OpenRelease } from './openPoints'
 import { createHash } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
@@ -179,7 +179,8 @@ export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0] & { re
     rank.eligible = false
     rank.bucket = 'needs_input'
   }
-  const approvalText = destination && openText ? `Approve accepts this card with this open: “${openText}” It moves this card to ${destination}.` : null
+  const openCount = input.release?.open_points.length ?? Math.max(1, verdict?.recommendation.unmet_criterion_ids.length ?? 1)
+  const approvalText = destination && openText ? openApprovalText(openCount, openText, destination) : null
   return { ...rank, destination, decision, blocker, approvalText, openText }
 }
 
@@ -303,6 +304,12 @@ export async function buildQueueAnswer(input: {
   /** Rows of an earlier answer for the same listing. Only cards in topics are built again. */
   keptRows?: Map<string, TinsnipsQueueCard>
   rows?: Map<string, TinsnipsQueueCard>
+  /** When true for a target, emits a gathering placeholder without reading the card source yet. */
+  deferTarget?: (target: CardListResult['targets'][number]) => boolean
+  /** When true, puts the target's source read in the priority lane ahead of queued background reads. */
+  priorityTarget?: (target: CardListResult['targets'][number]) => boolean
+  /** Invoked as each non-placeholder target settles, before the full queue finishes building. */
+  onTargetRow?: (target: CardListResult['targets'][number], row: TinsnipsQueueCard) => void
 }): Promise<TinsnipsQueueAnswer> {
   const root = input.root ?? getConfigRoot()
   const released = input.source.kind === 'live' ? input.released ?? releasedResults(root) : undefined
@@ -324,7 +331,7 @@ export async function buildQueueAnswer(input: {
     const topicEntry = topicFile[target.key]
     const releasedResult = Boolean(live && released?.[target.key])
     const topicCopy = topicOnly ? input.topicCopy?.(target) : undefined
-    if (!ready && !topicCopy) {
+    if ((!ready && !topicCopy) || input.deferTarget?.(target)) {
       return {
         card_key: target.key,
         card_title: target.title,
@@ -377,7 +384,7 @@ export async function buildQueueAnswer(input: {
         [packet, hold, facts] = await withSourceRead(target.key, async () => {
           const read = await input.source.readPacket(target)
           return [read, cardHold(read, await input.source.readHold?.(target)), await input.source.readFacts?.(target).catch(() => null) ?? null] as const
-        })
+        }, Boolean(input.priorityTarget?.(target)))
       }
       failed = !topicCopy && !readComplete(packet, hold, facts, input.source)
       if (!topicCopy && !failed && target.lastEdited && reusable(packet, hold, facts, Boolean(input.source.readFacts)))
@@ -438,13 +445,14 @@ export async function buildQueueAnswer(input: {
       packet, readStatus, hold, skipped, ownerQuestion: ranked.decision?.question ?? null,
       released: releasedResult, snipRequested: Boolean(snipState), entry: topicEntry,
     })
-    return {
+    const builtRow: TinsnipsQueueCard = {
       card_key: target.key,
       card_title: packet?.card_title ?? target.title,
       comment_marks: packet?.comment_marks ?? [],
       skip_id: skip?.path === 'later' ? skip.operation_id : undefined,
       text_version: packet ? textVersion(packet) : undefined,
       topic: inTopic ? topicEntry!.topic : null,
+      ...(topicEntry ? { topic_label: topicEntry.topic } : {}),
       contract_version: packet?.contract_version ?? null,
       target_id: target.id,
       verdict_at: verdict?.logged_at ?? null,
@@ -483,6 +491,8 @@ export async function buildQueueAnswer(input: {
       read_status: readStatus,
       live_action_allowed: allowed,
     }
+    input.onTargetRow?.(target, builtRow)
+    return builtRow
   })
 
   for (const card of cards) input.rows?.set(card.card_key, card)
@@ -524,7 +534,7 @@ export async function buildQueueAnswer(input: {
   return tinsnipsQueueAnswerSchema.parse(answer)
 }
 
-function topicAnswer(file: Record<string, TopicEntry>, cards: TinsnipsQueueCard[]): TinsnipsTopic[] {
+export function topicAnswer(file: Record<string, TopicEntry>, cards: TinsnipsQueueCard[]): TinsnipsTopic[] {
   const found = new Map<string, TinsnipsTopicCard>()
   for (const card of cards) {
     if (!card.topic || !card.packet_version || !card.text_version || !card.review_cycle_id || !card.build_revision) continue
@@ -637,6 +647,7 @@ export async function buildCardAnswer(input: {
     record_kind: input.source.kind,
     record_label: input.source.label,
     packet,
+    ...(topicEntry ? { topic_label: topicEntry.topic } : {}),
     area: facts?.area ? cardArea(facts.area) : '',
     presentation: buildPresentationOverlay({
       description: facts?.description,

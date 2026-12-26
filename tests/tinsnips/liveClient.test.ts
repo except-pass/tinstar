@@ -385,3 +385,54 @@ it('reports may-have-arrived when an approve AbortError cannot be settled by ope
     'single',
   )).rejects.toBeInstanceOf(UnknownOutcome)
 })
+
+it('does not wait for a slow HEAD count lookup before fetching the queue', async () => {
+  const onCount = vi.fn()
+  vi.stubGlobal('fetch', vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === 'HEAD') return new Promise<Response>(() => {})
+    return Response.json({ ok: true, data: TINSNIPS_API_FIXTURE_V1.queue })
+  }))
+  const started = Date.now()
+  const queue = await new LiveTinSnipsClient('isolated').loadQueue(onCount)
+  expect(Date.now() - started).toBeLessThan(200)
+  expect(queue.cards.length).toBeGreaterThan(0)
+  expect(onCount).not.toHaveBeenCalled()
+})
+
+it('keeps valid batch items and returns refused cards by name when part of a batch changed', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('/selection')) {
+      return Response.json({
+        ok: true,
+        data: {
+          ...TINSNIPS_API_FIXTURE_V1.selection,
+          purpose: 'batch',
+          refused: [{ card_key: 'DEMO-203', card_title: 'Second card', reason: 'DEMO-203: Changed' }],
+          items: TINSNIPS_API_FIXTURE_V1.selection.items.slice(0, 1),
+          destinations: TINSNIPS_API_FIXTURE_V1.selection.destinations.slice(0, 1),
+        },
+      })
+    }
+    if (url.includes('/approve')) {
+      return Response.json({
+        ok: true,
+        data: {
+          ...TINSNIPS_API_FIXTURE_V1.operation,
+          items: TINSNIPS_API_FIXTURE_V1.operation.items.slice(0, 1),
+        },
+      })
+    }
+    throw new Error(`unexpected ${url}`)
+  }))
+  const receipts = await new LiveTinSnipsClient('isolated').approve(
+    [
+      { id: 'DEMO-202', destination: 'Done', packetVersion: 'pkt-demo-202-1', verdictAt: '2026-12-22T14:50:00Z', ownerQuestion: null },
+      { id: 'DEMO-203', destination: 'Waiting for Prod Release', packetVersion: 'pkt-demo-203-1', verdictAt: '2026-12-22T14:55:00Z', ownerQuestion: null },
+    ],
+    'snap-demo-1',
+    { selectionOperationId: 'op-sel-batch', approveOperationId: 'op-app-batch' },
+    'batch',
+  )
+  expect(receipts.map(item => [item.id, item.result])).toEqual([['DEMO-202', 'accepted']])
+})

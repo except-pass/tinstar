@@ -12,6 +12,7 @@ export interface SnipRequestEntry {
   state: SnipState
   liveActionAllowed: boolean
   area: string
+  topic?: string | null
 }
 
 const storeKey = (sample: boolean) => sample ? 'tinsnips.snipRequests.sample' : 'tinsnips.snipRequests'
@@ -51,7 +52,7 @@ export function stillSnipRequested(requests: Record<string, SnipRequestEntry>, a
   return next
 }
 
-export function snipEntryFromTopic(card: TopicCard, operationId: string): SnipRequestEntry {
+export function snipEntryFromTopic(card: TopicCard, operationId: string, topic?: string | null): SnipRequestEntry {
   return {
     cardId: card.id,
     title: card.line,
@@ -64,6 +65,7 @@ export function snipEntryFromTopic(card: TopicCard, operationId: string): SnipRe
     state: 'preparing',
     liveActionAllowed: card.liveActionAllowed,
     area: '',
+    ...(topic ? { topic } : {}),
   }
 }
 

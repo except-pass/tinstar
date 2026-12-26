@@ -113,7 +113,7 @@ describe('TinSnips inline topic lists', () => {
     expect(within(detail).getByRole('heading', { name: 'The pay button stays reachable.' })).toBeInTheDocument()
     expect(within(detail).queryByText('This card is still being prepared.')).toBeNull()
     expect(within(detail).queryByRole('button', { name: 'Refresh evidence' })).toBeNull()
-    expect(within(detail).getByText(/Approval moves this card to/)).toBeInTheDocument()
+    expect(within(detail).getByText(/Accepting moves this card to/)).toBeInTheDocument()
     fireEvent.click(within(detail).getByRole('button', { name: 'Accept card' }))
     expect(await screen.findByText(/DEMO-242 moved to/)).toBeInTheDocument()
     expect(purposes.at(-1)).toBe('topic')

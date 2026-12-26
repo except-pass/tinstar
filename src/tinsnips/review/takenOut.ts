@@ -4,7 +4,7 @@ import type { CardDetail, QueueAnswer, QueueCard, TopicCard } from './types'
  * Cards that the owner took out of a topic, with what they were shown with then. Only this browser knows
  * them. They say whether the card is still the same. Only the line is shown, as the title, and nothing is sent.
  */
-export type TakenOut = Record<string, { textVersion: string; line: string; destination: TopicCard['destination'] }>
+export type TakenOut = Record<string, { textVersion: string; line: string; destination: TopicCard['destination']; topic?: string }>
 
 const storeKey = (sample: boolean) => sample ? 'tinsnips.takenOut.sample' : 'tinsnips.takenOut'
 
@@ -16,8 +16,8 @@ export function writeTakenOut(sample: boolean, taken: TakenOut) {
   try { localStorage.setItem(storeKey(sample), JSON.stringify(taken)) } catch { /* Then it holds until the page is closed. */ }
 }
 
-export const takenOutRecord = (card: TopicCard): TakenOut[string] =>
-  ({ textVersion: card.textVersion ?? '', line: card.line, destination: card.destination })
+export const takenOutRecord = (card: TopicCard, topic?: string): TakenOut[string] =>
+  ({ textVersion: card.textVersion ?? '', line: card.line, destination: card.destination, ...(topic ? { topic } : {}) })
 
 const same = (card: { textVersion?: string; line: string; destination: string | null }, saved: TakenOut[string] | undefined) => {
   return Boolean(saved && saved.textVersion === (card.textVersion ?? '') && saved.line === card.line && saved.destination === card.destination)
@@ -50,7 +50,7 @@ export function withTakenOut(answer: QueueAnswer, taken: TakenOut): QueueAnswer 
       reviewCycleId: card.reviewCycleId ?? row?.reviewCycleId,
       textVersion: card.textVersion, resultVersion: card.resultVersion, verdictAt: card.verdictAt ?? null,
       ownerQuestion: card.ownerQuestion ?? null, packetVersion: card.packetVersion, liveActionAllowed: card.liveActionAllowed,
-      commentMarks: card.commentMarks, topic: null, hasClip: row?.hasClip, snipState: row?.snipState ?? null,
+      commentMarks: card.commentMarks, topic: null, topicName: group.name, hasClip: row?.hasClip, snipState: row?.snipState ?? null,
     })
     return false
   }) })).filter(group => group.cards.length || group.reading)
@@ -66,6 +66,7 @@ export function withTakenOut(answer: QueueAnswer, taken: TakenOut): QueueAnswer 
         group: 'needs_input',
         batchEligible: false,
         topic: null,
+        topicName: card.topicName ?? card.topic ?? undefined,
       })
       return { ...card, title: taken[card.id]!.line, topic: null, batchEligible: false }
     }

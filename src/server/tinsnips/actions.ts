@@ -367,31 +367,66 @@ export class Actions {
             build_revision: row.build_revision, verdict_currency: row.verdict_currency, destination, skip_path: row.skip_path,
             verb: destination === 'Done' ? 'Accept Final' : 'Accept Review', topic: row.topic, line: listed.line })
         }
-      } else for (const ref of request.items) {
-        const row = snapshot.data.cards.find(row => row.card_key === ref.card_key)
-        const destination = approvalDestination(row?.destination)
-        if (row?.question_incomplete) throw new Conflict(QUESTION_INCOMPLETE)
-        if (row) await this.assertLiveCard(scope, row.card_key)
-        if (request.purpose === 'batch' && row && (Boolean(row.snip_state)
-          || this.snipActive(scope, ref.card_key, row.review_cycle_id, ref.result_version ?? row.result_version))) {
-          throw new Conflict(`${ref.card_key}: A Snip was requested for this card.`)
+      } else {
+        for (const ref of request.items) {
+          const row = snapshot.data.cards.find(row => row.card_key === ref.card_key)
+          const destination = approvalDestination(row?.destination)
+          if (row?.question_incomplete) throw new Conflict(QUESTION_INCOMPLETE)
+          const rejectBatchItem = (reason: string) => {
+            refused.push({ card_key: ref.card_key, card_title: row?.card_title ?? ref.card_key, reason })
+          }
+          try {
+            if (row) await this.assertLiveCard(scope, row.card_key)
+          } catch (err) {
+            if (request.purpose === 'batch') {
+              rejectBatchItem(`${ref.card_key}: ${err instanceof Error ? err.message : changed}`)
+              continue
+            }
+            throw err
+          }
+          if (request.purpose === 'batch' && row && (Boolean(row.snip_state)
+            || this.snipActive(scope, ref.card_key, row.review_cycle_id, ref.result_version ?? row.result_version))) {
+            rejectBatchItem(`${ref.card_key}: A Snip was requested for this card.`)
+            continue
+          }
+          if (!row || !row.comment_marks || typeof row.build_revision !== 'string' || typeof row.review_cycle_id !== 'string'
+            || (ref.result_version !== undefined && ref.result_version !== row.result_version)
+            || (ref.text_version !== undefined && ref.text_version !== row.text_version)
+            || (ref.comment_marks && !sameComments(row.comment_marks, ref.comment_marks))
+            || row.verdict_at !== ref.verdict_at || (row.owner_question ?? null) !== ref.question || row.packet_version !== ref.packet_version || !destination || row.hold || row.read_status !== 'found'
+            || (!row.eligible && (request.purpose === 'batch' || row.bucket !== 'needs_input'))) {
+            if (request.purpose === 'batch') {
+              rejectBatchItem(`${ref.card_key}: ${changed}`)
+              continue
+            }
+            throw new Conflict(changed)
+          }
+          const candidate = { comment_marks: row.comment_marks, text_version: row.text_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at,
+            approval_text: row.approval_text, open_text: row.open_text ?? null, question: row.owner_question ?? null, review_cycle_id: row.review_cycle_id, packet_version: row.packet_version,
+            contract_version: row.contract_version === null || typeof row.contract_version === 'string' ? row.contract_version : null,
+            build_revision: row.build_revision, verdict_currency: row.verdict_currency, destination, skip_path: row.skip_path,
+            verb: (destination === 'Done' ? 'Accept Final' : 'Accept Review') as 'Accept Final' | 'Accept Review' }
+          if (request.purpose === 'batch') {
+            try {
+              await this.checkApproval(scope, candidate, request.purpose)
+            } catch (err) {
+              if (err instanceof Conflict && err.message === QUESTION_INCOMPLETE) throw err
+              rejectBatchItem(`${ref.card_key}: ${err instanceof Error ? err.message : changed}`)
+              continue
+            }
+          }
+          items.push(candidate)
         }
-        if (!row || !row.comment_marks || (ref.result_version !== undefined && ref.result_version !== row.result_version)
-          || (ref.text_version !== undefined && ref.text_version !== row.text_version)
-          || (ref.comment_marks && !sameComments(row.comment_marks, ref.comment_marks))
-          || row.verdict_at !== ref.verdict_at || (row.owner_question ?? null) !== ref.question || row.packet_version !== ref.packet_version || !destination || row.hold || row.read_status !== 'found'
-          || (!row.eligible && (request.purpose === 'batch' || row.bucket !== 'needs_input'))) throw new Conflict(changed)
-        items.push({ comment_marks: row.comment_marks, text_version: row.text_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at,
-          approval_text: row.approval_text, open_text: row.open_text ?? null, question: row.owner_question ?? null, review_cycle_id: row.review_cycle_id, packet_version: row.packet_version, contract_version: row.contract_version,
-          build_revision: row.build_revision, verdict_currency: row.verdict_currency, destination, skip_path: row.skip_path,
-          verb: destination === 'Done' ? 'Accept Final' : 'Accept Review' })
+        if (request.purpose === 'batch' && items.length === 0) {
+          throw new Conflict(refused.map(item => item.reason).filter(Boolean).join('; ') || changed)
+        }
       }
       const selection = tinsnipsSelectionAnswerSchema.parse({
         selection_id: randomUUID(), snapshot_id: request.snapshot_id, scope: request.scope, owner: login,
         ...(refused.length ? { refused } : {}),
         purpose: request.purpose, filter: request.filter, items, destinations: items.map(({ card_key, verb, destination }) => ({ card_key, verb, destination })),
       })
-      if (request.purpose !== 'topic') for (const frozen of selection.items) await this.checkApproval(scope, frozen, request.purpose)
+      if (request.purpose === 'single') for (const frozen of selection.items) await this.checkApproval(scope, frozen, request.purpose)
       answer.selection_id = selection.selection_id
       scope.store.saveSelection(selection.selection_id, selection)
       this.save(scope, entry)

@@ -31,6 +31,11 @@ export function readReleases(root = getConfigRoot()) {
 const proven = (item: ReviewFinding | null | undefined) =>
   item?.state === 'pass' && item.basis === 'independent' && Array.isArray(item.evidence_ids) && item.evidence_ids.length > 0
 
+export function openApprovalText(openCount: number, text: string, destination: string): string {
+  const countLabel = openCount === 1 ? 'one point' : `${openCount} points`
+  return `Accepts this card with ${countLabel} open: “${text}” The card moves to ${destination}.`
+}
+
 /**
  * What the owner decides on when Inspector does not recommend the card, but the release names every open point.
  * Null when the named points are not exactly the unproven ones, or anything else stands in the way.
@@ -46,5 +51,5 @@ export function openDecision(packet: ReviewPacket, verdict: ReviewerVerdictRef |
   const unproven = new Set([...judged.findings, ...(verdict.findings as ReviewFinding[])].filter(item => !proven(item)).map(item => item?.criterion_id))
   const named = new Set(release.open_points)
   if (unproven.size !== named.size || [...unproven].some(id => !named.has(id))) return null
-  return { text, destination: release.destination, approvalText: `Approve accepts this card with this open: “${text}” It moves this card to ${release.destination}.` }
+  return { text, destination: release.destination, approvalText: openApprovalText(release.open_points.length, text, release.destination) }
 }

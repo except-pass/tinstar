@@ -6,6 +6,7 @@ import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 import { loadReturnState, saveReturnState } from '../../src/tinsnips/review/returnState'
 
 afterEach(() => {
+  localStorage.clear()
   sessionStorage.clear()
 })
 

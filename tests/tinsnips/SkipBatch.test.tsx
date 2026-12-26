@@ -42,8 +42,9 @@ describe('TinSnips send back sheet and one-tap skip', () => {
     expect(note).toHaveFocus()
     fireEvent.change(note, { target: { value: 'Show the final count' } })
     fireEvent.click(within(sheet).getByRole('button', { name: 'Send Back' }))
+    // Advances immediately without blocking on server save.
+    expect(screen.queryByRole('dialog', { name: 'What should the team change?' })).toBeNull()
     expect(await screen.findByText('Network error')).toBeInTheDocument()
-    expect(within(sheet).getByLabelText('Review note')).toHaveValue('Show the final count')
     first.unmount()
 
     const reloaded = new SampleTinSnipsClient()

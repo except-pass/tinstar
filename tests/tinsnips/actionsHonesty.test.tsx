@@ -136,8 +136,12 @@ describe('TinSnips action honesty', () => {
     const sheet = screen.getByRole('dialog', { name: 'What should the team change?' })
     fireEvent.change(within(sheet).getByLabelText('Review note'), { target: { value: 'Need a receipt picture.' } })
     fireEvent.click(within(sheet).getByRole('button', { name: 'Send Back' }))
-    expect(await screen.findByText('A reason is required.')).toBeInTheDocument()
-    expect(within(sheet).getByLabelText('Review note')).toHaveValue('Need a receipt picture.')
+    // Send Back advances immediately; failure shows on the queue and keeps the draft note.
+    expect(await screen.findByText('DEMO-203 didn’t save')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Hold sample checkout until production verification/ }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Send Back' }))
+    expect(within(screen.getByRole('dialog', { name: 'What should the team change?' })).getByLabelText('Review note')).toHaveValue('Need a receipt picture.')
   })
 
   it('advances immediately on approval, keeps the next card usable, and retries lost answers with the same ids', async () => {
@@ -377,7 +381,7 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     const detail = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })
     expect(within(detail).getByText(notice)).toBeInTheDocument()
-    expect(within(detail).queryByText(/Approval moves this card/)).toBeNull()
+    expect(within(detail).queryByText(/Accepting moves this card/)).toBeNull()
     expect(screen.queryByRole('button', { name: 'Accept card' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Skip' })).not.toBeInTheDocument()
   })
@@ -434,8 +438,12 @@ describe('TinSnips action honesty', () => {
     fireEvent.change(within(sheet).getByLabelText('Review note'), { target: { value: 'First reason' } })
     fireEvent.click(within(sheet).getByRole('button', { name: 'Send Back' }))
     await screen.findByText('Lost answer')
-    fireEvent.change(within(sheet).getByLabelText('Review note'), { target: { value: 'Fix the button' } })
-    fireEvent.click(within(sheet).getByRole('button', { name: 'Send Back' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Close' }))
+    fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Send Back' }))
+    const sheet2 = screen.getByRole('dialog', { name: 'What should the team change?' })
+    fireEvent.change(within(sheet2).getByLabelText('Review note'), { target: { value: 'Fix the button' } })
+    fireEvent.click(within(sheet2).getByRole('button', { name: 'Send Back' }))
     await waitFor(() => expect(client.skipCalls).toHaveLength(2))
     expect(client.skipCalls[1]?.note).toBe('Fix the button')
     expect(client.skipCalls[1]?.operationId).not.toBe(client.skipCalls[0]?.operationId)
@@ -557,10 +565,15 @@ it('retries definite refusals with new ids and uncertain approvals and skips wit
   fireEvent.click(screen.getByRole('button', { name: 'Send Back' }))
   const sheet = screen.getByRole('dialog', { name: 'What should the team change?' })
   fireEvent.change(within(sheet).getByLabelText('Review note'), { target: { value: 'Fix button' } })
-  for (const result of ['failed', 'uncertain', 'failed'] as const) {
+  client.skipImpl = async input => receipt(input.cardId, 'failed', 'Skip failed')
+  fireEvent.click(within(sheet).getByRole('button', { name: 'Send Back' }))
+  await screen.findByText('DEMO-203 didn’t save')
+  for (const result of ['uncertain', 'failed'] as const) {
     client.skipImpl = async input => receipt(input.cardId, result, 'Skip ' + result)
-    fireEvent.click(within(sheet).getByRole('button', { name: 'Send Back' }))
-    await screen.findByText('Skip ' + result)
+    const row = screen.getByText('DEMO-203 didn’t save').closest('.notice')!
+    fireEvent.click(within(row as HTMLElement).getByRole('button', { name: 'Retry' }))
+    if (result === 'failed') await screen.findByText('DEMO-203 didn’t save')
+    else await waitFor(() => expect(client.skipCalls).toHaveLength(2))
   }
   const ids = client.skipCalls.map(input => input.operationId)
   expect(ids[1]).not.toEqual(ids[0])

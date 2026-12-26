@@ -39,7 +39,7 @@ describe('TinSnips detail screen', () => {
     expect(within(detail).getByRole('heading', { level: 2, name: 'Keep sample export jobs idempotent' })).toBeInTheDocument()
   })
 
-  it('shows topic in top line, fallback to area, or card ID alone when both are absent', async () => {
+  it('shows topic in top line or card ID alone when topic is absent', async () => {
     const client = new SampleTinSnipsClient()
     const base = (await client.loadCard('DEMO-201')).card
     const props = {
@@ -53,9 +53,6 @@ describe('TinSnips detail screen', () => {
     expect(screen.getByText('DEMO-201 · Fleet portal')).toBeInTheDocument()
 
     rerender(<DetailView {...props} card={{ ...base, area: 'Portal' }} topic={null} />)
-    expect(screen.getByText('DEMO-201 · Portal')).toBeInTheDocument()
-
-    rerender(<DetailView {...props} card={{ ...base, area: 'Not recorded' }} topic={null} />)
     expect(screen.getByText('DEMO-201')).toBeInTheDocument()
     expect(screen.queryByText(/DEMO-201 ·/)).toBeNull()
   })

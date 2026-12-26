@@ -69,7 +69,7 @@ it('keeps extra pictures and recordings of a prepared clip behind more', async (
   expect(within(copy as HTMLElement).getByText('You got')).toBeVisible()
   expect(within(copy as HTMLElement).getByText('Still open')).toBeVisible()
   expect(within(copy as HTMLElement).queryByText('Not perfect')).toBeNull()
-  expect(dialog.querySelector('.card-layout')?.textContent).toContain(answer.card.ownerNote!.question)
+  expect(dialog.querySelector('.card-layout')?.textContent).not.toContain('Accept this?')
   const visual = dialog.querySelector('#visual') as HTMLElement
   expect(visual.querySelector('.choices.numbered')).toBeNull()
   expect(visual.textContent).not.toContain('Enlarge')

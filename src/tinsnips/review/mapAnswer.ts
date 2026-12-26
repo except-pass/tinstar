@@ -63,6 +63,7 @@ function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     ownerQuestion: card.owner_question ?? null,
     liveActionAllowed: card.live_action_allowed !== false,
     topic: card.topic ?? null,
+    topicName: (card as { topic_label?: string | null }).topic_label ?? card.topic ?? null,
     hasClip: (card as { has_clip?: boolean }).has_clip ?? (card.media_status === 'available' || Boolean(card.prepared_title) || (card as { snip_state?: string }).snip_state === 'ready'),
     snipState: ((card as { snip_state?: 'preparing' | 'ready' | null }).snip_state ?? null),
   }
@@ -291,6 +292,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   const observationText = independentCurrent ? reason : testerSaw
   const detail: CardDetail = {
     id: packet.card_key,
+    topicName: (answer as { topic_label?: string | null }).topic_label ?? null,
     gathering: answer.bucket === 'gathering',
     fromCard: supplied(context?.from_card),
     area: answer.area ?? recorded(context?.area, 'Not recorded'),

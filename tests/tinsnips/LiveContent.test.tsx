@@ -174,10 +174,11 @@ it('shows one plain card introduction and chapter notes without placeholders or 
   fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
   const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
   expect(dialog).not.toHaveTextContent(/Not recorded|no-criteria|What the tester saw|The problem|What we asked for/)
+  expect(dialog.querySelector('#visual')).toBeNull()
+  expect(within(dialog).queryByText(missing)).toBeNull()
   fireEvent.click(within(dialog).getByText('more'))
   expect(within(dialog).getByText('From the card')).toBeVisible()
   expect(within(dialog).getByText(summary)).toBeVisible()
-  expect(dialog.querySelector('#visual')?.textContent).toBe('No recording or picture on this card.')
   fireEvent.click(within(dialog).getByText(/Checks and evidence/))
   expect(within(dialog).getAllByText(missing)).toHaveLength(1)
   expect(dialog.querySelector('video')).toBeNull()
@@ -220,9 +221,15 @@ it.each([
   fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
   fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
   const dialog = await screen.findByRole('dialog', { name: raw.packet.card_title })
-  expect(dialog.querySelector('#visual')?.textContent).toBe(message)
-  expect(dialog.querySelector('#visual video')).toBeNull()
-  fireEvent.click(within(dialog).getByText('more'))
+  if (fallback === 'missing_media') {
+    expect(dialog.querySelector('#visual')).toBeNull()
+    fireEvent.click(within(dialog).getByText('more'))
+    expect(within(dialog).getByText(message)).toBeVisible()
+  } else {
+    expect(dialog.querySelector('#visual')?.textContent).toBe(message)
+    expect(dialog.querySelector('#visual video')).toBeNull()
+    fireEvent.click(within(dialog).getByText('more'))
+  }
   expect(within(dialog).getByText(/Checks and evidence/)).toBeVisible()
 })
 

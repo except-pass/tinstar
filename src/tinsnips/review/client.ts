@@ -67,7 +67,9 @@ export interface TinSnipsClient {
 export class UnknownOutcome extends Error {}
 
 export class SelectionChanged extends Error {
-  constructor() {
-    super('The selection changed. Check the cards and destinations again before approving.')
+  readonly detail?: string
+  constructor(detail?: string) {
+    super(detail ?? 'The selection changed. Check the cards and destinations again before approving.')
+    this.detail = detail
   }
 }

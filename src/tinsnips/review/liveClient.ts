@@ -66,6 +66,21 @@ function offlineNow(): boolean {
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 /** Operations that were sent at least once. Of these the page never says that nothing was changed. */
 const sent = new Set<string>()
+let activeWrites = 0
+const writeQueue: Array<() => void> = []
+
+/** Keep browser read sockets available for preloading cards while slow saves run in the background. */
+async function withWriteSlot<T>(run: () => Promise<T>): Promise<T> {
+  if (activeWrites >= 3) await new Promise<void>(resolve => writeQueue.push(resolve))
+  else activeWrites++
+  try {
+    return await run()
+  } finally {
+    const next = writeQueue.shift()
+    if (next) next()
+    else activeWrites--
+  }
+}
 
 async function writeWithReadBack<T>(id: string, post: () => Promise<T>, read: () => Promise<T | null>): Promise<T> {
   if (offlineNow()) throw sent.has(id) ? new UnknownOutcome(MAY_HAVE_ARRIVED) : new Error(NEVER_ARRIVED)
@@ -117,6 +132,9 @@ function asResult(value: string): ActionResult {
 }
 
 function receiptsFrom(operation: TinsnipsOperationAnswer): CardReceipt[] {
+  if (operation.kind === 'skip' && operation.skip) {
+    return [skipReceiptFrom(operation, operation.skip.card_key)]
+  }
   return operation.items.map((item) => ({
     id: item.card_key,
     title: item.card_title,
@@ -166,13 +184,18 @@ export class LiveTinSnipsClient implements TinSnipsClient {
   async loadQueue(onCount?: (count: number) => void, wait = false): Promise<QueueAnswer> {
     return readWithRetry(async () => {
       const url = `${TINSNIPS_API_BASE}/queue?scope=${this.scope}${wait ? '&wait=1' : ''}`
+      let settledQueue = false
       if (onCount) {
-        // Progress is optional. A proxy that drops HEAD must not prevent reading the queue.
-        const progress = await apiFetch(`${TINSNIPS_API_BASE}/queue?scope=${this.scope}&progress=1`, { method: 'HEAD', headers: UI_HEADERS }).catch(() => null)
-        const count = progress?.ok && progress.headers.get('X-TinSnips-Count')
-        if (count && /^\d+$/.test(count)) onCount(Number(count))
+        // Progress is optional. A slow or dropped HEAD request must never delay reading the queue.
+        void apiFetch(`${TINSNIPS_API_BASE}/queue?scope=${this.scope}&progress=1`, { method: 'HEAD', headers: UI_HEADERS })
+          .then(progress => {
+            const count = progress.ok && progress.headers.get('X-TinSnips-Count')
+            if (!settledQueue && count && /^\d+$/.test(count)) onCount(Number(count))
+          })
+          .catch(() => null)
       }
       const response = await apiFetch(url, { headers: UI_HEADERS })
+      settledQueue = true
       const parsed = await readOk(response, (value) => tinsnipsQueueOkSchema.parse(value))
       // A mismatched response could show test records on the live page or vice versa.
       if (parsed.data.scope !== this.scope) throw new Error('The queue returned the wrong record set. Reload the page.')
@@ -203,32 +226,38 @@ export class LiveTinSnipsClient implements TinSnipsClient {
   }
 
   async skip(input: SkipInput, onProgress?: (progress: ApproveProgress) => void): Promise<CardReceipt> {
-    const post = async () => {
-      const response = await apiFetch(`${TINSNIPS_API_BASE}/skip`, {
-        method: 'POST',
-        headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          scope: this.scope,
-          operation_id: input.operationId,
-          card_key: input.cardId,
-          review_cycle_id: input.reviewCycleId,
-          packet_version: input.packetVersion,
-          path: input.path,
-          text_version: input.textVersion,
-          ...(input.path === 'later' ? {} : {
-            result_version: input.resultVersion, verdict_at: input.verdictAt, comment_marks: input.commentMarks,
+    return withWriteSlot(async () => {
+      const post = async () => {
+        const response = await apiFetch(`${TINSNIPS_API_BASE}/skip`, {
+          method: 'POST',
+          headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            scope: this.scope,
+            operation_id: input.operationId,
+            card_key: input.cardId,
+            review_cycle_id: input.reviewCycleId,
+            packet_version: input.packetVersion,
+            path: input.path,
+            text_version: input.textVersion,
+            ...(input.path === 'later' ? {} : {
+              result_version: input.resultVersion, verdict_at: input.verdictAt, comment_marks: input.commentMarks,
+            }),
+            reason: input.path === 'request_changes' ? input.note : null,
+            request_text: input.path === 'more_evidence' ? input.note : null,
           }),
-          reason: input.path === 'request_changes' ? input.note : null,
-          request_text: input.path === 'more_evidence' ? input.note : null,
-        }),
+        })
+        if (response.status === 409) {
+          const body = await response.json().catch(() => null) as { error?: { message?: string } } | null
+          throw new SelectionChanged(body?.error?.message)
+        }
+        const operation = await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))
+        return skipReceiptFrom(operation.data, input.cardId)
+      }
+      return writeWithReadBack(input.operationId, post, async () => {
+        const found = await this.waitForOperation(input.operationId, onProgress)
+        if (!found) throw new UnknownOutcome(MAY_HAVE_ARRIVED)
+        return skipReceiptFrom(found, input.cardId)
       })
-      const operation = await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))
-      return skipReceiptFrom(operation.data, input.cardId)
-    }
-    return writeWithReadBack(input.operationId, post, async () => {
-      const found = await this.waitForOperation(input.operationId, onProgress)
-      if (!found) throw new UnknownOutcome(MAY_HAVE_ARRIVED)
-      return skipReceiptFrom(found, input.cardId)
     })
   }
 
@@ -260,26 +289,28 @@ export class LiveTinSnipsClient implements TinSnipsClient {
   }
 
   async makeSnip(input: MakeSnipInput): Promise<{ state: 'preparing' | 'ready' }> {
-    const post = async () => {
-      const response = await apiFetch(`${TINSNIPS_API_BASE}/snip`, {
-        method: 'POST',
-        headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          scope: this.scope,
-          operation_id: input.operationId,
-          card_key: input.cardId,
-          review_cycle_id: input.reviewCycleId || undefined,
-          result_version: input.resultVersion || undefined,
-          packet_version: input.packetVersion ?? undefined,
-        }),
+    return withWriteSlot(async () => {
+      const post = async () => {
+        const response = await apiFetch(`${TINSNIPS_API_BASE}/snip`, {
+          method: 'POST',
+          headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            scope: this.scope,
+            operation_id: input.operationId,
+            card_key: input.cardId,
+            review_cycle_id: input.reviewCycleId || undefined,
+            result_version: input.resultVersion || undefined,
+            packet_version: input.packetVersion ?? undefined,
+          }),
+        })
+        const parsed = await readOk(response, (value) => tinsnipsSnipOkSchema.parse(value))
+        return { state: parsed.data.state }
+      }
+      return writeWithReadBack(input.operationId, post, async () => {
+        const queue = await this.loadQueue()
+        const card = queue.cards.find(item => item.id === input.cardId)
+        return card?.snipState ? { state: card.snipState } : null
       })
-      const parsed = await readOk(response, (value) => tinsnipsSnipOkSchema.parse(value))
-      return { state: parsed.data.state }
-    }
-    return writeWithReadBack(input.operationId, post, async () => {
-      const queue = await this.loadQueue()
-      const card = queue.cards.find(item => item.id === input.cardId)
-      return card?.snipState ? { state: card.snipState } : null
     })
   }
 
@@ -290,67 +321,76 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     purpose: 'single' | 'batch' | 'topic',
     onProgress?: (progress: ApproveProgress) => void,
   ): Promise<CardReceipt[]> {
-    const select = async () => {
-      const selectionResponse = await apiFetch(`${TINSNIPS_API_BASE}/selection`, {
-        method: 'POST',
-        headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          scope: this.scope,
-          operation_id: intent.selectionOperationId,
-          snapshot_id: snapshotId,
-          purpose,
-          items: items.map((item) => ({ card_key: item.id, packet_version: item.packetVersion,
-            result_version: item.resultVersion, text_version: item.textVersion, comment_marks: item.commentMarks,
-            verdict_at: item.verdictAt, question: item.ownerQuestion })),
-          filter: purpose === 'batch' ? { filter: 'recommended' } : purpose === 'topic' ? { purpose: 'topic' } : null,
-        }),
-      })
-      if (selectionResponse.status === 409) throw new SelectionChanged()
-      return readOk(selectionResponse, (value) => tinsnipsSelectionOkSchema.parse(value))
-    }
+    return withWriteSlot(async () => {
+      const select = async () => {
+        const selectionResponse = await apiFetch(`${TINSNIPS_API_BASE}/selection`, {
+          method: 'POST',
+          headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            scope: this.scope,
+            operation_id: intent.selectionOperationId,
+            snapshot_id: snapshotId,
+            purpose,
+            items: items.map((item) => ({ card_key: item.id, packet_version: item.packetVersion,
+              result_version: item.resultVersion, text_version: item.textVersion, comment_marks: item.commentMarks,
+              verdict_at: item.verdictAt, question: item.ownerQuestion })),
+            filter: purpose === 'batch' ? { filter: 'recommended' } : purpose === 'topic' ? { purpose: 'topic' } : null,
+          }),
+        })
+        if (selectionResponse.status === 409) {
+          const body = await selectionResponse.json().catch(() => null) as { error?: { message?: string } } | null
+          throw new SelectionChanged(body?.error?.message)
+        }
+        return readOk(selectionResponse, (value) => tinsnipsSelectionOkSchema.parse(value))
+      }
 
-    const selection = await writeWithReadBack(intent.selectionOperationId, select, async () => null)
+      const selection = await writeWithReadBack(intent.selectionOperationId, select, async () => null)
 
-    const frozen = selection.data
-    // The server names the cards of a topic that are gone or changed. They come back as left out.
-    const refused = new Set(purpose === 'topic' ? frozen.refused?.map(item => item.card_key) : [])
-    const kept = items.filter(item => !refused.has(item.id))
-    if (frozen.scope !== this.scope || frozen.snapshot_id !== snapshotId ||
-        frozen.items.length !== kept.length || frozen.destinations.length !== kept.length ||
-        !kept.every(({ id, packetVersion, destination, verdictAt, ownerQuestion, resultVersion, textVersion }) =>
-          frozen.items.some(item => item.card_key === id && item.packet_version === packetVersion &&
-            (resultVersion === undefined || item.result_version === resultVersion) &&
-            (textVersion === undefined || item.text_version === textVersion) &&
-            item.verdict_at === verdictAt && (item.question ?? null) === ownerQuestion && item.destination === destination) &&
-          frozen.destinations.some(item => item.card_key === id && item.destination === destination))) {
-      throw new SelectionChanged()
-    }
+      const frozen = selection.data
+      // The server names changed or invalid cards in a topic or batch selection while keeping unchanged ones.
+      const refused = new Set(purpose === 'topic' || purpose === 'batch' ? frozen.refused?.map(item => item.card_key) : [])
+      const kept = items.filter(item => !refused.has(item.id))
+      if (kept.length === 0) {
+        const reasons = frozen.refused?.map(item => item.reason).filter(Boolean).join(' ')
+        throw new SelectionChanged(reasons || undefined)
+      }
+      if (frozen.scope !== this.scope || frozen.snapshot_id !== snapshotId ||
+          frozen.items.length !== kept.length || frozen.destinations.length !== kept.length ||
+          !kept.every(({ id, packetVersion, destination, verdictAt, ownerQuestion, resultVersion, textVersion }) =>
+            frozen.items.some(item => item.card_key === id && item.packet_version === packetVersion &&
+              (resultVersion === undefined || item.result_version === resultVersion) &&
+              (textVersion === undefined || item.text_version === textVersion) &&
+              item.verdict_at === verdictAt && (item.question ?? null) === ownerQuestion && item.destination === destination) &&
+            frozen.destinations.some(item => item.card_key === id && item.destination === destination))) {
+        throw new SelectionChanged()
+      }
 
-    const id = intent.approveOperationId
-    const send = async () => {
-      const approveResponse = await apiFetch(`${TINSNIPS_API_BASE}/approve`, {
-        method: 'POST',
-        headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          scope: this.scope,
-          operation_id: id,
-          selection_id: selection.data.selection_id,
-          confirmed: true,
-        }),
-      })
-      return (await readOk(approveResponse, (value) => tinsnipsOperationOkSchema.parse(value))).data
-    }
-    // The answer comes only when the last card is done. Until then the page looks how far it is.
-    const post = async () => {
-      if (!onProgress) return send()
-      const watch = { sending: true }
-      try {
-        return await Promise.race([send(), this.waitForOperation(id, onProgress, watch)
-          .then(found => found ?? new Promise<never>(() => {}))])
-      } finally { watch.sending = false }
-    }
-    const answer = await writeWithReadBack(id, post, () => this.waitForOperation(id, onProgress))
-    return receiptsFrom(settled(answer) ? answer : await this.waitForOperation(id, onProgress) ?? answer)
+      const id = intent.approveOperationId
+      const send = async () => {
+        const approveResponse = await apiFetch(`${TINSNIPS_API_BASE}/approve`, {
+          method: 'POST',
+          headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            scope: this.scope,
+            operation_id: id,
+            selection_id: selection.data.selection_id,
+            confirmed: true,
+          }),
+        })
+        return (await readOk(approveResponse, (value) => tinsnipsOperationOkSchema.parse(value))).data
+      }
+      // The answer comes only when the last card is done. Until then the page looks how far it is.
+      const post = async () => {
+        if (!onProgress) return send()
+        const watch = { sending: true }
+        try {
+          return await Promise.race([send(), this.waitForOperation(id, onProgress, watch)
+            .then(found => found ?? new Promise<never>(() => {}))])
+        } finally { watch.sending = false }
+      }
+      const answer = await writeWithReadBack(id, post, () => this.waitForOperation(id, onProgress))
+      return receiptsFrom(settled(answer) ? answer : await this.waitForOperation(id, onProgress) ?? answer)
+    })
   }
 
   async followOperation(id: string, onProgress: (progress: ApproveProgress) => void): Promise<CardReceipt[] | null> {

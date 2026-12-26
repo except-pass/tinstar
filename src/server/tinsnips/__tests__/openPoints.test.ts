@@ -36,6 +36,7 @@ it.each<[string, Record<string, unknown>]>([
   const shown = mapCardAnswer(answer).card
   expect(shown).toMatchObject({ gathering: false, destination: 'Done', finding: { remainingQuestion: null } })
   expect(shown.approvalText).toContain(gap)
+  expect(shown.approvalText).toBe(`Accepts this card with one point open: “${gap}” The card moves to Done.`)
   expect(JSON.stringify(shown.finding)).not.toContain(asksWorker)
   expect(JSON.stringify(shown.finding)).not.toContain(nextStep)
   expect(await accept()).toBe('accepted')

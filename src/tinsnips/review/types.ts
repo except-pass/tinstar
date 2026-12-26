@@ -29,6 +29,7 @@ export interface QueueCard {
   packetVersion: string | null
   liveActionAllowed: boolean
   topic?: string | null
+  topicName?: string | null
   hasClip?: boolean
   snipState?: SnipState | null
 }
@@ -165,6 +166,7 @@ export interface ReviewRunView {
 
 export interface CardDetail {
   id: string
+  topicName?: string | null
   area: string
   title: string
   preparedTitle: string | null

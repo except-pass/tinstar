@@ -4,11 +4,14 @@ import type { CardDetail, QueueAnswer, QueueCard, TopicCard } from './types'
 
 export type PendingOutcome = 'saving' | 'failed' | 'saved'
 export type FailureKind = 'changed' | 'retryable' | 'uncertain' | 'missing'
+export type PendingAction = 'approve' | 'skip' | 'send_back'
 
 export interface PendingDecision {
   cardId: string
   cardTitle: string
   destination: string
+  action?: PendingAction
+  skipNote?: string | null
   sample: boolean
   snapshotId: string
   purpose: 'single' | 'topic' | 'batch'
@@ -57,6 +60,8 @@ function isValidDecision(value: unknown, sample: boolean): value is PendingDecis
   return typeof entry.cardId === 'string'
     && typeof entry.cardTitle === 'string'
     && typeof entry.destination === 'string'
+    && (entry.action === undefined || entry.action === 'approve' || entry.action === 'skip' || entry.action === 'send_back')
+    && (entry.skipNote === undefined || entry.skipNote === null || typeof entry.skipNote === 'string')
     && entry.sample === sample
     && typeof entry.snapshotId === 'string'
     && (entry.purpose === 'single' || entry.purpose === 'topic' || entry.purpose === 'batch')
@@ -98,6 +103,7 @@ export function reconcileSaved(list: PendingDecision[], answer: QueueAnswer, fre
     const card = topicCard(answer, entry.cardId) ?? row
     if (!card) return false
     if (!card.packetVersion) return true
+    if (entry.action === 'skip') return row?.group !== 'skipped'
     const reviewCycleId = card.reviewCycleId ?? row?.reviewCycleId ?? entry.item.reviewCycleId
     return selectionVersion({ ...card, reviewCycleId }) === selectionVersion(entry.item) && card.destination === entry.destination
   })
@@ -107,7 +113,11 @@ export function hiddenDecisionIds(list: PendingDecision[], skipping: string[], e
   return new Set([
     ...skipping,
     ...extra,
-    ...list.filter(entry => entry.state !== 'failed' || entry.failureKind === 'uncertain' || entry.failureKind === 'missing')
+    ...list
+      .filter(entry => {
+        if (entry.action === 'skip') return entry.failureKind === 'uncertain' || entry.failureKind === 'missing'
+        return entry.state !== 'failed' || entry.failureKind === 'uncertain' || entry.failureKind === 'missing'
+      })
       .map(entry => entry.cardId),
   ])
 }
@@ -124,13 +134,28 @@ export function savingSummary(saving: PendingDecision[], persisted: boolean): st
   return persisted ? message : `${message} Keep this page open until this is saved.`
 }
 
-export function withPending(answer: QueueAnswer, hiddenIds: ReadonlySet<string>): QueueAnswer {
-  if (!hiddenIds.size) return answer
-  const cards = answer.cards.filter(card => !hiddenIds.has(card.id))
+export function withPending(answer: QueueAnswer, hiddenIds: ReadonlySet<string>, pending: PendingDecision[] = []): QueueAnswer {
+  const skippedOps = new Map(
+    pending
+      .filter(entry => entry.action === 'skip' && (entry.state === 'saving' || entry.state === 'saved') && !hiddenIds.has(entry.cardId))
+      .map(entry => [entry.cardId, entry.intent.approveOperationId]),
+  )
+  if (!hiddenIds.size && !skippedOps.size) return answer
+  const cards = answer.cards
+    .filter(card => !hiddenIds.has(card.id))
+    .map(card => skippedOps.has(card.id)
+      ? { ...card, group: 'skipped' as const, topic: null, eligible: false, destination: null, skipId: skippedOps.get(card.id) }
+      : card)
+    .sort((a, b) => Number(a.group === 'skipped') - Number(b.group === 'skipped'))
+  const excludedFromTopics = new Set([...hiddenIds, ...skippedOps.keys()])
   const topics = answer.topics
-    .map(group => ({ ...group, cards: group.cards.filter(card => !hiddenIds.has(card.id)) }))
+    .map(group => ({ ...group, cards: group.cards.filter(card => !excludedFromTopics.has(card.id)) }))
     .filter(group => group.cards.length || group.reading)
-  const takenOut = answer.takenOut?.filter(card => !hiddenIds.has(card.id))
+  const takenOut = answer.takenOut
+    ?.filter(card => !hiddenIds.has(card.id))
+    .map(card => skippedOps.has(card.id)
+      ? { ...card, group: 'skipped' as const, topic: null, eligible: false, destination: null, skipId: skippedOps.get(card.id) }
+      : card)
   const single = cards.filter(card => !card.topic)
   return {
     ...answer,
