@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
 import { getConfigRoot } from '../configRoot'
 import type { EvidenceRequest, ReviewerVerdictRef } from '../../shared/reviewPacket'
-import type { TinsnipsReviewRun, TinsnipsChapter, TinsnipsOperationAnswer, TinsnipsSkipRequest } from '../../shared/tinsnipsApi'
+import type { TinsnipsReviewRun, TinsnipsChapter, TinsnipsOperationAnswer, TinsnipsSkipRequest, TinsnipsSnipAnswer, TinsnipsSnipState } from '../../shared/tinsnipsApi'
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
 
@@ -67,7 +67,66 @@ export class TinsnipsStore {
         taken_at TEXT NOT NULL,
         payload TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS snip_requests (
+        card_key TEXT NOT NULL,
+        review_cycle_id TEXT NOT NULL,
+        result_version TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        requested_at TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('preparing', 'ready')),
+        PRIMARY KEY (card_key, review_cycle_id, result_version)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS snip_requests_op ON snip_requests (operation_id);
     `)
+  }
+
+  snipRequest(cardKey: string, reviewCycleId: string, resultVersion: string): TinsnipsSnipAnswer | null {
+    const row = this.db.prepare(`
+      SELECT card_key, review_cycle_id, result_version, operation_id, requested_at, state
+      FROM snip_requests WHERE card_key = ? AND review_cycle_id = ? AND result_version = ?
+    `).get(cardKey, reviewCycleId, resultVersion) as TinsnipsSnipAnswer | undefined
+    return row ?? null
+  }
+
+  snipRequestByOperation(operationId: string): TinsnipsSnipAnswer | null {
+    const row = this.db.prepare(`
+      SELECT card_key, review_cycle_id, result_version, operation_id, requested_at, state
+      FROM snip_requests WHERE operation_id = ?
+    `).get(operationId) as TinsnipsSnipAnswer | undefined
+    return row ?? null
+  }
+
+  latestSnipRequest(cardKey: string): TinsnipsSnipAnswer | null {
+    const row = this.db.prepare(`
+      SELECT card_key, review_cycle_id, result_version, operation_id, requested_at, state
+      FROM snip_requests WHERE card_key = ? ORDER BY requested_at DESC LIMIT 1
+    `).get(cardKey) as TinsnipsSnipAnswer | undefined
+    return row ?? null
+  }
+
+  /** Saves one Snip request per card result version; sending it twice keeps one request. */
+  saveSnipRequest(record: TinsnipsSnipAnswer): TinsnipsSnipAnswer {
+    const existing = this.snipRequest(record.card_key, record.review_cycle_id, record.result_version)
+    if (existing) {
+      if (record.state === 'ready' && existing.state !== 'ready') {
+        this.markSnipReady(record.card_key, record.review_cycle_id, record.result_version)
+        return { ...existing, state: 'ready' }
+      }
+      return existing
+    }
+    this.db.prepare(`
+      INSERT INTO snip_requests (card_key, review_cycle_id, result_version, operation_id, requested_at, state)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(card_key, review_cycle_id, result_version) DO NOTHING
+    `).run(record.card_key, record.review_cycle_id, record.result_version, record.operation_id, record.requested_at, record.state)
+    return this.snipRequest(record.card_key, record.review_cycle_id, record.result_version)!
+  }
+
+  markSnipReady(cardKey: string, reviewCycleId: string, resultVersion: string, state: TinsnipsSnipState = 'ready') {
+    this.db.prepare(`
+      UPDATE snip_requests SET state = ?
+      WHERE card_key = ? AND review_cycle_id = ? AND result_version = ? AND state != ?
+    `).run(state, cardKey, reviewCycleId, resultVersion, state)
   }
 
   close() {

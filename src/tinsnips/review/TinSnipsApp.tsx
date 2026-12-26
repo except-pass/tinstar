@@ -618,6 +618,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       }).catch(() => {
         updateSnips(({ [entry.cardId]: _reverted, ...rest }) => rest)
         setFailedSnips(prev => ({ ...prev, [entry.cardId]: entry }))
+        void refreshQueue()
       })
     }
   }

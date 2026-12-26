@@ -21,7 +21,7 @@ import {
   type TinsnipsTopicCard,
 } from '../../shared/tinsnipsApi'
 import { ownerDecision, QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
-import { runWithConcurrency } from '../inspector/reader'
+import { runWithConcurrency, type InspectorCardTarget } from '../inspector/reader'
 import { findHold } from './chapters/written'
 import { approvalDestination } from './hold'
 import { inspectorChecks } from './findings'
@@ -95,8 +95,28 @@ export function localInputs(cardKey: string, store: TinsnipsStore, files: LocalF
     const parsed = JSON.parse(readFileSync(meta, 'utf8')) as { video?: string; captions?: string; poster?: string }
     named = [parsed.video, parsed.captions, parsed.poster].filter(Boolean).map(name => `${name}:${fileBits(join(prepared, String(name)))}`)
   } catch { /* No prepared clip. */ }
-  return JSON.stringify([files?.results?.[cardKey], files?.open?.[cardKey], files?.topics[cardKey], verdict, fileBits(meta), named,
+  return JSON.stringify([files?.results?.[cardKey], files?.open?.[cardKey], files?.topics[cardKey], verdict, store.latestSnipRequest(cardKey), fileBits(meta), named,
     fileBits(join(root, 'tinsnips', 'chapters', 'cards', `${encodeURIComponent(cardKey)}.json`))])
+}
+
+export async function cardHasReadyClip(input: {
+  source: CardSource
+  target: InspectorCardTarget
+  packet: ReviewPacket
+  verdict: ReviewerVerdictRef | null
+  store: TinsnipsStore
+  clips?: ChapterService
+  root: string
+}): Promise<boolean> {
+  const live = input.source.kind === 'live'
+  if (live && !input.packet.read_failed && preparedClip(input.target.key, input.verdict?.logged_at, input.root)) return true
+  const media = input.clips && input.source.listMedia
+    ? await input.source.listMedia(input.target, input.packet).catch(() => [])
+    : []
+  const chapters = input.clips
+    ? readClips(input.target.key, () => input.clips!.chapters(input.target.key, input.packet.packet_version, media, clipResult(input.packet, input.verdict))) ?? []
+    : tinsnipsChapterSchema.array().parse(input.store.chapters(input.target.key, input.packet.packet_version))
+  return chapters.some(ch => ch.current && Boolean(ch.media_url))
 }
 
 export function cardReadComplete(packet: ReviewPacket): boolean {
@@ -392,18 +412,31 @@ export async function buildQueueAnswer(input: {
       input.inputs?.delete(target.key)
     }
     if (packet) input.packets?.set(target.key, packet)
+    const currentPacket = packet
+    const queueChapters = currentPacket && (input.clips ? verdict : true)
+      ? readClips(target.key, () => input.clips
+        ? input.clips.chapters(target.key, currentPacket.packet_version, clipMedia ?? [], clipResult(currentPacket, verdict))
+        : tinsnipsChapterSchema.array().parse(input.store.chapters(target.key, currentPacket.packet_version))) ?? []
+      : []
     const poster = picture
       ? `/api/tinsnips/media/${encodeURIComponent(target.key)}/${encodeURIComponent(picture.source.id)}?poster=1`
-      : packet && verdict && readClips(target.key, () =>
-        input.clips?.chapters(target.key, packet!.packet_version, clipMedia ?? [], clipResult(packet!, verdict)))
-        ?.find(item => item.current && item.poster_url)?.poster_url
+      : queueChapters.find(item => item.current && item.poster_url)?.poster_url
+    const cardHasClip = Boolean(prepared) || queueChapters.some(item => item.current && Boolean(item.media_url))
     if (packet) packet = reviewedPacket(packet, verdict, input.store.requests(target.key, packet.review_cycle_id))
     const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null, release: input.open?.[target.key] })
     const skip = packet && input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
     const skipped = Boolean(skip)
+    const rv = resultVersion(verdict, input.open?.[target.key])
+    const snipReq = packet && ranked.verdict_currency !== 'stale'
+      ? input.store.snipRequest(target.key, packet.review_cycle_id, rv)
+      : null
+    if (snipReq && snipReq.state === 'preparing' && cardHasClip) {
+      input.store.markSnipReady(target.key, snipReq.review_cycle_id, rv)
+    }
+    const snipState = snipReq ? (cardHasClip ? 'ready' : snipReq.state) : null
     const inTopic = belongsToTopic({
       packet, readStatus, hold, skipped, ownerQuestion: ranked.decision?.question ?? null,
-      released: releasedResult, entry: topicEntry,
+      released: releasedResult, snipRequested: Boolean(snipState), entry: topicEntry,
     })
     return {
       card_key: target.key,
@@ -415,7 +448,7 @@ export async function buildQueueAnswer(input: {
       contract_version: packet?.contract_version ?? null,
       target_id: target.id,
       verdict_at: verdict?.logged_at ?? null,
-      result_version: resultVersion(verdict, input.open?.[target.key]),
+      result_version: rv,
       area: facts?.area ? cardArea(facts.area) : '',
       poster_url: input.source.kind === 'live' ? poster ?? null : null,
       prepared_title: prepared?.title ?? null,
@@ -424,8 +457,15 @@ export async function buildQueueAnswer(input: {
       packet_version: packet?.packet_version ?? null,
       build_revision: packet?.build.revision ?? null,
       // A finished card has no result, but the owner can still skip it and show it again.
-      bucket: topicCopy && skip?.path === 'later' ? 'skipped' : hidden ? 'gathering' : skip?.path === 'later' ? 'skipped' : skipped ? 'needs_input' : ranked.bucket,
-      eligible: !hidden && !skipped && ranked.eligible,
+      bucket: topicCopy && skip?.path === 'later' ? 'skipped'
+        : hidden ? 'gathering'
+        : skip?.path === 'later' ? 'skipped'
+        : snipState === 'preparing' ? 'gathering'
+        : snipState === 'ready' || skipped ? 'needs_input'
+        : ranked.bucket,
+      eligible: !hidden && !skipped && !snipState && ranked.eligible,
+      snip_state: snipState,
+      has_clip: cardHasClip,
       destination: skip?.path === 'later' ? null : approvalDestination(ranked.destination),
       remaining_question: hidden || ranked.openText ? null : ranked.decision?.answerable === false ? QUESTION_INCOMPLETE
         : ranked.decision?.question ?? packet?.recommendation.remaining_question ?? readReason,
@@ -532,12 +572,16 @@ export async function buildCardAnswer(input: {
   const rankedNow = rankCard({
     packet: raw, readStatus: 'found', verdict, hold: holdNow?.text ?? null, release: input.open?.[target.key],
   })
-  const inTopic = belongsToTopic({
+  const rv = resultVersion(verdict, input.open?.[target.key])
+  const snipReq = rankedNow.verdict_currency !== 'stale'
+    ? input.store.snipRequest(target.key, raw.review_cycle_id, rv)
+    : null
+  const topicMatches = belongsToTopic({
     packet: raw, readStatus: 'found', hold: holdNow, skipped: Boolean(skipNow),
     ownerQuestion: rankedNow.decision?.question ?? null,
     released: false, entry: topicEntry,
   })
-  const hidden = live && !note && !inTopic
+  const hidden = live && !note && !topicMatches
   const packet: ReviewPacket = hidden ? { ...raw, recommendation: { ...raw.recommendation, action: 'gathering',
     eligible: false, destination: null, remaining_question: null, intent: 'Still gathering evidence.', blockers: [] } }
     : reviewedPacket(raw, verdict, input.store.requests(target.key, raw.review_cycle_id))
@@ -582,6 +626,11 @@ export async function buildCardAnswer(input: {
   const storedChapters: TinsnipsChapter[] = clips.chapters
   const voice = cardVoiceState(storedChapters)
   const prepared = live && !raw.read_failed ? preparedClip(target.key, verdict?.logged_at, input.root ?? getConfigRoot()) : null
+  const cardHasClip = Boolean(prepared) || storedChapters.some(item => item.current && Boolean(item.media_url))
+  if (snipReq && snipReq.state === 'preparing' && cardHasClip) {
+    input.store.markSnipReady(target.key, raw.review_cycle_id, rv)
+  }
+  const snipState = snipReq ? (cardHasClip ? 'ready' : snipReq.state) : null
   const answer = tinsnipsCardAnswerSchema.parse({
     schema: TINSNIPS_API_SCHEMA,
     snapshot_id: input.snapshotId,
@@ -603,15 +652,19 @@ export async function buildCardAnswer(input: {
     verdict,
     verdict_currency: ranked.verdict_currency,
     verdict_stale_reason: staleReason(packet, verdict),
-    bucket: hidden ? 'gathering' : skip?.path === 'later' ? 'skipped' : skipped ? 'needs_input' : ranked.bucket,
-    eligible: !hidden && !skipped && ranked.eligible,
-    destination: skip?.path === 'later' ? null : inTopic ? topicEntry!.destination : approvalDestination(ranked.destination),
+    bucket: hidden ? 'gathering'
+      : skip?.path === 'later' ? 'skipped'
+      : snipState === 'preparing' ? 'gathering'
+      : snipState === 'ready' || skipped ? 'needs_input'
+      : ranked.bucket,
+    eligible: !hidden && !skipped && !snipState && ranked.eligible,
+    destination: skip?.path === 'later' ? null : topicMatches ? topicEntry!.destination : approvalDestination(ranked.destination),
     hold,
     decision: ranked.decision,
     owner_note: ranked.verdict_currency === 'current' ? note : null,
     text_version: textVersion(packet),
     comment_marks: packet.comment_marks ?? [],
-    result_version: resultVersion(verdict, input.open?.[target.key]),
+    result_version: rv,
     approval_text: ranked.approvalText,
     open_text: ranked.openText,
     approval_blocker: hidden ? null : ranked.blocker,
@@ -639,6 +692,7 @@ export async function buildCardAnswer(input: {
     voice_available: voice.voice_available,
     voice_notice: voice.voice_notice,
     prepared_title: prepared?.title ?? null,
+    snip_state: snipState,
     read_at: new Date().toISOString(),
   })
   return { answer, complete: listedMedia !== null && readComplete(raw, holdNow, facts, input.source) }

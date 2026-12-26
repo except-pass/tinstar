@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
-import { UnknownOutcome, type ApproveIntent, type ApproveItem, type ApproveProgress, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
+import { UnknownOutcome, type ApproveIntent, type ApproveItem, type ApproveProgress, type MakeSnipInput, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 import type { CardAnswer, CardDetail, CardReceipt, QueueAnswer, QueueCard, TopicCard } from '../../src/tinsnips/review/types'
@@ -92,6 +92,12 @@ class BulkTestClient implements TinSnipsClient {
     resolve: (receipts: CardReceipt[] | null) => void
     reject: (err: unknown) => void
   }> = []
+  snipCalls: Array<{
+    input: MakeSnipInput
+    resolve: (res: { state: 'preparing' | 'ready' }) => void
+    reject: (err: unknown) => void
+  }> = []
+  autoMakeSnip = true
 
   constructor(queue: QueueAnswer, details: Record<string, CardDetail>) {
     this.queue = queue
@@ -120,6 +126,13 @@ class BulkTestClient implements TinSnipsClient {
   }
 
   async restoreSkip(): Promise<void> {}
+
+  makeSnip(input: MakeSnipInput): Promise<{ state: 'preparing' | 'ready' }> {
+    if (this.autoMakeSnip) return Promise.resolve({ state: 'preparing' })
+    return new Promise((resolve, reject) => {
+      this.snipCalls.push({ input, resolve, reject })
+    })
+  }
 
   approve(
     items: ApproveItem[],
@@ -344,5 +357,46 @@ describe('Bulk review queue (Part A points 3-6)', () => {
     fireEvent.click(await screen.findByRole('button', { name: /Preparing 0/ }))
     expect(screen.getByText('No Snips in progress')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Back to bulk' })).toBeInTheDocument()
+  })
+
+  it('shows Preparing immediately on Make Snip and reverts with notice and Retry if saving fails (Part B)', async () => {
+    const c1 = topicCard('DEMO-301', 'Reverted snip card')
+    const queue: QueueAnswer = {
+      ...SAMPLE_QUEUE,
+      snapshotId: 'snap-snip-fail',
+      sample: false,
+      liveActionsEnabled: true,
+      liveActionsNotice: null,
+      counts: { needs: 0, recommended: 0, gathering: 1 },
+      cards: [queueRowFromTopic(c1, 'Fleet portal')],
+      topics: [{ name: 'Fleet portal', cards: [c1] }],
+    }
+    const client = new BulkTestClient(queue, { 'DEMO-301': makeDetail('DEMO-301', c1.line) })
+    client.autoMakeSnip = false
+    render(<TinSnipsApp client={client} />)
+
+    expect(await screen.findByText('Reverted snip card')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Make Snip' }))
+
+    // Immediately moves to Preparing before server responds.
+    expect(client.snipCalls).toHaveLength(1)
+    expect(screen.queryByText('Reverted snip card')).toBeNull()
+    expect(screen.getByRole('button', { name: /Preparing 1/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Bulk 0/ })).toBeInTheDocument()
+
+    // Failing to save sends the card back to its topic with a notice and Retry.
+    await act(async () => { client.snipCalls[0]!.reject(new Error('Network error')) })
+    expect(screen.getByText('DEMO-301 didn’t save')).toBeInTheDocument()
+    expect(screen.getByText('Reverted snip card')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Preparing 0/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Bulk 1/ })).toBeInTheDocument()
+
+    // Retry reuses the same operation ID and moves it cleanly to Preparing on success.
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(client.snipCalls).toHaveLength(2)
+    expect(client.snipCalls[1]!.input.operationId).toBe(client.snipCalls[0]!.input.operationId)
+    await act(async () => { client.snipCalls[1]!.resolve({ state: 'preparing' }) })
+    expect(screen.queryByText('DEMO-301 didn’t save')).toBeNull()
+    expect(screen.getByRole('button', { name: /Preparing 1/ })).toBeInTheDocument()
   })
 })

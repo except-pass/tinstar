@@ -7,10 +7,11 @@ import {
   tinsnipsQueueOkSchema,
   tinsnipsReviewOkSchema,
   tinsnipsSelectionOkSchema,
+  tinsnipsSnipOkSchema,
   type TinsnipsOperationAnswer,
 } from '../../shared/tinsnipsApi'
 import { mapCardAnswer, mapQueueAnswer } from './mapAnswer'
-import type { ApproveIntent, ApproveItem, ApproveProgress, SkipInput, TinSnipsClient } from './client'
+import type { ApproveIntent, ApproveItem, ApproveProgress, MakeSnipInput, SkipInput, TinSnipsClient } from './client'
 import { MAY_HAVE_ARRIVED, NEVER_ARRIVED, NOT_READ, neverArrived, refusedAnswer } from './operationId'
 import type { ActionResult, CardAnswer, CardReceipt, QueueAnswer } from './types'
 
@@ -256,6 +257,30 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       } catch {}
       throw new UnknownOutcome(MAY_HAVE_ARRIVED)
     }
+  }
+
+  async makeSnip(input: MakeSnipInput): Promise<{ state: 'preparing' | 'ready' }> {
+    const post = async () => {
+      const response = await apiFetch(`${TINSNIPS_API_BASE}/snip`, {
+        method: 'POST',
+        headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scope: this.scope,
+          operation_id: input.operationId,
+          card_key: input.cardId,
+          review_cycle_id: input.reviewCycleId || undefined,
+          result_version: input.resultVersion || undefined,
+          packet_version: input.packetVersion ?? undefined,
+        }),
+      })
+      const parsed = await readOk(response, (value) => tinsnipsSnipOkSchema.parse(value))
+      return { state: parsed.data.state }
+    }
+    return writeWithReadBack(input.operationId, post, async () => {
+      const queue = await this.loadQueue()
+      const card = queue.cards.find(item => item.id === input.cardId)
+      return card?.snipState ? { state: card.snipState } : null
+    })
   }
 
   async approve(

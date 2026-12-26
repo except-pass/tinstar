@@ -6,7 +6,7 @@ import { ok, fail } from '../api/envelope'
 import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsQueueQuerySchema, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders } from './identity'
 import { faultLine, TinsnipsNotFoundError, TinsnipsReadError } from './errors'
-import { clipResult, resolveCardTarget } from './queue'
+import { cardHasReadyClip, clipResult, resolveCardTarget } from './queue'
 import type { CardSource } from './source'
 import { IsolatedSource } from './isolated'
 import { CardKeeper, SnapshotKeeper } from './snapshot'
@@ -61,10 +61,13 @@ export class TinsnipsApi {
       live: new CardKeeper(liveSource, store, this.clips.service, root),
       isolated: new CardKeeper(isolatedSource, isolatedStore, undefined, root),
     }
+    const rootDir = root ?? getConfigRoot()
     this.actions = new Actions({
       live: { source: liveSource, store, test: options.test, refuseWrite: this.refuseWrite, target: liveSource.jiraTarget, invalidate: keys => this.forget('live', keys),
-        verdictSaved: key => void this.clips.request(key) },
-      isolated: { source: isolatedSource, store: isolatedStore, refuseWrite: async () => null, target: isolatedSource instanceof IsolatedSource ? isolatedSource.jiraTarget : undefined, invalidate: keys => this.forget('isolated', keys) },
+        verdictSaved: key => void this.clips.request(key),
+        hasClip: (target, packet, verdict) => cardHasReadyClip({ source: liveSource, target, packet, verdict, store, clips: this.clips.service, root: rootDir }) },
+      isolated: { source: isolatedSource, store: isolatedStore, refuseWrite: async () => null, target: isolatedSource instanceof IsolatedSource ? isolatedSource.jiraTarget : undefined, invalidate: keys => this.forget('isolated', keys),
+        hasClip: (target, packet, verdict) => cardHasReadyClip({ source: isolatedSource, target, packet, verdict, store: isolatedStore, root: rootDir }) },
     }, root, reviewer)
   }
 
@@ -143,6 +146,10 @@ export class TinsnipsApi {
       if (req.method === 'POST' && (route === 'selection' || route === 'approve' || route === 'skip')) {
         const body = JSON.parse(await readBody(req))
         return ok(res, await this.actions.submit(route, body, owner.login, req), { headers })
+      }
+      if (req.method === 'POST' && route === 'snip') {
+        const body = JSON.parse(await readBody(req))
+        return ok(res, await this.actions.requestSnip(body, owner.login, req), { headers })
       }
       if (req.method === 'POST' && route === 'restore-skip') {
         const body = JSON.parse(await readBody(req)) as { scope?: string; card_key?: string; skip_id?: string }

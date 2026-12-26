@@ -121,6 +121,8 @@ export const tinsnipsQueueCardSchema = z.object({
   live_action_allowed: z.boolean().optional(),
   /** The approved list this card is shown in, when it needs no look. */
   topic: shortLabel.nullable().optional(),
+  snip_state: z.enum(['preparing', 'ready']).nullable().optional(),
+  has_clip: z.boolean().optional(),
 }).passthrough().superRefine((card, ctx) => {
   if (card.eligible && card.bucket !== 'recommended') {
     ctx.addIssue({ code: 'custom', path: ['eligible'], message: 'Only recommended cards can be eligible' })
@@ -391,6 +393,7 @@ export const tinsnipsCardAnswerSchema = z.object({
   voice_notice: nullableText,
   owner_note: z.unknown().optional(),
   prepared_title: nullableText.optional(),
+  snip_state: z.enum(['preparing', 'ready']).nullable().optional(),
   read_at: nullableText.optional(),
 }).passthrough().superRefine((card, ctx) => {
   if (card.record_kind === 'isolated' && !card.record_label) {
@@ -571,12 +574,36 @@ export const tinsnipsReelAnswerSchema = z.object({
 }).passthrough()
 export type TinsnipsReelAnswer = z.infer<typeof tinsnipsReelAnswerSchema>
 
+export const tinsnipsSnipStateSchema = z.enum(['preparing', 'ready'])
+export type TinsnipsSnipState = z.infer<typeof tinsnipsSnipStateSchema>
+
+export const tinsnipsSnipRequestSchema = z.object({
+  operation_id: operationIdSchema,
+  scope: tinsnipsScopeSchema,
+  card_key: shortLabel,
+  review_cycle_id: shortLabel.nullable().optional(),
+  result_version: shortLabel.optional(),
+  packet_version: shortLabel.nullable().optional(),
+}).passthrough()
+export type TinsnipsSnipRequest = z.infer<typeof tinsnipsSnipRequestSchema>
+
+export const tinsnipsSnipAnswerSchema = z.object({
+  card_key: shortLabel,
+  review_cycle_id: shortLabel,
+  result_version: shortLabel,
+  operation_id: operationIdSchema,
+  requested_at: isoDateTime,
+  state: tinsnipsSnipStateSchema,
+}).passthrough()
+export type TinsnipsSnipAnswer = z.infer<typeof tinsnipsSnipAnswerSchema>
+
 export const tinsnipsQueueOkSchema = tinsnipsOkSchema(tinsnipsQueueAnswerSchema)
 export const tinsnipsCardOkSchema = tinsnipsOkSchema(tinsnipsCardAnswerSchema)
 export const tinsnipsReviewOkSchema = tinsnipsOkSchema(tinsnipsReviewAnswerSchema)
 export const tinsnipsSelectionOkSchema = tinsnipsOkSchema(tinsnipsSelectionAnswerSchema)
 export const tinsnipsOperationOkSchema = tinsnipsOkSchema(tinsnipsOperationAnswerSchema)
 export const tinsnipsReelOkSchema = tinsnipsOkSchema(tinsnipsReelAnswerSchema)
+export const tinsnipsSnipOkSchema = tinsnipsOkSchema(tinsnipsSnipAnswerSchema)
 
 export const tinsnipsApiFixtureSchema = z.object({
   schema: z.literal(TINSNIPS_API_SCHEMA),

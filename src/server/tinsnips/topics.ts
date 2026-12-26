@@ -45,10 +45,11 @@ export function belongsToTopic(input: {
   skipped: boolean
   ownerQuestion: string | null
   released: boolean
+  snipRequested?: boolean
   entry: TopicEntry | undefined
 }) {
   const { packet, entry } = input
-  if (!entry || input.released || !packet || packet.read_failed || !hasAllComments(packet) || input.readStatus !== 'found') return false
+  if (!entry || input.released || input.snipRequested || !packet || packet.read_failed || !hasAllComments(packet) || input.readStatus !== 'found') return false
   if (!packet.packet_version || !packet.review_cycle_id || !packet.build?.revision) return false
   if (input.hold || input.skipped || input.ownerQuestion || packet.owner_choice !== null) return false
   return textVersion(packet) === entry.text_version && sameComments(packet.comment_marks, entry.comment_marks)

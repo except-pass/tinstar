@@ -1,0 +1,319 @@
+import { createServer } from 'node:http'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { expect, it, onTestFinished } from 'vitest'
+import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
+import {
+  tinsnipsCardOkSchema,
+  tinsnipsOperationOkSchema,
+  tinsnipsQueueOkSchema,
+  tinsnipsSelectionOkSchema,
+  tinsnipsSnipOkSchema,
+} from '../../../shared/tinsnipsApi'
+import { TinsnipsApi } from '../api'
+import { IsolatedSource } from '../isolated'
+import { TinsnipsStore } from '../store'
+import type { Whois } from '../writeGate'
+
+const phone = '192.0.2.10'
+const computer = '192.0.2.20'
+const whois: Whois = async address => {
+  if (address === phone) return { Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } }
+  if (address === computer) return { Node: { ComputedName: 'Demo-Computer', Name: 'demo-computer.sample.example.' } }
+  throw new Error('peer not found')
+}
+
+async function setupLiveAndIsolated(withTopics = false) {
+  const root = await mkdtemp(join(tmpdir(), 'tinsnips-snip-'))
+  await writeFile(join(root, 'config.json'), JSON.stringify({
+    ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
+    tinsnips: {
+      liveActions: true,
+      live_action_cards: ['DEMO-201', 'DEMO-202', 'DEMO-203'],
+      no_write_hosts: ['demo-computer'],
+    },
+  }))
+  const liveStore = new TinsnipsStore(join(root, 'live.sqlite'))
+  const isolatedStore = new TinsnipsStore(join(root, 'isolated.sqlite'))
+  const packets = structuredClone(fixture.cards.map(row => row.packet))
+  const liveBacked = new IsolatedSource(join(root, 'live-source'), liveStore, packets)
+  const isolatedSource = new IsolatedSource(root, isolatedStore, packets)
+  for (const row of fixture.cards) {
+    if (row.verdict) {
+      liveStore.saveVerdict(row.packet.card_key, row.verdict)
+      isolatedStore.saveVerdict(row.packet.card_key, row.verdict)
+    }
+  }
+  if (withTopics) {
+    const p202 = packets.find(p => p.card_key === 'DEMO-202')!
+    const p203 = packets.find(p => p.card_key === 'DEMO-203')!
+    await writeFile(join(root, 'topics.json'), JSON.stringify({
+      'DEMO-202': {
+        topic: 'Fleet portal',
+        line: p202.card_title,
+        destination: 'Done',
+        text_version: p202.card_title,
+        comment_marks: p202.comment_marks ?? [],
+      },
+      'DEMO-203': {
+        topic: 'Fleet portal',
+        line: p203.card_title,
+        destination: 'Waiting for Prod Release',
+        text_version: p203.card_title,
+        comment_marks: p203.comment_marks ?? [],
+      },
+    }))
+  }
+  const api = new TinsnipsApi(
+    {
+      kind: 'live',
+      label: null,
+      jiraTarget: liveBacked.jiraTarget,
+      listReviewCards: () => liveBacked.listReviewCards(),
+      readPacket: target => liveBacked.readPacket(target),
+      listMedia: (target, packet) => liveBacked.listMedia(target, packet),
+    },
+    isolatedSource,
+    liveStore,
+    root,
+    isolatedStore,
+    undefined,
+    { whois },
+  )
+  const server = createServer((req, res) => void api.handle(req, res))
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(async () => {
+    server.closeAllConnections()
+    server.close()
+    isolatedStore.close()
+    liveStore.close()
+    await rm(root, { recursive: true, force: true })
+  })
+  const base = 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/api/tinsnips/'
+  const call = async (route: string, body?: unknown, opts: { ip?: string; login?: string; ui?: boolean } = {}) => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (opts.ip !== undefined) headers['x-forwarded-for'] = opts.ip
+    if (opts.login !== undefined) headers['Tailscale-User-Login'] = opts.login
+    if (opts.ui !== false) headers['X-Tinstar-UI'] = '1'
+    const res = await fetch(base + route, { method: body ? 'POST' : 'GET', body: body ? JSON.stringify(body) : undefined, headers })
+    return { status: res.status, json: await res.json() }
+  }
+  return { call, liveStore, isolatedStore, packets, liveBacked }
+}
+
+it('enforces owner auth, UI handshake, and write gate on POST /api/tinsnips/snip', async () => {
+  const { call, liveStore } = await setupLiveAndIsolated(true)
+  const q = tinsnipsQueueOkSchema.parse((await call('queue?scope=live&wait=1', undefined, { ip: phone, login: 'demo' })).json).data
+  const row = q.cards.find(c => c.card_key === 'DEMO-202')!
+  expect(row.review_cycle_id).toBeTruthy()
+  const reqBody = {
+    scope: 'live',
+    operation_id: 'op-snip-auth-1',
+    card_key: 'DEMO-202',
+    review_cycle_id: row.review_cycle_id,
+    result_version: row.result_version,
+    packet_version: row.packet_version,
+  }
+
+  expect((await call('snip', reqBody, { ip: phone, login: 'stranger' })).status).toBe(403)
+  expect((await call('snip', reqBody, { ip: phone, login: 'demo', ui: false })).status).toBe(403)
+  expect((await call('snip', reqBody, { ip: computer, login: 'demo' })).status).toBe(403)
+  expect((await call('snip', reqBody, { ip: undefined, login: 'demo' })).status).toBe(403)
+
+  const okRes = await call('snip', reqBody, { ip: phone, login: 'demo' })
+  expect(okRes.status).toBe(200)
+  const answer = tinsnipsSnipOkSchema.parse(okRes.json).data
+  expect(answer).toMatchObject({
+    card_key: 'DEMO-202',
+    review_cycle_id: row.review_cycle_id,
+    result_version: row.result_version,
+    operation_id: 'op-snip-auth-1',
+    state: 'preparing',
+  })
+  expect(liveStore.snipRequest('DEMO-202', row.review_cycle_id!, row.result_version!)).toEqual(answer)
+})
+
+it('is idempotent per result version, excludes cards from topics/batch selections, and refuses batch/topic approvals by name', async () => {
+  const { call, liveStore, liveBacked } = await setupLiveAndIsolated(true)
+  const auth = { ip: phone, login: 'demo' }
+  const initial = tinsnipsQueueOkSchema.parse((await call('queue?scope=live&wait=1', undefined, auth)).json).data
+  expect(initial.topics?.[0]?.cards.map(c => c.card_key)).toEqual(['DEMO-202', 'DEMO-203'])
+  const row202 = initial.cards.find(c => c.card_key === 'DEMO-202')!
+
+  // Pre-existing selection taken before Make Snip.
+  const preTopicSelection = tinsnipsSelectionOkSchema.parse((await call('selection', {
+    scope: 'live',
+    operation_id: 'op-sel-topic-pre',
+    snapshot_id: initial.snapshot_id,
+    purpose: 'topic',
+    filter: null,
+    items: initial.topics![0]!.cards.map(c => ({
+      card_key: c.card_key,
+      packet_version: c.packet_version,
+      text_version: c.text_version,
+      result_version: c.result_version,
+      comment_marks: c.comment_marks,
+      verdict_at: c.verdict_at,
+      question: c.owner_question,
+    })),
+  }, auth)).json).data
+
+  // Sending Make Snip twice (even with a second operation_id) stores only one request.
+  const firstSnip = tinsnipsSnipOkSchema.parse((await call('snip', {
+    scope: 'live',
+    operation_id: 'op-snip-once-1',
+    card_key: 'DEMO-202',
+    review_cycle_id: row202.review_cycle_id,
+    result_version: row202.result_version,
+    packet_version: row202.packet_version,
+  }, auth)).json).data
+  const secondSnip = tinsnipsSnipOkSchema.parse((await call('snip', {
+    scope: 'live',
+    operation_id: 'op-snip-once-2',
+    card_key: 'DEMO-202',
+    review_cycle_id: row202.review_cycle_id,
+    result_version: row202.result_version,
+    packet_version: row202.packet_version,
+  }, auth)).json).data
+  expect(secondSnip).toEqual(firstSnip)
+
+  // Reusing an operation ID on another card is refused.
+  expect((await call('snip', {
+    scope: 'live',
+    operation_id: 'op-snip-once-1',
+    card_key: 'DEMO-203',
+  }, auth)).status).toBe(409)
+
+  // Queue now marks DEMO-202 preparing, takes it out of topics and batch eligibility.
+  const afterSnip = tinsnipsQueueOkSchema.parse((await call('queue?scope=live&wait=1', undefined, auth)).json).data
+  const updated202 = afterSnip.cards.find(c => c.card_key === 'DEMO-202')!
+  expect(updated202).toMatchObject({ snip_state: 'preparing', topic: null, eligible: false, bucket: 'gathering' })
+  expect(afterSnip.topics?.[0]?.cards.map(c => c.card_key)).toEqual(['DEMO-203'])
+
+  // Server refuses DEMO-202 by name in selection with purpose='batch'.
+  const batchAttempt = await call('selection', {
+    ...fixture.requests.selection,
+    scope: 'live',
+    operation_id: 'op-sel-batch-after',
+    snapshot_id: initial.snapshot_id,
+  }, auth)
+  expect(batchAttempt.status).toBe(409)
+  expect((batchAttempt.json as { error: { message: string } }).error.message).toContain('DEMO-202')
+
+  // Server refuses DEMO-202 by name in selection with purpose='topic'.
+  const topicAttempt = tinsnipsSelectionOkSchema.parse((await call('selection', {
+    scope: 'live',
+    operation_id: 'op-sel-topic-after',
+    snapshot_id: initial.snapshot_id,
+    purpose: 'topic',
+    filter: null,
+    items: initial.topics![0]!.cards.map(c => ({
+      card_key: c.card_key,
+      packet_version: c.packet_version,
+      text_version: c.text_version,
+      result_version: c.result_version,
+      comment_marks: c.comment_marks,
+      verdict_at: c.verdict_at,
+      question: c.owner_question,
+    })),
+  }, auth)).json).data
+  expect(topicAttempt.items.map(i => i.card_key)).toEqual(['DEMO-203'])
+  expect(topicAttempt.refused).toEqual([
+    expect.objectContaining({ card_key: 'DEMO-202', reason: expect.stringContaining('DEMO-202') }),
+  ])
+
+  // Even an in-flight topic approval from a pre-snip selection refuses DEMO-202 by name.
+  const preApprove = tinsnipsOperationOkSchema.parse((await call('approve', {
+    scope: 'live',
+    operation_id: 'op-approve-topic-pre',
+    selection_id: preTopicSelection.selection_id,
+    confirmed: true,
+  }, auth)).json).data
+  const res202 = preApprove.items.find(i => i.card_key === 'DEMO-202')!
+  expect(res202.result).toBe('skipped')
+  expect(res202.reason).toContain('DEMO-202')
+  expect(liveBacked.writes).toEqual(['DEMO-203'])
+
+  const rowCount = liveStore.db.prepare('SELECT COUNT(*) as n FROM snip_requests WHERE card_key = ?').get('DEMO-202') as { n: number }
+  expect(rowCount.n).toBe(1)
+})
+
+it('marks state ready when a current clip chapter exists for this version and ignores request when card version changes', async () => {
+  const { call, isolatedStore, packets } = await setupLiveAndIsolated()
+  const auth = { ip: phone, login: 'demo' }
+  const q0 = tinsnipsQueueOkSchema.parse((await call('queue?scope=isolated&wait=1', undefined, auth)).json).data
+  const row202 = q0.cards.find(c => c.card_key === 'DEMO-202')!
+  // Remove pre-populated sample chapters for DEMO-202 so it starts without a clip chapter.
+  isolatedStore.db.prepare('DELETE FROM chapters WHERE card_key = ?').run('DEMO-202')
+
+  const requested = tinsnipsSnipOkSchema.parse((await call('snip', {
+    scope: 'isolated',
+    operation_id: 'op-snip-iso-1',
+    card_key: 'DEMO-202',
+    review_cycle_id: row202.review_cycle_id,
+    result_version: row202.result_version,
+    packet_version: row202.packet_version,
+  }, auth)).json).data
+  expect(requested.state).toBe('preparing')
+
+  const qPrep = tinsnipsQueueOkSchema.parse((await call('queue?scope=isolated&wait=1', undefined, auth)).json).data
+  expect(qPrep.cards.find(c => c.card_key === 'DEMO-202')).toMatchObject({
+    snip_state: 'preparing',
+    has_clip: false,
+    bucket: 'gathering',
+    eligible: false,
+  })
+
+  // Saving a current chapter with a clip moves state to ready in queue and card answers.
+  const baseChapter = structuredClone(fixture.cards.find(c => c.packet.card_key === 'DEMO-202')!.chapters[0]!)
+  isolatedStore.saveChapter('DEMO-202', baseChapter.chapter_id, row202.packet_version!, {
+    ...baseChapter,
+    current: true,
+    media_url: '/api/tinsnips/media/DEMO-202/clip?scope=isolated',
+  })
+  const qReady = tinsnipsQueueOkSchema.parse((await call('queue?scope=isolated&wait=1', undefined, auth)).json).data
+  expect(qReady.cards.find(c => c.card_key === 'DEMO-202')).toMatchObject({
+    snip_state: 'ready',
+    has_clip: true,
+    bucket: 'needs_input',
+    eligible: false,
+  })
+  const cardReady = tinsnipsCardOkSchema.parse((await call('card/DEMO-202?scope=isolated&wait=1', undefined, auth)).json).data
+  expect(cardReady.snip_state).toBe('ready')
+
+  // Single-card Individual approval still works after Make Snip clip is ready.
+  const singleSel = tinsnipsSelectionOkSchema.parse((await call('selection', {
+    scope: 'isolated',
+    operation_id: 'op-sel-single-after-snip',
+    snapshot_id: qReady.snapshot_id,
+    purpose: 'single',
+    filter: null,
+    items: [{
+      card_key: 'DEMO-202',
+      packet_version: row202.packet_version,
+      text_version: row202.text_version,
+      result_version: row202.result_version,
+      comment_marks: row202.comment_marks,
+      verdict_at: row202.verdict_at,
+      question: row202.owner_question,
+    }],
+  }, auth)).json).data
+  expect(singleSel.items.map(i => i.card_key)).toEqual(['DEMO-202'])
+
+  // Changing the card result_version invalidates the old snip request.
+  const origVerdict = fixture.cards.find(c => c.packet.card_key === 'DEMO-202')!.verdict!
+  const p202 = packets.find(p => p.card_key === 'DEMO-202')!
+  p202.packet_version = 'pkt-demo-202-v2'
+  isolatedStore.saveVerdict('DEMO-202', {
+    ...origVerdict,
+    packet_version: 'pkt-demo-202-v2',
+    logged_at: '2026-12-27T01:00:00Z',
+  })
+  const qChanged = tinsnipsQueueOkSchema.parse((await call('queue?scope=isolated&wait=1', undefined, auth)).json).data
+  expect(qChanged.cards.find(c => c.card_key === 'DEMO-202')).toMatchObject({
+    snip_state: null,
+    eligible: true,
+    bucket: 'recommended',
+  })
+})
