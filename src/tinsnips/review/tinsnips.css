@@ -2,7 +2,7 @@
 *{box-sizing:border-box}
 html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif}
 button,input,textarea{font:inherit;color:inherit;letter-spacing:inherit}
-button{cursor:pointer;background:none;border:0;padding:0;display:inline-flex;align-items:center;justify-content:center;gap:6px;font:600 14px system-ui,sans-serif;min-height:44px;border-radius:10px;touch-action:manipulation}
+button{cursor:pointer;background:none;border:0;padding:0;display:inline-flex;align-items:center;justify-content:center;gap:6px;font:600 14px system-ui,sans-serif;min-height:44px;border-radius:10px;touch-action:manipulation;user-select:none;-webkit-user-select:none}
 button:hover{background:#ffffff0b}
 button:active{transform:scale(.98)}
 button:disabled{opacity:.4;cursor:default}

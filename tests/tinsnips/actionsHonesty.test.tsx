@@ -472,7 +472,8 @@ describe('TinSnips action honesty', () => {
     client.loadQueue = async () => { throw new Error('Queue offline') }
     fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
     await screen.findByText(/Could not refresh the list\./)
-    expect(screen.getByRole('status')).toHaveTextContent('DEMO-203 moved to Waiting for Prod Release in Jira.')
+    expect(screen.getByRole('status')).toHaveTextContent('Saved · DEMO-203 accepted.')
+    expect(screen.queryByText(/moved to .* in Jira/)).toBeNull()
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 

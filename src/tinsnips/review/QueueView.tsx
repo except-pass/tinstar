@@ -16,6 +16,9 @@ interface QueueViewProps {
   onTab: (tab: QueueTab) => void
   acceptedCount: number
   savingCount: number
+  savingCardIds?: ReadonlySet<string>
+  acceptedCardIds?: ReadonlySet<string>
+  acceptedVersionKeys?: ReadonlySet<string>
   failedCards: FailedSaveNotice[]
   openTopic: string | null
   onToggleTopic: (name: string) => void
@@ -36,6 +39,9 @@ export function QueueView({
   onTab,
   acceptedCount,
   savingCount,
+  savingCardIds,
+  acceptedCardIds,
+  acceptedVersionKeys,
   failedCards,
   openTopic,
   onToggleTopic,
@@ -53,13 +59,40 @@ export function QueueView({
   const bulkCount = bulkList.reduce((sum, group) => sum + group.cards.length, 0)
   const individualList = individualCards(answer)
   const preparingList = preparingCards(answer)
-  const visibleIds = new Set([
+  const savingSet = savingCardIds ?? new Set<string>()
+  const acceptedIdSet = acceptedCardIds ?? new Set<string>()
+  const acceptedVerSet = acceptedVersionKeys ?? new Set<string>()
+  const isAlreadyAccepted = (id: string, cycle?: string | null, pv?: string | null) =>
+    (Boolean(cycle || pv) && acceptedVerSet.has(`${id}:${cycle ?? ''}:${pv ?? ''}`)) || (!cycle && !pv && acceptedIdSet.has(id))
+  const visibleIds = new Set<string>()
+  for (const group of bulkList) {
+    for (const card of group.cards) {
+      if (!savingSet.has(card.id) && !isAlreadyAccepted(card.id, card.reviewCycleId, card.packetVersion)) {
+        visibleIds.add(card.id)
+      }
+    }
+  }
+  for (const card of individualList) {
+    if (!savingSet.has(card.id) && !isAlreadyAccepted(card.id, card.reviewCycleId, card.packetVersion)) {
+      visibleIds.add(card.id)
+    }
+  }
+  for (const card of preparingList) {
+    if (!savingSet.has(card.id) && !isAlreadyAccepted(card.id, card.reviewCycleId, card.packetVersion)) {
+      visibleIds.add(card.id)
+    }
+  }
+  const allShownIds = new Set([
     ...bulkList.flatMap(group => group.cards.map(card => card.id)),
     ...individualList.map(card => card.id),
     ...preparingList.map(card => card.id),
   ])
-  const uncountedFailed = failedCards.filter(item => !visibleIds.has(item.cardId)).length
-  const totalCount = acceptedCount + savingCount + uncountedFailed + bulkCount + individualList.length + preparingList.length
+  const uncountedFailed = new Set(
+    failedCards
+      .filter(item => !allShownIds.has(item.cardId) && !savingSet.has(item.cardId) && !acceptedIdSet.has(item.cardId))
+      .map(item => item.cardId),
+  ).size
+  const totalCount = acceptedCount + savingCount + uncountedFailed + visibleIds.size
   const liveOff = !answer.sample && !answer.liveActionsEnabled && (bulkCount > 0 || individualList.length > 0)
 
   const emptyMessage = tab === 'prep'
@@ -109,11 +142,6 @@ export function QueueView({
         {liveOff ? (
           <div className="notice flex">
             <span className="grow">{answer.liveActionsNotice ?? 'Live actions are switched off.'}</span>
-          </div>
-        ) : null}
-        {answer.topicsReading ? (
-          <div className="notice flex">
-            <span className="grow">Reading finished cards: {answer.topicsReading.done} of {answer.topicsReading.total}</span>
           </div>
         ) : null}
         {tab !== 'prep' && preparingList.length > 0 ? (

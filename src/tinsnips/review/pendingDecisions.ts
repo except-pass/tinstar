@@ -12,6 +12,7 @@ export interface PendingDecision {
   destination: string
   action?: PendingAction
   skipNote?: string | null
+  createdAt?: number
   sample: boolean
   snapshotId: string
   purpose: 'single' | 'topic' | 'batch'

@@ -115,7 +115,8 @@ describe('TinSnips inline topic lists', () => {
     expect(within(detail).queryByRole('button', { name: 'Refresh evidence' })).toBeNull()
     expect(within(detail).getByText(/Accepting moves this card to/)).toBeInTheDocument()
     fireEvent.click(within(detail).getByRole('button', { name: 'Accept card' }))
-    expect(await screen.findByText(/DEMO-242 moved to/)).toBeInTheDocument()
+    expect(await screen.findByText(/DEMO-242 accepted/)).toBeInTheDocument()
+    expect(screen.queryByText(/moved to .* in Jira/)).toBeNull()
     expect(purposes.at(-1)).toBe('topic')
 
     // Also verify send back with reason works on a taken-out card.
@@ -161,10 +162,11 @@ describe('TinSnips inline topic lists', () => {
       return queue
     }
     render(<TinSnipsApp client={client} />)
-    expect(await screen.findByText('Reading finished cards: 12 of 45')).toBeInTheDocument()
+    expect(screen.queryByText(/Reading finished cards/)).toBeNull()
     expect(screen.queryByRole('button', { name: /Accept/ })).toBeNull()
     release()
     expect(await screen.findByText('Checkout')).toBeInTheDocument()
+    expect(screen.queryByText(/Reading finished cards/)).toBeNull()
   })
 
   function heldAcceptance(client: SampleTinSnipsClient, queue: QueueAnswer) {

@@ -34,7 +34,7 @@ export function bulkGroups(answer: QueueAnswer): TopicGroup[] {
       seen.add(card.id)
       return { ...card, purpose: card.purpose ?? 'topic' }
     })
-    if (!cards.length && !group.reading) continue
+    if (!cards.length) continue
     const next: TopicGroup = { name: group.name, cards, ...(group.reading ? { reading: group.reading } : {}) }
     byName.set(group.name, next)
     groups.push(next)
@@ -71,7 +71,7 @@ export function bulkGroups(answer: QueueAnswer): TopicGroup[] {
     }
   }
 
-  return groups.filter(group => group.cards.length > 0 || group.reading)
+  return groups.filter(group => group.cards.length > 0)
 }
 
 /** Individual = taken-out cards, finished Snips, non-bulk single cards, then skipped cards at the end. */

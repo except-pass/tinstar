@@ -765,7 +765,8 @@ describe('accept and immediate advance', () => {
     if (action === 'immediate close') return
     await act(async () => client.approveCalls[0]!.resolve([receipt(a.row.id, 'accepted')]))
     expect(screen.queryByRole('dialog')).toBeNull()
-    expect(screen.getByText(/DEMO-301 moved to Done/)).toBeVisible()
+    expect(screen.queryByText(/moved to Done in Jira/)).toBeNull()
+    expect(screen.getByText(/1 of 3 accepted/)).toBeVisible()
   })
 
   it.each(['failed', 'uncertain', 'two saved'] as const)('keeps background results behind a send-back sheet (%s)', async outcome => {
@@ -923,7 +924,8 @@ describe('accept and immediate advance', () => {
     expect(screen.getByRole('button', { name: 'Back to queue' })).toBeEnabled()
     await act(async () => { await vi.advanceTimersByTimeAsync(1) })
     if (tap) fireEvent.click(screen.getByRole('button', { name: 'Back to queue' }))
-    else expect(screen.getByText(/DEMO-301 moved to Done/)).toBeVisible()
+    else expect(screen.getByText(/1 of 1 accepted/)).toBeVisible()
+    expect(screen.queryByText(/moved to Done in Jira/)).toBeNull()
     expect(screen.queryByRole('button', { name: 'Back to queue' })).toBeNull()
   })
 
@@ -958,7 +960,8 @@ describe('accept and immediate advance', () => {
     fireEvent.change(within(sheet).getByLabelText('Review note'), { target: { value: 'Fix checkout spacing' } })
     fireEvent.click(within(sheet).getByRole('button', { name: 'Send Back' }))
     expect(await screen.findByText(/DEMO-302 moved to Queued in Jira with your reason: Fix checkout spacing/)).toBeVisible()
-    expect(screen.getByText(/DEMO-301 moved to Done/)).toBeVisible()
+    expect(screen.getByText(/DEMO-301 accepted/)).toBeVisible()
+    expect(screen.queryByText(/moved to Done in Jira/)).toBeNull()
   })
 
   it('moves past a loading detail without approving it', async () => {

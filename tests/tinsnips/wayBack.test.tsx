@@ -15,7 +15,8 @@ it('shows a Jira receipt after accept and an empty state after the last card', a
   fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
   fireEvent.click(await screen.findByRole('button', { name: /Hold sample checkout until production verification/ }))
   fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
-  expect(await screen.findByText(/moved to Waiting for Prod Release in Jira/)).toBeInTheDocument()
+  expect(await screen.findByText(/DEMO-203 accepted/)).toBeInTheDocument()
+  expect(screen.queryByText(/moved to Waiting for Prod Release in Jira/)).toBeNull()
   expect(screen.getByRole('button', { name: 'Back to queue' })).toBeInTheDocument()
 })
 

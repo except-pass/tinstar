@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 import { SelectionChanged, UnknownOutcome, type ApproveIntent, type ApproveItem, type ApproveProgress, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
-import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
+import { MISSING_OPERATION_GRACE_MS, TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 import { readCachedQueue } from '../../src/tinsnips/review/queueCache'
 import type { CardAnswer, CardDetail, CardReceipt, QueueAnswer, QueueCard, TopicCard, TopicGroup } from '../../src/tinsnips/review/types'
 import { SAMPLE_QUEUE } from './sampleClient'
@@ -279,5 +279,260 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     await act(async () => { secondClient.followCalls[0]!.resolve(null) })
     await waitFor(() => expect(secondClient.skipCalls).toHaveLength(1))
     expect(secondClient.skipCalls[0]!.note).toBe('Fix summary row alignment.')
+  })
+
+  it('Findings 1-3: hides 0-card topics and Reading line, shows cards arriving one by one, and freezes on complete or first touch', async () => {
+    vi.useFakeTimers()
+    const c1 = makeTopicCard('DEMO-401', 'Door one', 'First door line')
+    const c2 = makeTopicCard('DEMO-402', 'Door two', 'Second door line')
+    const c3 = makeTopicCard('DEMO-403', 'Door three', 'Third door line')
+    const c4 = makeTopicCard('DEMO-404', 'Door four', 'Fourth door line')
+    const c5 = makeTopicCard('DEMO-405', 'Door five', 'Fifth door line')
+
+    let step = 0
+    const buildAnswer = (): QueueAnswer => {
+      if (step === 0) {
+        return {
+          ...makeQueue([{ name: 'Garage doors', cards: [], reading: { left: 4, total: 4 } }], []),
+          topicsReading: { done: 0, total: 4 },
+          refreshing: true,
+        }
+      }
+      if (step === 1) {
+        return {
+          ...makeQueue([{ name: 'Garage doors', cards: [c1], reading: { left: 3, total: 4 } }], []),
+          topicsReading: { done: 1, total: 4 },
+          refreshing: true,
+        }
+      }
+      if (step === 2) {
+        return {
+          ...makeQueue([{ name: 'Garage doors', cards: [c1, c2], reading: { left: 2, total: 4 } }], []),
+          topicsReading: { done: 2, total: 4 },
+          refreshing: true,
+        }
+      }
+      if (step === 3) {
+        return {
+          ...makeQueue([{ name: 'Garage doors', cards: [c1, c2, c3], reading: { left: 1, total: 4 } }], []),
+          topicsReading: { done: 3, total: 4 },
+          refreshing: true,
+        }
+      }
+      return makeQueue([{ name: 'Garage doors', cards: [c1, c2, c3, c4] }], [])
+    }
+
+    const client = new FaultClient(buildAnswer(), {})
+    client.loadQueue = async () => buildAnswer()
+    const first = render(<TinSnipsApp client={client} />)
+    await act(async () => { await Promise.resolve() })
+
+    // Step 0: topic with 0 cards and Reading line must not be shown
+    expect(screen.queryByText('0 cards')).toBeNull()
+    expect(screen.queryByText(/Reading finished cards/)).toBeNull()
+    expect(screen.queryByText('Garage doors')).toBeNull()
+
+    // Cards arrive 1 -> 2 -> 3 progressively while topic is open & reading
+    step = 1
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(screen.getByText('First door line')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Accept 1 card' })).toBeInTheDocument()
+
+    step = 2
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(screen.getByText('Second door line')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Accept 2 cards' })).toBeInTheDocument()
+
+    // Touch inside topic (untick DEMO-402): freezes selection at [c1, c2]
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Second door line' }))
+    expect(screen.getByRole('button', { name: 'Accept 1 card' })).toBeInTheDocument()
+
+    // Later arrival (c3, c4) must NOT join the touched open topic selection
+    step = 3
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(screen.queryByText('Third door line')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Accept 1 card' })).toBeInTheDocument()
+    first.unmount()
+
+    // Untouched open topic freezes automatically only once reading finishes (step = 4)
+    localStorage.clear()
+    sessionStorage.clear()
+    step = 4
+    const completeQueue = buildAnswer()
+    let refreshedAfterComplete = false
+    const client2 = new FaultClient(completeQueue, {})
+    client2.loadQueue = async () => refreshedAfterComplete
+      ? makeQueue([{ name: 'Garage doors', cards: [c1, c2, c3, c4, c5] }], [])
+      : completeQueue
+    render(<TinSnipsApp client={client2} />)
+    await act(async () => { await Promise.resolve() })
+    expect(screen.getByRole('button', { name: 'Accept 4 cards' })).toBeInTheDocument()
+
+    refreshedAfterComplete = true
+    fireEvent.click(screen.getByRole('button', { name: /Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Bulk/ }))
+    // Because the queue became complete when first loaded & opened, fifth arrival waits until reopen
+    expect(screen.queryByText('Fifth door line')).toBeNull()
+  })
+
+  it('Findings 4, 6 & 7: keeps reloaded in-flight topic accept in saving on 404, settles & counts once without Jira receipt toast, and only fails after 30s + second look', async () => {
+    vi.useFakeTimers()
+    const c1 = makeTopicCard('DEMO-757', 'First card', 'First line')
+    const c2 = makeTopicCard('DEMO-758', 'Second card', 'Second line')
+    const rest = [
+      makeTopicCard('DEMO-759', 'Third card', 'Third line'),
+      makeTopicCard('DEMO-760', 'Fourth card', 'Fourth line'),
+    ]
+    const indiv = SAMPLE_QUEUE.cards.filter(c => c.group === 'needs_input').slice(0, 2)
+    const queue = makeQueue([
+      { name: 'Batch A', cards: [c1, c2] },
+      { name: 'Batch B', cards: rest },
+    ], indiv)
+
+    const client1 = new FaultClient(queue, {})
+    const first = render(<TinSnipsApp client={client1} />)
+    await act(async () => { await Promise.resolve() })
+    expect(screen.getByText('0 of 6 accepted · 0 saving')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Accept 2 cards' }))
+    expect(screen.getByText('0 of 6 accepted · 2 saving')).toBeInTheDocument()
+    const savedOpId = client1.approveCalls[0]!.intent.approveOperationId
+
+    // Simulate reload 2 s later while save is still in flight on the server
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    first.unmount()
+
+    let serverAccepted = false
+    const client2 = new FaultClient(queue, {})
+    client2.loadQueue = async () => serverAccepted
+      ? makeQueue([{ name: 'Batch B', cards: rest }], indiv)
+      : queue
+    client2.followOperation = async (opId) => {
+      expect(opId).toBe(savedOpId)
+      return serverAccepted ? [receipt('DEMO-757', 'accepted'), receipt('DEMO-758', 'accepted')] : null
+    }
+    const second = render(<TinSnipsApp client={client2} />)
+    await act(async () => { await Promise.resolve() })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600) })
+
+    // Still under 30s: must stay saving, NEVER say "didn’t save"
+    expect(screen.queryByText(/didn’t save/)).toBeNull()
+    expect(screen.getByText('0 of 6 accepted · 2 saving')).toBeInTheDocument()
+
+    // Server finishes accepting both a few seconds later
+    serverAccepted = true
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    expect(screen.getByText('2 of 6 accepted · 0 saving')).toBeInTheDocument()
+    expect(screen.queryByText(/didn’t save/)).toBeNull()
+    // Finding 7: never show "moved to Done in Jira. If this was a mistake..." for own accept
+    expect(screen.queryByText(/moved to Done in Jira/)).toBeNull()
+    expect(screen.queryByText(/If this was a mistake/)).toBeNull()
+    second.unmount()
+
+    // Verify 30 s + second look STILL open -> finally transitions to didn't save, and never double counts if later accepted
+    localStorage.clear()
+    sessionStorage.clear()
+    const queue3 = makeQueue([{ name: 'Batch A', cards: [c1] }], [indiv[0]!])
+    const client3 = new FaultClient(queue3, {})
+    const third = render(<TinSnipsApp client={client3} />)
+    await act(async () => { await Promise.resolve() })
+    fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
+    third.unmount()
+
+    const client4 = new FaultClient(queue3, {})
+    let cardOpenOnBoard = true
+    client4.loadQueue = async () => cardOpenOnBoard ? queue3 : makeQueue([], [indiv[0]!])
+    client4.followOperation = async () => null
+    render(<TinSnipsApp client={client4} />)
+    await act(async () => { await Promise.resolve() })
+    // Advance 25s -> still saving
+    await act(async () => { await vi.advanceTimersByTimeAsync(25_000) })
+    expect(screen.queryByText('DEMO-757 didn’t save')).toBeNull()
+    expect(screen.getByText('0 of 2 accepted · 1 saving')).toBeInTheDocument()
+
+    // Advance past 30s + second look -> now shows didn't save, total still 2
+    await act(async () => { await vi.advanceTimersByTimeAsync(MISSING_OPERATION_GRACE_MS + 3500) })
+    expect(screen.getByText('DEMO-757 didn’t save')).toBeInTheDocument()
+    expect(screen.getByText('0 of 2 accepted · 0 saving')).toBeInTheDocument()
+
+    // Card subsequently turns out accepted on queue refresh -> error disappears, count is exact 1 of 2 (never 1 of 3)
+    cardOpenOnBoard = false
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await act(async () => { await Promise.resolve() })
+    expect(screen.queryByText('DEMO-757 didn’t save')).toBeNull()
+    expect(screen.getByText('1 of 2 accepted · 0 saving')).toBeInTheDocument()
+    expect(screen.queryByText(/moved to Done in Jira/)).toBeNull()
+  })
+
+  it('Finding 5: Retry checks receipt and queue first; clears if done, or uses a brand-new selection id for open card', async () => {
+    const c1 = makeTopicCard('DEMO-757', 'Done on server card', 'First line')
+    const c2 = makeTopicCard('DEMO-758', 'Still open card', 'Second line')
+    const queue = makeQueue([{ name: 'Batch A', cards: [c1, c2] }], [])
+
+    const oldPairIntent = { selectionOperationId: 'old-sel-pair', approveOperationId: 'old-op-pair' }
+    sessionStorage.setItem('tinsnips.pendingDecisions', JSON.stringify([
+      {
+        cardId: 'DEMO-757',
+        cardTitle: 'First line',
+        destination: 'Done',
+        sample: false,
+        snapshotId: 'snap-1',
+        purpose: 'topic',
+        item: { id: 'DEMO-757', title: 'Done on server card', destination: 'Done', reviewCycleId: 'rc-DEMO-757', packetVersion: 'pkt-DEMO-757-1', textVersion: 'First line', resultVersion: 'res-DEMO-757-1', commentMarks: [], verdictAt: '2026-12-26T12:00:00Z', ownerQuestion: null },
+        intent: oldPairIntent,
+        state: 'failed',
+        failureKind: 'missing',
+        error: 'Not saved yet.',
+      },
+      {
+        cardId: 'DEMO-758',
+        cardTitle: 'Second line',
+        destination: 'Done',
+        sample: false,
+        snapshotId: 'snap-1',
+        purpose: 'topic',
+        item: { id: 'DEMO-758', title: 'Still open card', destination: 'Done', reviewCycleId: 'rc-DEMO-758', packetVersion: 'pkt-DEMO-758-1', textVersion: 'Second line', resultVersion: 'res-DEMO-758-1', commentMarks: [], verdictAt: '2026-12-26T12:00:00Z', ownerQuestion: null },
+        intent: oldPairIntent,
+        state: 'failed',
+        failureKind: 'missing',
+        error: 'Not saved yet.',
+      },
+    ]))
+
+    let boardDropped757 = false
+    const client = new FaultClient(queue, {})
+    client.loadQueue = async () => boardDropped757
+      ? makeQueue([{ name: 'Batch A', cards: [c2] }], [])
+      : queue
+    client.followOperation = async () => null
+    const baseApprove = client.approve.bind(client)
+    client.approve = async (items, snapshotId, intent, purpose, onProgress) => {
+      if (intent.selectionOperationId === 'old-sel-pair') throw new Error('409 old selection id reused')
+      const promise = baseApprove(items, snapshotId, intent, purpose, onProgress)
+      client.approveCalls.at(-1)!.resolve(items.map(item => receipt(item.id, 'accepted')))
+      return promise
+    }
+
+    render(<TinSnipsApp client={client} />)
+
+    // Retry on DEMO-757 (now absent on fresh queue check): resolves & counts without sending old selection
+    const notice757 = await screen.findByText('DEMO-757 didn’t save')
+    boardDropped757 = true
+    fireEvent.click(within(notice757.closest('.notice') as HTMLElement).getByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(screen.queryByText('DEMO-757 didn’t save')).toBeNull())
+    expect(client.approveCalls).toHaveLength(0)
+    expect(screen.getByText('1 of 2 accepted · 0 saving')).toBeInTheDocument()
+
+    // Retry on DEMO-758 (still open on board): sends a single-item selection with brand-new operation IDs
+    const notice758 = screen.getByText('DEMO-758 didn’t save')
+    fireEvent.click(within(notice758.closest('.notice') as HTMLElement).getByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(client.approveCalls).toHaveLength(1))
+    const call = client.approveCalls[0]!
+    expect(call.ids).toEqual(['DEMO-758'])
+    expect(call.intent.selectionOperationId).not.toBe('old-sel-pair')
+    expect(call.intent.approveOperationId).not.toBe('old-op-pair')
+    expect(await screen.findByText('2 of 2 accepted · 0 saving')).toBeInTheDocument()
+    expect(screen.queryByText(/moved to Done in Jira/)).toBeNull()
+    void queue
   })
 })
