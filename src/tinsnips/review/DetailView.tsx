@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { TestRecordsBand } from './TestRecordsBand'
@@ -45,6 +46,7 @@ interface DetailViewProps {
   onRestoreUsed: () => void
   remainingApprovals: number
   onApproveRest: () => void
+  pendingBanner?: ReactNode
 }
 
 function stamp(t: number): string {
@@ -86,6 +88,7 @@ export function DetailView({
   onRestoreUsed,
   remainingApprovals,
   onApproveRest,
+  pendingBanner = null,
 }: DetailViewProps) {
   const actionsEnabled = enabled && !gathering && !card.stale
   const showArea = card.area && card.area !== 'Not recorded' &&
@@ -335,6 +338,7 @@ export function DetailView({
           <small />
         </div>
       </nav>
+      {pendingBanner}
       <section className="wrap body">
         {changedMeanwhile ? (
           <p className="question">This card changed. Take a fresh look before you decide.</p>

@@ -17,6 +17,16 @@ export function neverArrived(err: unknown): boolean {
   return err instanceof TypeError || /Failed to fetch|NetworkError|Load failed/i.test(message)
 }
 
+export function isUnknownOutcome(err: unknown): boolean {
+  if (err instanceof Error && mayHaveArrived(err.message)) return true
+  const name = err && typeof err === 'object' && 'name' in err ? (err as { name?: unknown }).name : undefined
+  if (name === 'AbortError' || name === 'TimeoutError') return true
+  const status = err && typeof err === 'object' && 'status' in err ? (err as { status?: number }).status : undefined
+  if (status === 408 || (typeof status === 'number' && status >= 500)) return true
+  const message = err instanceof Error ? err.message : ''
+  return /lost|timeout|timed out|aborted/i.test(message)
+}
+
 export function errorMessage(err: unknown, fallback: string): string {
   if (err instanceof Error && err.message === MAY_HAVE_ARRIVED) return MAY_HAVE_ARRIVED
   if (err instanceof Error && err.message === NEVER_ARRIVED) return NEVER_ARRIVED

@@ -72,12 +72,16 @@ export class SnapshotKeeper {
       return this.withAge(this.withReading(await this.withTopics(source, last)))
     }
     // While cards are being accepted, a decision can overtake a read. The list is then read again.
+    let latest: CachedSnapshot | undefined
     for (let attempt = 0; attempt < 3; attempt++) {
       const snapshot = await this.start(source, options.onListed)
-      const latest = this.memory.get(scope) ?? snapshot
+      latest = this.memory.get(scope) ?? snapshot
       if (this.current(latest, source)) return this.withReading(await this.withTopics(source, latest))
     }
-    throw new Error('The review queue changed during the read.')
+    const fallback = this.memory.get(scope) ?? last ?? latest!
+    this.topicReader.ensure(source)
+    void this.start(source).catch(() => {})
+    return this.withAge(this.withReading(await this.withTopics(source, fallback)))
   }
 
   private current(snapshot: CachedSnapshot, source: CardSource) {

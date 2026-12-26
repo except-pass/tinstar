@@ -259,3 +259,14 @@ it('refuses a different displayed result for single and batch selections', async
   }
   expect(source.writes).toEqual([])
 })
+
+it('returns the same frozen selection when repeated with the same operation id', async () => {
+  const { call, packets } = await setup()
+  const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated&wait=1')).data
+  const request = { ...fixture.requests.selection, operation_id: 'op-repeat-sel', snapshot_id: queue.snapshot_id }
+  const first = tinsnipsSelectionOkSchema.parse(await call('selection', request)).data
+  // Even after the card changes later, repeating the exact same operation_id returns the stored selection.
+  packets.find(item => item.card_key === 'DEMO-202')!.packet_version += '-later'
+  const second = tinsnipsSelectionOkSchema.parse(await call('selection', request)).data
+  expect(second).toEqual(first)
+})

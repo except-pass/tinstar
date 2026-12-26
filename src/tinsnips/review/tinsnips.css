@@ -269,3 +269,13 @@ dialog.topic{width:100%;max-width:none;max-height:none;height:100dvh;margin:0;bo
 .reading .owner-question{margin:4px 0 0;padding:0;border:0;background:none;color:var(--ink);font-weight:550}
 .play-clip{position:absolute;inset:0;margin:auto;width:72px;height:72px;border-radius:50%;background:#101216cc;color:var(--ink);z-index:2}
 .viewer{position:relative}
+.pending-strip{flex:none;border-bottom:1px solid var(--line);background:#15181f;max-height:28dvh;overflow:auto}
+.pending-strip .wrap{padding-block:8px}
+.pending-status{display:grid;gap:8px}
+.pending-queue{margin:14px 0}
+.pending-line{font-size:.86rem;color:var(--dim);margin:0}
+.pending-fail{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 0;border-top:1px solid var(--line)}
+.pending-fail:first-child{border-top:0}
+.pending-fail-text{min-width:0;flex:1}
+.pending-fail-text .action-error{padding:2px 0 0;font-size:.86rem}
+.pending-fail .btn{flex:none;min-height:36px;padding:0 12px;font-size:.84rem}

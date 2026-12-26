@@ -24,7 +24,11 @@ class LostAnswerError extends Error {
 }
 
 function isLostAnswer(err: unknown): boolean {
-  return err instanceof LostAnswerError || err instanceof TypeError
+  if (err instanceof LostAnswerError || err instanceof TypeError) return true
+  const name = err && typeof err === 'object' && 'name' in err ? (err as { name?: unknown }).name : undefined
+  if (name === 'AbortError' || name === 'TimeoutError') return true
+  const status = err && typeof err === 'object' && 'status' in err ? (err as { status?: number }).status : undefined
+  return status === 408 || status === 502 || status === 503 || status === 504
 }
 
 function isRetryableRead(err: unknown): boolean {

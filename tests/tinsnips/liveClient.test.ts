@@ -322,3 +322,62 @@ describe('a lost answer to "Show it again"', () => {
     await expect(restore(change, rest)).rejects.toThrow('It may have been saved.')
   })
 })
+
+it('settles a timed-out approval by operation id before retrying or reporting uncertain', async () => {
+  const calls: string[] = []
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    calls.push(url)
+    if (url.includes('/selection')) {
+      return Response.json({
+        ok: true,
+        data: {
+          ...TINSNIPS_API_FIXTURE_V1.selection,
+          items: TINSNIPS_API_FIXTURE_V1.selection.items.slice(0, 1),
+          destinations: TINSNIPS_API_FIXTURE_V1.selection.destinations.slice(0, 1),
+        },
+      })
+    }
+    if (url.includes('/approve')) {
+      return Response.json({ ok: false, error: { message: 'Gateway timeout' } }, { status: 504 })
+    }
+    if (url.includes('/operation/op-approve-timeout')) {
+      return Response.json({ ok: true, data: { ...TINSNIPS_API_FIXTURE_V1.operation, operation_id: 'op-approve-timeout' } })
+    }
+    throw new Error(`unexpected ${url}`)
+  }))
+  const receipts = await new LiveTinSnipsClient('isolated').approve(
+    [{ id: 'DEMO-202', destination: 'Done', packetVersion: 'pkt-demo-202-1', verdictAt: '2026-12-22T14:50:00Z', ownerQuestion: null }],
+    'snap-demo-1',
+    { selectionOperationId: 'op-select-timeout', approveOperationId: 'op-approve-timeout' },
+    'single',
+  )
+  expect(calls.filter(c => c.includes('/approve'))).toHaveLength(1)
+  expect(calls.some(c => c.includes('/operation/op-approve-timeout'))).toBe(true)
+  expect(receipts[0]?.result).toBe('accepted')
+})
+
+it('reports may-have-arrived when an approve AbortError cannot be settled by operation id', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('/selection')) {
+      return Response.json({
+        ok: true,
+        data: {
+          ...TINSNIPS_API_FIXTURE_V1.selection,
+          items: TINSNIPS_API_FIXTURE_V1.selection.items.slice(0, 1),
+          destinations: TINSNIPS_API_FIXTURE_V1.selection.destinations.slice(0, 1),
+        },
+      })
+    }
+    if (url.includes('/approve')) throw new DOMException('Aborted', 'TimeoutError')
+    if (url.includes('/operation/')) return Response.json({ ok: false, error: { message: 'Operation not found' } }, { status: 404 })
+    throw new Error(`unexpected ${url}`)
+  }))
+  await expect(new LiveTinSnipsClient('isolated').approve(
+    [{ id: 'DEMO-202', destination: 'Done', packetVersion: 'pkt-demo-202-1', verdictAt: '2026-12-22T14:50:00Z', ownerQuestion: null }],
+    'snap-demo-1',
+    { selectionOperationId: 'op-select-abort', approveOperationId: 'op-approve-abort' },
+    'single',
+  )).rejects.toThrow('No answer. It may have been saved.')
+})

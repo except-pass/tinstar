@@ -605,7 +605,7 @@ describe('TinSnips topic lists', () => {
     } finally { vi.useRealTimers() }
   })
 
-  it('stays on the card when Back is pressed during its approval', async () => {
+  it('shows saving pending at once for a taken-out card and shows lost-connection progress until done', async () => {
     const { client, queue } = await page()
     takeOut()
     const calls = heldAcceptance(client, queue)
@@ -613,17 +613,12 @@ describe('TinSnips topic lists', () => {
     fireEvent.click(await screen.findByText('The pay button stays reachable.'))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     await waitFor(() => expect(calls).toHaveLength(1))
-    act(() => {
-      history.replaceState({}, '')
-      window.dispatchEvent(new PopStateEvent('popstate'))
-    })
-    expect(screen.getByRole('dialog', { name: 'The pay button stays reachable.' })).toBeInTheDocument()
-    expect(history.state).toEqual({ tinsnips: 'DEMO-242' })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByRole('status')).toHaveTextContent('Saving 1 card…')
     act(() => calls[0]!.progress({ done: 0, total: 1, lost: true }))
-    expect(screen.getByText('No connection. Still checking what was done.')).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('Saving 1 card · No connection. Still checking what was done.')
     await act(async () => { calls[0]!.end() })
     expect(await screen.findByText(/DEMO-242 moved to Done/)).toBeInTheDocument()
-    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('shows exactly the cards that were sent when the list is opened during an acceptance, also after a reload', async () => {

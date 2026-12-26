@@ -53,6 +53,7 @@ const topicChanged = 'The card changed. It stays on the list.'
 const topicLineChanged = 'The line changed. It stays on the list.'
 const topicMissing = 'This card is not on the list.'
 const reasonMissing = 'The card was returned, but your reason is not on it yet. Try again to add it.'
+const noteMissing = 'The card moved, but the note is not on it yet. Try again to add it.'
 /** These errors are written for the owner. Any other error comes from a read, and keeps its text out of the answer. */
 const refusal = (error: unknown) => error instanceof Conflict || error instanceof Refused ? error.message : unread
 /** The Jira note the owner reads after a decision on the review page. */
@@ -455,7 +456,8 @@ export class Actions {
     if (!scope.target) throw new Refused('No transition target is configured.')
     entry.writes[item.card_key] = write
     item.receipt = write.operation_id
-    const returned = item.reason === reasonMissing
+    const missingNote = write.verb === 'Reject Review' ? reasonMissing : noteMissing
+    const returned = item.reason === reasonMissing || item.reason === noteMissing
     item.result = 'uncertain'
     if (!returned) item.reason = 'Waiting for confirmation from the review workflow.'
     entry.answer.live_write = scope.source.kind === 'live'
@@ -470,7 +472,7 @@ export class Actions {
     const test = scope.test && loadTinsnipsConfigSync(this.root).testIdentity
     const { actor, options } = writeAs(scope.test && { name: scope.test.name, cards: test?.cards ?? [] }, entry.login)
     try {
-      const result = returned ? { outcome: 'saved', message: reasonMissing } : await this.inTurn(scope, async () => scope.target!.transition(write, actor, async current => {
+      const result = returned ? { outcome: 'saved', message: missingNote } : await this.inTurn(scope, async () => scope.target!.transition(write, actor, async current => {
         try {
           if (current.key !== item.card_key || current.status !== 'Ready for Review') throw new Conflict(changed)
           await check()
@@ -478,9 +480,9 @@ export class Actions {
       }, false, undefined, undefined, { ...options, beforeAudit }))
       if (result.outcome === 'saved') {
         item.read_back_at = now()
-        // The move can succeed while its comment is lost. The worker then has no reason to act on.
-        if (write.verb === 'Reject Review' && 'message' in result && result.message) {
-          item.reason = reasonMissing
+        // The move can succeed while its comment is lost. Treat a missing note the same way for approvals and send-backs.
+        if ('message' in result && result.message) {
+          item.reason = missingNote
           if ('code' in result && result.code === 'confirmed') return
           if ((await this.inTurn(scope, () => scope.target!.repairTransitionAudit(write, actor, beforeAudit))).outcome !== 'saved') return
         }

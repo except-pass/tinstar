@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { BrandMark, Icon } from './icons'
 import { needsInput, recommended, visibleCards } from './queue'
@@ -26,6 +27,8 @@ interface QueueViewProps {
   /** Acceptances of whole topics, under way or just finished. */
   topicRuns?: TopicRun[]
   onCloseRun?: (id: string) => void
+  pendingBanner?: ReactNode
+  hasPending?: boolean
 }
 
 function ageLabel(ageMs?: number): string | null {
@@ -54,6 +57,8 @@ export function QueueView({
   onLookTopic,
   topicRuns = [],
   onCloseRun,
+  pendingBanner = null,
+  hasPending = false,
 }: QueueViewProps) {
   const counts = answer.counts
   const needs = needsInput(answer.cards)
@@ -119,6 +124,7 @@ export function QueueView({
           </div>
         </div>
       </section>
+      {pendingBanner}
       {topicRuns.map(run => (
         <section className="topic-run" key={run.id} aria-label={`Accepting ${run.topic}`}>
           <strong>{run.topic}</strong>
@@ -165,7 +171,7 @@ export function QueueView({
           ))}
         </section>
       ) : null}
-      {readyCount === 0 && !topicRuns.length && !(answer.takenOut ?? []).length && (answer.topics ?? []).length === 0 && !answer.topicsReading && !(answer.topicUnread ?? []).length ? <p className="empty">Nothing needs you right now.</p> : null}
+      {readyCount === 0 && !topicRuns.length && !hasPending && !(answer.takenOut ?? []).length && (answer.topics ?? []).length === 0 && !answer.topicsReading && !(answer.topicUnread ?? []).length ? <p className="empty">Nothing needs you right now.</p> : null}
       {(answer.sample || answer.liveActionsEnabled) && selectedCount < rec.length && <button className="mint" type="button" onClick={onResetSelection}>
         Select all {rec.length} recommended cards
       </button>}
