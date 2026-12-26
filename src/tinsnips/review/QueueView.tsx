@@ -7,7 +7,8 @@ export type QueueTab = 'bulk' | 'single' | 'prep'
 export interface FailedSaveNotice {
   id: string
   cardId: string
-  onRetry: () => void
+  text?: string
+  onRetry?: () => void
 }
 
 interface QueueViewProps {
@@ -89,7 +90,7 @@ export function QueueView({
   ])
   const uncountedFailed = new Set(
     failedCards
-      .filter(item => !allShownIds.has(item.cardId) && !savingSet.has(item.cardId) && !acceptedIdSet.has(item.cardId))
+      .filter(item => item.onRetry && !allShownIds.has(item.cardId) && !savingSet.has(item.cardId) && !acceptedIdSet.has(item.cardId))
       .map(item => item.cardId),
   ).size
   const totalCount = acceptedCount + savingCount + uncountedFailed + visibleIds.size
@@ -129,8 +130,8 @@ export function QueueView({
       <div id="notice" aria-live="polite">
         {failedCards.map(item => (
           <div className="flex notice warn" key={item.id}>
-            <span className="grow">{item.cardId} didn’t save</span>
-            <button type="button" onClick={item.onRetry}>Retry</button>
+            <span className="grow">{item.text ?? `${item.cardId} didn’t save`}</span>
+            {item.onRetry ? <button type="button" onClick={item.onRetry}>Retry</button> : null}
           </div>
         ))}
         {queueError ? (
@@ -166,7 +167,6 @@ export function QueueView({
               const ticks = topicTicks[group.name] ?? {}
               const tickedCount = group.cards.filter(card => ticks[card.id] !== false).length
               const canAccept = Boolean(
-                !group.reading &&
                 tickedCount > 0 &&
                 !acceptLocked &&
                 (answer.sample || (answer.liveActionsEnabled && group.cards.every(card => ticks[card.id] === false || card.liveActionAllowed))),

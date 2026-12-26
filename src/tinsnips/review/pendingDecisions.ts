@@ -3,7 +3,7 @@ import type { ApproveIntent, ApproveItem } from './client'
 import type { CardDetail, QueueAnswer, QueueCard, TopicCard } from './types'
 
 export type PendingOutcome = 'saving' | 'failed' | 'saved'
-export type FailureKind = 'changed' | 'retryable' | 'uncertain' | 'missing'
+export type FailureKind = 'changed' | 'retryable' | 'uncertain' | 'missing' | 'gone'
 export type PendingAction = 'approve' | 'skip' | 'send_back'
 
 export interface PendingDecision {

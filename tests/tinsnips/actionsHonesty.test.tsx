@@ -193,7 +193,7 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(screen.getByRole('button', { name: /^Bulk/ }))
     fireEvent.click(screen.getByRole('button', { name: 'Accept 2 cards' }))
     expect(await screen.findByText('1 of 5 accepted · 0 saving')).toBeInTheDocument()
-    expect(screen.getByText('DEMO-203 didn’t save')).toBeInTheDocument()
+    expect(screen.getByText('DEMO-203 changed')).toBeInTheDocument()
     expect(screen.queryByText('DEMO-202 didn’t save')).toBeNull()
   })
 
@@ -600,7 +600,7 @@ it('confirms the displayed topic selection when a refresh replaces a result with
   fireEvent.click(await screen.findByRole('button', { name: 'Accept 2 cards' }))
   await act(async () => refresh({ ...queue, snapshotId: 'replacement', refreshing: false,
     cards: queue.cards.map(row => row === card ? { ...row, resultVersion: 'replacement-result' } : row) }))
-  expect(await screen.findByText('DEMO-202 didn’t save')).toBeInTheDocument()
+  expect(await screen.findByText('DEMO-202 changed')).toBeInTheDocument()
   expect(approve).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({
     id: card.id, resultVersion: 'original-result',
   })]), 'original', expect.anything(), 'batch', expect.any(Function))

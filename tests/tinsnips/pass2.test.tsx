@@ -236,12 +236,12 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     await waitFor(() => expect(reloadedClient.approveCalls).toHaveLength(1))
     expect(reloadedClient.approveCalls[0]!.ids).toEqual(['DEMO-402'])
 
-    // Changed card on c3 names c3 and reloads fresh on Retry without auto-accepting.
+    // Changed card on c3 names c3 without a retry button, and returns card to list.
     fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
     await act(async () => {
       reloadedClient.approveCalls[1]!.reject(new SelectionChanged('DEMO-403: Changed'))
     })
-    expect(await screen.findByText('DEMO-403 didn’t save')).toBeInTheDocument()
+    expect(await screen.findByText('DEMO-403 changed')).toBeInTheDocument()
   })
 
   it('keeps typed Send Back reason and pending state across failure and reload while advancing at once', async () => {
@@ -455,8 +455,9 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(screen.getByText('DEMO-757 didn’t save')).toBeInTheDocument()
     expect(screen.getByText('0 of 2 accepted · 0 saving')).toBeInTheDocument()
 
-    // Card subsequently turns out accepted on queue refresh -> error disappears, count is exact 1 of 2 (never 1 of 3)
+    // Card subsequently resolves accepted by receipt on Retry -> error disappears, count is exact 1 of 2 (never 1 of 3)
     cardOpenOnBoard = false
+    client4.followOperation = async () => [receipt('DEMO-757', 'accepted')]
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     await act(async () => { await Promise.resolve() })
     expect(screen.queryByText('DEMO-757 didn’t save')).toBeNull()
@@ -464,7 +465,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(screen.queryByText(/moved to Done in Jira/)).toBeNull()
   })
 
-  it('Finding 5: Retry checks receipt and queue first; clears if done, or uses a brand-new selection id for open card', async () => {
+  it('Finding 5: Retry checks receipt and queue first; clears if done by receipt, or uses a brand-new selection id for open card', async () => {
     const c1 = makeTopicCard('DEMO-757', 'Done on server card', 'First line')
     const c2 = makeTopicCard('DEMO-758', 'Still open card', 'Second line')
     const queue = makeQueue([{ name: 'Batch A', cards: [c1, c2] }], [])
@@ -499,12 +500,10 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
       },
     ]))
 
-    let boardDropped757 = false
+    let retrying = '757'
     const client = new FaultClient(queue, {})
-    client.loadQueue = async () => boardDropped757
-      ? makeQueue([{ name: 'Batch A', cards: [c2] }], [])
-      : queue
-    client.followOperation = async () => null
+    client.loadQueue = async () => makeQueue([{ name: 'Batch A', cards: [c2] }], [])
+    client.followOperation = async () => retrying === '757' ? [receipt('DEMO-757', 'accepted')] : null
     const baseApprove = client.approve.bind(client)
     client.approve = async (items, snapshotId, intent, purpose, onProgress) => {
       if (intent.selectionOperationId === 'old-sel-pair') throw new Error('409 old selection id reused')
@@ -515,15 +514,15 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
 
     render(<TinSnipsApp client={client} />)
 
-    // Retry on DEMO-757 (now absent on fresh queue check): resolves & counts without sending old selection
+    // Retry on DEMO-757: settled by followOperation receipt -> clears & counts without resending selection
     const notice757 = await screen.findByText('DEMO-757 didn’t save')
-    boardDropped757 = true
     fireEvent.click(within(notice757.closest('.notice') as HTMLElement).getByRole('button', { name: 'Retry' }))
     await waitFor(() => expect(screen.queryByText('DEMO-757 didn’t save')).toBeNull())
     expect(client.approveCalls).toHaveLength(0)
     expect(screen.getByText('1 of 2 accepted · 0 saving')).toBeInTheDocument()
 
     // Retry on DEMO-758 (still open on board): sends a single-item selection with brand-new operation IDs
+    retrying = '758'
     const notice758 = screen.getByText('DEMO-758 didn’t save')
     fireEvent.click(within(notice758.closest('.notice') as HTMLElement).getByRole('button', { name: 'Retry' }))
     await waitFor(() => expect(client.approveCalls).toHaveLength(1))
@@ -533,6 +532,227 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(call.intent.approveOperationId).not.toBe('old-op-pair')
     expect(await screen.findByText('2 of 2 accepted · 0 saving')).toBeInTheDocument()
     expect(screen.queryByText(/moved to Done in Jira/)).toBeNull()
-    void queue
+  })
+
+  it('0c508bf2 (1): saving when somebody else moves card to Queued with no receipt is never counted as accepted and shows no longer in review', async () => {
+    vi.useFakeTimers()
+    const c1 = makeTopicCard('DEMO-801', 'Moved externally card', 'Will be moved to Queued externally')
+    const indiv = SAMPLE_QUEUE.cards.filter(c => c.group === 'needs_input').slice(0, 1)
+    const initialQueue = makeQueue([{ name: 'Batch A', cards: [c1] }], indiv)
+
+    const client1 = new FaultClient(initialQueue, {})
+    const first = render(<TinSnipsApp client={client1} />)
+    await act(async () => { await Promise.resolve() })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
+    expect(screen.getByText('0 of 2 accepted · 1 saving')).toBeInTheDocument()
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    first.unmount()
+
+    // Somebody else moved DEMO-801 to Queued; server has no operation receipt (404 -> null).
+    const externalMoveQueue = makeQueue([], indiv)
+    const client2 = new FaultClient(externalMoveQueue, {})
+    client2.followOperation = async () => null
+    render(<TinSnipsApp client={client2} />)
+    await act(async () => { await Promise.resolve() })
+
+    // During grace window (< 30s), still keeps looking without claiming accepted
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+    expect(screen.getByText('0 of 2 accepted · 1 saving')).toBeInTheDocument()
+    expect(screen.queryByText('DEMO-801 is no longer in review')).toBeNull()
+
+    // After 30s + second look, no receipt -> shows plain "is no longer in review" with NO Retry and 0 accepted!
+    await act(async () => { await vi.advanceTimersByTimeAsync(MISSING_OPERATION_GRACE_MS + 3500) })
+    const goneNotice = screen.getByText('DEMO-801 is no longer in review')
+    expect(goneNotice).toBeInTheDocument()
+    expect(within(goneNotice.closest('.notice') as HTMLElement).queryByRole('button', { name: 'Retry' })).toBeNull()
+    expect(screen.getByText('0 of 1 accepted · 0 saving')).toBeInTheDocument()
+    expect(localStorage.getItem('tinsnips.acceptedToday')).toBeNull()
+  })
+
+  it('0c508bf2 (2): Retry sends original tapped version, refuses changed card by name, accepts nothing, and returns card to queue list', async () => {
+    const oldCard = makeTopicCard('DEMO-802', 'Edited card', 'Original line v1')
+    const newCard = { ...makeTopicCard('DEMO-802', 'Edited card', 'Changed line v2'), packetVersion: 'pkt-DEMO-802-2', textVersion: 'Changed line v2' }
+    const oldQueue = makeQueue([{ name: 'Batch A', cards: [oldCard] }], [])
+    const updatedQueue = makeQueue([{ name: 'Batch A', cards: [newCard] }], [])
+
+    const client = new FaultClient(oldQueue, {})
+    client.followOperation = async () => null
+    const sentVersions: Array<{ packetVersion: string; opId: string; snapshotId: string }> = []
+    let failFirst = true
+    const baseApprove = client.approve.bind(client)
+    client.approve = async (items, snapshotId, intent, purpose, onProgress) => {
+      sentVersions.push({ packetVersion: items[0]!.packetVersion, opId: intent.approveOperationId, snapshotId })
+      const promise = baseApprove(items, snapshotId, intent, purpose, onProgress)
+      if (failFirst) {
+        client.approveCalls.at(-1)!.reject(new Error('Network error'))
+      } else {
+        // Server refuses because DEMO-802 packetVersion changed on server (pkt-DEMO-802-1 !== pkt-DEMO-802-2)
+        client.approveCalls.at(-1)!.reject(new SelectionChanged('DEMO-802 changed since your review.'))
+      }
+      return promise
+    }
+
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept 1 card' }))
+    expect(await screen.findByText('DEMO-802 didn’t save')).toBeInTheDocument()
+
+    // Card text changes on the server while DEMO-802 is in failed state.
+    failFirst = false
+    client.queue = { ...updatedQueue, snapshotId: 'snap-pass2-updated' }
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(sentVersions).toHaveLength(2))
+    // Rule B: Retry sends the ORIGINAL tapped packetVersion (pkt-DEMO-802-1) with a new opId!
+    expect(sentVersions[1]!.packetVersion).toBe('pkt-DEMO-802-1')
+    expect(sentVersions[1]!.opId).not.toBe(sentVersions[0]!.opId)
+    expect(sentVersions[1]!.snapshotId).toBe('snap-pass2-updated')
+
+    // Refused by name; nothing accepted; updated card goes back onto the list to be looked at again!
+    expect(await screen.findByText('DEMO-802 changed')).toBeInTheDocument()
+    expect(screen.getByText('0 of 1 accepted · 0 saving')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Batch A/ }))
+    expect(await screen.findByText('Changed line v2')).toBeInTheDocument()
+
+    // Same version preservation for Skip / Send Back Retry when card changes
+    localStorage.clear()
+    sessionStorage.clear()
+    const sendBackOp = { selectionOperationId: 'op-sb-1', approveOperationId: 'op-sb-1' }
+    sessionStorage.setItem('tinsnips.pendingDecisions', JSON.stringify([{
+      cardId: 'DEMO-201',
+      cardTitle: 'Original card line',
+      destination: 'Queued',
+      action: 'send_back',
+      skipNote: 'Keep exact version.',
+      sample: false,
+      snapshotId: 'snap-old',
+      purpose: 'single',
+      item: { id: 'DEMO-201', title: 'Original card line', destination: 'Done', reviewCycleId: 'rc-201', packetVersion: 'pkt-201-old', textVersion: 'tv-old', resultVersion: 'rv-old', commentMarks: [], verdictAt: '2026-12-26T12:00:00Z', ownerQuestion: null },
+      intent: sendBackOp,
+      state: 'failed',
+      failureKind: 'missing',
+    }]))
+    const changedIndiv = [{ ...SAMPLE_QUEUE.cards.find(c => c.id === 'DEMO-201')!, packetVersion: 'pkt-201-new', textVersion: 'tv-new' }]
+    const clientSb = new FaultClient(makeQueue([], changedIndiv), {})
+    clientSb.followOperation = async () => null
+    clientSb.skipImpl = async input => {
+      if (input.packetVersion !== 'pkt-201-new') throw new SelectionChanged('DEMO-201 changed.')
+      return receipt(input.cardId, 'skipped')
+    }
+    render(<TinSnipsApp client={clientSb} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(clientSb.skipCalls).toHaveLength(1))
+    expect(clientSb.skipCalls[0]!.packetVersion).toBe('pkt-201-old')
+    expect(clientSb.skipCalls[0]!.operationId).not.toBe('op-sb-1')
+    expect(await screen.findByText('DEMO-201 changed')).toBeInTheDocument()
+  })
+
+  it('0c508bf2 (3): reload while server still works shows saving from operation route, then counts accepted once', async () => {
+    const c1 = makeTopicCard('DEMO-803', 'Slow server save', 'In-flight line')
+    const queue = makeQueue([{ name: 'Batch A', cards: [c1] }], [])
+    const client1 = new FaultClient(queue, {})
+    const first = render(<TinSnipsApp client={client1} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept 1 card' }))
+    const opId = client1.approveCalls[0]!.intent.approveOperationId
+    expect(screen.getByText('0 of 1 accepted · 1 saving')).toBeInTheDocument()
+    first.unmount()
+
+    // Reload while server is still running -> operation route stays running (followOperation holds open with progress), then resolves accepted
+    const client2 = new FaultClient(queue, {})
+    const second = render(<TinSnipsApp client={client2} />)
+    expect(await screen.findByText('0 of 1 accepted · 1 saving')).toBeInTheDocument()
+    await waitFor(() => expect(client2.followCalls).toHaveLength(1))
+    expect(client2.followCalls[0]!.opId).toBe(opId)
+
+    client2.queue = makeQueue([], [])
+    await act(async () => {
+      client2.followCalls[0]!.resolve([receipt('DEMO-803', 'accepted')])
+    })
+    expect(await screen.findByText('1 of 1 accepted · 0 saving')).toBeInTheDocument()
+    expect(screen.queryByText(/didn’t save/)).toBeNull()
+    expect(screen.queryByText(/moved to Done in Jira/)).toBeNull()
+    second.unmount()
+  })
+
+  it('findings-2b C: enables Accept N cards as soon as ticked cards appear while slow 4th card is reading, and 4th arrives in its own group', async () => {
+    vi.useFakeTimers()
+    const c1 = makeTopicCard('DEMO-811', 'Card one', 'First slow topic line')
+    const c2 = makeTopicCard('DEMO-812', 'Card two', 'Second slow topic line')
+    const c3 = makeTopicCard('DEMO-813', 'Card three', 'Third slow topic line')
+    const c4 = makeTopicCard('DEMO-814', 'Card four', 'Fourth slow card arriving late')
+
+    const partial: QueueAnswer = {
+      ...makeQueue([{ name: 'Fleet portal', cards: [c1, c2, c3], reading: { left: 1, total: 4 } }], []),
+      topicsReading: { done: 3, total: 4 },
+      refreshing: true,
+    }
+    const complete: QueueAnswer = makeQueue([{ name: 'Fleet portal', cards: [c1, c2, c3, c4] }], [])
+    let fourthReady = false
+
+    const client = new FaultClient(partial, {})
+    client.loadQueue = async () => (fourthReady ? complete : partial)
+
+    render(<TinSnipsApp client={client} />)
+    await act(async () => { await Promise.resolve() })
+
+    const acceptBtn = screen.getByRole('button', { name: 'Accept 3 cards' })
+    expect(acceptBtn).not.toBeDisabled()
+    fireEvent.click(acceptBtn)
+
+    expect(client.approveCalls).toHaveLength(1)
+    expect(client.approveCalls[0]!.ids).toEqual(['DEMO-811', 'DEMO-812', 'DEMO-813'])
+    expect(screen.getByText('0 of 3 accepted · 3 saving')).toBeInTheDocument()
+
+    await act(async () => {
+      client.approveCalls[0]!.resolve([
+        receipt('DEMO-811', 'accepted'),
+        receipt('DEMO-812', 'accepted'),
+        receipt('DEMO-813', 'accepted'),
+      ])
+      await Promise.resolve()
+    })
+    expect(screen.getByText('3 of 3 accepted · 0 saving')).toBeInTheDocument()
+
+    fourthReady = true
+    await act(async () => { await vi.advanceTimersByTimeAsync(700) })
+
+    expect(screen.getByText('3 of 4 accepted · 0 saving')).toBeInTheDocument()
+    const topicHeader = screen.getByRole('button', { name: /Fleet portal/ })
+    expect(topicHeader).toHaveTextContent('1 card')
+    fireEvent.click(topicHeader)
+    expect(screen.getByText('Fourth slow card arriving late')).toBeInTheDocument()
+    expect(screen.queryByText('First slow topic line')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Accept 1 card' })).not.toBeDisabled()
+  })
+
+  it('findings-2b D: shows <ID> changed without Retry when 1 of 3 topic cards changed mid-save, and returns new text to list', async () => {
+    const c1 = makeTopicCard('DEMO-651', 'Card one', 'First intact line')
+    const c2 = makeTopicCard('DEMO-652', 'Card two', 'Second intact line')
+    const c3 = makeTopicCard('DEMO-653', 'Card three', 'Original card line')
+    const c3Updated = { ...makeTopicCard('DEMO-653', 'Card three', 'Updated card line from worker'), packetVersion: 'pkt-DEMO-653-2', textVersion: 'Updated card line from worker' }
+
+    const client = new FaultClient(makeQueue([{ name: 'Fleet portal', cards: [c1, c2, c3] }], []), {})
+    render(<TinSnipsApp client={client} />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept 3 cards' }))
+    expect(client.approveCalls).toHaveLength(1)
+
+    client.queue = makeQueue([{ name: 'Fleet portal', cards: [c3Updated] }], [])
+    await act(async () => {
+      client.approveCalls[0]!.resolve([
+        receipt('DEMO-651', 'accepted'),
+        receipt('DEMO-652', 'accepted'),
+        { id: 'DEMO-653', title: 'DEMO-653', destination: 'Done', result: 'skipped', reason: 'The card changed or is no longer eligible.', receipt: null },
+      ])
+    })
+
+    expect(await screen.findByText('2 of 3 accepted · 0 saving')).toBeInTheDocument()
+    expect(screen.getByText('DEMO-653 changed')).toBeInTheDocument()
+    expect(screen.queryByText('DEMO-653 didn’t save')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+    const topicHeader = screen.getByRole('button', { name: /Fleet portal/ })
+    expect(topicHeader).toHaveTextContent('1 card')
+    fireEvent.click(topicHeader)
+    expect(await screen.findByText('Updated card line from worker')).toBeInTheDocument()
   })
 })

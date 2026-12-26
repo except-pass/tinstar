@@ -70,6 +70,7 @@ export function operation(id: string, kind: Operation['kind'], login: string): O
 
 export class Actions {
   private readonly running = new Map<string, Promise<unknown>>()
+  private readonly activeMeta = new Map<string, { login: string; kind: Operation['kind'] }>()
   private readonly reviews: Reviews
   constructor(readonly scopes: Record<TinsnipsScope, Scope>, private root?: string, reviewer?: Reviewer) {
     this.reviews = new Reviews(reviewer, root)
@@ -162,8 +163,13 @@ export class Actions {
     const pending = this.running.get(id)
     if (pending) {
       const current = this.lookup(id)
-      if (current && current.entry.login === login && current.entry.answer.items.length)
+      if (current && current.entry.login === login) {
         return tinsnipsOperationAnswerSchema.parse({ ...current.entry.answer, reconciled: false, working: true })
+      }
+      const meta = this.activeMeta.get(id)
+      if (meta && meta.login === login) {
+        return tinsnipsOperationAnswerSchema.parse({ ...operation(id, meta.kind, login), reconciled: false, working: true })
+      }
       await pending.catch(() => {})
     }
     const found = this.lookup(id)
@@ -202,6 +208,7 @@ export class Actions {
     }
     const run = this.execute(kind, input, login, req)
     this.running.set(id, run)
+    this.activeMeta.set(id, { login, kind })
     try { return await run } catch (error) {
       if (kind === 'skip' && error instanceof Conflict) {
         const request = tinsnipsSkipRequestSchema.parse(input)
@@ -212,7 +219,10 @@ export class Actions {
         this.scopes[request.scope].invalidate(request.items.map(item => item.card_key))
       }
       throw error
-    } finally { this.running.delete(id) }
+    } finally {
+      this.running.delete(id)
+      this.activeMeta.delete(id)
+    }
   }
 
   /** Stores the record and forgets the copies of the cards that changed. Without `changed` that is every card in it. */

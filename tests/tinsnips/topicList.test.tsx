@@ -257,7 +257,7 @@ describe('TinSnips inline topic lists', () => {
     expect(calls[0]).toMatchObject({ ids: ['DEMO-241', 'DEMO-242'], snapshotId: old })
     release()
     await act(async () => { calls[0]!.fail(new SelectionChanged()) })
-    expect(await screen.findByText('DEMO-241 didn’t save')).toBeInTheDocument()
+    expect(await screen.findByText('DEMO-241 changed')).toBeInTheDocument()
   })
 
   it('puts an open taken-out card back into its topic when its line changes', async () => {

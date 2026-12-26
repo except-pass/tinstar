@@ -147,3 +147,75 @@ it('refuses a changed card by name in a batch selection while still saving the u
   expect(op.items.map(item => [item.card_key, item.result])).toEqual([['DEMO-202', 'accepted'], ['DEMO-203', 'skipped']])
   expect(source.writes).toEqual(['DEMO-202'])
 })
+
+it('answers working: true on GET /operation/<id> while an in-flight approve is still running on the server (never 404)', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tinsnips-pass2-op-'))
+  roots.push(root)
+  process.env.TINSTAR_CONFIG_HOME = root
+  await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) } }))
+  const live = new TinsnipsStore(join(root, 'live.sqlite'))
+  const store = new TinsnipsStore(join(root, 'isolated.sqlite'))
+  stores.push(live, store)
+  const packets = structuredClone(TINSNIPS_API_FIXTURE_V1.cards.map(row => row.packet))
+  for (const row of TINSNIPS_API_FIXTURE_V1.cards) if (row.verdict) store.saveVerdict(row.packet.card_key, row.verdict)
+  let markEntered!: () => void
+  const transitionEntered = new Promise<void>(resolve => { markEntered = resolve })
+  let releaseWrite!: () => void
+  const writeGate = new Promise<void>(resolve => { releaseWrite = resolve })
+  const source = new IsolatedSource(root, store, packets)
+  const target = source.jiraTarget!
+  const baseTransition = target.transition.bind(target) as (...args: unknown[]) => Promise<unknown>
+  target.transition = (async (...args: unknown[]) => {
+    markEntered()
+    await writeGate
+    return baseTransition(...args)
+  }) as unknown as typeof target.transition
+  const api = new TinsnipsApi(new MemoryCardSource('live', []), source, live, root, store)
+  const server = createServer((req, res) => { void api.handle(req, res) })
+  servers.push(server)
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as { port: number }).port
+  seedOriginAllowlist(port)
+  const base = `http://127.0.0.1:${port}/api/tinsnips/`
+
+  const queueRes = await fetch(base + 'queue?scope=isolated&wait=1', { headers: ownerHeaders })
+  expect(queueRes.status).toBe(200)
+  const queue = (await queueRes.json() as { data: { snapshot_id: string } }).data
+  const selRes = await fetch(base + 'selection', {
+    method: 'POST',
+    headers: ownerHeaders,
+    body: JSON.stringify({
+      ...TINSNIPS_API_FIXTURE_V1.requests.selection,
+      scope: 'isolated',
+      purpose: 'batch',
+      operation_id: 'op-sel-inflight',
+      snapshot_id: queue.snapshot_id,
+      items: [TINSNIPS_API_FIXTURE_V1.requests.selection.items[0]!],
+    }),
+  })
+  expect(selRes.status).toBe(200)
+  const sel = tinsnipsSelectionOkSchema.parse(await selRes.json()).data
+
+  const approvePromise = fetch(base + 'approve', {
+    method: 'POST',
+    headers: ownerHeaders,
+    body: JSON.stringify({
+      scope: 'isolated',
+      operation_id: 'op-app-inflight',
+      selection_id: sel.selection_id,
+      confirmed: true,
+    }),
+  })
+
+  await transitionEntered
+  const inflightRes = await fetch(base + 'operation/op-app-inflight', { headers: ownerHeaders })
+  expect(inflightRes.status).toBe(200)
+  const inflightOp = tinsnipsOperationOkSchema.parse(await inflightRes.json()).data
+  expect(inflightOp.working).toBe(true)
+  expect(inflightOp.reconciled).toBe(false)
+
+  releaseWrite()
+  const finalApprove = tinsnipsOperationOkSchema.parse(await (await approvePromise).json()).data
+  expect(finalApprove.working).toBeUndefined()
+  expect(finalApprove.items.map(i => i.result)).toEqual(['accepted'])
+})
