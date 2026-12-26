@@ -77,7 +77,6 @@ main .empty{padding:28px;text-align:center;color:var(--ink)}
 .icon{width:42px;color:var(--dim)}
 .area{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .action-error{padding:10px 0;color:var(--gold);font-size:.92rem}
-.detail-snip{margin:12px 0;min-height:42px}
 dialog{color:inherit;background:#191d24;border:1px solid #363c45;border-radius:22px;width:min(500px,95%);padding:22px;max-height:94dvh;overscroll-behavior:contain}
 dialog::backdrop{background:#05070bd9;backdrop-filter:blur(5px)}
 body:has(dialog[open]){overflow:hidden}
@@ -91,7 +90,6 @@ dialog .info{font-size:.88rem;color:var(--dim);line-height:1.5}
 details{font-size:.9rem;color:#c6cbd5;margin:12px 0}
 summary{cursor:pointer;padding:8px 0}
 details div{padding:7px 0;border-bottom:1px solid var(--line)}
-.reading .rc .approveRest{min-width:110px;width:auto;white-space:nowrap;margin:0;color:var(--mint)}
 .reading .empty{padding:30px 10px;color:var(--dim);text-align:center}
 @media(max-width:620px){
   dialog{width:100%;margin:auto auto 0;padding:16px 18px calc(15px + env(safe-area-inset-bottom));border-radius:21px 21px 0 0}
@@ -107,6 +105,11 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 .reading nav .wrap{min-height:57px}
 .reading footer .wrap{padding-block:13px}
 .reading nav button{font-size:.9rem;color:#d5dce6;padding:0 5px}
+.reading .top-id{font-size:.88rem;color:var(--d)}
+.reading .lead{margin:0 0 14px;font-size:1.03rem;line-height:1.45;color:var(--ink)}
+.reading .detail-actions{display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin:2px 0 14px}
+.reading .detail-actions .mint{display:inline-flex;align-items:center;gap:6px;padding:0 6px;min-height:44px;border:0;background:none;color:var(--m);font:600 .94rem/1 inherit;white-space:nowrap}
+.reading .detail-actions .mint svg{width:19px;height:19px;flex:none}
 .reading .crumb{font-size:.89rem;color:#adb8c9;display:flex;gap:8px;align-items:center}
 .reading a{color:var(--mint);text-decoration:none}
 .reading a:hover{text-decoration:underline}
@@ -207,7 +210,6 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
   .reading .story p{display:inline}
   .reading .story strong::after{content:"."}
   .reading .rc{gap:7px}
-  .reading .rc .approveRest{font-size:.82rem;min-width:auto}
   .reading .rc .btn{padding:0 10px}
 }
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#303740;border:1px solid #494e58;box-shadow:0 8px 32px #0006;padding:7px 16px;border-radius:13px;font-size:.94rem;width:max-content;max-width:92vw;max-height:45dvh;overflow:auto;z-index:10}

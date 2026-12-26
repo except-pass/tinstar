@@ -19,9 +19,9 @@ it('lists what Inspector found, with its proof links, on a card without a list o
   })
   answer.checks = inspectorChecks(answer.packet, answer.verdict!, answer.media)
   const none = vi.fn()
-  render(<DetailView card={mapCardAnswer(answer).card} gathering={false} sample actionsEnabled position={1} total={1} changedMeanwhile={false} stagedApproval={false}
-    restore={null} busy={false} actionError={null} receiptMessage={null} refreshing={false} remainingApprovals={0} onClose={none} onSkip={none}
-    onApprove={none} onStageApproval={none} onRefreshEvidence={none} onLeaveForEvidence={none} onRestoreUsed={none} onApproveRest={none} />)
+  render(<DetailView card={mapCardAnswer(answer).card} gathering={false} sample actionsEnabled changedMeanwhile={false} stagedApproval={false}
+    restore={null} busy={false} actionError={null} receiptMessage={null} refreshing={false} onClose={none} onSkip={none}
+    onApprove={none} onStageApproval={none} onRefreshEvidence={none} onLeaveForEvidence={none} onRestoreUsed={none} />)
   fireEvent.click(screen.getByText('more'))
   fireEvent.click(screen.getByText(/Checks and evidence/))
   expect(screen.getByText('2 checks')).toBeInTheDocument()

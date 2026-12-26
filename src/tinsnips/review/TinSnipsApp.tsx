@@ -3,6 +3,7 @@ import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { LIVE_ACTIONS_OFF_MESSAGE } from '../../shared/tinsnipsApi'
 import { SelectionChanged, UnknownOutcome, type ApproveIntent, type ApproveProgress, type TinSnipsClient } from './client'
 import { DetailView, type PlaybackSnapshot } from './DetailView'
+import { Icon } from './icons'
 import { errorMessage, newOperationId } from './operationId'
 import { PendingStatus } from './PendingStatus'
 import {
@@ -81,6 +82,25 @@ function acceptedKey(cardId: string, reviewCycleId: string | null | undefined, p
   return `${cardId}:${reviewCycleId || packetVersion || opId}`
 }
 
+type SendBackDrafts = Record<string, { packetVersion: string; note: string }>
+const draftKey = (sample: boolean) => sample ? 'tinsnips.sendBackDraft.sample' : 'tinsnips.sendBackDraft'
+
+function readDrafts(sample: boolean): SendBackDrafts {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(draftKey(sample)) ?? '{}')
+    return parsed && typeof parsed === 'object' ? parsed as SendBackDrafts : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeDrafts(sample: boolean, drafts: SendBackDrafts) {
+  try {
+    if (Object.keys(drafts).length === 0) localStorage.removeItem(draftKey(sample))
+    else localStorage.setItem(draftKey(sample), JSON.stringify(drafts))
+  } catch { /* Keeps the draft in memory if storage is unavailable. */ }
+}
+
 type Message = { id: string; text: string; persistent: boolean }
 
 function MessageLine({ line, dismiss }: { line: Message; dismiss: (line: Message) => void }) {
@@ -144,6 +164,29 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     return replaced
   }
   const [skipping, setSkipping] = useState<string[]>([])
+  const [localSkips, setLocalSkips] = useState<Record<string, string>>({})
+  const [drafts, setDrafts] = useState<SendBackDrafts>(() => readDrafts(client.sample))
+  const draftFor = (cardId: string, packetVersion: string) => {
+    const item = drafts[cardId]
+    return item && item.packetVersion === packetVersion ? item.note : ''
+  }
+  const saveDraft = (cardId: string, packetVersion: string, note: string) => {
+    setDrafts(prev => {
+      const next = note
+        ? { ...prev, [cardId]: { packetVersion, note } }
+        : Object.fromEntries(Object.entries(prev).filter(([k]) => k !== cardId))
+      writeDrafts(client.sample, next)
+      return next
+    })
+  }
+  const clearDraft = (cardId: string) => {
+    setDrafts(prev => {
+      if (!prev[cardId]) return prev
+      const { [cardId]: _gone, ...rest } = prev
+      writeDrafts(client.sample, rest)
+      return rest
+    })
+  }
   const [pending, setPending] = useState<PendingDecision[]>(() => readPendingDecisions(client.sample))
   const navigation = useRef(0)
   const [persisted, setPersisted] = useState(true)
@@ -194,7 +237,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }
   const inFlightApprovals = useRef(new Set<string>())
   const [savedReceipts, setSavedReceipts] = useState<Array<{ id: string; text: string }>>([])
-  const [finished, setFinished] = useState<{ navigation?: number; text?: string; later?: { cardId: string; skipId: string } } | null>(null)
+  const [finished, setFinished] = useState<{ navigation?: number; text?: string } | null>(null)
   const [restoring, setRestoring] = useState<string[]>([])
   const restoringCardIds = useRef(new Set<string>())
   /** Restored on the server, but not yet seen in a new list. */
@@ -215,10 +258,22 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     return hiddenDecisionIds(pending, skipping, extra)
   }, [pending, skipping, topicRuns])
 
+  const applyLocalSkips = useCallback((answer: QueueAnswer, skips: Record<string, string>): QueueAnswer => {
+    if (!Object.keys(skips).length) return answer
+    const cards = answer.cards.map(card => skips[card.id]
+      ? { ...card, group: 'skipped' as const, skipId: skips[card.id], batchEligible: false, topic: null }
+      : card)
+    const topics = answer.topics.map(group => ({
+      ...group,
+      cards: group.cards.filter(card => !skips[card.id]),
+    })).filter(group => group.cards.length || group.reading)
+    return { ...answer, cards, topics }
+  }, [])
+
   const liveQueue = useMemo(() => {
     if (!queue) return null
-    return withPending(withTakenOut(withSnipRequests(queue, snipRequests), taken), hiddenIds)
-  }, [queue, snipRequests, taken, hiddenIds])
+    return applyLocalSkips(withPending(withTakenOut(withSnipRequests(queue, snipRequests), taken), hiddenIds), localSkips)
+  }, [queue, snipRequests, taken, hiddenIds, localSkips, applyLocalSkips])
 
   const fromTopic = Boolean(current && taken[current.id])
   const currentTopicCard = fromTopic ? topicCard(queue, current?.id) : undefined
@@ -301,7 +356,14 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     if (remaining.length !== pendingRef.current.length) updatePending(() => remaining)
     const shown = [...awaitingList.current].filter(id => !next.cards.some(card => card.skipId === id))
     endRestoring(shown)
-    setFinished(now => now?.later && shown.includes(now.later.skipId) ? null : now)
+    setLocalSkips(prev => {
+      if (!Object.keys(prev).length) return prev
+      const entries = Object.entries(prev).filter(([cardId]) => {
+        const card = next.cards.find(c => c.id === cardId)
+        return Boolean(card && card.group !== 'skipped')
+      })
+      return entries.length === Object.keys(prev).length ? prev : Object.fromEntries(entries)
+    })
     const open = reviewRef.current.card
     const complete = completeList(next, fresh)
     if (complete) {
@@ -1243,39 +1305,64 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     })
   }
 
-  const runSkip = async (path: 'later' | 'more_evidence' | 'request_changes', note: string | null) => {
+  const runSkip = async (path: 'later' | 'request_changes', note: string | null) => {
     if (!actionsEnabled || modalBusy || !detail || detail.stale || !current) return
     if (!guardSend()) return
     navigation.current++
-    const sendBack = path === 'more_evidence' || path === 'request_changes'
-    const reason = path === 'more_evidence' && note ? `Proof missing: ${note}` : note
-    const writePath = sendBack ? 'request_changes' : path
-    const operationId = intentFor(skipIntent, [detail.id, detail.reviewCycleId, revision(detail), writePath, reason], newOperationId)
-    if (!startDecision([detail.id])) return
-    const onCard = () => reviewRef.current.card?.id === detail.id
+    const sendBack = path === 'request_changes'
+    const reason = note
+    const operationId = intentFor(skipIntent, [detail.id, detail.reviewCycleId, revision(detail), path, reason], newOperationId)
+    const cardId = detail.id
+    const cardLabel = savedLine ?? detail.preparedTitle ?? detail.title
+    const input = {
+      cardId,
+      reviewCycleId: detail.reviewCycleId,
+      textVersion: detail.textVersion,
+      resultVersion: detail.resultVersion,
+      verdictAt: detail.verdictAt,
+      commentMarks: detail.commentMarks,
+      packetVersion: detail.packetVersion,
+      path,
+      note: reason,
+      operationId,
+    }
+    const onCard = () => reviewRef.current.card?.id === cardId
     const report = (message: string) => {
-      if (onCard() && reviewRef.current.skipOpen) setSkipError(message)
+      if (sendBack && onCard() && reviewRef.current.skipOpen) setSkipError(message)
       else {
-        const text = `${savedLine ?? detail.preparedTitle ?? detail.title}: ${message}`
+        const text = `${cardLabel}: ${message}`
         addMessage(text, true)
-        setFinished(now => now && { ...now, navigation: undefined })
       }
     }
-    setSkipping(ids => [...ids, detail.id])
+
+    if (!sendBack) {
+      if (currentHiddenIds().has(cardId)) return
+      skipIntent.current = null
+      setLocalSkips(prev => ({ ...prev, [cardId]: operationId }))
+      advance(false)
+      try {
+        const receipt = await client.skip(input)
+        if (receipt.result === 'failed' || receipt.result === 'uncertain') {
+          setLocalSkips(({ [cardId]: _revert, ...rest }) => rest)
+          report(receipt.reason ?? (receipt.result === 'uncertain' ? 'The result is not known yet.' : 'Skip was refused.'))
+          void refreshQueue()
+          return
+        }
+        putBack(cardId)
+        void refreshQueue()
+      } catch (err: unknown) {
+        setLocalSkips(({ [cardId]: _revert, ...rest }) => rest)
+        void refreshQueue()
+        report(errorMessage(err, 'Skip was refused.'))
+      }
+      return
+    }
+
+    if (!startDecision([cardId])) return
+    setSkipping(ids => [...ids, cardId])
     setSkipError(null)
     try {
-      const receipt = await client.skip({
-        cardId: detail.id,
-        reviewCycleId: detail.reviewCycleId,
-        textVersion: detail.textVersion,
-        resultVersion: detail.resultVersion,
-        verdictAt: detail.verdictAt,
-        commentMarks: detail.commentMarks,
-        packetVersion: detail.packetVersion,
-        path: writePath,
-        note: reason,
-        operationId,
-      }, progress => {
+      const receipt = await client.skip(input, progress => {
         if (onCard() && reviewRef.current.skipOpen) setSkipError(progress.lost ? 'No connection. Still checking what was done.' : null)
       })
       if (receipt.result === 'failed' || receipt.result === 'uncertain') {
@@ -1287,23 +1374,22 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         return
       }
       if (onCard()) skipIntent.current = null
-      putBack(detail.id)
-      if (snipRef.current[detail.id] && writePath === 'request_changes') {
-        updateSnips(({ [detail.id]: _gone, ...rest }) => rest)
+      clearDraft(cardId)
+      putBack(cardId)
+      if (snipRef.current[cardId]) {
+        updateSnips(({ [cardId]: _gone, ...rest }) => rest)
       }
-      markHandled([detail.id])
+      markHandled([cardId])
       const savedReason = (receipt.reason ?? reason)?.trim().replace(/\.+$/, '').replace(/\.{2,}/g, '.')
-      const text = sendBack
-        ? `${detail.id} moved to Queued in Jira with your reason${savedReason ? `: ${savedReason}` : ''}. If this was a mistake, move it back to Ready for Review in Jira.`
-        : `${detail.id} stays in Ready for Review. Show it again to put it back on your list.`
+      const text = `${cardId} moved to Queued in Jira with your reason${savedReason ? `: ${savedReason}` : ''}. If this was a mistake, move it back to Ready for Review in Jira.`
       if (!onCard() || advance()) addMessage(text)
-      else setFinished({ text, later: path === 'later' ? { cardId: detail.id, skipId: operationId } : undefined })
+      else setFinished({ text })
       void refreshQueue()
     } catch (err: unknown) {
       void refreshQueue()
       report(errorMessage(err, 'Skip was refused.'))
     } finally {
-      setSkipping(ids => ids.filter(id => id !== detail.id))
+      setSkipping(ids => ids.filter(id => id !== cardId))
     }
   }
 
@@ -1430,12 +1516,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               onLookAgain={lookAgainPending}
               className="pending-status pending-queue"
             />
-            {finished.later && !liveQueue.cards.some(card => card.skipId === finished.later?.skipId) ? (
-              <button className="btn" type="button" disabled={restoring.includes(finished.later.skipId)} onClick={() => {
-                const { cardId, skipId } = finished.later!
-                restoreSkip(cardId, skipId)
-              }}>{restoring.includes(finished.later.skipId) ? 'One moment' : 'Show it again'}</button>
-            ) : null}
             <button className="btn" type="button" onClick={() => { navigation.current++; setFinished(null); setSavedReceipts([]) }}>Back to queue</button>
           </main>
         )
@@ -1483,15 +1563,15 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           <nav>
             {liveQueue.sample && <TestRecordsBand />}
             <div className="wrap">
+              <small className="top-id">
+                {current.id}{(current.topic?.trim() || (current.area && current.area !== 'Not recorded' ? current.area.trim() : '')) ? ` · ${current.topic?.trim() || current.area.trim()}` : ''}
+              </small>
               <button type="button" onClick={() => {
                 closeDetail()
                 dropCardHistory()
               }}>
-                Back
+                Close <Icon id="close" size={16} />
               </button>
-              {flow.length > 1 ? <span className="progress">
-                {pos + 1} of {flow.length}
-              </span> : null}
             </div>
           </nav>
           {detailPendingBanner}
@@ -1526,10 +1606,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           sample={liveQueue.sample}
           gathering={!fromTopic && (current?.group === 'gathering' || detail.gathering)}
           fromTopic={fromTopic}
+          topic={current?.topic ?? null}
+          topicLine={current?.line ?? null}
           actionsEnabled={actionsEnabled}
           actionsNotice={skipBusy ? 'Saving…' : current && restoringCardIds.current.has(current.id) ? 'One moment' : rereadNotice ?? (liveQueue.liveActionsNotice === LIVE_ACTIONS_OFF_MESSAGE ? null : liveQueue.liveActionsNotice)}
-          position={pos + 1}
-          total={flow.length}
           changedMeanwhile={changedMeanwhile && !hiddenIds.has(detail.id)}
           stagedApproval={stagedApproval}
           restore={restore}
@@ -1543,7 +1623,14 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             closeDetail()
             dropCardHistory()
           }}
-          onSkip={() => { if (actionsEnabled && !modalBusy) { navigation.current++; setSkipOpen(true) } }}
+          onSkip={() => { if (actionsEnabled && !modalBusy) void runSkip('later', null) }}
+          onSendBack={() => {
+            if (actionsEnabled && !modalBusy) {
+              navigation.current++
+              setSkipError(null)
+              setSkipOpen(true)
+            }
+          }}
           onStageApproval={() => { navigation.current++; setStagedApproval(true) }}
           onApprove={() => {
             if (approveTap.counts()) runApprove()
@@ -1601,25 +1688,21 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             })
           }}
           onRestoreUsed={onRestoreUsed}
-          remainingApprovals={0}
-          onApproveRest={() => {}}
         />
       ) : null}
       {skipOpen && detailReady && detail ? (
         <SkipSheet
           key={`skip-${detail.id}`}
-          cardId={detail.id}
           busy={modalBusy}
           error={skipError}
+          initialNote={draftFor(detail.id, detail.packetVersion)}
+          onNoteChange={note => saveDraft(detail.id, detail.packetVersion, note)}
           onCancel={() => {
             setSkipOpen(false)
             leaveOverlay()
           }}
-          onLater={() => {
-            void runSkip('later', null)
-          }}
-          onNote={(path, note) => {
-            void runSkip(path, note)
+          onSendBack={note => {
+            void runSkip('request_changes', note)
           }}
         />
       ) : null}

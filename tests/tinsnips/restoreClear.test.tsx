@@ -49,7 +49,7 @@ describe('TinSnips playback restore', () => {
     expect(firstVideo!.getAttribute('src')).toContain('/clip')
     expect(loadReturnState()).toBeNull()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Accept card' }))
     const second = await screen.findByRole('dialog', { name: 'Hold sample checkout until production verification' }, { timeout: 5000 })
     const secondVideo = second.querySelector('video')
     expect(secondVideo).toBeTruthy()

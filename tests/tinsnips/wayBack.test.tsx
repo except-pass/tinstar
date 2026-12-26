@@ -13,12 +13,12 @@ it('shows a Jira receipt after accept and an empty state after the last card', a
   render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
   fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
   fireEvent.click(await screen.findByRole('button', { name: /Hold sample checkout until production verification/ }))
-  fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
   expect(await screen.findByText(/moved to Waiting for Prod Release in Jira/)).toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Back to queue' })).toBeInTheDocument()
 })
 
-it('keeps a later skip restorable with Show it again', async () => {
+it('moves one-tap skipped cards to the end of Individual immediately', async () => {
   render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
   fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
   fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
@@ -31,15 +31,12 @@ it('keeps a later skip restorable with Show it again', async () => {
     const card = cards[i]!
     await screen.findByRole('dialog', { name: card.title })
     fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
-    fireEvent.click(await screen.findByRole('button', { name: /Review later/ }))
-    await screen.findByText(new RegExp(`${card.id} stays in Ready for Review`))
     if (i + 1 < cards.length) {
       await screen.findByRole('dialog', { name: cards[i + 1]!.title })
     }
   }
-  expect(await screen.findByRole('button', { name: 'Show it again' })).toBeInTheDocument()
-  fireEvent.click(screen.getByRole('button', { name: 'Show it again' }))
-  expect(await screen.findByText('Confirm sample cart footer spacing')).toBeInTheDocument()
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.getByText('Confirm sample cart footer spacing')).toBeInTheDocument()
 })
 
 it('saves the open card so a reload can return to it', async () => {
@@ -59,7 +56,7 @@ it('starts an opened card at the top and returns the list to its old place', asy
   fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
   await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
   expect(scrollTo).toHaveBeenCalledWith(0, 0)
-  fireEvent.click(screen.getByRole('button', { name: /Queue/ }))
+  fireEvent.click(screen.getByRole('button', { name: 'Close' }))
   await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Confirm sample cart footer spacing' })).toBeNull())
   expect(scrollTo).toHaveBeenCalledWith(0, 420)
   scrollTo.mockRestore()
@@ -117,7 +114,7 @@ it('keeps the reading place when the owner comes back from a link', async () => 
   expect(body.scrollTop).toBe(300)
 })
 
-it('does not open a card again that was being skipped when the page was loaded again', async () => {
+it('keeps a one-tap skipped card out of active flow when reloading', async () => {
   const title = 'Confirm sample cart footer spacing'
   const client = new SampleTinSnipsClient()
   const old = structuredClone(await client.loadQueue())
@@ -127,8 +124,7 @@ it('does not open a card again that was being skipped when the page was loaded a
   fireEvent.click(await screen.findByRole('button', { name: new RegExp(title) }))
   await screen.findByRole('dialog', { name: title })
   fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
-  fireEvent.click(await screen.findByRole('button', { name: /Review later/ }))
-  await waitFor(() => expect(screen.getByRole('dialog', { name: title })).toBeInTheDocument())
+  expect(screen.queryByRole('dialog', { name: title })).toBeNull()
   window.dispatchEvent(new Event('pagehide'))
   first.unmount()
 
@@ -139,7 +135,7 @@ it('does not open a card again that was being skipped when the page was loaded a
   fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
   await screen.findByRole('button', { name: new RegExp(title) })
   await new Promise(resolve => setTimeout(resolve, 50))
-  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.queryByRole('dialog', { name: title })).toBeNull()
 })
 
 it('closes an open card when the new list says that it was skipped', async () => {

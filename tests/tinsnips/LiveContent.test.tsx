@@ -270,8 +270,8 @@ it('shows the queue title and loading line before the detail response arrives', 
   const pending = within(screen.getByRole('dialog'))
   expect(pending.getByRole('heading')).toHaveTextContent('Keep sample export jobs idempotent')
   expect(pending.getByRole('status')).toHaveTextContent('The details are still loading.')
-  expect(pending.queryByText('Approve')).toBeNull()
-  fireEvent.click(pending.getByRole('button', { name: 'Back' }))
+  expect(pending.queryByText('Accept card')).toBeNull()
+  fireEvent.click(pending.getByRole('button', { name: 'Close' }))
   expect(screen.queryByRole('dialog')).toBeNull()
 })
 

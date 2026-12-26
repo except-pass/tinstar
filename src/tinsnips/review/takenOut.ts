@@ -45,7 +45,7 @@ export function withTakenOut(answer: QueueAnswer, taken: TakenOut): QueueAnswer 
     takenIds.add(card.id)
     const row = answer.cards.find(item => item.id === card.id)
     takenOut.push({
-      id: card.id, area: row?.area ?? '', title: card.line, preparedTitle: null, group: 'needs_input', cardUrl: card.cardUrl, readReason: null,
+      id: card.id, area: row?.area ?? '', title: card.line, line: card.line, preparedTitle: null, group: 'needs_input', cardUrl: card.cardUrl, readReason: null,
       held: false, evidenceRequested: false, destination: card.destination, batchEligible: false, poster: row?.poster ?? null,
       reviewCycleId: card.reviewCycleId ?? row?.reviewCycleId,
       textVersion: card.textVersion, resultVersion: card.resultVersion, verdictAt: card.verdictAt ?? null,
@@ -62,6 +62,7 @@ export function withTakenOut(answer: QueueAnswer, taken: TakenOut): QueueAnswer 
       takenOut.push({
         ...card,
         title: taken[card.id]!.line,
+        line: taken[card.id]!.line,
         group: 'needs_input',
         batchEligible: false,
         topic: null,

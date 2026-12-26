@@ -88,6 +88,14 @@ function mapTopicCard(card: TinsnipsTopicCard) {
 
 export function mapQueueAnswer(answer: TinsnipsQueueAnswer): QueueAnswer {
   const cards = answer.cards.map(mapQueueCard)
+  const topicLines = new Map<string, string>()
+  for (const group of answer.topics ?? []) {
+    for (const card of group.cards) topicLines.set(card.card_key, card.line)
+  }
+  for (const card of cards) {
+    const line = topicLines.get(card.id)
+    if (line) card.line = line
+  }
   // Failed reads can lack card metadata. Reuse the queue's Jira browse path only
   // when all recorded links point to one board, so keys never cross sites.
   const paths = new Set<string>()

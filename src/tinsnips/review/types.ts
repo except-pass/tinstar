@@ -9,6 +9,7 @@ export interface QueueCard {
   id: string
   area: string
   title: string
+  line?: string
   preparedTitle: string | null
   group: QueueGroup
   cardUrl: string | null
