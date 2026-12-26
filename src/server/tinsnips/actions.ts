@@ -43,6 +43,8 @@ export interface Scope {
   invalidate(keys: string[]): void
   /** Starts new clips in the background. Never awaited by a review. */
   verdictSaved?(cardKey: string): void
+  /** Enqueues/wakes Pass 4 clip generation when a Make Snip request is saved. */
+  onSnipQueued?(cardKey: string): void
   hasClip?(target: InspectorCardTarget, packet: ReviewPacket, verdict: ReviewerVerdictRef | null): Promise<boolean>
 }
 type Operation = TinsnipsOperationAnswer
@@ -156,6 +158,17 @@ export class Actions {
       requested_at: now(),
       state: hasClip ? 'ready' : 'preparing',
     })
+    if (saved.state === 'preparing' && scope.source.kind === 'live') {
+      scope.store.enqueueClipJob({
+        card_key: target.key,
+        review_cycle_id: raw.review_cycle_id,
+        packet_version: raw.packet_version,
+        result_version: rv,
+        priority: 1,
+        nowIso: saved.requested_at,
+      })
+      scope.onSnipQueued?.(target.key)
+    }
     scope.invalidate([target.key])
     return tinsnipsSnipAnswerSchema.parse(saved)
   }

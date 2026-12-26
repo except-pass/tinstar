@@ -147,6 +147,14 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const topicOrderRef = useRef<string[]>([])
   const [topicTicks, setTopicTicks] = useState<Record<string, Record<string, boolean>>>({})
   const [acceptLocked, setAcceptLocked] = useState(false)
+  const [clipSessionStarted, setClipSessionStarted] = useState(false)
+  const [soundMuted, setSoundMuted] = useState<boolean>(() => {
+    try { return localStorage.getItem('tinsnips.soundMuted') === '1' } catch { return false }
+  })
+  const updateSoundMuted = (muted: boolean) => {
+    setSoundMuted(muted)
+    try { localStorage.setItem('tinsnips.soundMuted', muted ? '1' : '0') } catch {}
+  }
   const lockedUntilRef = useRef(0)
   const lockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [flow, setFlow] = useState<QueueCard[]>([])
@@ -1105,6 +1113,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     navigation.current++
     setSkipOpen(false)
     setStagedApproval(false)
+    setClipSessionStarted(false)
     setFlow([])
     setPos(0)
     setDetail(null)
@@ -1165,6 +1174,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     if (nextPos >= flow.length) {
       if (fromApprove) behindListTap.changed()
       setSkipOpen(false)
+      setClipSessionStarted(false)
       setFlow([])
       setPos(0)
       setDetail(null)
@@ -1867,6 +1877,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           receiptMessage={messageList}
           refreshing={refreshing}
           pendingBanner={detailPendingBanner}
+          sessionAutoplay={clipSessionStarted}
+          onPlaybackStarted={() => setClipSessionStarted(true)}
+          soundMuted={soundMuted}
+          onSoundChange={updateSoundMuted}
           onClose={() => {
             closeDetail()
             dropCardHistory()

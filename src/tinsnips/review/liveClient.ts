@@ -288,7 +288,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     }
   }
 
-  async makeSnip(input: MakeSnipInput): Promise<{ state: 'preparing' | 'ready' }> {
+  async makeSnip(input: MakeSnipInput): Promise<{ state: 'preparing' | 'ready' | 'fallback' }> {
     return withWriteSlot(async () => {
       const post = async () => {
         const response = await apiFetch(`${TINSNIPS_API_BASE}/snip`, {

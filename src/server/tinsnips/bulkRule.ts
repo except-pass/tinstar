@@ -22,7 +22,7 @@ export interface BulkRuleInput {
   verdict: ReviewerVerdictRef | null
   secondLook: SecondLookResult | null
   skip: TinsnipsSkipRequest | null
-  snipState: 'preparing' | 'ready' | null
+  snipState: 'preparing' | 'ready' | 'fallback' | null
   /** True when the card is currently queued/running/waiting retry in intake. */
   inWork?: boolean
   /** True when intake already exhausted retries and moved the run to follow-up. */
@@ -203,8 +203,8 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
     }
   }
 
-  // Snip ready -> moves out of Bulk and into Individual with clip
-  if (snipState === 'ready') {
+  // Snip ready or written fallback -> moves out of Bulk and into Individual
+  if (snipState === 'ready' || snipState === 'fallback') {
     return {
       bucket: 'individual',
       eligible: false,

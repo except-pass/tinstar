@@ -114,8 +114,9 @@ export function withSnipRequests(answer: QueueAnswer, requests: Record<string, S
     const req = active.get(card.id)
     if (!req) return card
     seen.add(card.id)
-    const hasClip = Boolean(card.hasClip || card.preparedTitle || card.snipState === 'ready' || req.state === 'ready')
-    const state: SnipState = hasClip ? 'ready' : 'preparing'
+    const fallback = card.snipState === 'fallback' || req.state === 'fallback'
+    const hasClip = !fallback && Boolean(card.hasClip || card.preparedTitle || card.snipState === 'ready' || req.state === 'ready')
+    const state: SnipState = fallback ? 'fallback' : hasClip ? 'ready' : 'preparing'
     return {
       ...card,
       title: req.title || card.title,
@@ -123,7 +124,7 @@ export function withSnipRequests(answer: QueueAnswer, requests: Record<string, S
       batchEligible: false,
       snipState: state,
       hasClip,
-      group: card.group === 'skipped' ? 'skipped' as const : state === 'ready' ? 'needs_input' as const : 'gathering' as const,
+      group: card.group === 'skipped' ? 'skipped' as const : (state === 'ready' || state === 'fallback') ? 'needs_input' as const : 'gathering' as const,
     }
   })
 

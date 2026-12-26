@@ -121,7 +121,7 @@ export const tinsnipsQueueCardSchema = z.object({
   live_action_allowed: z.boolean().optional(),
   /** The approved list this card is shown in, when it needs no look. */
   topic: shortLabel.nullable().optional(),
-  snip_state: z.enum(['preparing', 'ready']).nullable().optional(),
+  snip_state: z.enum(['preparing', 'ready', 'fallback']).nullable().optional(),
   has_clip: z.boolean().optional(),
 }).passthrough().superRefine((card, ctx) => {
   if (card.eligible && card.bucket !== 'recommended') {
@@ -421,7 +421,7 @@ export const tinsnipsCardAnswerSchema = z.object({
   voice_notice: nullableText,
   owner_note: z.unknown().optional(),
   prepared_title: nullableText.optional(),
-  snip_state: z.enum(['preparing', 'ready']).nullable().optional(),
+  snip_state: z.enum(['preparing', 'ready', 'fallback']).nullable().optional(),
   read_at: nullableText.optional(),
 }).passthrough().superRefine((card, ctx) => {
   if (card.record_kind === 'isolated' && !card.record_label) {
@@ -602,7 +602,7 @@ export const tinsnipsReelAnswerSchema = z.object({
 }).passthrough()
 export type TinsnipsReelAnswer = z.infer<typeof tinsnipsReelAnswerSchema>
 
-export const tinsnipsSnipStateSchema = z.enum(['preparing', 'ready'])
+export const tinsnipsSnipStateSchema = z.enum(['preparing', 'ready', 'fallback'])
 export type TinsnipsSnipState = z.infer<typeof tinsnipsSnipStateSchema>
 
 export const tinsnipsSnipRequestSchema = z.object({
@@ -632,6 +632,29 @@ export const tinsnipsSelectionOkSchema = tinsnipsOkSchema(tinsnipsSelectionAnswe
 export const tinsnipsOperationOkSchema = tinsnipsOkSchema(tinsnipsOperationAnswerSchema)
 export const tinsnipsReelOkSchema = tinsnipsOkSchema(tinsnipsReelAnswerSchema)
 export const tinsnipsSnipOkSchema = tinsnipsOkSchema(tinsnipsSnipAnswerSchema)
+
+export const tinsnipsClipUsageAnswerSchema = z.object({
+  day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  limit: z.number().int().min(0),
+  used: z.number().int().min(0),
+  remaining: z.number().int().min(0),
+  tokens: z.object({
+    input: z.number().int().min(0),
+    output: z.number().int().min(0),
+    cached: z.number().int().min(0),
+    total: z.number().int().min(0),
+  }),
+  clips: z.array(z.object({
+    card_key: shortLabel,
+    kind: z.enum(['before_after', 'walkthrough']).nullable(),
+    state: z.enum(['queued', 'running', 'waiting_quota', 'completed', 'written_fallback']),
+    tokens_total: z.number().int().min(0),
+    duration_s: z.number().min(0).nullable(),
+    fallback_line: nullableText,
+  })),
+}).passthrough()
+export type TinsnipsClipUsageAnswer = z.infer<typeof tinsnipsClipUsageAnswerSchema>
+export const tinsnipsClipUsageOkSchema = tinsnipsOkSchema(tinsnipsClipUsageAnswerSchema)
 
 export const tinsnipsApiFixtureSchema = z.object({
   schema: z.literal(TINSNIPS_API_SCHEMA),

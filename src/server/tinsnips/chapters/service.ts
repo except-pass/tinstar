@@ -633,4 +633,41 @@ export class ChapterService {
       },
     }
   }
+
+  /** Persists one validated clip row made by the Pass 4 planner under this card's chapter store. */
+  saveMadeClip(input: {
+    cardKey: string
+    packetVersion: string
+    resultAt: string | null
+    chapter: CardChapter
+    clipPath: string
+    posterPath: string | null
+    extraFiles?: string[]
+    notes?: string[]
+  }): CardChapters {
+    const stored = this.loadAll(input.cardKey)
+    const files = [input.clipPath, ...(input.posterPath ? [input.posterPath] : []), ...(input.extraFiles ?? [])]
+    const next: StoredCard = {
+      made: true,
+      result_at: input.resultAt,
+      packet_version: input.packetVersion,
+      card_key: input.cardKey,
+      notes: input.notes ?? [],
+      probes: stored.probes,
+      rows: [{
+        input_key: `${input.packetVersion}:${input.chapter.chapter_id}`,
+        source_paths: {},
+        clip_path: input.clipPath,
+        poster_path: input.posterPath,
+        files,
+        chapter: input.chapter,
+      }],
+    }
+    writeFileAtomic(this.cardPath(input.cardKey), JSON.stringify(next, null, 2))
+    const inUse = new Set(files)
+    for (const path of stored.rows.flatMap(row => row.files)) {
+      if (!inUse.has(path)) rmSync(path, { force: true })
+    }
+    return this.read(input.cardKey, input.packetVersion, undefined, input.resultAt)
+  }
 }

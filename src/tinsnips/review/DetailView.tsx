@@ -48,6 +48,10 @@ interface DetailViewProps {
   onRestoreUsed: () => void
   onMakeSnip?: () => void
   pendingBanner?: ReactNode
+  sessionAutoplay?: boolean
+  onPlaybackStarted?: () => void
+  soundMuted?: boolean
+  onSoundChange?: (muted: boolean) => void
 }
 
 function firstSentence(text?: string | null): string | null {
@@ -98,6 +102,10 @@ export function DetailView({
   onRestoreUsed,
   onMakeSnip,
   pendingBanner = null,
+  sessionAutoplay = false,
+  onPlaybackStarted,
+  soundMuted = false,
+  onSoundChange,
 }: DetailViewProps) {
   const actionsEnabled = enabled && !gathering && !card.stale
   const showArea = card.area && card.area !== 'Not recorded' &&
@@ -115,7 +123,7 @@ export function DetailView({
   const initialTime = restore?.timeS ?? (first?.clipSrc ? first.startS : first?.originalStartS ?? 0)
   const [timeS, setTimeS] = useState(initialTime)
   const [seek, setSeek] = useState<{ time: number; play: boolean; scroll?: boolean } | null>(
-    restore ? null : { time: initialTime, play: false },
+    restore ? null : { time: initialTime, play: Boolean(sessionAutoplay && defaultFile === 'clip' && first?.clipSrc) },
   )
   const [player, setPlayer] = useState<'initial' | 'native' | 'blocked'>('initial')
   const [zoomed, setZoomed] = useState(false)
@@ -149,8 +157,10 @@ export function DetailView({
   useEffect(() => {
     setPlayer('initial')
     setPaused(true)
-  }, [mediaSrc])
+    if (videoRef.current) videoRef.current.muted = Boolean(soundMuted)
+  }, [mediaSrc, soundMuted])
   const play = (video: HTMLVideoElement) => {
+    video.muted = Boolean(soundMuted)
     setPlayer('native')
     void video.play()?.catch(() => {
       if (videoRef.current === video && video.getAttribute('src') === mediaSrc) setPlayer('blocked')
@@ -427,7 +437,7 @@ export function DetailView({
                       <button className="play-clip" type="button" aria-label="Play clip with sound" onClick={() => {
                         const video = videoRef.current
                         if (!video) return
-                        video.muted = false
+                        onPlaybackStarted?.()
                         play(video)
                       }}>
                         <Icon id="play" size={28} />
@@ -444,13 +454,20 @@ export function DetailView({
                       ref={videoRef}
                       playsInline
                       controls={player !== 'initial'}
-                      muted={false}
+                      muted={Boolean(soundMuted)}
                       preload="metadata"
                       src={mediaSrc}
                       poster={playback === 'clip' ? sameOriginMediaUrl(activeChapter?.poster ?? null) ?? undefined : undefined}
                       aria-label={card.media.label}
                       onTimeUpdate={event => sync(event.currentTarget.currentTime)}
-                      onPlay={() => { setPaused(false); setPlayer('native') }}
+                      onPlay={() => {
+                        setPaused(false)
+                        setPlayer('native')
+                        onPlaybackStarted?.()
+                      }}
+                      onVolumeChange={event => {
+                        onSoundChange?.(event.currentTarget.muted)
+                      }}
                       onPause={() => setPaused(true)}
                     />
                   </div>

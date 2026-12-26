@@ -451,6 +451,12 @@ export async function buildQueueAnswer(input: {
       input.store.markSnipReady(target.key, snipReq.review_cycle_id, rv)
     }
     const snipState = snipReq ? (cardHasClip ? 'ready' : snipReq.state) : null
+    const clipJob = packet ? input.store.clipJobForVersion(target.key, packet.review_cycle_id, rv) : null
+    const fallbackLine = snipReq?.state === 'fallback'
+      ? (snipReq.fallback_line ?? clipJob?.fallback_line ?? null)
+      : clipJob?.state === 'written_fallback' && !cardHasClip
+        ? clipJob.fallback_line
+        : null
     const intakeRecord = packet && !topicEntry && !releasedResult
       ? input.store.intakeVerdictForPacket(packet)
       : null
@@ -519,7 +525,7 @@ export async function buildQueueAnswer(input: {
       result_version: rv,
       area: facts?.area ? cardArea(facts.area) : '',
       poster_url: input.source.kind === 'live' ? poster ?? null : null,
-      prepared_title: prepared?.title ?? null,
+      prepared_title: prepared?.title ?? fallbackLine ?? null,
       card_url: facts?.card_url ?? null,
       review_cycle_id: packet?.review_cycle_id ?? null,
       packet_version: packet?.packet_version ?? null,
@@ -535,7 +541,7 @@ export async function buildQueueAnswer(input: {
         : hidden ? 'gathering'
         : skip?.path === 'later' ? 'skipped'
         : snipState === 'preparing' ? 'gathering'
-        : snipState === 'ready' || skipped ? 'needs_input'
+        : snipState === 'ready' || snipState === 'fallback' || skipped ? 'needs_input'
         : ranked.bucket,
       eligible: intakeRule ? intakeRule.eligible : !hidden && !skipped && !snipState && ranked.eligible,
       snip_state: snipState,
@@ -548,7 +554,7 @@ export async function buildQueueAnswer(input: {
         : hidden || ranked.openText ? null : ranked.decision?.answerable === false ? QUESTION_INCOMPLETE
         : ranked.decision?.question ?? packet?.recommendation.remaining_question ?? readReason,
       approval_text: ranked.approvalText,
-      open_text: intakeRule?.bucket === 'individual' ? intakeRule.openText : ranked.openText,
+      open_text: fallbackLine ?? (intakeRule?.bucket === 'individual' ? intakeRule.openText : ranked.openText),
       owner_question: intakeRule?.bucket === 'individual' ? intakeRule.ownerQuestion : ranked.decision?.question ?? null,
       question_incomplete: ranked.decision?.answerable === false,
       hold: hidden ? null : hold,
@@ -715,6 +721,12 @@ export async function buildCardAnswer(input: {
     input.store.markSnipReady(target.key, raw.review_cycle_id, rv)
   }
   const snipState = snipReq ? (cardHasClip ? 'ready' : snipReq.state) : null
+  const clipJob = input.store.clipJobForVersion(target.key, packet.review_cycle_id, rv)
+  const fallbackLine = snipReq?.state === 'fallback'
+    ? (snipReq.fallback_line ?? clipJob?.fallback_line ?? null)
+    : clipJob?.state === 'written_fallback' && !cardHasClip
+      ? clipJob.fallback_line
+      : null
   const intakeRule = !note && !topicEntry && intakeRecord
     ? evaluateBulkRule({
       packet,
@@ -760,7 +772,7 @@ export async function buildCardAnswer(input: {
       : hidden ? 'gathering'
       : skip?.path === 'later' ? 'skipped'
       : snipState === 'preparing' ? 'gathering'
-      : snipState === 'ready' || skipped ? 'needs_input'
+      : snipState === 'ready' || snipState === 'fallback' || skipped ? 'needs_input'
       : ranked.bucket,
     eligible: intakeRule ? intakeRule.eligible : !hidden && !skipped && !snipState && ranked.eligible,
     destination: intakeRule
@@ -773,7 +785,7 @@ export async function buildCardAnswer(input: {
     comment_marks: packet.comment_marks ?? [],
     result_version: rv,
     approval_text: ranked.approvalText,
-    open_text: intakeRule?.bucket === 'individual' ? intakeRule.openText : ranked.openText,
+    open_text: fallbackLine ?? (intakeRule?.bucket === 'individual' ? intakeRule.openText : ranked.openText),
     approval_blocker: hidden ? null : ranked.blocker,
     worker_findings: raw.findings.filter(item => item.basis === 'reported'),
     checks: verdict && ranked.verdict_currency === 'current' ? inspectorChecks({ ...packet, plan: raw.plan }, verdict, media) : [],
@@ -798,7 +810,7 @@ export async function buildCardAnswer(input: {
       || liveActionAllowed(loadTinsnipsConfigSync(input.root ?? getConfigRoot()), target.key)),
     voice_available: voice.voice_available,
     voice_notice: voice.voice_notice,
-    prepared_title: prepared?.title ?? null,
+    prepared_title: prepared?.title ?? fallbackLine ?? null,
     snip_state: snipState,
     read_at: new Date().toISOString(),
   })

@@ -3,7 +3,7 @@ import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { ZodError } from 'zod'
 import { ok, fail } from '../api/envelope'
-import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsFollowUpListSchema, tinsnipsQueueQuerySchema, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
+import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsQueueQuerySchema, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders } from './identity'
 import { faultLine, TinsnipsNotFoundError, TinsnipsReadError } from './errors'
 import { cardHasReadyClip, clipResult, resolveCardTarget } from './queue'
@@ -59,6 +59,8 @@ export class TinsnipsApi {
     this.intake = cfg.intake || options.intake
       ? new IntakeWorker(liveSource, store, {
         root: root ?? getConfigRoot(),
+        chapters: this.clips.service,
+        snipsPerDay: cfg.snipsPerDay,
         ...options.intake,
         onResult: key => {
           this.forget('live', [key])
@@ -79,6 +81,7 @@ export class TinsnipsApi {
     this.actions = new Actions({
       live: { source: liveSource, store, test: options.test, refuseWrite: this.refuseWrite, target: liveSource.jiraTarget, invalidate: keys => this.forget('live', keys),
         verdictSaved: key => void this.clips.request(key),
+        onSnipQueued: () => this.intake?.wake(),
         hasClip: (target, packet, verdict) => cardHasReadyClip({ source: liveSource, target, packet, verdict, store, clips: this.clips.service, root: rootDir }) },
       isolated: { source: isolatedSource, store: isolatedStore, refuseWrite: async () => null, target: isolatedSource instanceof IsolatedSource ? isolatedSource.jiraTarget : undefined, invalidate: keys => this.forget('isolated', keys),
         hasClip: (target, packet, verdict) => cardHasReadyClip({ source: isolatedSource, target, packet, verdict, store: isolatedStore, root: rootDir }) },
@@ -188,6 +191,11 @@ export class TinsnipsApi {
       if (req.method === 'GET' && route === 'follow-ups') {
         const scope = url.searchParams.get('scope') === 'isolated' ? 'isolated' : 'live'
         return ok(res, tinsnipsFollowUpListSchema.parse({ items: this.actions.scopes[scope].store.followUps() }), { headers })
+      }
+      if (req.method === 'GET' && route === 'clips/usage') {
+        const cfg = await loadTinsnipsConfig(this.root)
+        const day = url.searchParams.get('day') ?? new Date().toISOString().slice(0, 10)
+        return ok(res, tinsnipsClipUsageAnswerSchema.parse(this.actions.scopes.live.store.todayClipUsage(day, cfg.snipsPerDay)), { headers })
       }
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === `${BASE}/queue`) {
         const query = tinsnipsQueueQuerySchema.parse({

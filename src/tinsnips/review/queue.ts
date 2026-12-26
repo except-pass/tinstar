@@ -89,7 +89,7 @@ export function individualCards(answer: QueueAnswer): QueueCard[] {
       skipped.push(card)
       continue
     }
-    if (card.group === 'gathering' && card.snipState !== 'ready') continue
+    if (card.group === 'gathering' && card.snipState !== 'ready' && card.snipState !== 'fallback') continue
     active.push(card)
   }
 
@@ -110,7 +110,7 @@ export function preparingCards(answer: QueueAnswer): QueueCard[] {
 
 export function reviewFlow(answer: QueueAnswer, id: string): QueueCard[] {
   if (answer.takenOut?.some(card => card.id === id)) return answer.takenOut
-  const row = answer.cards.find(card => card.id === id && (!card.topic || card.snipState === 'ready'))
+  const row = answer.cards.find(card => card.id === id && (!card.topic || card.snipState === 'ready' || card.snipState === 'fallback'))
   if (!row) return []
   if (row.group === 'skipped') return [row]
   if (row.group === 'gathering') return [row]
@@ -123,7 +123,7 @@ export function refreshFlow(items: QueueCard[], current: QueueCard, answer: Queu
   const pos = items.findIndex(item => item.id === current.id)
   const singles = answer.cards.filter(card => !card.topic && card.snipState !== 'preparing')
   const eligible = [...(answer.takenOut ?? []), ...needsInput(singles), ...recommended(singles),
-    ...singles.filter(card => card.snipState === 'ready')]
+    ...singles.filter(card => card.snipState === 'ready' || card.snipState === 'fallback')]
   return items.flatMap((item, index) => {
     if (index < pos) return item
     if (index === pos) return answer.takenOut?.find(card => card.id === item.id) ?? answer.cards.find(card => card.id === item.id) ?? item

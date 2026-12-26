@@ -3,7 +3,7 @@ import type { PresentationBlock } from '../presentation'
 export type QueueGroup = 'needs_input' | 'recommended' | 'gathering' | 'skipped'
 export type SourceState = 'available' | 'missing' | 'stale' | 'closed'
 export type ActionResult = 'accepted' | 'skipped' | 'failed' | 'uncertain'
-export type SnipState = 'preparing' | 'ready'
+export type SnipState = 'preparing' | 'ready' | 'fallback'
 
 export interface QueueCard {
   id: string

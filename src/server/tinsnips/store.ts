@@ -20,6 +20,31 @@ const DAY_MS = 24 * 60 * 60 * 1000
 
 export type IntakeJobState = 'queued' | 'running' | 'retry_wait' | 'completed' | 'follow_up' | 'superseded'
 
+export type ClipJobState = 'queued' | 'running' | 'waiting_quota' | 'completed' | 'written_fallback'
+
+export interface ClipJobRecord {
+  job_key: string
+  card_key: string
+  review_cycle_id: string
+  packet_version: string
+  result_version: string
+  day_key: string
+  priority: number
+  state: ClipJobState
+  attempts: number
+  kind: 'before_after' | 'walkthrough' | null
+  fallback_line: string | null
+  tokens_input: number
+  tokens_output: number
+  tokens_cached: number
+  tokens_total: number
+  planner_model: string | null
+  duration_s: number | null
+  error: string | null
+  created_at: string
+  updated_at: string
+}
+
 export interface IntakeJobRecord {
   version_key: string
   card_key: string
@@ -133,10 +158,34 @@ export class TinsnipsStore {
         result_version TEXT NOT NULL,
         operation_id TEXT NOT NULL,
         requested_at TEXT NOT NULL,
-        state TEXT NOT NULL CHECK (state IN ('preparing', 'ready')),
+        state TEXT NOT NULL CHECK (state IN ('preparing', 'ready', 'fallback')),
+        fallback_line TEXT,
         PRIMARY KEY (card_key, review_cycle_id, result_version)
       );
       CREATE UNIQUE INDEX IF NOT EXISTS snip_requests_op ON snip_requests (operation_id);
+      CREATE TABLE IF NOT EXISTS clip_jobs (
+        job_key TEXT PRIMARY KEY,
+        card_key TEXT NOT NULL,
+        review_cycle_id TEXT NOT NULL,
+        packet_version TEXT NOT NULL,
+        result_version TEXT NOT NULL,
+        day_key TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'waiting_quota', 'completed', 'written_fallback')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        kind TEXT,
+        fallback_line TEXT,
+        tokens_input INTEGER NOT NULL DEFAULT 0,
+        tokens_output INTEGER NOT NULL DEFAULT 0,
+        tokens_cached INTEGER NOT NULL DEFAULT 0,
+        tokens_total INTEGER NOT NULL DEFAULT 0,
+        planner_model TEXT,
+        duration_s REAL,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS clip_jobs_card ON clip_jobs (card_key, updated_at);
       CREATE TABLE IF NOT EXISTS intake_jobs (
         version_key TEXT PRIMARY KEY,
         card_key TEXT NOT NULL,
@@ -187,6 +236,26 @@ export class TinsnipsStore {
         PRIMARY KEY (card_key, version_key)
       );
     `)
+    const snipSql = (this.db.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='snip_requests'`).get() as { sql?: string } | undefined)?.sql ?? ''
+    if (!snipSql.includes(`'fallback'`) || !snipSql.includes('fallback_line')) {
+      this.db.exec(`
+        CREATE TABLE snip_requests_migrated (
+          card_key TEXT NOT NULL,
+          review_cycle_id TEXT NOT NULL,
+          result_version TEXT NOT NULL,
+          operation_id TEXT NOT NULL,
+          requested_at TEXT NOT NULL,
+          state TEXT NOT NULL CHECK (state IN ('preparing', 'ready', 'fallback')),
+          fallback_line TEXT,
+          PRIMARY KEY (card_key, review_cycle_id, result_version)
+        );
+        INSERT INTO snip_requests_migrated (card_key, review_cycle_id, result_version, operation_id, requested_at, state, fallback_line)
+        SELECT card_key, review_cycle_id, result_version, operation_id, requested_at, state, NULL FROM snip_requests;
+        DROP TABLE snip_requests;
+        ALTER TABLE snip_requests_migrated RENAME TO snip_requests;
+        CREATE UNIQUE INDEX IF NOT EXISTS snip_requests_op ON snip_requests (operation_id);
+      `)
+    }
   }
 
   /** Restarts jobs that were in flight when the server stopped. */
@@ -474,27 +543,27 @@ export class TinsnipsStore {
     return rows
   }
 
-  snipRequest(cardKey: string, reviewCycleId: string, resultVersion: string): TinsnipsSnipAnswer | null {
+  snipRequest(cardKey: string, reviewCycleId: string, resultVersion: string): (TinsnipsSnipAnswer & { fallback_line?: string | null }) | null {
     const row = this.db.prepare(`
-      SELECT card_key, review_cycle_id, result_version, operation_id, requested_at, state
+      SELECT card_key, review_cycle_id, result_version, operation_id, requested_at, state, fallback_line
       FROM snip_requests WHERE card_key = ? AND review_cycle_id = ? AND result_version = ?
-    `).get(cardKey, reviewCycleId, resultVersion) as TinsnipsSnipAnswer | undefined
+    `).get(cardKey, reviewCycleId, resultVersion) as (TinsnipsSnipAnswer & { fallback_line?: string | null }) | undefined
     return row ?? null
   }
 
-  snipRequestByOperation(operationId: string): TinsnipsSnipAnswer | null {
+  snipRequestByOperation(operationId: string): (TinsnipsSnipAnswer & { fallback_line?: string | null }) | null {
     const row = this.db.prepare(`
-      SELECT card_key, review_cycle_id, result_version, operation_id, requested_at, state
+      SELECT card_key, review_cycle_id, result_version, operation_id, requested_at, state, fallback_line
       FROM snip_requests WHERE operation_id = ?
-    `).get(operationId) as TinsnipsSnipAnswer | undefined
+    `).get(operationId) as (TinsnipsSnipAnswer & { fallback_line?: string | null }) | undefined
     return row ?? null
   }
 
-  latestSnipRequest(cardKey: string): TinsnipsSnipAnswer | null {
+  latestSnipRequest(cardKey: string): (TinsnipsSnipAnswer & { fallback_line?: string | null }) | null {
     const row = this.db.prepare(`
-      SELECT card_key, review_cycle_id, result_version, operation_id, requested_at, state
+      SELECT card_key, review_cycle_id, result_version, operation_id, requested_at, state, fallback_line
       FROM snip_requests WHERE card_key = ? ORDER BY requested_at DESC LIMIT 1
-    `).get(cardKey) as TinsnipsSnipAnswer | undefined
+    `).get(cardKey) as (TinsnipsSnipAnswer & { fallback_line?: string | null }) | undefined
     return row ?? null
   }
 
@@ -509,8 +578,8 @@ export class TinsnipsStore {
       return existing
     }
     this.db.prepare(`
-      INSERT INTO snip_requests (card_key, review_cycle_id, result_version, operation_id, requested_at, state)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO snip_requests (card_key, review_cycle_id, result_version, operation_id, requested_at, state, fallback_line)
+      VALUES (?, ?, ?, ?, ?, ?, NULL)
       ON CONFLICT(card_key, review_cycle_id, result_version) DO NOTHING
     `).run(record.card_key, record.review_cycle_id, record.result_version, record.operation_id, record.requested_at, record.state)
     return this.snipRequest(record.card_key, record.review_cycle_id, record.result_version)!
@@ -518,9 +587,186 @@ export class TinsnipsStore {
 
   markSnipReady(cardKey: string, reviewCycleId: string, resultVersion: string, state: TinsnipsSnipState = 'ready') {
     this.db.prepare(`
-      UPDATE snip_requests SET state = ?
+      UPDATE snip_requests SET state = ?, fallback_line = CASE WHEN ? = 'ready' THEN NULL ELSE fallback_line END
       WHERE card_key = ? AND review_cycle_id = ? AND result_version = ? AND state != ?
-    `).run(state, cardKey, reviewCycleId, resultVersion, state)
+    `).run(state, state, cardKey, reviewCycleId, resultVersion, state)
+  }
+
+  markSnipFallback(cardKey: string, reviewCycleId: string, resultVersion: string, fallbackLine: string) {
+    this.db.prepare(`
+      UPDATE snip_requests SET state = 'fallback', fallback_line = ?
+      WHERE card_key = ? AND review_cycle_id = ? AND result_version = ?
+    `).run(fallbackLine, cardKey, reviewCycleId, resultVersion)
+  }
+
+  clipJobKey(cardKey: string, reviewCycleId: string, resultVersion: string): string {
+    return createHash('sha256').update(JSON.stringify([cardKey, reviewCycleId, resultVersion])).digest('hex')
+  }
+
+  resetRunningClipJobs(nowIso = new Date().toISOString()): number {
+    const res = this.db.prepare(`
+      UPDATE clip_jobs SET state = 'queued', updated_at = ? WHERE state = 'running'
+    `).run(nowIso)
+    return Number(res.changes)
+  }
+
+  enqueueClipJob(input: {
+    card_key: string
+    review_cycle_id: string
+    packet_version: string
+    result_version: string
+    priority?: number
+    nowIso?: string
+  }): ClipJobRecord {
+    const nowIso = input.nowIso ?? new Date().toISOString()
+    const dayKey = nowIso.slice(0, 10)
+    const jobKey = this.clipJobKey(input.card_key, input.review_cycle_id, input.result_version)
+    const existing = this.clipJob(jobKey)
+    if (existing) {
+      if ((input.priority ?? 0) > existing.priority) {
+        this.db.prepare(`UPDATE clip_jobs SET priority = ?, updated_at = ? WHERE job_key = ?`).run(input.priority ?? 0, nowIso, jobKey)
+        return this.clipJob(jobKey)!
+      }
+      return existing
+    }
+    this.db.prepare(`
+      INSERT INTO clip_jobs (
+        job_key, card_key, review_cycle_id, packet_version, result_version, day_key,
+        priority, state, attempts, kind, fallback_line, tokens_input, tokens_output, tokens_cached, tokens_total,
+        planner_model, duration_s, error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, NULL, NULL, 0, 0, 0, 0, NULL, NULL, NULL, ?, ?)
+    `).run(jobKey, input.card_key, input.review_cycle_id, input.packet_version, input.result_version, dayKey, input.priority ?? 0, nowIso, nowIso)
+    return this.clipJob(jobKey)!
+  }
+
+  clipJob(jobKey: string): ClipJobRecord | null {
+    const row = this.db.prepare('SELECT * FROM clip_jobs WHERE job_key = ?').get(jobKey) as ClipJobRecord | undefined
+    return row ?? null
+  }
+
+  clipJobForVersion(cardKey: string, reviewCycleId: string, resultVersion: string): ClipJobRecord | null {
+    return this.clipJob(this.clipJobKey(cardKey, reviewCycleId, resultVersion))
+  }
+
+  nextRunnableClipJob(todayKey: string, limit: number): ClipJobRecord | null {
+    // Release waiting_quota jobs when a new day starts.
+    this.db.prepare(`
+      UPDATE clip_jobs SET state = 'queued', day_key = ?
+      WHERE state = 'waiting_quota' AND day_key < ?
+    `).run(todayKey, todayKey)
+    const row = this.db.prepare(`
+      SELECT * FROM clip_jobs
+      WHERE state = 'queued' OR (state = 'waiting_quota' AND day_key < ?)
+      ORDER BY priority DESC, created_at ASC, rowid ASC LIMIT 1
+    `).get(todayKey) as ClipJobRecord | undefined
+    if (!row) return null
+    const usage = this.todayClipUsage(todayKey, limit)
+    if (usage.used >= limit) {
+      this.db.prepare(`
+        UPDATE clip_jobs SET state = 'waiting_quota', day_key = ?, updated_at = ?
+        WHERE state = 'queued'
+      `).run(todayKey, new Date().toISOString())
+      return null
+    }
+    return row
+  }
+
+  markClipJobRunning(jobKey: string, nowIso = new Date().toISOString()) {
+    this.db.prepare(`
+      UPDATE clip_jobs SET state = 'running', day_key = ?, attempts = attempts + 1, updated_at = ?
+      WHERE job_key = ?
+    `).run(nowIso.slice(0, 10), nowIso, jobKey)
+  }
+
+  requeueClipJob(jobKey: string, error: string, tokens?: { input: number; output: number; cached?: number; total: number }, nowIso = new Date().toISOString()) {
+    this.db.prepare(`
+      UPDATE clip_jobs SET state = 'queued', error = ?,
+        tokens_input = tokens_input + ?, tokens_output = tokens_output + ?, tokens_cached = tokens_cached + ?, tokens_total = tokens_total + ?,
+        updated_at = ?
+      WHERE job_key = ?
+    `).run(error, tokens?.input ?? 0, tokens?.output ?? 0, tokens?.cached ?? 0, tokens?.total ?? 0, nowIso, jobKey)
+  }
+
+  completeClipJob(input: {
+    jobKey: string
+    kind: 'before_after' | 'walkthrough'
+    model: string | null
+    durationS: number | null
+    tokens?: { input: number; output: number; cached?: number; total: number } | null
+    nowIso?: string
+  }) {
+    const nowIso = input.nowIso ?? new Date().toISOString()
+    this.db.prepare(`
+      UPDATE clip_jobs SET state = 'completed', day_key = ?, kind = ?, planner_model = ?, duration_s = ?, error = NULL,
+        tokens_input = tokens_input + ?, tokens_output = tokens_output + ?, tokens_cached = tokens_cached + ?, tokens_total = tokens_total + ?,
+        updated_at = ?
+      WHERE job_key = ?
+    `).run(
+      nowIso.slice(0, 10), input.kind, input.model, input.durationS,
+      input.tokens?.input ?? 0, input.tokens?.output ?? 0, input.tokens?.cached ?? 0, input.tokens?.total ?? 0,
+      nowIso, input.jobKey,
+    )
+  }
+
+  failClipJobFallback(input: {
+    jobKey: string
+    kind?: 'before_after' | 'walkthrough' | null
+    fallbackLine: string
+    model?: string | null
+    error?: string | null
+    tokens?: { input: number; output: number; cached?: number; total: number } | null
+    nowIso?: string
+  }) {
+    const nowIso = input.nowIso ?? new Date().toISOString()
+    this.db.prepare(`
+      UPDATE clip_jobs SET state = 'written_fallback', day_key = ?, kind = COALESCE(?, kind), fallback_line = ?, planner_model = COALESCE(?, planner_model),
+        error = ?, tokens_input = tokens_input + ?, tokens_output = tokens_output + ?, tokens_cached = tokens_cached + ?, tokens_total = tokens_total + ?,
+        updated_at = ?
+      WHERE job_key = ?
+    `).run(
+      nowIso.slice(0, 10), input.kind ?? null, input.fallbackLine, input.model ?? null,
+      input.error ?? null, input.tokens?.input ?? 0, input.tokens?.output ?? 0, input.tokens?.cached ?? 0, input.tokens?.total ?? 0,
+      nowIso, input.jobKey,
+    )
+  }
+
+  todayClipUsage(dayKey = new Date().toISOString().slice(0, 10), limit = 20) {
+    const rows = this.db.prepare(`
+      SELECT card_key, kind, state, tokens_input, tokens_output, tokens_cached, tokens_total, duration_s, fallback_line
+      FROM clip_jobs WHERE day_key = ?
+      ORDER BY created_at ASC, rowid ASC
+    `).all(dayKey) as Array<{
+      card_key: string
+      kind: 'before_after' | 'walkthrough' | null
+      state: ClipJobState
+      tokens_input: number
+      tokens_output: number
+      tokens_cached: number
+      tokens_total: number
+      duration_s: number | null
+      fallback_line: string | null
+    }>
+    const used = rows.filter(r => r.state === 'completed' || r.state === 'running').length
+    return {
+      day: dayKey,
+      limit,
+      used,
+      remaining: Math.max(0, limit - used),
+      tokens: {
+        input: rows.reduce((s, r) => s + r.tokens_input, 0),
+        output: rows.reduce((s, r) => s + r.tokens_output, 0),
+        cached: rows.reduce((s, r) => s + r.tokens_cached, 0),
+        total: rows.reduce((s, r) => s + r.tokens_total, 0),
+      },
+      clips: rows.map(r => ({
+        card_key: r.card_key,
+        kind: r.kind,
+        state: r.state,
+        tokens_total: r.tokens_total,
+        duration_s: r.duration_s,
+        fallback_line: r.fallback_line,
+      })),
+    }
   }
 
   close() {
