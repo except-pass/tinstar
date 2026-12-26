@@ -280,7 +280,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     const reading = Boolean(queue.topicsReading)
     if (!reading && !listIsFresh.current && (queue.refreshing || (queue.ageMs ?? 0) > 0)) {
       void refreshQueue().then(next => {
-        if (next || queue.refreshing) return
+        if (next) return
         // Once is enough for the list. A card that could not be read is still asked for.
         listIsFresh.current = true
         setLookAgain(count => count + 1)
