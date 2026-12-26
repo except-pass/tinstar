@@ -44,7 +44,7 @@ it('offers a non-writing way past an unreadable card', async () => {
   expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent(card.title)
   expect(screen.getByRole('link', { name: 'Open in Jira' })).toHaveAttribute('href', card.cardUrl)
   vi.mocked(client.loadCard).mockRestore()
-  fireEvent.click(screen.getByText('Next card'))
+  fireEvent.click(screen.getByText('Continue'))
   await screen.findByRole('button', { name: 'Skip' })
   expect(skip).not.toHaveBeenCalled()
 })

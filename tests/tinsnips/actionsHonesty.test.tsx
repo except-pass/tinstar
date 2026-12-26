@@ -330,8 +330,8 @@ describe('TinSnips action honesty', () => {
     fireEvent.change(within(sheet).getByLabelText('Review note'), { target: { value: 'Make the third row clearer.' } })
     fireEvent.click(within(sheet).getByRole('button', { name: 'Send Back' }))
     await waitFor(() => expect(client.skipCalls).toHaveLength(1))
-    expect(await screen.findByText(/with your reason: Make the third row clearer\. If this was a mistake/)).toBeInTheDocument()
-    expect(screen.queryByText(/clearer\.\./)).toBeNull()
+    expect(await screen.findByText('DEMO-202 sent back.')).toBeInTheDocument()
+    expect(screen.queryByText(/moved to Queued in Jira/)).toBeNull()
   })
 
   it('says when no destination is recorded and disables Accept card', async () => {

@@ -129,7 +129,8 @@ describe('TinSnips inline topic lists', () => {
     const sheet = screen.getByRole('dialog', { name: 'What should the team change?' })
     fireEvent.change(within(sheet).getByLabelText('Review note'), { target: { value: 'Keep the summary clear.' } })
     fireEvent.click(within(sheet).getByRole('button', { name: 'Send Back' }))
-    expect(await screen.findByText(/DEMO-244 moved to Queued in Jira with your reason: Keep the summary clear/)).toBeInTheDocument()
+    expect(await screen.findByText('DEMO-244 sent back.')).toBeInTheDocument()
+    expect(screen.queryByText(/moved to Queued in Jira/)).toBeNull()
     nextTaken.unmount()
   })
 

@@ -24,7 +24,7 @@ import {
 } from './pendingDecisions'
 import { ContextAnchor } from './links'
 import { QueueView, type FailedSaveNotice, type QueueTab } from './QueueView'
-import { bulkGroups, needsInput, recommended, refreshFlow, reviewFlow } from './queue'
+import { bulkGroups, individualCards, needsInput, recommended, refreshFlow, reviewFlow } from './queue'
 import { readCachedQueue, writeCachedQueue } from './queueCache'
 import { clearReturnState, loadReturnState, readingPlace, saveReturnState } from './returnState'
 import {
@@ -789,14 +789,35 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   useEffect(() => {
     if (!liveQueue) return
     let cancelled = false
-    const ahead = current
-      ? flow.slice(pos + 1).filter(card => !hiddenIds.has(card.id)).slice(0, 3)
-      : [...needsInput(liveQueue.cards), ...recommended(liveQueue.cards)].slice(0, 2)
+    if (!current) {
+      const ahead = individualCards(liveQueue)
+        .filter(card => card.group !== 'skipped' && !hiddenIds.has(card.id))
+        .slice(0, 2)
+      void Promise.all(ahead.map(async card => {
+        if (cancelled) return
+        const version = card.id + selectionVersion(card)
+        if (prefetched.current.has(version)) return
+        prefetched.current.add(version)
+        if (card.poster) new Image().src = card.poster
+        try {
+          const answer = await fetchCard(card.id)
+          rememberCard(answer.card)
+        } catch {}
+      }))
+      return () => { cancelled = true }
+    }
+    const ahead = flow.slice(pos + 1).filter(card => !hiddenIds.has(card.id)).slice(0, 3)
     preload.current = preload.current.then(async () => {
       for (const card of ahead) {
         if (cancelled) return
         const version = card.id + selectionVersion(card)
-        if (prefetched.current.has(version)) continue
+        if (prefetched.current.has(version)) {
+          const inflight = cardLoads.current.get(card.id)
+          if (inflight) {
+            try { await inflight } catch {}
+          }
+          continue
+        }
         prefetched.current.add(version)
         if (card.poster) new Image().src = card.poster
         try {
@@ -1369,8 +1390,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           clearDraft(decision.cardId)
           if (snipRef.current[item.id]) updateSnips(({ [item.id]: _gone, ...rest }) => rest)
           markHandled([item.id])
-          const savedReason = (item.reason ?? decision.skipNote)?.trim().replace(/\.+$/, '').replace(/\.{2,}/g, '.')
-          const text = `${item.id} moved to Queued in Jira with your reason${savedReason ? `: ${savedReason}` : ''}. If this was a mistake, move it back to Ready for Review in Jira.`
+          const text = `${item.id} sent back.`
           if (reviewRef.current.finished) setFinished({ text })
           else addMessage(text)
         } else {
@@ -1538,6 +1558,32 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     if (!startDecision([detail.id], frozen)) return
     setSkipError(null)
     if (action === 'send_back') setSkipOpen(false)
+    advance(false)
+    void sendApproval(frozen, 'send')
+  }
+
+  const runSkipLoading = () => {
+    if (!liveQueue || !actionsEnabled || modalBusy || !current || !current.packetVersion) return
+    navigation.current++
+    const operationId = newOperationId()
+    const intent: ApproveIntent = { selectionOperationId: operationId, approveOperationId: operationId }
+    const frozen: PendingDecision = {
+      cardId: current.id,
+      cardTitle: savedLine ?? current.preparedTitle ?? current.title,
+      destination: 'Skipped',
+      action: 'skip',
+      skipNote: null,
+      sample: liveQueue.sample,
+      snapshotId: liveQueue.snapshotId,
+      purpose: 'single',
+      item: { ...approvalItem(current), reviewCycleId: current.reviewCycleId ?? '' },
+      intent,
+      createdAt: Date.now(),
+      state: 'saving',
+    }
+    approveTap.changed()
+    if (!startDecision([current.id], frozen)) return
+    setSkipError(null)
     advance(false)
     void sendApproval(frozen, 'send')
   }
@@ -1766,7 +1812,14 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           {detailPendingBanner}
           {messageList}
           <section className="wrap body">
-            <h2>{savedLine ?? current.preparedTitle ?? current.title}</h2>
+            <h2>{savedLine ?? current.title}</h2>
+            {(() => {
+              const loadingHeading = savedLine ?? current.title
+              const loadingLead = (current.preparedTitle && current.preparedTitle !== loadingHeading)
+                ? current.preparedTitle
+                : (current.line && current.line !== loadingHeading ? current.line : null)
+              return loadingLead ? <p className="lead">{loadingLead}</p> : null
+            })()}
             {current.area && current.area !== 'Not recorded' ? (
               <p className="crumb">{current.area} · {current.id}</p>
             ) : (
@@ -1782,9 +1835,15 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           </section>
           <footer><div className="wrap">
             {current.destination && <div className="transit">Accepting moves this card to <b>{current.destination}</b></div>}
-            <button type="button" className="btn" onClick={() => advance(false)}>
-              {pos + 1 < flow.length ? 'Next card' : 'Back to queue'}
-            </button>
+            {!cardError && actionsEnabled && !modalBusy && current.packetVersion ? (
+              <button type="button" className="btn" onClick={runSkipLoading}>
+                Skip
+              </button>
+            ) : (
+              <button type="button" className="btn" onClick={() => advance(false)}>
+                {cardError && pos + 1 < flow.length ? 'Continue' : !cardError ? 'Skip' : 'Back to queue'}
+              </button>
+            )}
           </div></footer>
         </dialog>
       ) : null}

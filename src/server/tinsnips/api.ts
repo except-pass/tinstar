@@ -85,11 +85,18 @@ export class TinsnipsApi {
     this.warming = true
     try {
       const config = await loadTinsnipsConfig(this.root)
+      const rank = (card: TinsnipsQueueAnswer['cards'][number]) => {
+        if (!card.topic && card.bucket !== 'skipped' && card.bucket !== 'gathering') return 0
+        if (!card.topic && card.bucket !== 'skipped') return 1
+        if (!card.topic) return 2
+        return 3
+      }
       const first = (card: { card_key: string }) => Number(liveActionAllowed(config, card.card_key))
       while (this.toWarm) {
         const { cards, snapshot_id } = this.toWarm
         this.toWarm = undefined
-        await this.cards.live.warm([...cards].sort((a, b) => first(b) - first(a)), snapshot_id, () => Boolean(this.toWarm))
+        const ordered = [...cards].sort((a, b) => rank(a) - rank(b) || first(b) - first(a))
+        await this.cards.live.warm(ordered, snapshot_id, () => Boolean(this.toWarm))
       }
     } finally { this.warming = false }
   }

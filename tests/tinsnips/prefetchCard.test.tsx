@@ -1,13 +1,13 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
-import { needsInput, recommended } from '../../src/tinsnips/review/queue'
+import { individualCards } from '../../src/tinsnips/review/queue'
 import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 
 it('loads ready card details once after the queue and opens the clip from that copy', async () => {
   const client = new SampleTinSnipsClient()
   const queue = await client.loadQueue()
-  const ready = [...needsInput(queue.cards), ...recommended(queue.cards)].slice(0, 2)
+  const ready = individualCards(queue).filter(card => card.group !== 'skipped').slice(0, 2)
   const gathering = queue.cards.find(card => card.group === 'gathering')
   const opened = ready[0]!
   const real = client.loadCard.bind(client)

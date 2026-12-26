@@ -755,4 +755,49 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     fireEvent.click(topicHeader)
     expect(await screen.findByText('Updated card line from worker')).toBeInTheDocument()
   })
+
+  it('findings-2b E: prefetches first two Individual cards in parallel ahead of topic cards, and loading view shows title, sentence, and usable Skip', async () => {
+    const t1 = makeTopicCard('DEMO-821', 'Bulk topic card', 'Topic line')
+    const i1 = { ...SAMPLE_QUEUE.cards.find(c => c.id === 'DEMO-202')!, id: 'DEMO-822', title: 'First individual card', preparedTitle: 'Summary sentence from the queue.' }
+    const i2 = { ...SAMPLE_QUEUE.cards.find(c => c.id === 'DEMO-202')!, id: 'DEMO-823', title: 'Second individual card', preparedTitle: 'Second sentence.' }
+    const client = new FaultClient(makeQueue([{ name: 'Fleet portal', cards: [t1] }], [i1, i2]), {})
+    const fetched: string[] = []
+    let releaseFirst!: () => void
+    const firstPending = new Promise<CardAnswer>(resolve => {
+      releaseFirst = () => resolve({
+        snapshotId: 'snap-1',
+        sample: false,
+        liveActionsEnabled: true,
+        card: { ...detailFor(i1.id), title: i1.title, preparedTitle: i1.preparedTitle, packetVersion: i1.packetVersion! },
+      })
+    })
+    client.loadCard = async id => {
+      fetched.push(id)
+      if (id === 'DEMO-822') return firstPending
+      return {
+        snapshotId: 'snap-1',
+        sample: false,
+        liveActionsEnabled: true,
+        card: { ...detailFor(id), title: i2.title, preparedTitle: i2.preparedTitle, packetVersion: i2.packetVersion! },
+      }
+    }
+
+    render(<TinSnipsApp client={client} />)
+    await waitFor(() => expect(fetched).toEqual(expect.arrayContaining(['DEMO-822', 'DEMO-823'])))
+    expect(fetched).not.toContain('DEMO-821')
+
+    fireEvent.click(screen.getByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Summary sentence from the queue/ }))
+
+    const dialog = await screen.findByRole('dialog', { name: 'Loading card' })
+    expect(within(dialog).getByRole('heading', { name: 'First individual card' })).toBeInTheDocument()
+    expect(within(dialog).getByText('Summary sentence from the queue.')).toBeInTheDocument()
+    expect(within(dialog).queryByRole('button', { name: 'Next card' })).toBeNull()
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Skip' }))
+    await waitFor(() => expect(client.skipCalls).toHaveLength(1))
+    expect(client.skipCalls[0]!.cardId).toBe('DEMO-822')
+    expect(await screen.findByRole('dialog', { name: 'Second sentence.' })).toBeInTheDocument()
+    releaseFirst()
+  })
 })
