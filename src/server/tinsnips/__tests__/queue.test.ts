@@ -401,3 +401,32 @@ it('uses the card media address for a worker attachment in checks and history', 
   expect(context.check_details['AC-01']?.source_url).toBe(media.media_url)
   expect(context.sources_history.find(item => item.entry_id === evidence.evidence_id)?.links[0]?.url).toBe(media.media_url)
 })
+
+it('returns the last list with its age and reads again when three reads are overtaken by decisions', async () => {
+  const { SnapshotKeeper } = await import('../snapshot')
+  const root = await mkdtemp(join(tmpdir(), 'tinsnips-overtaken-'))
+  roots.push(root)
+  process.env.TINSTAR_CONFIG_HOME = root
+  const store = new TinsnipsStore(':memory:')
+  stores.push(store)
+  const cards = TINSNIPS_API_FIXTURE_V1.cards.slice(0, 2)
+  for (const card of cards) if (card.verdict) store.saveVerdict(card.packet.card_key, card.verdict)
+  const source = new MemoryCardSource('isolated', cards.map(row => row.packet))
+  const keeper = new SnapshotKeeper(store, () => false, undefined, root)
+  const initial = await keeper.queue(source)
+
+  let reads = 0
+  let overtaken = true
+  const list = source.listReviewCards.bind(source)
+  source.listReviewCards = async () => {
+    reads++
+    if (overtaken && reads <= 3) keeper.invalidate('isolated', ['DEMO-202'])
+    return list()
+  }
+  const fallback = await keeper.queue(source, { wait: true })
+  expect(fallback.answer.snapshot_id).toBe(initial.answer.snapshot_id)
+  expect(fallback.answer.refreshing).toBe(true)
+  expect(fallback.answer.age_ms).toBeGreaterThanOrEqual(0)
+  overtaken = false
+  await vi.waitFor(() => expect(reads).toBeGreaterThanOrEqual(4))
+})

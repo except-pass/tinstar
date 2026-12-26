@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { TestRecordsBand } from './TestRecordsBand'
@@ -34,17 +35,19 @@ interface DetailViewProps {
   place?: ReadingPlace | null
   busy: boolean
   actionError: string | null
-  receiptMessage: string | null
+  receiptMessage: ReactNode
   refreshing: boolean
   onClose: () => void
   onSkip: () => void
   onApprove: () => void
   onStageApproval: () => void
   onRefreshEvidence: () => void
+  onOpenEvidence?: () => void
   onLeaveForEvidence: (snapshot: PlaybackSnapshot) => void
   onRestoreUsed: () => void
   remainingApprovals: number
   onApproveRest: () => void
+  pendingBanner?: ReactNode
 }
 
 function stamp(t: number): string {
@@ -82,10 +85,12 @@ export function DetailView({
   onApprove,
   onStageApproval,
   onRefreshEvidence,
+  onOpenEvidence,
   onLeaveForEvidence,
   onRestoreUsed,
   remainingApprovals,
   onApproveRest,
+  pendingBanner = null,
 }: DetailViewProps) {
   const actionsEnabled = enabled && !gathering && !card.stale
   const showArea = card.area && card.area !== 'Not recorded' &&
@@ -105,7 +110,7 @@ export function DetailView({
   const [seek, setSeek] = useState<{ time: number; play: boolean; scroll?: boolean } | null>(
     restore ? null : { time: initialTime, play: false },
   )
-  const [playHint, setPlayHint] = useState(false)
+  const [player, setPlayer] = useState<'initial' | 'native' | 'blocked'>('initial')
   const [zoomed, setZoomed] = useState(false)
   const [enlarge, setEnlarge] = useState<{ src: string; label: string } | null>(null)
   const recordings = card.recordings.filter(item => sameOriginMediaUrl(item.src))
@@ -121,6 +126,16 @@ export function DetailView({
   const recordingIndex = recordings.findIndex(item => sameOriginMediaUrl(item.src) === originalSrc)
   const clipSrc = recording ? null : sameOriginMediaUrl(activeChapter ? activeChapter.clipSrc : card.media.clipSrc)
   const mediaSrc = playback === 'clip' ? clipSrc ?? originalSrc : originalSrc ?? clipSrc
+  useEffect(() => {
+    setPlayer('initial')
+    setPaused(true)
+  }, [mediaSrc])
+  const play = (video: HTMLVideoElement) => {
+    setPlayer('native')
+    void video.play()?.catch(() => {
+      if (videoRef.current === video && video.getAttribute('src') === mediaSrc) setPlayer('blocked')
+    })
+  }
   const [failure, setFailure] = useState<{ src: string; reason: string } | null>(null)
   const failed = failure && failure.src === mediaSrc ? failure.reason : null
   const sourceNotice = sourceStateLabel(card.media.sourceState)
@@ -144,7 +159,7 @@ export function DetailView({
   const preparedClip = activeChapter?.id === 'prepared' || Boolean(clipSrc?.includes('/prepared'))
   const spoken = recording || (!inChapter && activeChapter)
     ? null : cue ?? caption ?? silent?.reason ?? (preparedClip ? null : activeChapter?.decisiveMoment ?? card.media.caption)
-  const subtitle = playHint ? 'Press Play to listen.' : spoken
+  const subtitle = player === 'blocked' ? 'Press Play to listen.' : spoken
   const formatBlocks = (activeChapter?.blocks ?? []).filter(
     (block) => block.format !== 'demonstration' || !(card.media.kind === 'video' && mediaSrc),
   )
@@ -223,7 +238,7 @@ export function DetailView({
     video.currentTime = seek.time
     if (seek.scroll) video.closest('figure')?.scrollIntoView?.({ block: 'nearest' })
     if (seek.play) {
-      void video.play()?.catch(() => setPlayHint(true))
+      play(video)
     }
     setSeek(null)
   }, [seek, mediaSrc])
@@ -300,7 +315,7 @@ export function DetailView({
       aria-labelledby="title"
       onCancel={(event) => {
         event.preventDefault()
-        if (!busy) onClose()
+        onClose()
       }}
       onPointerDown={(event) => {
         if (!swipeAllowed(event.target, event.pointerType)) {
@@ -322,11 +337,11 @@ export function DetailView({
         swipeStart.current = null
       }}
     >
-      {receiptMessage && <div className="toast" role="status">{receiptMessage}</div>}
+      {receiptMessage}
       <nav>
         {sample && <TestRecordsBand />}
         <div className="wrap">
-          <button type="button" disabled={busy} onClick={onClose}>
+          <button type="button" onClick={onClose}>
             <Icon id="close" size={18} /> Queue
           </button>
           {total > 1 ? <span className="progress">
@@ -335,7 +350,10 @@ export function DetailView({
           <small />
         </div>
       </nav>
-      <section className="wrap body">
+      {pendingBanner}
+      <section className="wrap body" onClickCapture={event => {
+        if ((event.target as Element).closest('button, summary, video')) onOpenEvidence?.()
+      }}>
         {changedMeanwhile ? (
           <p className="question">This card changed. Take a fresh look before you decide.</p>
         ) : null}
@@ -386,12 +404,12 @@ export function DetailView({
                 ) : null}
                 {preparedClip && card.stale && <p role="alert">This card changed after the clip was made. Decisions are disabled.</p>}
                 <div className="viewer clip">
-                  {paused && (
+                  {player === 'initial' && (
                     <button className="play-clip" type="button" aria-label="Play clip with sound" onClick={() => {
                       const video = videoRef.current
                       if (!video) return
                       video.muted = false
-                      void video.play()?.catch(() => setPlayHint(true))
+                      play(video)
                     }}>
                       <Icon id="play" size={28} />
                     </button>
@@ -406,14 +424,14 @@ export function DetailView({
                     }}
                     ref={videoRef}
                     playsInline
-                    controls
+                    controls={player !== 'initial'}
                     muted={false}
                     preload="metadata"
                     src={mediaSrc}
                     poster={playback === 'clip' ? sameOriginMediaUrl(activeChapter?.poster ?? null) ?? undefined : undefined}
                     aria-label={card.media.label}
                     onTimeUpdate={event => sync(event.currentTarget.currentTime)}
-                    onPlay={() => { setPaused(false); setPlayHint(false) }}
+                    onPlay={() => { setPaused(false); setPlayer('native') }}
                     onPause={() => setPaused(true)}
                   />
                 </div>

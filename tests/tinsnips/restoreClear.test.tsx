@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SampleTinSnipsClient } from './sampleClient'
+import { selectionVersion } from '../../src/tinsnips/review/pendingDecisions'
 import { clearReturnState, loadReturnState, saveReturnState } from '../../src/tinsnips/review/returnState'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 
@@ -36,7 +37,8 @@ describe('TinSnips playback restore', () => {
       timeS: 12,
       playing: false,
       selectedIds: ['DEMO-202'],
-      selectedVersions: { 'DEMO-202': JSON.stringify([card.packetVersion, card.textVersion, card.resultVersion, card.commentMarks ?? [], card.verdictAt, card.ownerQuestion]) },
+      selectedVersions: { 'DEMO-202': selectionVersion(card) },
+      flowIds: ['DEMO-202', 'DEMO-203'],
       revision: card.revision!,
     })
     render(<TinSnipsApp client={client} />)

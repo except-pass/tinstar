@@ -24,6 +24,7 @@ export interface QueueCard {
   resultVersion?: string
   verdictAt?: string | null
   ownerQuestion?: string | null
+  reviewCycleId?: string | null
   packetVersion: string | null
   liveActionAllowed: boolean
   topic?: string | null
@@ -36,6 +37,7 @@ export interface TopicCard {
   destination: 'Done' | 'Waiting for Prod Release'
   cardUrl: string | null
   liveActionAllowed: boolean
+  reviewCycleId?: string | null
   packetVersion: string | null
   textVersion?: string
   resultVersion?: string

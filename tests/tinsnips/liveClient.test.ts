@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { tinsnipsSelectionRequestSchema } from '../../src/shared/tinsnipsApi'
+import { UnknownOutcome } from '../../src/tinsnips/review/client'
 import { LiveTinSnipsClient } from '../../src/tinsnips/review/liveClient'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 
@@ -126,12 +127,14 @@ it('says there is no connection when a queue read never arrives, and nothing abo
   await expect(new LiveTinSnipsClient().loadQueue()).rejects.toThrow('No connection. The review page could not be read. Try again.')
 }, 15_000)
 
-it('says it is checking a write that may have arrived', async () => {
+it('reports a lost skip without resending when its operation is unknown', async () => {
+  let writes = 0
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input)
     if (url.includes('/operation/')) {
       return new Response(JSON.stringify({ ok: false, error: { message: 'Operation not found' } }), { status: 404 })
     }
+    writes++
     throw new TypeError('Failed to fetch')
   }))
   await expect(new LiveTinSnipsClient('isolated').skip({
@@ -146,6 +149,7 @@ it('says it is checking a write that may have arrived', async () => {
     note: null,
     operationId: 'op-skip-lost',
   })).rejects.toThrow('No answer. It may have been saved. Check the card before trying again.')
+  expect(writes).toBe(1)
 })
 
 it('treats a selection conflict as a changed card without confirming', async () => {
@@ -321,4 +325,63 @@ describe('a lost answer to "Show it again"', () => {
   ])('is not known when the card %s', async (_name, change, rest) => {
     await expect(restore(change, rest)).rejects.toThrow('It may have been saved.')
   })
+})
+
+it('settles a timed-out approval by operation id before retrying or reporting uncertain', async () => {
+  const calls: string[] = []
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    calls.push(url)
+    if (url.includes('/selection')) {
+      return Response.json({
+        ok: true,
+        data: {
+          ...TINSNIPS_API_FIXTURE_V1.selection,
+          items: TINSNIPS_API_FIXTURE_V1.selection.items.slice(0, 1),
+          destinations: TINSNIPS_API_FIXTURE_V1.selection.destinations.slice(0, 1),
+        },
+      })
+    }
+    if (url.includes('/approve')) {
+      return Response.json({ ok: false, error: { message: 'Gateway timeout' } }, { status: 504 })
+    }
+    if (url.includes('/operation/op-approve-timeout')) {
+      return Response.json({ ok: true, data: { ...TINSNIPS_API_FIXTURE_V1.operation, operation_id: 'op-approve-timeout' } })
+    }
+    throw new Error(`unexpected ${url}`)
+  }))
+  const receipts = await new LiveTinSnipsClient('isolated').approve(
+    [{ id: 'DEMO-202', destination: 'Done', packetVersion: 'pkt-demo-202-1', verdictAt: '2026-12-22T14:50:00Z', ownerQuestion: null }],
+    'snap-demo-1',
+    { selectionOperationId: 'op-select-timeout', approveOperationId: 'op-approve-timeout' },
+    'single',
+  )
+  expect(calls.filter(c => c.includes('/approve'))).toHaveLength(1)
+  expect(calls.some(c => c.includes('/operation/op-approve-timeout'))).toBe(true)
+  expect(receipts[0]?.result).toBe('accepted')
+})
+
+it('reports may-have-arrived when an approve AbortError cannot be settled by operation id', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('/selection')) {
+      return Response.json({
+        ok: true,
+        data: {
+          ...TINSNIPS_API_FIXTURE_V1.selection,
+          items: TINSNIPS_API_FIXTURE_V1.selection.items.slice(0, 1),
+          destinations: TINSNIPS_API_FIXTURE_V1.selection.destinations.slice(0, 1),
+        },
+      })
+    }
+    if (url.includes('/approve')) throw new DOMException('Aborted', 'TimeoutError')
+    if (url.includes('/operation/')) return Response.json({ ok: false, error: { message: 'Operation not found' } }, { status: 404 })
+    throw new Error(`unexpected ${url}`)
+  }))
+  await expect(new LiveTinSnipsClient('isolated').approve(
+    [{ id: 'DEMO-202', destination: 'Done', packetVersion: 'pkt-demo-202-1', verdictAt: '2026-12-22T14:50:00Z', ownerQuestion: null }],
+    'snap-demo-1',
+    { selectionOperationId: 'op-select-abort', approveOperationId: 'op-approve-abort' },
+    'single',
+  )).rejects.toBeInstanceOf(UnknownOutcome)
 })

@@ -9,7 +9,6 @@ const HINT = 'It may have been saved. Check the card before trying again.'
 const MAY_HAVE_ARRIVED = `No answer. ${HINT}`
 /** The server refused to say what happened to an action that was sent. */
 export const refusedAnswer = (sentence: string) => `${sentence} ${HINT}`
-export const mayHaveArrived = (message: string) => message.endsWith(HINT)
 
 export function neverArrived(err: unknown): boolean {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return true
@@ -18,8 +17,6 @@ export function neverArrived(err: unknown): boolean {
 }
 
 export function errorMessage(err: unknown, fallback: string): string {
-  if (err instanceof Error && err.message === MAY_HAVE_ARRIVED) return MAY_HAVE_ARRIVED
-  if (err instanceof Error && err.message === NEVER_ARRIVED) return NEVER_ARRIVED
   return err instanceof Error && err.message ? err.message : fallback
 }
 

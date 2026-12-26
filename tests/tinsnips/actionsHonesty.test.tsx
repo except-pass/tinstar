@@ -1,7 +1,7 @@
 import { afterDoubleTap } from './taps'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
-import { SelectionChanged, type ApproveIntent, type ApproveItem, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { SelectionChanged, UnknownOutcome, type ApproveIntent, type ApproveItem, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
 import { SAMPLE_QUEUE } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
@@ -87,6 +87,8 @@ class FakeClient implements TinSnipsClient {
 
   async restoreSkip(): Promise<void> {}
 
+  async followOperation() { return null }
+
   approve(
     items: ApproveItem[],
     snapshotId: string,
@@ -106,7 +108,12 @@ function detailsFromQueue(queue: QueueAnswer): Record<string, CardDetail> {
 }
 
 describe('TinSnips action honesty', () => {
-  it('shows a refused approval on the same card and keeps the queue', async () => {
+  afterEach(() => {
+    sessionStorage.clear()
+    localStorage.clear()
+  })
+
+  it('shows a refused approval on the recovery entry while advancing to the next card and keeps the queue', async () => {
     const queue = liveQueue()
     const client = new FakeClient(queue, detailsFromQueue(queue))
     client.approveImpl = async () => {
@@ -115,8 +122,10 @@ describe('TinSnips action honesty', () => {
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
-    expect(await screen.findByText('This card is on hold.')).toBeInTheDocument()
-    expect(screen.getByRole('dialog', { name: 'Keep sample export jobs idempotent' })).toBeInTheDocument()
+    const nextDialog = await screen.findByRole('dialog', { name: 'Hold sample checkout until production verification' })
+    expect(within(nextDialog).getByText('This card is on hold.')).toBeInTheDocument()
+    expect(within(nextDialog).getByText('Keep sample export jobs idempotent')).toBeInTheDocument()
+    expect(within(nextDialog).getByRole('button', { name: 'Try again' })).toBeInTheDocument()
     expect(screen.getByText('Review queue')).toBeInTheDocument()
 
     client.skipImpl = async () => {
@@ -130,32 +139,31 @@ describe('TinSnips action honesty', () => {
     expect(screen.getByLabelText('Review note')).toHaveValue('Need a receipt picture.')
   })
 
-  it('reuses one approval intent, disables Approve while it runs, and retries with the same ids', async () => {
+  it('advances immediately on approval, keeps the next card usable, and retries lost answers with the same ids', async () => {
     const queue = liveQueue()
     const client = new FakeClient(queue, detailsFromQueue(queue))
     let release: (() => void) | undefined
     client.approveImpl = () => new Promise((_, reject) => {
-      release = () => reject(new Error('The write answer was lost.'))
+      release = () => reject(new UnknownOutcome('The write answer was lost.'))
     })
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
-    const approve = await screen.findByRole('button', { name: 'Approve' })
-    fireEvent.click(approve)
-    await waitFor(() => expect(approve).toBeDisabled())
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+    expect(await screen.findByRole('dialog', { name: 'Hold sample checkout until production verification' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: /Queue/ })).toBeEnabled()
+    expect(screen.getByText('Saving 1 card…')).toBeInTheDocument()
     expect(client.approveCalls).toHaveLength(1)
-    expect(screen.getByRole('button', { name: /Queue/ })).toBeDisabled()
-    fireEvent(screen.getByRole('dialog'), new Event('cancel'))
-    expect(approve).toBeInTheDocument()
     const first = client.approveCalls[0]!
     release?.()
     expect(await screen.findByText('The write answer was lost.')).toBeInTheDocument()
     client.approveImpl = async (items) => items.map((item) => receipt(item.id, 'accepted'))
-    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
     await waitFor(() => expect(client.approveCalls).toHaveLength(2))
     expect(client.approveCalls[1]).toEqual(first)
   })
 
-  it('stays on a card unless approval is accepted, and counts batch receipts by result', async () => {
+  it('moves on from a card before refusal, keeps failed cards out of accepted, and counts batch receipts by result', async () => {
     const queue = liveQueue()
     const client = new FakeClient(queue, detailsFromQueue(queue))
     client.approveImpl = async (items) => {
@@ -169,7 +177,7 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     expect(await screen.findByText('The review cycle changed.')).toBeInTheDocument()
-    expect(screen.getByRole('dialog', { name: 'Keep sample export jobs idempotent' })).toBeInTheDocument()
+    expect(screen.getByRole('dialog', { name: 'Hold sample checkout until production verification' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /Queue/ }))
 
     fireEvent.click(screen.getByRole('button', { name: /Approve 2/ }))
@@ -295,6 +303,7 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
     expect(await screen.findByText('This card changed. Take a fresh look before you decide.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Look again' })).toBeInTheDocument()
     expect(screen.queryByText('The selection changed. Check the cards and destinations again before approving.')).toBeNull()
   })
 
@@ -498,16 +507,30 @@ it('keeps removed cards out of the selection after closing batch receipts', asyn
 })
 
 it('retries definite refusals with new ids and uncertain approvals and skips with the same ids', async () => {
+  sessionStorage.clear()
   const queue = liveQueue()
   const client = new FakeClient(queue, detailsFromQueue(queue))
   render(<TinSnipsApp client={client} />)
   fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
-  const approve = await screen.findByRole('button', { name: 'Approve' })
-  for (const result of ['failed', 'skipped', 'uncertain', 'failed'] as const) {
-    client.approveImpl = async items => [receipt(items[0]!.id, result, 'Approval ' + result)]
-    fireEvent.click(approve)
-    await screen.findByText('Approval ' + result)
-  }
+  client.approveImpl = async items => [receipt(items[0]!.id, 'failed', 'Approval failed')]
+  fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+  await screen.findByText('Approval failed')
+
+  client.approveImpl = async items => [receipt(items[0]!.id, 'skipped', 'Approval skipped')]
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+  await screen.findByText('Approval skipped')
+  fireEvent.click(screen.getByRole('button', { name: 'Look again' }))
+
+  await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })
+  afterDoubleTap()
+  client.approveImpl = async items => [receipt(items[0]!.id, 'uncertain', 'Approval uncertain')]
+  fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+  await screen.findByText('Approval uncertain')
+
+  client.approveImpl = async items => [receipt(items[0]!.id, 'failed', 'Approval failed again')]
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+  await screen.findByText('Approval failed again')
+
   const [first, second, third, fourth] = client.approveCalls
   expect(second).not.toEqual(first)
   expect(third).not.toEqual(second)
@@ -522,6 +545,7 @@ it('retries definite refusals with new ids and uncertain approvals and skips wit
   const ids = client.skipCalls.map(input => input.operationId)
   expect(ids[1]).not.toEqual(ids[0])
   expect(ids[2]).toEqual(ids[1])
+  sessionStorage.clear()
 })
 
 it('confirms the displayed batch when a refresh replaces a result with the same timestamp', async () => {
@@ -573,6 +597,7 @@ it('takes no tap on the batch button right after the question opened', async () 
 })
 
 it('does not accept the next card with an impatient second tap', async () => {
+  sessionStorage.clear()
   const queue = liveQueue()
   const client = new FakeClient(queue, detailsFromQueue(queue))
   render(<TinSnipsApp client={client} />)
@@ -588,4 +613,5 @@ it('does not accept the next card with an impatient second tap', async () => {
   afterDoubleTap()
   fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
   await waitFor(() => expect(client.approveCalls).toHaveLength(2))
+  sessionStorage.clear()
 })
