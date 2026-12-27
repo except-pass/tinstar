@@ -49,6 +49,7 @@ import './tinsnips.css'
 
 const RETRY_MS = 30_000
 const PREPARING_POLL_MS = 5_000
+const REFRESHING_POLL_MS = 2_000
 const IDLE_POLL_MS = 60_000
 const LIST_NOT_REFRESHED = 'Could not refresh the list.'
 const ACCEPT_LOCK_MS = 650
@@ -536,7 +537,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       return
     }
     const unreadTopics = Boolean(queue.topicUnread?.length)
-    const delay = reading ? 400 : unreadTopics ? RETRY_MS : hasPreparing ? PREPARING_POLL_MS : IDLE_POLL_MS
+    const delay = reading ? 400 : queue.refreshing ? REFRESHING_POLL_MS : unreadTopics ? RETRY_MS : hasPreparing ? PREPARING_POLL_MS : IDLE_POLL_MS
     let currentView = true
     let timer: ReturnType<typeof setTimeout> | null = null
     const schedule = () => {

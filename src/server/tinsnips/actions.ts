@@ -76,10 +76,31 @@ export function operation(id: string, kind: Operation['kind'], login: string): O
 export class Actions {
   private readonly running = new Map<string, Promise<unknown>>()
   private readonly activeMeta = new Map<string, { login: string; kind: Operation['kind'] }>()
+  private readonly snipRunning = new Map<string, { cardKey: string; promise: Promise<TinsnipsSnipAnswer> }>()
+  private readonly decidingCounts: Record<TinsnipsScope, Map<string, number>> = {
+    live: new Map(),
+    isolated: new Map(),
+  }
   private readonly reviews: Reviews
   constructor(readonly scopes: Record<TinsnipsScope, Scope>, private root?: string, reviewer?: Reviewer) {
     this.reviews = new Reviews(reviewer, root)
     for (const scope of Object.values(scopes)) scope.store.interruptChecks()
+  }
+
+  decidingKeys(scope: TinsnipsScope): ReadonlySet<string> {
+    return new Set(this.decidingCounts[scope].keys())
+  }
+
+  private trackDeciding(scope: TinsnipsScope, keys: string[]) {
+    const counts = this.decidingCounts[scope]
+    for (const key of keys) counts.set(key, (counts.get(key) ?? 0) + 1)
+    return () => {
+      for (const key of keys) {
+        const next = (counts.get(key) ?? 0) - 1
+        if (next <= 0) counts.delete(key)
+        else counts.set(key, next)
+      }
+    }
   }
 
   private lookup(id: string) {
@@ -142,6 +163,13 @@ export class Actions {
     const request = tinsnipsSnipRequestSchema.parse(body)
     const scope = this.scopes[request.scope]
     await this.authorize(scope, req, login)
+    const inflight = this.snipRunning.get(request.operation_id)
+    if (inflight) {
+      if (inflight.cardKey !== request.card_key) {
+        throw new Conflict('This operation ID was already used for a different request.')
+      }
+      return inflight.promise
+    }
     const byOpEarly = scope.store.snipRequestByOperation(request.operation_id)
     if (byOpEarly) {
       if (byOpEarly.card_key !== request.card_key) {
@@ -149,56 +177,73 @@ export class Actions {
       }
       return tinsnipsSnipAnswerSchema.parse(byOpEarly)
     }
-    await this.assertLiveCard(scope, request.card_key)
-    const target = await resolveCardTarget(scope.source, request.card_key)
-    if (!target) throw new Conflict(changed)
-    const raw = await scope.source.readPacket(target).catch(() => { throw new Refused(notChecked) })
-    if (raw.read_failed) throw new Conflict(unread)
-    const live = scope.source.kind === 'live'
-    const released = live ? releasedResults(this.root) : undefined
-    const verdict = scope.store.latestVerdict(target.key, target.id, released)
-    const open = live ? readReleases(this.root).open[target.key] : undefined
-    const rv = resultVersion(verdict, open)
-    if ((request.review_cycle_id && request.review_cycle_id !== raw.review_cycle_id)
-      || (request.packet_version && request.packet_version !== raw.packet_version)
-      || (request.result_version && request.result_version !== rv)
-      || staleReason(raw, verdict)) {
-      throw new Conflict(changed)
-    }
-    const byOp = scope.store.snipRequestByOperation(request.operation_id)
-    if (byOp && (byOp.card_key !== target.key || byOp.review_cycle_id !== raw.review_cycle_id || byOp.result_version !== rv)) {
-      throw new Conflict('This operation ID was already used for a different request.')
-    }
-    const hasClip = scope.hasClip ? await scope.hasClip(target, raw, verdict) : false
-    const saved = scope.store.saveSnipRequest({
-      card_key: target.key,
-      review_cycle_id: raw.review_cycle_id,
-      result_version: rv,
-      packet_version: raw.packet_version,
-      operation_id: request.operation_id,
-      requested_at: now(),
-      state: hasClip ? 'ready' : 'preparing',
-    })
-    if (saved.state === 'preparing' && scope.source.kind === 'live') {
-      if (scope.hasClipPlanner === false) {
-        const line = 'A clip could not be made for this change.'
-        scope.store.markSnipFallback(target.key, raw.review_cycle_id, rv, line)
-        const updated = scope.store.snipRequest(target.key, raw.review_cycle_id, rv)!
-        scope.invalidate([target.key])
-        return tinsnipsSnipAnswerSchema.parse(updated)
+
+    const run = (async (): Promise<TinsnipsSnipAnswer> => {
+      await this.assertLiveCard(scope, request.card_key)
+      const target = await resolveCardTarget(scope.source, request.card_key)
+      const readPacket = target ? await scope.source.readPacket(target).catch(() => null) : null
+      const byOpAfter = scope.store.snipRequestByOperation(request.operation_id)
+      if (byOpAfter) {
+        if (byOpAfter.card_key !== request.card_key) {
+          throw new Conflict('This operation ID was already used for a different request.')
+        }
+        return tinsnipsSnipAnswerSchema.parse(byOpAfter)
       }
-      scope.store.enqueueClipJob({
+      if (!target) throw new Conflict(changed)
+      if (!readPacket) throw new Refused(notChecked)
+      const raw = readPacket
+      if (raw.read_failed) throw new Conflict(unread)
+      const live = scope.source.kind === 'live'
+      const released = live ? releasedResults(this.root) : undefined
+      const verdict = scope.store.latestVerdict(target.key, target.id, released)
+      const open = live ? readReleases(this.root).open[target.key] : undefined
+      const rv = resultVersion(verdict, open)
+      if ((request.review_cycle_id && request.review_cycle_id !== raw.review_cycle_id)
+        || (request.packet_version && request.packet_version !== raw.packet_version)
+        || (request.result_version && request.result_version !== rv)
+        || staleReason(raw, verdict)) {
+        throw new Conflict(changed)
+      }
+      const hasClip = scope.hasClip ? await scope.hasClip(target, raw, verdict) : false
+      const saved = scope.store.saveSnipRequest({
         card_key: target.key,
         review_cycle_id: raw.review_cycle_id,
-        packet_version: raw.packet_version,
         result_version: rv,
-        priority: 1,
-        nowIso: saved.requested_at,
+        packet_version: raw.packet_version,
+        operation_id: request.operation_id,
+        requested_at: now(),
+        state: hasClip ? 'ready' : 'preparing',
       })
-      scope.onSnipQueued?.(target.key)
+      if (saved.state === 'preparing' && scope.source.kind === 'live') {
+        if (scope.hasClipPlanner === false) {
+          const line = 'A clip could not be made for this change.'
+          scope.store.markSnipFallback(target.key, raw.review_cycle_id, rv, line)
+          const updated = scope.store.snipRequest(target.key, raw.review_cycle_id, rv)!
+          scope.invalidate([target.key])
+          return tinsnipsSnipAnswerSchema.parse(updated)
+        }
+        scope.store.enqueueClipJob({
+          card_key: target.key,
+          review_cycle_id: raw.review_cycle_id,
+          packet_version: raw.packet_version,
+          result_version: rv,
+          priority: 1,
+          nowIso: saved.requested_at,
+        })
+        scope.onSnipQueued?.(target.key)
+      }
+      scope.invalidate([target.key])
+      return tinsnipsSnipAnswerSchema.parse(saved)
+    })()
+
+    this.snipRunning.set(request.operation_id, { cardKey: request.card_key, promise: run })
+    try {
+      return await run
+    } finally {
+      if (this.snipRunning.get(request.operation_id)?.promise === run) {
+        this.snipRunning.delete(request.operation_id)
+      }
     }
-    scope.invalidate([target.key])
-    return tinsnipsSnipAnswerSchema.parse(saved)
   }
 
   async read(id: string, login: string, req: IncomingMessage) {
@@ -248,6 +293,20 @@ export class Actions {
       return kind === 'selection' ? previous.scope.store.selection(previous.entry.answer.selection_id!)
         : this.read(id, login, req)
     }
+    let releaseDeciding: (() => void) | null = null
+    if (kind === 'skip') {
+      const request = tinsnipsSkipRequestSchema.parse(input)
+      releaseDeciding = this.trackDeciding(request.scope, [request.card_key])
+    } else if (kind === 'approve') {
+      const request = tinsnipsApproveRequestSchema.parse(input)
+      for (const [scopeName, scopeObj] of Object.entries(this.scopes) as Array<[TinsnipsScope, Scope]>) {
+        const selection = tinsnipsSelectionAnswerSchema.safeParse(scopeObj.store.selection(request.selection_id))
+        if (selection.success) {
+          releaseDeciding = this.trackDeciding(scopeName, selection.data.items.map(item => item.card_key))
+          break
+        }
+      }
+    }
     const run = this.execute(kind, input, login, req)
     this.running.set(id, run)
     this.activeMeta.set(id, { login, kind })
@@ -262,6 +321,7 @@ export class Actions {
       }
       throw error
     } finally {
+      releaseDeciding?.()
       this.running.delete(id)
       this.activeMeta.delete(id)
     }

@@ -497,7 +497,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
 
     // DEMO-404 (visual) should automatically get a clip in Individual without Make Snip; DEMO-401, 402, 403, 405 are simple -> Bulk (0 auto-clip runs for them)
     expect(executionOrder.filter(x => x.startsWith('clip:'))).toEqual(['clip:DEMO-404'])
-    const qAfterIntake = (await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live')).json.data as TinsnipsQueueAnswer
+    const qAfterIntake = (await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')).json.data as TinsnipsQueueAnswer
     const c404 = qAfterIntake.cards.find(c => c.card_key === 'DEMO-404')!
     expect(c404.bucket).toBe('needs_input')
     expect(c404.has_clip).toBe(true)
@@ -514,7 +514,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     }
     await api.intake!.waitForIdle()
 
-    const qAfterSnips = (await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live')).json.data as TinsnipsQueueAnswer
+    const qAfterSnips = (await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')).json.data as TinsnipsQueueAnswer
     const row401 = qAfterSnips.cards.find(c => c.card_key === 'DEMO-401')!
     const row402 = qAfterSnips.cards.find(c => c.card_key === 'DEMO-402')!
     const row403 = qAfterSnips.cards.find(c => c.card_key === 'DEMO-403')!
@@ -552,7 +552,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     fakeDay = '2026-12-27'
     api.intake!.wake()
     await api.intake!.waitForIdle()
-    const qNextDay = (await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live')).json.data as TinsnipsQueueAnswer
+    const qNextDay = (await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')).json.data as TinsnipsQueueAnswer
     expect(qNextDay.cards.find(c => c.card_key === 'DEMO-405')?.snip_state).toBe('ready')
 
     // Also test explicit alternation when reviews & clips wait in the same queue

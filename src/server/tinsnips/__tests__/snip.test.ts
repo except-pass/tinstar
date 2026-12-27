@@ -465,3 +465,326 @@ it('returns saved snip row on operation replay when board read fails, and overla
   })
   expect(servedRestored.answer.counts.gathering).toBe(servedMemory.answer.counts.gathering)
 })
+
+it('gives identical result_version across attachment link rewrites, handles concurrent snip replays, and serves non-current snapshots fast with guards', async () => {
+  const { root, call, liveStore, liveBacked } = await setupLiveAndIsolated(true)
+  const phoneAuth = { ip: phone, login: 'demo' }
+
+  // 1. Verdict citing an attachment link -> Make Snip -> recoverPreparingSnips() keeps one version, 200 replay, no topic, 1 clip job.
+  const pkt202 = liveBacked['packets']
+    ? (liveBacked as unknown as { packets: typeof fixture.cards[number]['packet'][] }).packets.find(p => p.card_key === 'DEMO-202')!
+    : fixture.cards.find(c => c.packet.card_key === 'DEMO-202')!.packet
+  const origVerdict = liveStore.latestVerdict('DEMO-202')!
+  const origFindings = (origVerdict.findings as Array<{ criterion_id: string; state: string; basis: string; verifier: string; checked_at: string; evidence_ids: string[]; note: string }>)
+  const rawVerdict = {
+    ...origVerdict,
+    findings: origFindings.map((f, i) => i === 0
+      ? { ...f, note: 'Checked http://127.0.0.1:4100/api/reconciliation/attachments?card_id=jira:1&attachment_id=att-1 on device.' }
+      : f),
+  }
+  liveStore.completeIntakeResult({
+    versionKey: intakeVersionKey(pkt202),
+    packet: pkt202,
+    verdict: rawVerdict,
+    secondLook: {
+      card_key: 'DEMO-202',
+      review_cycle_id: rawVerdict.review_cycle_id,
+      packet_version: rawVerdict.packet_version,
+      verdict_logged_at: rawVerdict.logged_at,
+      model: 'test-model',
+      sandbox: 'read-only',
+      checked_at: rawVerdict.logged_at,
+      tokens: { input: 1, output: 1, cached: 0, total: 2 },
+      criteria: pkt202.plan.map(c => ({ criterion_id: c.criterion_id, confirmed: true, note: 'Verified.' })),
+      line_supported: true,
+      line_concern: null,
+      concerns: [],
+      summary: 'Verified.',
+    },
+    inspectorTokens: null,
+    nowIso: rawVerdict.logged_at,
+  })
+
+  const qBefore = tinsnipsQueueOkSchema.parse((await call('queue?scope=live&wait=1', undefined, phoneAuth)).json).data
+  const row202 = qBefore.cards.find(c => c.card_key === 'DEMO-202')!
+  const firstSnip = await call('snip', {
+    scope: 'live',
+    card_key: 'DEMO-202',
+    operation_id: 'op-att-link-1',
+    review_cycle_id: row202.review_cycle_id,
+    result_version: row202.result_version,
+    packet_version: row202.packet_version,
+  }, phoneAuth)
+  expect(firstSnip.status).toBe(200)
+  const firstSnipData = tinsnipsSnipOkSchema.parse(firstSnip.json).data
+
+  const { IntakeWorker } = await import('../intake')
+  const worker = new IntakeWorker(liveBacked, liveStore, { root, reviewsEnabled: true })
+  worker.recoverPreparingSnips()
+
+  const storedAfterRecover = liveStore.preparingSnipInCycle('DEMO-202', row202.review_cycle_id!)!
+  expect(storedAfterRecover.result_version).toBe(row202.result_version)
+
+  const replayAfterRecover = await call('snip', {
+    scope: 'live',
+    card_key: 'DEMO-202',
+    operation_id: 'op-att-link-1',
+    review_cycle_id: row202.review_cycle_id,
+    result_version: row202.result_version,
+    packet_version: row202.packet_version,
+  }, phoneAuth)
+  expect(replayAfterRecover.status).toBe(200)
+  expect(tinsnipsSnipOkSchema.parse(replayAfterRecover.json).data.result_version).toBe(row202.result_version)
+  expect(tinsnipsSnipOkSchema.parse(replayAfterRecover.json).data).toEqual(firstSnipData)
+
+  const qAfterRecover = tinsnipsQueueOkSchema.parse((await call('queue?scope=live&wait=1', undefined, phoneAuth)).json).data
+  expect((qAfterRecover.topics ?? []).flatMap(t => t.cards).some(c => c.card_key === 'DEMO-202')).toBe(false)
+  expect((liveStore.db.prepare("SELECT COUNT(*) AS n FROM clip_jobs WHERE card_key = 'DEMO-202'").get() as { n: number }).n).toBe(1)
+
+  // 2. Concurrent duplicate Make Snip while board read is held -> both 200, 1 snip row, 1 clip job.
+  liveStore.db.prepare('DELETE FROM snip_requests').run()
+  liveStore.db.prepare('DELETE FROM clip_jobs').run()
+  const row203 = qBefore.cards.find(c => c.card_key === 'DEMO-203')!
+  let markEntered!: () => void
+  const entered = new Promise<void>(resolve => { markEntered = resolve })
+  let releaseRead!: () => void
+  const heldRead = new Promise<void>(resolve => { releaseRead = resolve })
+  const origReadPacket = liveBacked.readPacket.bind(liveBacked)
+  liveBacked.readPacket = async target => {
+    if (target.key === 'DEMO-203') {
+      markEntered()
+      await heldRead
+    }
+    return origReadPacket(target)
+  }
+
+  const req1 = call('snip', {
+    scope: 'live',
+    card_key: 'DEMO-203',
+    operation_id: 'op-concurrent-203',
+    review_cycle_id: row203.review_cycle_id,
+    result_version: row203.result_version,
+    packet_version: row203.packet_version,
+  }, phoneAuth)
+  await entered
+  const req2 = call('snip', {
+    scope: 'live',
+    card_key: 'DEMO-203',
+    operation_id: 'op-concurrent-203',
+    review_cycle_id: row203.review_cycle_id,
+    result_version: row203.result_version,
+    packet_version: row203.packet_version,
+  }, phoneAuth)
+  releaseRead()
+  const [res1, res2] = await Promise.all([req1, req2])
+  liveBacked.readPacket = origReadPacket
+  expect(res1.status).toBe(200)
+  expect(res2.status).toBe(200)
+  expect(tinsnipsSnipOkSchema.parse(res1.json).data).toEqual(tinsnipsSnipOkSchema.parse(res2.json).data)
+  expect((liveStore.db.prepare("SELECT COUNT(*) AS n FROM snip_requests WHERE card_key = 'DEMO-203'").get() as { n: number }).n).toBe(1)
+  expect((liveStore.db.prepare("SELECT COUNT(*) AS n FROM clip_jobs WHERE card_key = 'DEMO-203'").get() as { n: number }).n).toBe(1)
+
+  // 3. Last list not current + board read held back -> fast answer with refreshing: true, no accepted card, no old topic entry; complete after release.
+  liveStore.db.prepare('DELETE FROM snip_requests').run()
+  liveStore.db.prepare('DELETE FROM clip_jobs').run()
+  const initialSnap = tinsnipsQueueOkSchema.parse((await call('queue?scope=live&wait=1', undefined, phoneAuth)).json).data
+  const fresh203 = initialSnap.cards.find(c => c.card_key === 'DEMO-203')!
+  const selRes = await call('selection', {
+    scope: 'live',
+    operation_id: 'op-sel-i3',
+    snapshot_id: initialSnap.snapshot_id,
+    purpose: 'topic',
+    filter: null,
+    items: [{
+      card_key: 'DEMO-203',
+      packet_version: fresh203.packet_version,
+      text_version: fresh203.text_version,
+      result_version: fresh203.result_version,
+      comment_marks: fresh203.comment_marks,
+      verdict_at: fresh203.verdict_at,
+      question: fresh203.owner_question,
+    }],
+  }, phoneAuth)
+  const selId = tinsnipsSelectionOkSchema.parse(selRes.json).data.selection_id
+  const appRes = await call('approve', {
+    scope: 'live',
+    operation_id: 'op-app-i3',
+    selection_id: selId,
+    confirmed: true,
+    snapshot_id: initialSnap.snapshot_id,
+    purpose: 'topic',
+    items: [{
+      card_key: 'DEMO-203',
+      packet_version: fresh203.packet_version,
+      text_version: fresh203.text_version,
+      result_version: fresh203.result_version,
+      comment_marks: fresh203.comment_marks,
+      verdict_at: fresh203.verdict_at,
+      question: fresh203.owner_question,
+    }],
+  }, phoneAuth)
+  expect(tinsnipsOperationOkSchema.parse(appRes.json).data.items[0]?.result).toBe('accepted')
+
+  // Also change DEMO-202 verdict so the last snapshot is no longer current.
+  const newVerdict202 = {
+    ...rawVerdict,
+    logged_at: '2026-12-27T05:00:00Z',
+    short_reason: 'Updated check.',
+  }
+  liveStore.completeIntakeResult({
+    versionKey: intakeVersionKey(pkt202),
+    packet: pkt202,
+    verdict: newVerdict202,
+    secondLook: {
+      card_key: 'DEMO-202',
+      review_cycle_id: newVerdict202.review_cycle_id,
+      packet_version: newVerdict202.packet_version,
+      verdict_logged_at: newVerdict202.logged_at,
+      model: 'test-model',
+      sandbox: 'read-only',
+      checked_at: newVerdict202.logged_at,
+      tokens: { input: 1, output: 1, cached: 0, total: 2 },
+      criteria: pkt202.plan.map(c => ({ criterion_id: c.criterion_id, confirmed: true, note: 'Verified.' })),
+      line_supported: true,
+      line_concern: null,
+      concerns: [],
+      summary: 'Verified.',
+    },
+    inspectorTokens: null,
+    nowIso: newVerdict202.logged_at,
+  })
+
+  let releaseBoard!: () => void
+  const heldBoard = new Promise<void>(resolve => { releaseBoard = resolve })
+  const origList = liveBacked.listReviewCards.bind(liveBacked)
+  liveBacked.listReviewCards = async () => {
+    await heldBoard
+    return origList()
+  }
+
+  const t0 = Date.now()
+  const fastResp = tinsnipsQueueOkSchema.parse((await call('queue?scope=live', undefined, phoneAuth)).json).data
+  expect(Date.now() - t0).toBeLessThan(1500)
+  expect(fastResp.refreshing).toBe(true)
+  expect(fastResp.cards.some(c => c.card_key === 'DEMO-203')).toBe(false)
+  expect((fastResp.topics ?? []).flatMap(t => t.cards).some(c => c.card_key === 'DEMO-203')).toBe(false)
+  expect((fastResp.topics ?? []).flatMap(t => t.cards).some(c => c.card_key === 'DEMO-202')).toBe(false)
+  expect(fastResp.cards.find(c => c.card_key === 'DEMO-202')).toMatchObject({
+    topic: null,
+    eligible: false,
+    bucket: 'gathering',
+  })
+
+  releaseBoard()
+  const fullResp = tinsnipsQueueOkSchema.parse((await call('queue?scope=live&wait=1', undefined, phoneAuth)).json).data
+  liveBacked.listReviewCards = origList
+  expect(fullResp.refreshing).not.toBe(true)
+  expect(fullResp.cards.some(c => c.card_key === 'DEMO-203')).toBe(false)
+  expect((fullResp.topics ?? []).flatMap(t => t.cards).some(c => c.card_key === 'DEMO-202')).toBe(true)
+
+  // 4. store.decidedCardKeys rules:
+  // - accepted long ago + same packet_version + new review_cycle_id -> shown
+  // - uncertain + newer list (op started before list taken_at) -> shown
+  // - accepted just now + old list (same cycle, op within 10m cutoff) -> not shown
+  const nowMs = Date.now()
+  const listOldIso = new Date(nowMs - 30_000).toISOString()
+  const listNewIso = new Date(nowMs + 30_000).toISOString()
+  const opLongAgoIso = new Date(nowMs - 20 * 60_000).toISOString()
+  const opBeforeNewListIso = new Date(nowMs).toISOString()
+  const opJustNowIso = new Date(nowMs).toISOString()
+
+  liveStore.saveOperation('op-old-cycle-same-pv', {
+    answer: {
+      operation_id: 'op-old-cycle-same-pv',
+      kind: 'approve',
+      selection_id: 'sel-old',
+      approved_by: 'demo',
+      recommended_by: 'Inspector',
+      recorded_at: opLongAgoIso,
+      reconciled: true,
+      live_write: false,
+      approval: {
+        operation_id: 'op-old-cycle-same-pv',
+        selection_id: 'sel-old',
+        approved_by: 'demo',
+        recommended_by: 'Inspector',
+        approved_at: opLongAgoIso,
+        items: [{
+          card_key: 'DEMO-810',
+          review_cycle_id: 'rc-old',
+          packet_version: 'pkt-reopened',
+          destination: 'Done',
+          result: 'accepted',
+        }],
+      },
+      skip: null,
+      review: null,
+      items: [{ card_key: 'DEMO-810', card_title: 'Reopened card', question: null, approval_text: null, result: 'accepted', reason: null, receipt: 'r', destination: 'Done', read_back_at: opLongAgoIso }],
+    } as never,
+  })
+  expect(liveStore.decidedCardKeys([{ card_key: 'DEMO-810', review_cycle_id: 'rc-new' }], listOldIso).has('DEMO-810')).toBe(false)
+
+  liveStore.saveOperation('op-uncertain-before-new-list', {
+    answer: {
+      operation_id: 'op-uncertain-before-new-list',
+      kind: 'approve',
+      selection_id: 'sel-unc',
+      approved_by: 'demo',
+      recommended_by: 'Inspector',
+      recorded_at: opBeforeNewListIso,
+      reconciled: false,
+      live_write: true,
+      approval: {
+        operation_id: 'op-uncertain-before-new-list',
+        selection_id: 'sel-unc',
+        approved_by: 'demo',
+        recommended_by: 'Inspector',
+        approved_at: opBeforeNewListIso,
+        items: [{
+          card_key: 'DEMO-811',
+          review_cycle_id: 'rc-811',
+          packet_version: 'pkt-811',
+          destination: 'Done',
+          result: 'uncertain',
+        }],
+      },
+      skip: null,
+      review: null,
+      items: [{ card_key: 'DEMO-811', card_title: 'Uncertain card', question: null, approval_text: null, result: 'uncertain', reason: 'Wait', receipt: null, destination: 'Done', read_back_at: null }],
+    } as never,
+  })
+  // Newer list (taken after uncertain op) shows DEMO-811; older list hides it
+  expect(liveStore.decidedCardKeys([{ card_key: 'DEMO-811', review_cycle_id: 'rc-811' }], listNewIso).has('DEMO-811')).toBe(false)
+  expect(liveStore.decidedCardKeys([{ card_key: 'DEMO-811', review_cycle_id: 'rc-811' }], listOldIso).has('DEMO-811')).toBe(true)
+
+  liveStore.saveOperation('op-accepted-just-now', {
+    answer: {
+      operation_id: 'op-accepted-just-now',
+      kind: 'approve',
+      selection_id: 'sel-now',
+      approved_by: 'demo',
+      recommended_by: 'Inspector',
+      recorded_at: opJustNowIso,
+      reconciled: true,
+      live_write: true,
+      approval: {
+        operation_id: 'op-accepted-just-now',
+        selection_id: 'sel-now',
+        approved_by: 'demo',
+        recommended_by: 'Inspector',
+        approved_at: opJustNowIso,
+        items: [{
+          card_key: 'DEMO-812',
+          review_cycle_id: 'rc-812',
+          packet_version: 'pkt-812',
+          destination: 'Done',
+          result: 'accepted',
+        }],
+      },
+      skip: null,
+      review: null,
+      items: [{ card_key: 'DEMO-812', card_title: 'Accepted now card', question: null, approval_text: null, result: 'accepted', reason: null, receipt: 'r', destination: 'Done', read_back_at: opJustNowIso }],
+    } as never,
+  })
+  expect(liveStore.decidedCardKeys([{ card_key: 'DEMO-812', review_cycle_id: 'rc-812' }], listOldIso).has('DEMO-812')).toBe(true)
+})

@@ -52,6 +52,7 @@ import { loadTinsnipsConfigSync, liveActionAllowed } from './config'
 import { preparedChapter, preparedClip } from './prepared'
 import { groupTopics, type TopicEntry } from './topics'
 import { evaluateBulkRule } from './bulkRule'
+import { canonicalVerdictForHash } from './verdictMedia'
 
 interface Waiting { key: string; go: () => void }
 let sourceReads = 0
@@ -200,7 +201,7 @@ export function cardHold(packet: ReviewPacket, own?: TinsnipsHold | null): Tinsn
 }
 
 export function resultVersion(verdict: ReviewerVerdictRef | null, release?: OpenRelease) {
-  return createHash('sha256').update(JSON.stringify([verdict, release])).digest('hex')
+  return createHash('sha256').update(JSON.stringify([canonicalVerdictForHash(verdict), release])).digest('hex')
 }
 
 export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0] & {

@@ -7,6 +7,7 @@ import { getConfigRoot } from '../configRoot'
 import type { EvidenceRequest, ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import type { TinsnipsFollowUpItem, TinsnipsFollowUpKind, TinsnipsReviewRun, TinsnipsChapter, TinsnipsOperationAnswer, TinsnipsSkipRequest, TinsnipsSnipAnswer, TinsnipsSnipState } from '../../shared/tinsnipsApi'
 import type { SecondLookResult } from './secondLook'
+import { rewriteVerdictAttachmentLinksJson } from './verdictMedia'
 import { textVersion } from './savedInput'
 import { hasAllComments } from './topics'
 
@@ -774,6 +775,67 @@ export class TinsnipsStore {
     }
   }
 
+  decidedCardKeys(cards: Array<{ card_key: string; review_cycle_id?: string | null }>, takenAtIso: string): Set<string> {
+    const cycleByKey = new Map(cards.map(card => [card.card_key, card.review_cycle_id ?? null]))
+    const decided = new Set<string>()
+    const parsedTaken = Date.parse(takenAtIso)
+    const cutoffIso = Number.isFinite(parsedTaken)
+      ? new Date(parsedTaken - 10 * 60_000).toISOString()
+      : takenAtIso
+    const rows = this.db.prepare(`
+      SELECT payload FROM operations
+      WHERE json_extract(payload, '$.answer.kind') IN ('approve', 'skip')
+        AND COALESCE(
+          json_extract(payload, '$.answer.recorded_at'),
+          json_extract(payload, '$.answer.started_at'),
+          json_extract(payload, '$.answer.approval.approved_at')
+        ) >= ?
+    `).all(cutoffIso) as Array<{ payload: string }>
+    for (const row of rows) {
+      try {
+        const parsed = JSON.parse(row.payload) as {
+          request?: { review_cycle_id?: string; path?: string }
+          answer?: TinsnipsOperationAnswer & { started_at?: string }
+        }
+        const answer = parsed.answer
+        if (!answer || (answer.kind !== 'approve' && answer.kind !== 'skip')) continue
+        const opStartedAt = answer.recorded_at ?? answer.started_at ?? answer.approval?.approved_at ?? ''
+        if (!opStartedAt) continue
+        if (answer.kind === 'approve') {
+          const opCycles = new Map<string, string | null>()
+          for (const item of (answer.approval?.items ?? []) as Array<{ card_key: string; review_cycle_id?: string | null }>) {
+            opCycles.set(item.card_key, item.review_cycle_id ?? null)
+          }
+          for (const item of answer.items) {
+            if (item.result === 'failed' || !cycleByKey.has(item.card_key)) continue
+            if (item.result === 'accepted') {
+              const cardCycle = cycleByKey.get(item.card_key)
+              const opCycle = opCycles.get(item.card_key)
+              if (cardCycle && opCycle === cardCycle && opStartedAt >= cutoffIso) decided.add(item.card_key)
+            } else if (item.result === 'uncertain' && opStartedAt > takenAtIso) {
+              decided.add(item.card_key)
+            }
+          }
+        } else {
+          const skipInfo = answer.skip as { path?: string } | null | undefined
+          const path = skipInfo?.path ?? parsed.request?.path
+          if (path !== 'request_changes') continue
+          const opCycle = parsed.request?.review_cycle_id ?? null
+          for (const item of answer.items) {
+            if (item.result === 'failed' || !cycleByKey.has(item.card_key)) continue
+            if (item.result === 'skipped') {
+              const cardCycle = cycleByKey.get(item.card_key)
+              if (cardCycle && opCycle === cardCycle && opStartedAt >= cutoffIso) decided.add(item.card_key)
+            } else if (item.result === 'uncertain' && opStartedAt > takenAtIso) {
+              decided.add(item.card_key)
+            }
+          }
+        }
+      } catch { /* ignore malformed historical rows */ }
+    }
+    return decided
+  }
+
   snipRequestByOperation(operationId: string): (TinsnipsSnipAnswer & { fallback_line?: string | null }) | null {
     const row = this.db.prepare(`
       SELECT card_key, review_cycle_id, result_version, packet_version, operation_id, requested_at, state, fallback_line
@@ -1210,8 +1272,7 @@ export class TinsnipsStore {
     `).get(cardKey) as { payload: string } | undefined
     if (!row) return null
     // Inspector opens files through an internal address that the page cannot use.
-    const payload = row.payload.replace(/(?:https?:\/\/[^"\s\\]*?)?\/api\/reconciliation\/attachments\?card_id=[^"&\s\\]*&attachment_id=([\w%.-]+)/g,
-      (_, id: string) => `/api/tinsnips/media/${encodeURIComponent(cardKey)}/${id}`)
+    const payload = rewriteVerdictAttachmentLinksJson(cardKey, row.payload)
     const verdict = JSON.parse(payload) as ReviewerVerdictRef
     // A key reused for another record must not inherit the saved review.
     if (released && released[cardKey] !== verdict.logged_at && !this.isIntakeVerdict(cardKey, verdict.logged_at)) return null
@@ -1382,9 +1443,13 @@ export class TinsnipsStore {
   }
 
   latestSnapshot(scope: string): { snapshot_id: string; payload: unknown } | null {
-    const row = this.db.prepare(`
+    const active = this.db.prepare(`
       SELECT snapshot_id, payload FROM snapshots WHERE scope = ? ORDER BY taken_at DESC LIMIT 1
     `).get(scope) as { snapshot_id: string; payload: string } | undefined
-    return row ? { snapshot_id: row.snapshot_id, payload: JSON.parse(row.payload) } : null
+    if (active) return { snapshot_id: active.snapshot_id, payload: JSON.parse(active.payload) }
+    const expired = this.db.prepare(`
+      SELECT snapshot_id, payload FROM snapshots WHERE scope = 'expired' AND snapshot_id LIKE ? ORDER BY taken_at DESC LIMIT 1
+    `).get(`snap-${scope}-%`) as { snapshot_id: string; payload: string } | undefined
+    return expired ? { snapshot_id: expired.snapshot_id, payload: JSON.parse(expired.payload) } : null
   }
 }

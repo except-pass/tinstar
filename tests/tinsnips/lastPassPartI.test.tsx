@@ -591,4 +591,99 @@ describe('Part I UI repairs', () => {
     }
     expect(new Set(assigned.map(p => `${p.icon}:${p.color}`)).size).toBeGreaterThan(1)
   })
+
+  it('polls again within a few seconds while refreshing stays true after a failed refresh', async () => {
+    vi.useFakeTimers()
+    const card = makeTopicCard('DEMO-990', 'Fast refresh topic card', 'Checkout')
+    const refreshingQueue = { ...makeQueue([{ name: 'Checkout', cards: [card] }], []), refreshing: true }
+    const completeQueue = { ...makeQueue([{ name: 'Checkout', cards: [card] }], []), refreshing: false }
+    let calls = 0
+    const client = new PartIClient(refreshingQueue)
+    client.onLoadQueue = async () => {
+      calls += 1
+      if (calls === 1) return structuredClone(refreshingQueue)
+      if (calls === 2) throw new Error('temporary network drop')
+      return structuredClone(completeQueue)
+    }
+
+    render(<TinSnipsApp client={client} />)
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(calls).toBe(2)
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    expect(calls).toBeGreaterThanOrEqual(3)
+    expect(screen.getByText('Fast refresh topic card')).toBeInTheDocument()
+  })
+
+  it('reserves video aspect ratio immediately (known picture size or 16 / 10 default) so play controls never overlap caption', async () => {
+    const baseDetail = makeDetail('DEMO-991', 'Clip frame reserved')
+    baseDetail.media = {
+      kind: 'video',
+      originalSrc: '/api/tinsnips/media/DEMO-991/orig',
+      clipSrc: '/api/tinsnips/media/DEMO-991/clip',
+      label: 'clip.mp4',
+      caption: 'Caption line below video.',
+      sourceState: 'available',
+      sourceNote: null,
+      chapterUnavailable: false,
+    }
+    baseDetail.chapters = [{
+      id: 'ch-1',
+      title: 'Step 1',
+      startS: 0,
+      originalStartS: 0,
+      originalEndS: 5,
+      originalOffsetS: 0,
+      durationS: 5,
+      originalSrc: '/api/tinsnips/media/DEMO-991/orig',
+      clipSrc: '/api/tinsnips/media/DEMO-991/clip',
+      poster: '/api/tinsnips/media/DEMO-991/prepared-poster',
+      decisiveMoment: null,
+      fallbackText: null,
+      narrated: true,
+      criterionIds: [],
+      captions: [{ startS: 0, endS: 5, text: 'Caption line below video.' }],
+      narrationCues: [],
+      silentStretches: [],
+      blocks: [],
+    }]
+    const row = makeRow('DEMO-991', 'Clip frame reserved', {
+      topic: null,
+      group: 'needs_input',
+      line: 'Clip keeps its height while poster loads.',
+      hasClip: true,
+      snipState: 'ready',
+    })
+
+    const detailSized = structuredClone(baseDetail)
+    detailSized.id = 'DEMO-992'
+    detailSized.chapters[0]!.width = 720
+    detailSized.chapters[0]!.height = 1280
+    const rowSized = makeRow('DEMO-992', 'Sized clip frame', {
+      topic: null,
+      group: 'needs_input',
+      line: 'Sized clip uses known picture dimensions.',
+      hasClip: true,
+      snipState: 'ready',
+    })
+
+    const client = new PartIClient(makeQueue([], [row, rowSized]), {
+      'DEMO-991': baseDetail,
+      'DEMO-992': detailSized,
+    })
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Clip keeps its height while poster loads/ }))
+
+    const dialog1 = await screen.findByRole('dialog')
+    const video1 = dialog1.querySelector('video')!
+    expect(video1.style.aspectRatio).toBe('16 / 10')
+
+    fireEvent.click(within(dialog1).getByRole('button', { name: 'Close' }))
+    fireEvent.click(screen.getByRole('button', { name: /Sized clip uses known picture dimensions/ }))
+    const dialog2 = await screen.findByRole('dialog')
+    await waitFor(() => expect(dialog2.querySelector('video')).not.toBeNull())
+    const video2 = dialog2.querySelector('video')!
+    expect(video2.style.aspectRatio).toBe('720 / 1280')
+  })
 })

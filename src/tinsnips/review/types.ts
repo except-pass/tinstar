@@ -110,6 +110,8 @@ export interface TimedText {
 export interface ChapterView {
   originalSrc: string | null
   clipSrc: string | null
+  width?: number | null
+  height?: number | null
   durationS: number
   decisiveMoment: string | null
   id: string
@@ -118,7 +120,7 @@ export interface ChapterView {
   originalStartS: number | null
   originalEndS: number | null
   originalOffsetS: number
-  stills?: Array<{ src: string; label: string }>
+  stills?: Array<{ src: string; label: string; width?: number | null; height?: number | null }>
   poster: string | null
   fallbackText: string | null
   narrated: boolean
@@ -133,6 +135,8 @@ export interface MediaView {
   kind: 'video' | 'image' | 'none'
   originalSrc: string | null
   clipSrc: string | null
+  width?: number | null
+  height?: number | null
   label: string
   caption: string | null
   sourceState: SourceState

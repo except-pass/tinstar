@@ -233,6 +233,14 @@ export function DetailView({
     : pictures.length > 1 && card.media.kind === 'image' ? 'Picture' : card.media.label
   const shot = still ?? leadPictures[picture] ?? leadPictures[0]
   const shotSrc = sameOriginMediaUrl(shot?.src ?? null)
+  const sizedSource = [
+    playback === 'clip' ? activeChapter : null,
+    still,
+    card.media,
+  ].find(item => Boolean(item?.width && item.width > 0 && item.height && item.height > 0))
+  const videoAspectRatio = sizedSource?.width && sizedSource?.height
+    ? `${sizedSource.width} / ${sizedSource.height}`
+    : '16 / 10'
   const hasVisual = mediaSrc || shotSrc || formatBlocks.some(block =>
     block.format !== 'measurement' && block.format !== 'sequence')
   const missing = 'No recording or picture on this card.'
@@ -475,6 +483,7 @@ export function DetailView({
                         setFailure({ src: mediaSrc, reason: card.media.sourceNote ?? reason })
                       }}
                       ref={videoRef}
+                      style={{ aspectRatio: videoAspectRatio }}
                       playsInline
                       controls={player !== 'initial'}
                       muted={Boolean(soundMuted)}

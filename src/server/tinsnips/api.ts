@@ -76,8 +76,10 @@ export class TinsnipsApi {
       : null
     this.snapshots = {
       live: new SnapshotKeeper(store, async () => Boolean(liveSource.jiraTarget) && (await loadTinsnipsConfig(this.root)).liveActions, this.clips.service, root,
-        (targets, packets, complete) => this.intake?.observeListed(targets, packets, complete)),
-      isolated: new SnapshotKeeper(isolatedStore, () => Boolean(isolatedSource.jiraTarget), undefined, root),
+        (targets, packets, complete) => this.intake?.observeListed(targets, packets, complete),
+        () => this.actions.decidingKeys('live')),
+      isolated: new SnapshotKeeper(isolatedStore, () => Boolean(isolatedSource.jiraTarget), undefined, root,
+        undefined, () => this.actions.decidingKeys('isolated')),
     }
     this.cards = {
       live: new CardKeeper(liveSource, store, this.clips.service, root),

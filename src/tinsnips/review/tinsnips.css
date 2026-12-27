@@ -128,7 +128,7 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
 .reading figure{margin:0;min-width:0}
 .reading .viewer{background:#080a0f;border-radius:13px;overflow:hidden;position:relative;border:1px solid #323a46}
 .reading .viewer .stage{position:relative;background:#000}
-.reading video{display:block;width:100%;height:auto;max-height:min(38dvh,360px);object-fit:contain;background:#000;margin-inline:auto}
+.reading video{display:block;width:100%;height:auto;max-height:min(38dvh,360px);aspect-ratio:16/10;object-fit:contain;background:#000;margin-inline:auto}
 .reading .chapters{gap:5px;margin-top:9px}
 .reading .chapters button{font-size:.82rem;color:var(--dim);font-weight:550;flex:1;padding:6px 4px;min-height:36px;gap:6px}
 .reading .chapters button.active,.reading .choices button.active{background:#233830;color:var(--mint)}
