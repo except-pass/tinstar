@@ -152,3 +152,11 @@ it('keeps a picture visible when a recording is missing or denied', () => {
     expect(mapCardAnswer(answer).card.media).toMatchObject({ kind: 'image', originalSrc: answer.media[0]!.media_url, sourceState: 'available' })
   }
 })
+
+it('carries a current second_look_remark to the mapped card and drops it when stale', () => {
+  const answer = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[1]!)
+  answer.second_look_remark = 'See https://example.org/no-criteria/log.'
+  expect(mapCardAnswer(answer).card.secondLookRemark).toBe('See https://example.org/no-criteria/log.')
+  answer.verdict_currency = 'stale'
+  expect(mapCardAnswer(answer).card.secondLookRemark).toBeNull()
+})

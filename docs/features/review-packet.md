@@ -142,6 +142,11 @@ counts only as reported evidence. Only verified recommendations without an
 open question, hold, missing proof or concern qualify for Bulk. TinSnips
 groups them automatically. Neither check accepts a card.
 
+If the second reviewer confirms every criterion and supports the one-line
+summary, side remarks alone keep the card in **Individual** and out of **Bulk**.
+The card shows all remarks in one plain-text line above **more**. An unconfirmed
+criterion or an unsupported summary still sends the card to follow-up.
+
 For optional Inspector imports, set `tinsnips.results` to the absolute path
 of the folder containing `results.jsonl` and the corresponding
 `cards/<card-key>.json` exports. Imported results alone cannot put a card

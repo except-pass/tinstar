@@ -563,6 +563,7 @@ export async function buildQueueAnswer(input: {
         snipState: null,
         priorSnipRequested: input.store.hasSnipInCycle(target.key, packet.review_cycle_id),
       })
+      input.store.reconcileRemark(intakeRecord, preRule)
       if (preRule.bucket !== 'follow_up' && preRule.bucket !== 'in_work') {
         const carried = input.store.carryForwardPreparingSnip({
           card_key: target.key,
@@ -648,6 +649,7 @@ export async function buildQueueAnswer(input: {
         })
         : null
 
+    if (intakeRecord && intakeRule) input.store.reconcileRemark(intakeRecord, intakeRule)
     if (intakeRule?.bucket === 'bulk' && packet) {
       intakeTopics.set(target.key, {
         topic: intakeRule.topic,
@@ -900,6 +902,7 @@ export async function buildCardAnswer(input: {
       priorSnipRequested: priorSnip,
     })
     : null
+  if (intakeRecord && intakeRule) input.store.reconcileRemark(intakeRecord, intakeRule)
   const effectiveTopicLabel = intakeRecord?.topic ?? verdict?.topic
   const effectiveReviewLine = intakeRecord?.line ?? (verdict as { line?: string | null } | null)?.line ?? null
   const answer = tinsnipsCardAnswerSchema.parse({
@@ -948,6 +951,7 @@ export async function buildCardAnswer(input: {
     result_version: rv,
     approval_text: ranked.approvalText,
     open_text: fallbackLine ?? (intakeRule?.bucket === 'individual' ? intakeRule.openText : ranked.openText),
+    second_look_remark: intakeRule?.bucket === 'individual' ? intakeRule.secondLookRemark : null,
     approval_blocker: hidden ? null : ranked.blocker,
     worker_findings: raw.findings.filter(item => item.basis === 'reported'),
     checks: verdict && ranked.verdict_currency === 'current' ? inspectorChecks({ ...packet, plan: raw.plan }, verdict, media) : [],

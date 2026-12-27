@@ -406,6 +406,7 @@ export const tinsnipsCardAnswerSchema = z.object({
   approval_blocker: nullableText.optional(),
   approval_text: nullableText.optional(),
   open_text: nullableText.optional(),
+  second_look_remark: z.string().trim().min(1).nullish(),
   worker_findings: z.array(reviewFindingSchema).optional(),
   /** The findings of the current result. */
   checks: z.array(tinsnipsCheckSchema).optional(),

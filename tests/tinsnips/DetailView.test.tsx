@@ -147,4 +147,27 @@ describe('TinSnips detail screen', () => {
       vi.unstubAllEnvs()
     }
   })
+
+  it('shows the second check remark as one line in view without expanding more', async () => {
+    const client = new SampleTinSnipsClient()
+    const base = (await client.loadCard('DEMO-202')).card
+    const props = {
+      gathering: false, sample: false, actionsEnabled: true, changedMeanwhile: false,
+      stagedApproval: false, restore: null, busy: false, actionError: null,
+      receiptMessage: null,
+      onClose: vi.fn(), onSkip: vi.fn(), onApprove: vi.fn(), onStageApproval: vi.fn(),
+      onLeaveForEvidence: vi.fn(), onRestoreUsed: vi.fn(),
+    }
+    const { rerender } = render(
+      <DetailView {...props} card={{ ...base, secondLookRemark: 'See https://example.org/log and https://example.org/note.' }} />,
+    )
+    const remarkLine = screen.getByText(/Second check remark:/)
+    expect(remarkLine).toBeVisible()
+    expect(remarkLine).toHaveTextContent('Second check remark: See https://example.org/log and https://example.org/note.')
+    expect(remarkLine.querySelector('a')).toBeNull()
+    expect(remarkLine.closest('details')).toBeNull()
+
+    rerender(<DetailView {...props} card={{ ...base, secondLookRemark: null }} />)
+    expect(screen.queryByText(/Second check remark:/)).toBeNull()
+  })
 })

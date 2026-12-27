@@ -439,6 +439,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     approvalBlocker: answer.approval_blocker,
     reviewCycleId: packet.review_cycle_id,
     snipState: ((answer as { snip_state?: 'preparing' | 'ready' | 'fallback' | null }).snip_state ?? null),
+    secondLookRemark: answer.verdict_currency === 'current' ? answer.second_look_remark ?? null : null,
   }
 
   return {
