@@ -13,7 +13,7 @@ import { TinsnipsStore } from '../../store'
 import { LiveClips } from '../live'
 import type { Speak } from '../voice'
 import { seedAutomaticResult } from '../../__tests__/liveApi'
-import { demoMedia, demoPacket } from './demo'
+import { demoComment, demoMedia, demoPacket } from './demo'
 
 let root: string
 let store: TinsnipsStore
@@ -45,7 +45,12 @@ beforeEach(() => {
     { at_s: 40, label: 'Menu', source: 'demo contract' }, { at_s: 60, label: 'Lamp', source: 'demo contract' },
   ] } }))
   store = new TinsnipsStore(join(root, 'live.sqlite'))
-  packet = demoPacket()
+  packet = demoPacket({
+    evidence: [demoComment('5001', '', {
+      source: { kind: 'jira_attachment', id: '5001', url: null },
+      media: [{ kind: 'video', url: 'lamp.mp4', caption: 'lamp.mp4' }],
+    })],
+  })
   opened = []
 })
 afterEach(() => {

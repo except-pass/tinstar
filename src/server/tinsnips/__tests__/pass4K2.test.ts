@@ -705,6 +705,8 @@ describe('Part K2 server fixes', () => {
     expect(diagramArrowSchema.parse({ from: 'a', to: 'b', label: null })).toEqual({ from: 'a', to: 'b', label: null })
 
     const packet = makePacket('DEMO-K250', 'Video proof check')
+    packet.evidence[0]!.source = { kind: 'jira_attachment', id: 'm-after', url: null }
+    packet.evidence[0]!.media = [{ kind: 'video', url: 'after.mp4', caption: 'after.mp4' }]
     const verdict = makeVerdict(packet)
     const target = { key: packet.card_key, id: '250', title: packet.card_title }
     const mediaList = [

@@ -432,7 +432,7 @@ describe('Last pass Part E schemas and quote minting (E1-E2)', () => {
 
       expect(answer.media.map(m => m.media_id)).toEqual(['m-cur', 'm-old'])
       const mapped = mapCardAnswer(answer)
-      expect(mapped.card.recordings.map(r => r.label)).toEqual(['door-cur.mp4', 'door-old.mp4'])
+      expect(mapped.card.recordings.map(r => r.label)).toEqual(['door-cur.mp4'])
       expect(mapped.card.media.originalSrc).toBe('/api/tinsnips/media/DEMO-812/m-cur')
       expect(mapped.card.line).toBe(shortLine)
     } finally {
