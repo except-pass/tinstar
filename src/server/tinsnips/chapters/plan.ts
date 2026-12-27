@@ -89,24 +89,18 @@ export function proofBuildProvenance(input: {
   if (different) return { buildRevision: different, relation: 'different', confirmedCurrent: false }
   const same = builds.find(build => buildRelation(build, packet.build.revision) === 'same')
   if (same) return { buildRevision: same, relation: 'same', confirmedCurrent: true }
-  const secondLookMatches = Boolean(
-    secondLook
+  const findings = Array.isArray(verdict?.findings) ? verdict.findings as ReviewPacket['findings'] : []
+  const confirmedCurrent = Boolean(
+    verdict && secondLook
+    && verdict.review_cycle_id === packet.review_cycle_id
+    && verdict.packet_version === packet.packet_version
     && secondLook.review_cycle_id === packet.review_cycle_id
     && secondLook.packet_version === packet.packet_version
-    && (!verdict || secondLook.verdict_logged_at === verdict.logged_at),
+    && secondLook.verdict_logged_at === verdict.logged_at
+    && findings.some(f =>
+      evidence.some(ev => ev && f.evidence_ids.includes(ev.evidence_id))
+      && secondLook.criteria.some(c => c.criterion_id === f.criterion_id && c.confirmed)),
   )
-  const criteriaConfirmed = new Map<string, boolean>()
-  if (secondLookMatches && secondLook) {
-    for (const c of secondLook.criteria) criteriaConfirmed.set(c.criterion_id, c.confirmed)
-  }
-  const findings = [
-    ...(Array.isArray(verdict?.findings) ? verdict.findings as ReviewPacket['findings'] : []),
-    ...packet.findings,
-  ]
-  const confirmedCurrent = evidence.some(ev => {
-    if (!ev || !criteriaConfirmed.size) return false
-    return findings.some(f => f.evidence_ids.includes(ev.evidence_id) && criteriaConfirmed.get(f.criterion_id))
-  }) || (!evidence.some(Boolean) && item.current && !isUnstatedBuild(packet.build.revision))
   return { buildRevision: null, relation: 'unknown', confirmedCurrent }
 }
 

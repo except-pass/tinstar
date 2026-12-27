@@ -1171,7 +1171,10 @@ export async function runClipJobForCard(input: {
     ].filter(Boolean).join('\n')
 
     const sampledVisuals = await samplePlannerVisuals({
-      media,
+      media: media.map(item => ({
+        ...item,
+        current: proofBuildProvenance({ packet, verdict, secondLook: input.secondLook, media, item }).confirmedCurrent,
+      })),
       downloaded,
       probes,
       workDir,

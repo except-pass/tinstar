@@ -261,6 +261,7 @@ describe('Part L1 server, result and proof fixes', () => {
       }
     })
     const verdict = makeVerdict(packet)
+    packet.findings = [{ ...packet.findings[0]!, state: 'unknown', evidence_ids: ['ev-cur', 'shot.png', 'log.txt'] }]
     const proof = { packet, verdict, secondLook: makeSecondLook(packet, verdict), media }
     expect.soft(proofBuildProvenance({ ...proof, item: media[0]! }).confirmedCurrent).toBe(false)
     const result = verifyClipPlan({
@@ -276,9 +277,11 @@ describe('Part L1 server, result and proof fixes', () => {
     expect(result.kept).toEqual([])
   })
 
-  it('keeps the current picture in both the check and clip when six older recordings come first', async () => {
+  it.each(['rev-cur', 'unreported'])('keeps the %s picture in both the check and clip ahead of six older recordings', async revision => {
     const dir = makeRoot()
     const packet = makePacket()
+    packet.evidence[0]!.build_revision = revision
+    const verdict = makeVerdict(packet)
     const target = { id: 'sample', key: packet.card_key, title: packet.card_title }
     const source = new MemoryCardSource('live', [packet], null)
     const picture = makePng(dir)
@@ -293,7 +296,7 @@ describe('Part L1 server, result and proof fixes', () => {
       })
     }
     source.listMedia = async () => [...older, 'att-cur'].map(id => ({
-      media_id: id, card_key: packet.card_key, current: id === 'att-cur',
+      media_id: id, card_key: packet.card_key, current: id === 'att-cur' && revision === 'rev-cur',
       filename: id === 'att-cur' ? 'after.png' : id + '.mp4',
       mime_type: id === 'att-cur' ? 'image/png' : 'video/mp4',
       size_bytes: id === 'att-cur' ? picture.length : video.length, duration_s: null,
@@ -312,7 +315,7 @@ describe('Part L1 server, result and proof fixes', () => {
     }
     let planned: string[] = []
     await runClipJobForCard({
-      source, target, packet, verdict: makeVerdict(packet), cardKind: 'visual', dir, clipJobs,
+      source, target, packet, verdict, secondLook: makeSecondLook(packet, verdict), cardKind: 'visual', dir, clipJobs,
       chapters: new ChapterService({ dir }), resultVersion: 'sample',
       invokePlanner: async ({ images }) => {
         planned = (images ?? []).map(image => image.attachmentId)
