@@ -7,6 +7,8 @@ import { ownerDecision } from '../../shared/ownerDecision'
 import { approvalDestination } from './hold'
 import { buildRelation, isUnstatedBuild } from './chapters/plan'
 
+export const DUPLICATE_CRITERION_NOTE = 'Second look returned duplicate entries for this criterion.'
+
 export interface SecondLookCriterionConfirmation {
   review_cycle_id: string
   packet_version: string

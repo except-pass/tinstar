@@ -18,9 +18,10 @@ import {
 import { extractRecordedOwnerDecisions, extractRelayedOwnerAnswers } from '../inspector/reviewer/history'
 import { buildCompactSecondLookPayloads, citedEvidence, trimCommentsForPrompt } from '../inspector/reviewer/promptTrim'
 import type { OpenedImageAttachment, OpenedTextAttachment, RawWorkComment } from '../inspector/reviewer/types'
-import { DEFAULT_MAX_ATTACHMENT_BYTES, readBoundedTextFile, samplePlannerVisuals, streamMediaToFile } from './chapters/clipJob'
+import { DEFAULT_MAX_ATTACHMENT_BYTES, MAX_PLANNER_IMAGES, readBoundedTextFile, samplePlannerVisuals, streamMediaToFile } from './chapters/clipJob'
 import { buildRelation, isRecording, sourceBuild } from './chapters/plan'
 import { isTextFile } from './chapters/written'
+import { DUPLICATE_CRITERION_NOTE } from './inspectorPlan'
 import type { CardSource } from './source'
 
 export const secondLookDraftSchema = z.object({
@@ -107,13 +108,16 @@ export async function openSecondLookProof(
   packet: ReviewPacket,
   clipJobs?: ClipJobRunOptions,
 ): Promise<OpenedSecondLookProof> {
+  if (!source.listMedia && packet.evidence.some(item => item.source.kind === 'jira_attachment')) {
+    throw new Error('Attachment inventory unavailable')
+  }
+  const descriptors = await source.listMedia?.(target, packet) ?? []
   const workDir = mkdtempSync(join(tmpdir(), 'tinsnips-sl-proof-'))
   const textFiles: OpenedTextAttachment[] = []
   const images: OpenedImageAttachment[] = []
   const unopenedProof: Array<{ evidenceId: string; filename: string; reason: string }> = []
   const cleanup = () => rmSync(workDir, { recursive: true, force: true })
 
-  const descriptors = await source.listMedia?.(target, packet).catch(() => []) ?? []
   const cardDescriptors = descriptors.filter(item => item.card_key === packet.card_key)
   const evidenceIdFor = (item: TinsnipsMediaDescriptor) => {
     const matchingEv = packet.evidence.find(ev =>
@@ -139,16 +143,7 @@ export async function openSecondLookProof(
   for (const item of cardDescriptors) {
     const evidenceId = evidenceIdFor(item)
     evidenceIdByMediaId.set(item.media_id, evidenceId)
-    if (item.access !== 'available') {
-      unopenedProof.push({ evidenceId, filename: item.filename, reason: item.access_reason ?? 'Proof file is not accessible.' })
-      continue
-    }
     try {
-      const opened = await source.openMedia(target, item.media_id)
-      if (opened.closedReason || !opened.body || opened.status >= 400) {
-        unopenedProof.push({ evidenceId, filename: item.filename, reason: opened.closedReason ?? 'Proof file could not be opened.' })
-        continue
-      }
       const isText = isTextFile(item)
       const isImage = IMAGE_MIME.test(item.mime_type) || /\.(?:png|jpe?g|webp|gif)$/i.test(item.filename)
       const isVideo = isRecording(item)
@@ -161,16 +156,18 @@ export async function openSecondLookProof(
         continue
       }
 
+      if (item.access !== 'available') throw new Error(item.access_reason ?? 'Proof file is not accessible.')
+      const opened = await source.openMedia(target, item.media_id)
+      if (opened.closedReason || !opened.body || opened.status >= 400) {
+        throw new Error(opened.closedReason ?? 'Proof file could not be opened.')
+      }
       const safeName = item.media_id.replace(/[^\w.-]/g, '_')
       const defaultExt = isText ? '.txt' : isImage ? '.png' : '.mp4'
       const ext = item.filename.match(/(\.[a-z0-9]{1,8})$/i)?.[1] ?? defaultExt
       const filePath = join(workDir, `${safeName}${ext}`)
       mkdirSync(workDir, { recursive: true })
       const streamed = await streamMediaToFile(opened.body, filePath, DEFAULT_MAX_ATTACHMENT_BYTES)
-      if (!streamed.ok) {
-        unopenedProof.push({ evidenceId, filename: item.filename, reason: streamed.reason })
-        continue
-      }
+      if (!streamed.ok) throw new Error(streamed.reason)
 
       const capturedAt = typeof item.captured_at === 'string' ? item.captured_at : null
       if (isText) {
@@ -196,24 +193,18 @@ export async function openSecondLookProof(
         capturedAtByMediaId.set(item.media_id, capturedAt)
         visualMedia.push(item)
       } else {
-        try {
-          const probe = await probeRecording(filePath, clipJobs)
-          if (probe.duration_s <= 0) {
-            unopenedProof.push({ evidenceId, filename: item.filename, reason: 'Recording frames could not be extracted.' })
-            continue
-          }
-          downloaded.set(item.media_id, filePath)
-          bytesByMediaId.set(item.media_id, streamed.bytes)
-          capturedAtByMediaId.set(item.media_id, capturedAt)
-          probes[item.media_id] = probe
-          visualMedia.push(item)
-          recordingItems.push(item)
-        } catch {
-          unopenedProof.push({ evidenceId, filename: item.filename, reason: 'Recording frames could not be extracted.' })
-        }
+        const probe = await probeRecording(filePath, clipJobs)
+        if (probe.duration_s <= 0) throw new Error('Recording frames could not be extracted.')
+        downloaded.set(item.media_id, filePath)
+        bytesByMediaId.set(item.media_id, streamed.bytes)
+        capturedAtByMediaId.set(item.media_id, capturedAt)
+        probes[item.media_id] = probe
+        visualMedia.push(item)
+        recordingItems.push(item)
       }
     } catch (error) {
-      unopenedProof.push({ evidenceId, filename: item.filename, reason: error instanceof Error ? error.message : 'Proof read failed.' })
+      cleanup()
+      throw error
     }
   }
 
@@ -237,6 +228,9 @@ export async function openSecondLookProof(
       workDir,
       evidenceIdByMediaId,
       clipJobs,
+    }).catch(error => {
+      cleanup()
+      throw error
     })
     for (const entry of sampled) {
       images.push({
@@ -250,6 +244,10 @@ export async function openSecondLookProof(
     }
     for (const rec of recordingItems) {
       if (!sampled.some(s => s.mediaId === rec.media_id)) {
+        if (sampled.length < MAX_PLANNER_IMAGES) {
+          cleanup()
+          throw new Error('Recording frames could not be extracted.')
+        }
         unopenedProof.push({
           evidenceId: evidenceIdByMediaId.get(rec.media_id) ?? rec.media_id,
           filename: rec.filename,
@@ -438,7 +436,7 @@ export async function runSecondLook(input: {
       seen.add(entry.criterion_id)
       return true
     }).map(entry => (counts.get(entry.criterion_id) ?? 0) > 1
-      ? { ...entry, confirmed: false, note: 'Second look returned duplicate entries for this criterion.' }
+      ? { ...entry, confirmed: false, note: DUPLICATE_CRITERION_NOTE }
       : entry)
   }
   const unopened = input.unopenedProof ?? options.unopenedProof ?? []
@@ -451,6 +449,7 @@ export async function runSecondLook(input: {
     const plan = (input.verdict as { plan?: ReviewPacket['plan'] }).plan ?? input.packet.plan
     const findings = (input.verdict as { findings?: ReviewPacket['findings'] }).findings ?? input.packet.findings
     for (const entry of draft.criteria) {
+      if ((counts.get(entry.criterion_id) ?? 0) > 1) continue
       const evIds = new Set([
         ...findings.filter(f => f.criterion_id === entry.criterion_id).flatMap(f => f.evidence_ids),
         ...input.packet.evidence.filter(e => e.criterion_ids.includes(entry.criterion_id)).map(e => e.evidence_id),

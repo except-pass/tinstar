@@ -40,7 +40,7 @@ import { commandVoice, type Speak } from './voice'
 const MAX_SPOKEN_WORDS = 40
 const STILL_HOLD_MIN_S = 3.2
 const DIAGRAM_BOX_LIMIT = 4
-const MAX_PLANNER_IMAGES = 12
+export const MAX_PLANNER_IMAGES = 12
 export const DEFAULT_MAX_ATTACHMENT_BYTES = 128 * 1024 * 1024
 const MAX_TEXT_READ_BYTES = 131_072
 

@@ -40,7 +40,7 @@ export const inspect: Reviewer = async (source, target, packet, options = {}) =>
   const { record, deps } = options.prefetchedReviewerInput ?? await source.reviewerInput!(target)
   const card = record?.card
   const contract = record?.implementation_contract
-  const open = createReadOnlyEvidenceOpener({ ...deps, picturesPrefetched: Boolean(options.prefetchedProof), allowedProjects: cardProjects([target.key]) })
+  const open = createReadOnlyEvidenceOpener({ ...deps, prefetchedTextFiles: options.prefetchedProof?.textFiles, allowedProjects: cardProjects([target.key]) })
   const opened: ReviewPacket['evidence'] = []
   const proof = options.prefetchedProof
   const recordingFramesSupplied = Boolean(proof?.images.some(img => typeof img.timeS === 'number'))

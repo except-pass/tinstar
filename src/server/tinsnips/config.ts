@@ -30,7 +30,7 @@ export const tinsnipsConfigSchema = z.object({
   results: z.string().trim().min(1).optional(),
   intake: z.boolean().default(false),
   reviews_per_hour: z.number().int().min(0).max(1000).default(6),
-  review_size_ceiling: z.number().int().min(0).default(40_000),
+  review_size_ceiling: z.number().int().positive().catch(40_000),
   snips_per_day: z.number().int().min(0).max(1000).default(20),
   model_command: z.string().trim().min(1).optional(),
 }).passthrough()

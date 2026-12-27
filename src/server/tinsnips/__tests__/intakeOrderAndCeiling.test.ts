@@ -8,7 +8,7 @@ import { NO_CRITERIA_ID, type ReviewPacket, type ReviewerVerdictRef } from '../.
 import type { TinsnipsQueueAnswer } from '../../../shared/tinsnipsApi'
 import type { JiraWork } from '../../reconciliation/jiraWork'
 import { TinsnipsApi } from '../api'
-import { evaluateBulkRule } from '../bulkRule'
+import { evaluateBulkRule, secondLookPassed } from '../bulkRule'
 import { loadTinsnipsConfigSync, tinsnipsConfigSchema } from '../config'
 import { IntakeWorker, TOO_LONG_FOLLOW_UP_REASON, measureFirstCheckReviewMaterialChars } from '../intake'
 import type { SecondLookResult } from '../secondLook'
@@ -246,11 +246,14 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     store.close()
   })
 
-  it('defaults review_size_ceiling to 40000 and allows 0 or positive integers', () => {
+  it('defaults missing or invalid ceilings to 40000 and accepts positive integers', () => {
     expect(loadTinsnipsConfigSync(makeRoot()).reviewSizeCeiling).toBe(40_000)
     expect(loadTinsnipsConfigSync(makeRoot({ tinsnips: { review_size_ceiling: 15_000 } })).reviewSizeCeiling).toBe(15_000)
-    expect(loadTinsnipsConfigSync(makeRoot({ tinsnips: { review_size_ceiling: 0 } })).reviewSizeCeiling).toBe(0)
-    expect(tinsnipsConfigSchema.safeParse({ review_size_ceiling: -1 }).success).toBe(false)
+    for (const review_size_ceiling of [-1, 1.5, 'invalid']) {
+      expect(tinsnipsConfigSchema.parse({ review_size_ceiling, intake: true })).toMatchObject({
+        review_size_ceiling: 40_000, intake: true,
+      })
+    }
   })
 
   it('sends cards above the ceiling straight to follow-up too_long with no model or planning call and hides them from the page', async () => {
@@ -488,7 +491,7 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     }
   })
 
-  it('checks cards at or below the exact ceiling normally and switches the ceiling off when set to 0', async () => {
+  it('checks cards at the exact ceiling and diverts cards one character over', async () => {
     const pktExact = makePacket({ card_key: 'DEMO-961', packet_version: 'pkt-961-1' })
     const exactSize = measureFirstCheckReviewMaterialChars({
       packet: pktExact,
@@ -539,36 +542,63 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     workerUnder.stop()
     await workerUnder.waitForIdle()
     storeUnder.close()
-
-    // Ceiling 0 switches it off even for cards well above 40,000 chars
-    const dirOff = makeRoot({ tinsnips: { intake: true, reviews_per_hour: 50, review_size_ceiling: 0 } })
-    const storeOff = new TinsnipsStore(join(dirOff, 'off.sqlite'))
-    const hugePkt = makePacket({ card_key: 'DEMO-962', packet_version: 'pkt-962-1' })
-    const srcOff = new MemoryCardSource('live', [hugePkt], null)
-    ;(srcOff as CardSource).reviewerInput = async target => ({
-      record: {
-        card: { id: target.id, key: target.key, name: target.title, description: 'Z'.repeat(60_000) },
-        comments: [],
-      },
-      deps: {},
-    })
-    let ranOff = 0
-    const workerOff = new IntakeWorker(srcOff, storeOff, {
-      root: dirOff,
-      runInspector: async (_s, _t, p) => { ranOff++; return makeVerdict(p) },
-      invokeSecondLook: async () => ({ criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }),
-    })
-    workerOff.observeListed([{ id: '962', key: 'DEMO-962', title: hugePkt.card_title }])
-    await workerOff.waitForIdle()
-    expect(ranOff).toBe(1)
-    expect(storeOff.followUps()).toEqual([])
-    expect(storeOff.intakeJob(intakeVersionKey(hugePkt))?.state).toBe('completed')
-    workerOff.stop()
-    await workerOff.waitForIdle()
-    storeOff.close()
   })
 
-  it('uses first check fault or missing_proof instead of disagreement/concern when second look fails and first check did not recommend accept', () => {
+  it.each(['card', 'inventory', 'download'])('retries a failed %s read without starting either check', async failure => {
+    const root = makeRoot()
+    const store = new TinsnipsStore(join(root, 'retry.sqlite'))
+    const packet = makePacket({ card_key: 'DEMO-962' })
+    const source: CardSource = new MemoryCardSource('live', [packet])
+    const fail = async (): Promise<never> => { throw new Error('Read failed') }
+    if (failure === 'card') source.reviewerInput = fail
+    if (failure === 'inventory') source.listMedia = fail
+    if (failure === 'download') source.openMedia = fail
+    let calls = 0
+    const worker = new IntakeWorker(source, store, {
+      root,
+      runInspector: async () => { calls++; return makeVerdict(packet) },
+      invokeSecondLook: async () => { calls++; throw new Error('Unexpected second look') },
+    })
+    try {
+      worker.observeListed((await source.listReviewCards()).targets)
+      await worker.waitForIdle()
+      expect(store.intakeJob(intakeVersionKey(packet))?.state).toBe('retry_wait')
+      expect(calls).toBe(0)
+    } finally {
+      worker.stop()
+      store.close()
+    }
+  })
+
+  it('leaves the hourly slot for the next check after an oversized card', async () => {
+    const root = makeRoot({ tinsnips: { reviews_per_hour: 1 } })
+    const store = new TinsnipsStore(join(root, 'hourly.sqlite'))
+    const packets = ['DEMO-963', 'DEMO-964', 'DEMO-965'].map(card_key => makePacket({ card_key }))
+    const source: CardSource = new MemoryCardSource('live', packets)
+    source.listMedia = async () => []
+    source.reviewerInput = async ({ id, key }) => ({
+      record: { card: { id, key, description: key === 'DEMO-963' ? 'X'.repeat(60_000) : 'Short' }, comments: [] },
+      deps: {},
+    })
+    const checked: string[] = []
+    const worker = new IntakeWorker(source, store, {
+      root,
+      runInspector: async (_s, target, packet) => { checked.push(target.key); return makeVerdict(packet) },
+      invokeSecondLook: async () => ({ criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }),
+    })
+    try {
+      worker.observeListed((await source.listReviewCards()).targets)
+      await worker.waitForIdle()
+      expect(store.followUps()).toMatchObject([{ card_key: 'DEMO-963', kind: 'too_long' }])
+      expect(checked).toEqual(['DEMO-964'])
+      expect(store.intakeJob(intakeVersionKey(packets[2]!))?.state).toBe('queued')
+    } finally {
+      worker.stop()
+      store.close()
+    }
+  })
+
+  it('corrects only unconfirmed non-pass criteria for new and stored follow-ups', () => {
     const packet = makePacket({ card_key: 'DEMO-970', packet_version: 'pkt-970-1' })
     const makeSl = (overrides: Partial<SecondLookResult> = {}): SecondLookResult => ({
       card_key: packet.card_key,
@@ -587,97 +617,43 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
       ...overrides,
     })
 
-    // 1. First check recommended 'return' -> followUp.kind is 'fault', reason sentence preserved
-    const returnVerdict = makeVerdict(packet)
-    returnVerdict.recommendation = {
-      ...returnVerdict.recommendation,
-      action: 'return',
-      eligible: false,
-      destination: null,
-      blockers: ['Build broke the save flow.'],
-      remaining_question: null,
+    const verdict = makeVerdict(packet)
+    verdict.recommendation = { ...verdict.recommendation, action: 'return', eligible: false, destination: null }
+    const classify = () => evaluateBulkRule({
+      packet, readStatus: 'found', readComplete: true, hold: null, verdict,
+      secondLook: makeSl(), skip: null, snipState: null,
+    })
+    const reason = 'Proof does not cover the check.'
+    expect(classify()).toMatchObject({ bucket: 'follow_up', followUp: { kind: 'disagreement', reason } })
+    verdict.findings = [{ ...packet.findings[0], state: 'missing', evidence_ids: [] }]
+    verdict.recommendation = { ...verdict.recommendation, action: 'gathering', remaining_question: 'Where is the screenshot?' }
+    const savedReason = 'Proof does not cover the check — Question: Where is the screenshot?'
+    expect(classify()).toEqual({
+      bucket: 'follow_up', eligible: false, destination: null,
+      followUp: { kind: 'missing_proof', reason: savedReason },
+    })
+    for (const second of [
+      null,
+      makeSl({ packet_version: 'old' }),
+      makeSl({ criteria: [...makeSl().criteria, ...makeSl().criteria] }),
+      makeSl({ criteria: [{ criterion_id: 'AC-01', confirmed: false, note: 'Second look returned duplicate entries for this criterion.' }] }),
+    ]) {
+      expect(secondLookPassed(packet, verdict, second)).toMatchObject({ ok: false, kind: 'disagreement' })
     }
-    expect(evaluateBulkRule({
-      packet,
-      readStatus: 'found',
-      readComplete: true,
-      hold: null,
-      verdict: returnVerdict,
-      secondLook: makeSl(),
-      skip: null,
-      snipState: null,
-    })).toEqual({
-      bucket: 'follow_up',
-      eligible: false,
-      destination: null,
-      followUp: { kind: 'fault', reason: 'Proof does not cover the check.' },
-    })
+    expect(secondLookPassed(packet, verdict, makeSl({
+      criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'OK' }],
+      line_supported: false, line_concern: 'Summary claims more than proof shows.',
+    }))).toEqual({ ok: false, kind: 'concern', reason: 'Summary claims more than proof shows.' })
 
-    // 2. First check recommended 'gathering' (or another non-'accept' action) -> followUp.kind is 'missing_proof'
-    const gatheringVerdict = makeVerdict(packet)
-    gatheringVerdict.recommendation = {
-      ...gatheringVerdict.recommendation,
-      action: 'gathering',
-      eligible: false,
-      destination: null,
-      blockers: [],
-      remaining_question: 'Where is the screenshot?',
+    const store = new TinsnipsStore(join(makeRoot(), 'stored.sqlite'))
+    try {
+      store.completeIntakeResult({
+        versionKey: intakeVersionKey(packet), packet, verdict, secondLook: makeSl(), inspectorTokens: null,
+        followUp: { kind: 'disagreement', reason: savedReason },
+      })
+      expect(store.followUps()).toMatchObject([{ kind: 'missing_proof', reason: savedReason }])
+    } finally {
+      store.close()
     }
-    expect(evaluateBulkRule({
-      packet,
-      readStatus: 'found',
-      readComplete: true,
-      hold: null,
-      verdict: gatheringVerdict,
-      secondLook: makeSl(),
-      skip: null,
-      snipState: null,
-    })).toEqual({
-      bucket: 'follow_up',
-      eligible: false,
-      destination: null,
-      followUp: {
-        kind: 'missing_proof',
-        reason: 'Proof does not cover the check — Question: Where is the screenshot?',
-      },
-    })
-
-    // 3. First check recommended 'accept' -> keep 'disagreement' (or 'concern' for unsupported line)
-    const acceptVerdict = makeVerdict(packet)
-    expect(evaluateBulkRule({
-      packet,
-      readStatus: 'found',
-      readComplete: true,
-      hold: null,
-      verdict: acceptVerdict,
-      secondLook: makeSl(),
-      skip: null,
-      snipState: null,
-    })).toEqual({
-      bucket: 'follow_up',
-      eligible: false,
-      destination: null,
-      followUp: { kind: 'disagreement', reason: 'Proof does not cover the check.' },
-    })
-
-    expect(evaluateBulkRule({
-      packet,
-      readStatus: 'found',
-      readComplete: true,
-      hold: null,
-      verdict: acceptVerdict,
-      secondLook: makeSl({
-        criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'OK' }],
-        line_supported: false,
-        line_concern: 'Summary claims more than proof shows.',
-      }),
-      skip: null,
-      snipState: null,
-    })).toEqual({
-      bucket: 'follow_up',
-      eligible: false,
-      destination: null,
-      followUp: { kind: 'concern', reason: 'Summary claims more than proof shows.' },
-    })
   })
 })

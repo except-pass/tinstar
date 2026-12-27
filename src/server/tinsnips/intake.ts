@@ -13,7 +13,7 @@ import { inspect, type InspectOptions } from './review'
 import { openSecondLookProof, runSecondLook, type RunSecondLookOptions, type SecondLookInvoker, type SecondLookResult } from './secondLook'
 import { evaluateBulkRule } from './bulkRule'
 import { cardHold, hiddenTestCard, isCardReadComplete, resultVersion, reviewedPacket, withSourceRead } from './queue'
-import type { CardFacts, CardListResult, CardSource } from './source'
+import type { CardListResult, CardSource } from './source'
 import { commentsMarksHash, intakeVersionKey, type ClipJobRecord, type IntakeJobRecord, type TinsnipsStore } from './store'
 import { textVersion } from './savedInput'
 import { getConfigRoot } from '../configRoot'
@@ -70,7 +70,6 @@ export interface IntakeWorkerOptions {
   speak?: Speak
   clipJobs?: ClipJobRunOptions
   reviewsPerHour?: number
-  reviewSizeCeiling?: number
   snipsPerDay?: number
   retryDelaysMs?: readonly number[]
   quotaDelaysMs?: readonly number[]
@@ -92,10 +91,6 @@ function hasRequiredModelFields(verdict: IntakeVerdictShape): boolean {
   const lineOk = lineWords > 0 && lineWords <= 20
   const kindOk = verdict.card_kind === 'visual' || verdict.card_kind === 'hard' || verdict.card_kind === 'simple'
   return topicOk && lineOk && kindOk
-}
-
-function readFactsSafe(source: CardSource, target: InspectorCardTarget): Promise<CardFacts | null> {
-  return source.readFacts ? source.readFacts(target).catch(() => null) : Promise.resolve(null)
 }
 
 export class IntakeWorker {
@@ -411,11 +406,6 @@ export class IntakeWorker {
   private reviewsPerHourLimit(): number {
     if (typeof this.options.reviewsPerHour === 'number') return this.options.reviewsPerHour
     return loadTinsnipsConfigSync(this.options.root ?? getConfigRoot()).reviewsPerHour
-  }
-
-  private reviewSizeCeilingLimit(): number {
-    if (typeof this.options.reviewSizeCeiling === 'number') return this.options.reviewSizeCeiling
-    return loadTinsnipsConfigSync(this.options.root ?? getConfigRoot()).reviewSizeCeiling
   }
 
   private existingTopicNames(): string[] {
@@ -795,36 +785,39 @@ export class IntakeWorker {
       let rawVerdict!: IntakeVerdictShape
       let changedMidRun = false
       try {
+        if (!this.source.openMedia && slProof.unopenedProof.length) throw new Error('Proof media reader is unavailable.')
         const firstStartedAt = new Date(this.nowMs()).toISOString()
-        const reviewerInput = this.source.reviewerInput
-          ? await this.source.reviewerInput(target).catch(() => undefined)
-          : undefined
-        const ceiling = this.reviewSizeCeilingLimit()
-        if (ceiling > 0) {
-          const materialSize = measureFirstCheckReviewMaterialChars({
-            packet,
-            cardDescription: reviewerInput?.record?.card?.description ?? null,
-            contractText: reviewerInput?.record?.implementation_contract?.chunks?.map(c => c.text).join('') ?? null,
-            recentComments: reviewerInput?.record?.comments,
-            cardUrl: reviewerInput?.record?.card?.url ?? null,
-            cardOwner: reviewerInput?.record?.card?.owner,
-            textFiles: slProof.textFiles,
-            images: slProof.images,
+        const reviewerInput = await this.source.reviewerInput?.(target)
+        if (!reviewerInput?.record?.card && (this.source.reviewerInput || (this.source.kind === 'live' && !this.options.runInspector))) {
+          throw new Error('Review unavailable')
+        }
+        const record = reviewerInput?.record
+        if (record?.more_comments) throw new Error('Comment history incomplete')
+        const cardDescription = record?.card.description ?? (await this.source.readFacts?.(target))?.description ?? null
+        const ceiling = loadTinsnipsConfigSync(this.options.root ?? getConfigRoot()).reviewSizeCeiling
+        const materialSize = measureFirstCheckReviewMaterialChars({
+          packet,
+          cardDescription,
+          contractText: record?.implementation_contract?.chunks?.map(c => c.text).join('') ?? null,
+          recentComments: record?.comments,
+          cardUrl: record?.card.url ?? null,
+          cardOwner: record?.card.owner,
+          textFiles: slProof.textFiles,
+          images: slProof.images,
+        })
+        if (materialSize > ceiling) {
+          this.store.failIntakeJobToFollowUp({
+            versionKey: job.version_key,
+            cardKey: packet.card_key,
+            reviewCycleId: packet.review_cycle_id,
+            packetVersion: packet.packet_version,
+            kind: 'too_long',
+            reason: TOO_LONG_FOLLOW_UP_REASON,
+            nowIso: new Date(this.nowMs()).toISOString(),
           })
-          if (materialSize > ceiling) {
-            this.store.failIntakeJobToFollowUp({
-              versionKey: job.version_key,
-              cardKey: packet.card_key,
-              reviewCycleId: packet.review_cycle_id,
-              packetVersion: packet.packet_version,
-              kind: 'too_long',
-              reason: TOO_LONG_FOLLOW_UP_REASON,
-              nowIso: new Date(this.nowMs()).toISOString(),
-            })
-            this.store.dropPendingClipJobsInCycle(packet.card_key, packet.review_cycle_id)
-            this.options.onResult?.(job.card_key)
-            return
-          }
+          this.store.dropPendingClipJobsInCycle(packet.card_key, packet.review_cycle_id)
+          this.options.onResult?.(job.card_key)
+          return
         }
         const inspectOpts: InspectOptions = {
           existingTopics: this.existingTopicNames(),
@@ -859,6 +852,7 @@ export class IntakeWorker {
           }
           return raw
         }
+        this.store.recordIntakeReviewStart(job)
         rawVerdict = await runFirstLook()
         if (!hasRequiredModelFields(rawVerdict)) {
           rawVerdict = await runFirstLook()
@@ -895,14 +889,13 @@ export class IntakeWorker {
               })
             },
           }
-          const facts = await readFactsSafe(this.source, target)
           secondLook = await runSecondLook({
-            packet: afterFirst,
+            packet,
             verdict: rawVerdict,
-            cardDescription: reviewerInput?.record?.card?.description ?? facts?.description ?? null,
+            cardDescription,
             firstStartedAt,
             omittedPictures: slProof.omittedPictures,
-            recentComments: (await this.source.reviewerInput?.(target).catch(() => undefined))?.record?.comments ?? reviewerInput?.record?.comments,
+            recentComments: record?.comments,
             topic: verdictWithTokens.topic ?? null,
             line: verdictWithTokens.line ?? null,
             textFiles: slProof.textFiles,

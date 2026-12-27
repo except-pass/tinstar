@@ -1236,7 +1236,7 @@ function decodeValidUtf8Text(bytes: Uint8Array): string | null {
 }
 
 export interface EvidenceOpenerDeps {
-  picturesPrefetched?: boolean
+  prefetchedTextFiles?: OpenedTextAttachment[]
   allowedProjects?: ReadonlySet<string>
   recentComments?: RawWorkComment[]
   pullReader?: PullReader
@@ -1313,7 +1313,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     // List attachments once (if configured) and open every text file first
     // so links inside worker-supplied text files to PRs, commits, or runs are followed like comments.
     let sortedAttachments: AttachmentMeta[] | null = null
-    if (attachmentReader && cardId) {
+    if (!deps.prefetchedTextFiles && attachmentReader && cardId) {
       try {
         const rawList = await attachmentReader.list(cardId)
         sortedAttachments = [...rawList].sort((a, b) => {
@@ -1333,7 +1333,11 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       }
     }
 
-    const textAttachmentComments: LinkOrigin[] = []
+    const textAttachmentComments: LinkOrigin[] = (deps.prefetchedTextFiles ?? []).map(file => ({
+      created_at: file.createdAt ?? '',
+      body: file.content,
+      scope: attachmentScope({ id: file.attachmentId, filename: file.filename }, file.content),
+    }))
     if (sortedAttachments && attachmentReader && cardId) {
       const readable: Array<{ att: AttachmentMeta; bytes: number; masked: string }> = []
       for (const att of sortedAttachments) {
@@ -2258,9 +2262,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
 
     // 4. Open up to MAX_PICTURES_PER_CARD (24) PNG/JPEG/WebP attachments up to MAX_TOTAL_PICTURE_BYTES (40 MB)
     // Prioritizing pictures named in newest submission or a criterion, then newest first; note videos cleanly.
-    const shouldFetchPictures = !deps.picturesPrefetched && Boolean(sortedAttachments && cardId)
-      && (!openEvidenceRequest || wantsPicture || linkedEvidence)
-    if (shouldFetchPictures && sortedAttachments && attachmentReader && cardId) {
+    if (sortedAttachments && attachmentReader && cardId && (!openEvidenceRequest || wantsPicture || linkedEvidence)) {
       const videoAttachments = sortedAttachments.filter(isCandidateVideoAttachment)
       if (videoAttachments.length > 0) {
         videoRecordingCount = videoAttachments.length
