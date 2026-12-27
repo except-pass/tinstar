@@ -1,7 +1,10 @@
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import type { InspectorCardTarget } from '../inspector/reader'
 import type { ClipJobRunOptions } from '../inspector/producer'
-import { isQuotaRefusalText, QuotaRefusalError, type ReviewerRunnerOptions, type TokenUsage } from '../inspector/reviewer/runner'
+import { isQuotaRefusalText, MAX_CONTRACT_CHARS, QuotaRefusalError, type ReviewerRunnerOptions, type TokenUsage } from '../inspector/reviewer/runner'
+import { extractRecordedOwnerDecisions, extractRelayedOwnerAnswers } from '../inspector/reviewer/history'
+import { trimCommentsForPrompt, trimPacketForPrompt } from '../inspector/reviewer/promptTrim'
+import type { OpenedImageAttachment, OpenedTextAttachment, RawWorkComment } from '../inspector/reviewer/types'
 import { loadTinsnipsConfigSync } from './config'
 import { runClipJobForCard, type ClipPlannerInvoker, type ClipVerifierInvoker } from './chapters/clipJob'
 import { ChapterService } from './chapters/service'
@@ -18,6 +21,40 @@ import { log } from '../logger'
 
 export const DEFAULT_INTAKE_RETRY_DELAYS_MS = [10_000, 30_000, 90_000] as const
 export const DEFAULT_INTAKE_QUOTA_DELAYS_MS = [300_000, 1_800_000, 7_200_000] as const
+export const PICTURE_SIZE_EQUIV_CHARS = 2_000
+export const TOO_LONG_FOLLOW_UP_REASON = 'too long for the automatic check'
+
+/** Measures the first check's handed-over review material in characters (with each picture counting as 2,000). */
+export function measureFirstCheckReviewMaterialChars(input: {
+  packet: ReviewPacket
+  cardDescription?: string | null
+  contractText?: string | null
+  recentComments?: RawWorkComment[]
+  cardUrl?: string | null
+  cardOwner?: string | null
+  textFiles?: OpenedTextAttachment[]
+  images?: OpenedImageAttachment[]
+}): number {
+  const descriptionChars = input.cardDescription ? input.cardDescription.length : 0
+  const contractTrimmed = input.contractText?.trim() || null
+  const contractChars = contractTrimmed ? Math.min(contractTrimmed.length, MAX_CONTRACT_CHARS) : 0
+  const packetChars = JSON.stringify(trimPacketForPrompt(input.packet)).length
+  const comments = input.recentComments ?? []
+  const recordedOwnerDecisions = extractRecordedOwnerDecisions(comments, input.cardUrl)
+  const relayedOwnerAnswers = extractRelayedOwnerAnswers(comments, {
+    ownerName: input.cardOwner,
+    cardKey: input.packet.card_key,
+  })
+  const keepCommentIds = new Set<string>([
+    ...recordedOwnerDecisions.map(d => d.comment_id),
+    ...relayedOwnerAnswers.map(r => r.comment_id),
+  ])
+  const trimmedComments = trimCommentsForPrompt(comments, { packet: input.packet, keepCommentIds })
+  const commentChars = trimmedComments.length ? JSON.stringify(trimmedComments).length : 0
+  const attachedTextChars = (input.textFiles ?? []).reduce((sum, tf) => sum + tf.content.length, 0)
+  const pictureChars = (input.images ?? []).length * PICTURE_SIZE_EQUIV_CHARS
+  return descriptionChars + contractChars + packetChars + commentChars + attachedTextChars + pictureChars
+}
 
 export interface IntakeWorkerOptions {
   root?: string
@@ -33,6 +70,7 @@ export interface IntakeWorkerOptions {
   speak?: Speak
   clipJobs?: ClipJobRunOptions
   reviewsPerHour?: number
+  reviewSizeCeiling?: number
   snipsPerDay?: number
   retryDelaysMs?: readonly number[]
   quotaDelaysMs?: readonly number[]
@@ -373,6 +411,11 @@ export class IntakeWorker {
   private reviewsPerHourLimit(): number {
     if (typeof this.options.reviewsPerHour === 'number') return this.options.reviewsPerHour
     return loadTinsnipsConfigSync(this.options.root ?? getConfigRoot()).reviewsPerHour
+  }
+
+  private reviewSizeCeilingLimit(): number {
+    if (typeof this.options.reviewSizeCeiling === 'number') return this.options.reviewSizeCeiling
+    return loadTinsnipsConfigSync(this.options.root ?? getConfigRoot()).reviewSizeCeiling
   }
 
   private existingTopicNames(): string[] {
@@ -756,6 +799,33 @@ export class IntakeWorker {
         const reviewerInput = this.source.reviewerInput
           ? await this.source.reviewerInput(target).catch(() => undefined)
           : undefined
+        const ceiling = this.reviewSizeCeilingLimit()
+        if (ceiling > 0) {
+          const materialSize = measureFirstCheckReviewMaterialChars({
+            packet,
+            cardDescription: reviewerInput?.record?.card?.description ?? null,
+            contractText: reviewerInput?.record?.implementation_contract?.chunks?.map(c => c.text).join('') ?? null,
+            recentComments: reviewerInput?.record?.comments,
+            cardUrl: reviewerInput?.record?.card?.url ?? null,
+            cardOwner: reviewerInput?.record?.card?.owner,
+            textFiles: slProof.textFiles,
+            images: slProof.images,
+          })
+          if (materialSize > ceiling) {
+            this.store.failIntakeJobToFollowUp({
+              versionKey: job.version_key,
+              cardKey: packet.card_key,
+              reviewCycleId: packet.review_cycle_id,
+              packetVersion: packet.packet_version,
+              kind: 'too_long',
+              reason: TOO_LONG_FOLLOW_UP_REASON,
+              nowIso: new Date(this.nowMs()).toISOString(),
+            })
+            this.store.dropPendingClipJobsInCycle(packet.card_key, packet.review_cycle_id)
+            this.options.onResult?.(job.card_key)
+            return
+          }
+        }
         const inspectOpts: InspectOptions = {
           existingTopics: this.existingTopicNames(),
           modelCommand: this.options.modelCommand,

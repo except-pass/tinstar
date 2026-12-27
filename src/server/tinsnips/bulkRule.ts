@@ -195,11 +195,16 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
   if (packetCurrent && packet && verdict && secondLook) {
     const slCheck = secondLookPassed(packet, verdict, secondLook)
     if (!slCheck.ok) {
+      const kind = verdict.recommendation.action === 'accept'
+        ? slCheck.kind
+        : verdict.recommendation.action === 'return'
+          ? 'fault'
+          : 'missing_proof'
       return {
         bucket: 'follow_up',
         eligible: false,
         destination: null,
-        followUp: { kind: slCheck.kind, reason: withQuestionSuffix(slCheck.reason) },
+        followUp: { kind, reason: withQuestionSuffix(slCheck.reason) },
       }
     }
     secondLookRemark = slCheck.remark

@@ -160,6 +160,7 @@ export const tinsnipsFollowUpKindSchema = z.enum([
   'unreadable',
   'comments_cut',
   'run_failed',
+  'too_long',
 ])
 export type TinsnipsFollowUpKind = z.infer<typeof tinsnipsFollowUpKindSchema>
 

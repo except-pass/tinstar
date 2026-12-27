@@ -506,7 +506,12 @@ export class TinsnipsStore {
     const candidate = this.db.prepare(`
       SELECT * FROM intake_jobs
       WHERE state = 'queued' OR (state = 'retry_wait' AND (next_retry_at IS NULL OR next_retry_at <= ?))
-      ORDER BY priority DESC, created_at ASC, rowid ASC LIMIT 1
+      ORDER BY priority DESC,
+        CASE WHEN last_edited IS NULL OR trim(last_edited) = '' THEN 1 ELSE 0 END ASC,
+        last_edited DESC,
+        created_at ASC,
+        rowid ASC
+      LIMIT 1
     `).get(nowIso) as IntakeJobRecord | undefined
     if (!candidate) return null
     const updated = this.db.prepare(`
