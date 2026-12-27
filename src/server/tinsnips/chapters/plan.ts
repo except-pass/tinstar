@@ -105,10 +105,7 @@ export function proofBuildProvenance(input: {
   ]
   const confirmedCurrent = evidence.some(ev => {
     if (!ev || !criteriaConfirmed.size) return false
-    const citations = findings.filter(f => f.evidence_ids.includes(ev.evidence_id))
-    return citations.length
-      ? citations.some(f => criteriaConfirmed.get(f.criterion_id))
-      : ev.criterion_ids.some(id => criteriaConfirmed.get(id))
+    return findings.some(f => f.evidence_ids.includes(ev.evidence_id) && criteriaConfirmed.get(f.criterion_id))
   }) || (!evidence.some(Boolean) && item.current && !isUnstatedBuild(packet.build.revision))
   return { buildRevision: null, relation: 'unknown', confirmedCurrent }
 }

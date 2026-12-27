@@ -907,13 +907,21 @@ export async function samplePlannerVisuals(input: {
   clipJobs?: ClipJobRunOptions
 }): Promise<SampledFrameMeta[]> {
   const { media, downloaded, probes, workDir, evidenceIdByMediaId, clipJobs } = input
-  const pictures = media.filter(m => m.access === 'available' && isPicture(m) && downloaded.has(m.media_id))
-  const recordings = media.filter(m => m.access === 'available' && isRecording(m) && downloaded.has(m.media_id) && (probes[m.media_id]?.duration_s ?? 0) > 0)
+  const ordered = [...media].sort((a, b) => Number(b.current) - Number(a.current))
+  const pictures = ordered.filter(m => m.access === 'available' && isPicture(m) && downloaded.has(m.media_id))
+  const recordings = ordered.filter(m => m.access === 'available' && isRecording(m) && downloaded.has(m.media_id) && (probes[m.media_id]?.duration_s ?? 0) > 0)
 
   const result: SampledFrameMeta[] = []
   let num = 0
 
-  const picBudget = Math.min(pictures.length, Math.max(0, MAX_PLANNER_IMAGES - Math.min(recordings.length * 2, MAX_PLANNER_IMAGES)))
+  // Reserve two frames per current recording before letting older recordings compete with current pictures.
+  const pictureSlots = (count: number) => Math.max(0, MAX_PLANNER_IMAGES - count * 2)
+  const currentPictures = pictures.filter(m => m.current).length
+  const currentRecordings = recordings.filter(m => m.current).length
+  const picBudget = Math.max(
+    Math.min(currentPictures, pictureSlots(currentRecordings)),
+    Math.min(pictures.length, pictureSlots(recordings.length)),
+  )
   for (let i = 0; i < picBudget; i++) {
     const pic = pictures[i]!
     const evId = evidenceIdByMediaId?.get(pic.media_id) ?? pic.media_id
