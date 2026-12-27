@@ -70,17 +70,17 @@ function assTime(value: number): string {
 /** Height of the strip above the picture. The labels stand there, so they never cover the evidence. */
 export const labelStrip = (width: number) => Math.ceil(width * 0.045) * 2
 
-/** State labels, sized so they stay readable when the clip is 390 pixels wide. */
+/** State labels, sized in mint so they stay readable when the clip is 390 pixels wide. */
 export function labelsAsAss(spec: Pick<NarratedClipSpec, 'labels' | 'frame'>): string {
   const { width } = spec.frame
   const height = spec.frame.height + labelStrip(width)
-  const size = Math.round(width * 0.05)
+  const size = Math.max(46, Math.round(width * 0.044))
   const edge = Math.round(width * 0.025)
   return [
     '[Script Info]', 'ScriptType: v4.00+', `PlayResX: ${width}`, `PlayResY: ${height}`, 'WrapStyle: 0', '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV',
-    `Style: State,DejaVu Sans,${size},&H00FFFFFF,&H00231A10,&H00231A10,1,3,${Math.round(size * 0.25)},0,7,${edge},${edge},${Math.round(edge / 2)}`, '',
+    `Style: State,DejaVu Sans,${size},&H00A8D936,&H00231A10,&H00231A10,1,3,${Math.round(size * 0.25)},0,7,${edge},${edge},${Math.round(edge / 2)}`, '',
     '[Events]', 'Format: Layer, Start, End, Style, Text',
     ...spec.labels.map(label => `Dialogue: 0,${assTime(label.start_s)},${assTime(label.end_s)},State,${label.text.replace(/[{}\\\r\n]/g, ' ')}`),
     '',

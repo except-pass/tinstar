@@ -141,20 +141,24 @@ export function DetailView({
   const still = !recording && playback === 'clip' ? stills[Math.min(stills.length - 1, Math.floor(timeS * stills.length / (activeChapter?.durationS || 1)))] : undefined
   const originalSrc = sameOriginMediaUrl(recording ?? (still ? null : activeChapter ? activeChapter.originalSrc : card.media.originalSrc))
   const recordingIndex = recordings.findIndex(item => sameOriginMediaUrl(item.src) === originalSrc)
+  const hasOriginalRecording = Boolean(originalSrc && recordings.some(item => sameOriginMediaUrl(item.src) === originalSrc))
   const clipSrc = recording ? null : sameOriginMediaUrl(activeChapter ? activeChapter.clipSrc : card.media.clipSrc)
   const hasAnyClip = Boolean(clipSrc || card.chapters.some(ch => Boolean(sameOriginMediaUrl(ch.clipSrc))))
   const topContext = topic?.trim() || card.topicName?.trim() || ''
   const topLine = topContext ? `${card.id} · ${topContext}` : card.id
+  const normEq = (a?: string | null, b?: string | null) =>
+    Boolean(a && b && a.replace(/\s+/g, ' ').replace(/[.!?]+$/, '').trim().toLowerCase()
+      === b.replace(/\s+/g, ' ').replace(/[.!?]+$/, '').trim().toLowerCase())
+  const clipSentenceSource = card.finding.observation?.trim()
+    || card.criteria.find(c => c.independentResult.trim())?.independentResult.trim()
+    || card.criteria.find(c => c.workerReport.trim())?.workerReport.trim()
+    || ''
   const findingCandidate = card.finding.observation?.trim()
     || (card.finding.unverifiedNote && !/^(Not checked yet\.|Checked before the card changed\.)$/.test(card.finding.unverifiedNote.trim())
       ? card.finding.unverifiedNote.trim() : '')
     || card.criteria.find(c => c.independentResult.trim())?.independentResult.trim()
     || card.criteria.find(c => c.workerReport.trim())?.workerReport.trim()
     || ''
-  const leadSentence = !hasAnyClip
-    ? [card.fallbackLine?.trim(), topicLine?.trim(), card.ownerNote?.got?.trim(), firstSentence(findingCandidate)]
-        .find((text): text is string => Boolean(text && text !== heading.trim())) ?? null
-    : null
   const mediaSrc = playback === 'clip' ? clipSrc ?? originalSrc : originalSrc ?? clipSrc
   useEffect(() => {
     setPlayer('initial')
@@ -192,22 +196,31 @@ export function DetailView({
   const spoken = recording || (!inChapter && activeChapter)
     ? null : cue ?? caption ?? silent?.reason ?? (preparedClip ? null : activeChapter?.decisiveMoment ?? card.media.caption)
   const subtitle = player === 'blocked' ? 'Press Play to listen.' : spoken
+  const captionShownText = card.media.kind === 'video' && mediaSrc
+    ? subtitle ?? activeChapter?.captions.map(c => c.text).join(' ') ?? activeChapter?.decisiveMoment ?? ''
+    : ''
+  const leadSentence = !hasAnyClip
+    ? [card.fallbackLine?.trim(), topicLine?.trim(), card.ownerNote?.got?.trim(), firstSentence(findingCandidate)]
+        .find((text): text is string => Boolean(text && text !== heading.trim())) ?? null
+    : card.ownerNote?.got
+      ? null
+      : [card.fallbackLine?.trim(), topicLine?.trim(), firstSentence(clipSentenceSource)]
+          .find((text): text is string => Boolean(text && !normEq(text, heading) && !normEq(text, captionShownText))) ?? null
   const formatBlocks = (activeChapter?.blocks ?? []).filter(
     (block) => block.format !== 'demonstration' || !(card.media.kind === 'video' && mediaSrc),
   )
   const localTime = Math.max(0, timeS - (activeChapter ? chapterTime(activeChapter) : 0))
 
   const pictures = card.pictures.filter(item => sameOriginMediaUrl(item.src))
-  const extraMediaBehindMore = preparedClip && (pictures.length > 0 || recordings.length > 1)
+  const extraMediaBehindMore = Boolean(hasAnyClip && (pictures.length > 0 || recordings.length > 1))
   const leadPictures = extraMediaBehindMore ? [] : pictures
   const clipLabel = activeChapter?.narrated ? 'Narrated clip' : 'Clip'
   const noClipWords = fromTopic && !clipSrc
   const noClip = noClipWords ? null : activeChapter?.fallbackText
   const chapterNotes = noClipWords ? [] : card.chapterNotes.filter(note => note !== subtitle && note !== card.media.sourceNote &&
     !formatBlocks.some(block => block.summary === note) && note !== card.finding.remainingQuestion)
-  const mediaLabel = preparedClip ? null
+  const mediaLabel = hasAnyClip ? null
     : pictures.length > 6 && card.media.kind === 'image' ? null
-    : playback === 'clip' && clipSrc ? clipLabel
     : recordings.length > 1 ? 'Recording'
     : pictures.length > 1 && card.media.kind === 'image' ? 'Picture' : card.media.label
   const shot = still ?? leadPictures[picture] ?? leadPictures[0]
@@ -422,7 +435,7 @@ export function DetailView({
                 {still && shotSrc && <a href={shotSrc} target="_blank" rel="noopener noreferrer" onClick={leaveForEvidence}>
                   Open original · {still.label}
                 </a>}
-                {originalSrc && clipSrc ? (
+                {hasOriginalRecording && clipSrc ? (
                   <div className="choices">
                     {(['clip', 'original'] as const).map(file => (
                       <button key={file} type="button" aria-pressed={playback === file}
@@ -477,7 +490,7 @@ export function DetailView({
                     ? <div className="subtitle caption-room">{subtitle}</div>
                     : null}
                 </div>
-                {recordingIndex >= 0 && <div className="subtitle">{recordings[recordingIndex]?.label}</div>}
+                {!hasAnyClip && recordingIndex >= 0 && <div className="subtitle">{recordings[recordingIndex]?.label}</div>}
                 {card.chapters.length > 1 ? (
                   <div className="chapters">
                     {card.chapters.map((chapter) => (
@@ -525,7 +538,7 @@ export function DetailView({
             ) : null}
             {!(card.media.kind === 'video' && mediaSrc) && subtitle ? <div className="subtitle">{subtitle}</div> : null}
             {card.media.sourceNote && !noClipWords && card.media.sourceNote !== subtitle && !sourceNotice && card.media.kind !== 'none' ? <div className="subtitle">{card.media.sourceNote}</div> : null}
-            {formats}
+            {!hasAnyClip && formats}
             {chapterNotes.map(note => <p className="subtitle" key={note}>{prose(note)}</p>)}
             </>}
           </figure>}
@@ -535,7 +548,7 @@ export function DetailView({
         {card.ownerNote ? (
           <div className="owner-note">
             {card.ownerNote.askedFor ? <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div> : null}
-            {card.ownerNote.got && card.ownerNote.got.trim() !== leadSentence ? <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div> : null}
+            {card.ownerNote.got && card.ownerNote.got.trim() !== leadSentence && !normEq(card.ownerNote.got, captionShownText) ? <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div> : null}
             {card.ownerNote.notPerfect ? <div><strong>Still open</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
             {card.ownerNote.question && card.ownerNote.question.trim() !== 'Accept this?' ? <p className="owner-question">{card.ownerNote.question}</p> : null}
           </div>
@@ -575,6 +588,9 @@ export function DetailView({
           <summary onClick={event => { event.preventDefault(); setMoreOpen(open => !open) }}>more</summary>
         {moreOpen ? <>
         {card.preparedTitle ? <p>{card.title}</p> : null}
+        {hasAnyClip && recordingIndex >= 0 ? <p className="subtitle">{recordings[recordingIndex]?.label}</p> : null}
+        {hasAnyClip && !mediaMessage && !sourceNotice && originalSrc && !formatBlocks.some(b => b.format === 'demonstration' || b.format === 'sequence') ? <p><a href={originalSrc} target="_blank" rel="noopener noreferrer" onClick={leaveForEvidence}>Open original</a></p> : null}
+        {hasAnyClip && formats}
         <div className="crumb">
           {showArea && <span className="area">{card.area}</span>}
           {card.workItem ? (

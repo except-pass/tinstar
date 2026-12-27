@@ -63,21 +63,11 @@ export const SequenceView: React.FC<SequenceViewProps> = ({
                     >
                       {step.timestamp_label}
                     </button>
-                  ) : (
-                    <span className="rounded border border-slate-700 bg-surface-raised px-1.5 py-0.5 font-mono text-[10px] text-ink-mid">
-                      {step.timestamp_label}
-                    </span>
-                  )}
-                  <span className="text-[11px] font-semibold text-ink-high">{step.actor}</span>
+                  ) : null}
+                  {step.actor && step.actor !== 'Proof' && step.actor !== 'Proof recording' ? (
+                    <span className="text-[11px] font-semibold text-ink-high">{step.actor}</span>
+                  ) : null}
                 </div>
-                {step.decisive && (
-                  <span
-                    className="rounded border border-amber-400/60 bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-bold uppercase text-amber-200"
-                    data-testid="sequence-decisive-badge"
-                  >
-                    Decisive moment
-                  </span>
-                )}
               </div>
               <div className="mt-1 text-xs font-medium text-ink-high">{step.action}</div>
               <div className="text-[11px] text-ink-mid">{step.observation}</div>

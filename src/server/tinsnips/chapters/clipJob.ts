@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { closeSync, createWriteStream, mkdirSync, openSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
+import { ownerDecision } from '../../../shared/ownerDecision'
 import type { ReviewPacket, ReviewerVerdictRef, TinSnipCaption } from '../../../shared/reviewPacket'
 import type { TinsnipsMediaDescriptor } from '../../../shared/tinsnipsApi'
 import type { PresentationBlock, SequenceStep } from '../../../tinsnips/presentation'
@@ -85,6 +86,7 @@ export const clipVerifyResultSchema = z.object({
     sentence_index: z.number().int().min(0),
     confirmed: z.boolean(),
     side_confirmed: z.boolean().default(true),
+    verified_text: z.string().max(240).nullable().optional(),
     note: z.string().max(400).nullable().optional(),
   })),
   private_data_media_ids: z.array(z.string()).default([]),
@@ -106,6 +108,7 @@ export const CLIP_VERIFY_JSON_SCHEMA = {
           sentence_index: { type: 'integer' },
           confirmed: { type: 'boolean' },
           side_confirmed: { type: 'boolean' },
+          verified_text: { type: ['string', 'null'] },
           note: { type: ['string', 'null'] },
         },
       },
@@ -183,6 +186,7 @@ export interface VerifiedSentence {
   startS: number | null
   endS: number | null
   quote: string | null
+  quoteLines?: string[]
   quoteSourceKind: 'proof' | 'card' | null
   quoteSourceLabel: string | null
   diagram: ExplanationDiagram | null
@@ -198,8 +202,59 @@ export interface VerifyClipPlanResult {
   fallbackLine: string | null
 }
 
-const wordCount = (text: string) => text.trim().split(/\s+/).filter(Boolean).length
 const normalizeSpace = (text: string) => text.replace(/\s+/g, ' ').trim()
+
+/** Snaps a matched quote to whole physical proof lines (never starting mid-line), max 4 rows, and identifies repeated/decisive rows. */
+export function extractWholeQuoteLines(corpus: string, quote: string): { lines: string[]; mintIndices: Set<number> } {
+  const physical = corpus.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  const needle = normalizeSpace(quote)
+  let matched: string[] = []
+  if (needle && physical.length > 0) {
+    outer: for (let i = 0; i < physical.length; i++) {
+      let joined = ''
+      for (let j = i; j < physical.length && j - i < 6; j++) {
+        joined = joined ? `${joined} ${physical[j]}` : physical[j]!
+        if (normalizeSpace(joined).includes(needle)) {
+          let start = i
+          while (start < j && normalizeSpace(physical.slice(start + 1, j + 1).join(' ')).includes(needle)) {
+            start++
+          }
+          matched = physical.slice(start, j + 1)
+          break outer
+        }
+      }
+    }
+  }
+  if (matched.length === 0) {
+    matched = quote.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
+    if (matched.length === 0 && quote.trim()) matched = [quote.trim()]
+  }
+  const rows = matched.slice(0, 4)
+  const normCounts = new Map<string, number>()
+  for (const row of rows) {
+    const norm = normalizeSpace(row).toLowerCase()
+    normCounts.set(norm, (normCounts.get(norm) ?? 0) + 1)
+  }
+  const mintIndices = new Set<number>()
+  rows.forEach((row, idx) => {
+    if ((normCounts.get(normalizeSpace(row).toLowerCase()) ?? 0) > 1) mintIndices.add(idx)
+  })
+  if (mintIndices.size === 0 && rows.length > 0) {
+    rows.forEach((row, idx) => {
+      if (/\b(pass|total|correct|verified|result|counted|skipped)\b/i.test(row)) mintIndices.add(idx)
+    })
+    if (mintIndices.size === 0) mintIndices.add(rows.length - 1)
+  }
+  return { lines: rows, mintIndices }
+}
+
+/** Returns prototype state labels (`Before`, `What changed`, `Verified result`) used across clips from recordings and written proof. */
+export function stateLabelForScene(index: number, total: number, side: 'before' | 'after' | 'none', sideConfirmed: boolean): 'Before' | 'What changed' | 'Verified result' {
+  if (side === 'before' && sideConfirmed) return 'Before'
+  if (index >= total - 1) return 'Verified result'
+  return 'What changed'
+}
+const wordCount = (text: string) => text.trim().split(/\s+/).filter(Boolean).length
 const isPicture = (media: TinsnipsMediaDescriptor) =>
   /^image\/(?:png|jpe?g|webp|gif|bmp)$/i.test(media.mime_type) || /\.(?:png|jpe?g|webp|gif|bmp)$/i.test(media.filename)
 
@@ -340,6 +395,7 @@ export function verifyClipPlan(input: {
         droppedReasons.push(`Cited quote was not found verbatim in ${item?.filename ?? 'card text'}.`)
         continue
       }
+      const snapped = extractWholeQuoteLines(haystack, raw.quote)
       candidates.push({
         text,
         side,
@@ -349,6 +405,7 @@ export function verifyClipPlan(input: {
         startS: null,
         endS: null,
         quote: raw.quote.trim(),
+        quoteLines: snapped.lines,
         quoteSourceKind: isFileProof ? 'proof' : 'card',
         quoteSourceLabel: isFileProof ? item!.filename : 'From the card',
         diagram: validatedDiagram,
@@ -547,29 +604,70 @@ export async function renderWalkthroughDiagramPng(
   }
 }
 
-/** Renders a dark card PNG slide showing a verified verbatim proof quote and its source filename. */
+/** Renders a dark card PNG slide readable on a 390px phone: >=60px headline, >=52px whole-line proof rows (repeated/decisive in mint), and small filename at bottom. */
 export async function renderQuoteSlidePng(
   quote: string,
   sourceLabel: string,
   outputPath: string,
-  options: ClipJobRunOptions & { sourceKind?: 'proof' | 'card' } = {},
+  options: ClipJobRunOptions & {
+    sourceKind?: 'proof' | 'card'
+    headline?: string
+    wholeLines?: string[]
+    mintIndices?: ReadonlySet<number>
+  } = {},
 ): Promise<void> {
   const width = 1280
   const height = 720
-  const lines = wrapLines(`“${quote}”`, 48, 6).map(escAss).join('\\N')
-  const badge = options.sourceKind === 'card'
+  const headlineText = (options.headline ?? quote).trim()
+  const headlineLines = wrapLines(headlineText, 28, 5)
+  const headlineFont = headlineLines.length >= 4 ? 60 : 64
+  const headlineStep = headlineFont + 6
+  const topY = headlineLines.length >= 4 ? 24 : 32
+
+  const extracted = options.wholeLines?.length
+    ? { lines: options.wholeLines.slice(0, 4), mintIndices: options.mintIndices ?? new Set<number>() }
+    : extractWholeQuoteLines(quote, quote)
+  const rowFont = 52
+  const rowStep = 56
+  // Keep bottom ~166px clear so Chrome's mobile video control bar never hides proof rows or filename.
+  const sourceY = 508
+  const proofStartY = topY + headlineLines.length * headlineStep + 16
+  const maxVisualRows = Math.max(1, Math.min(4, Math.floor((sourceY - 16 - proofStartY) / rowStep)))
+  const wrappedRows: Array<{ text: string; mint: boolean }> = []
+  for (let i = 0; i < extracted.lines.length && wrappedRows.length < maxVisualRows; i++) {
+    const line = extracted.lines[i]!.trim()
+    if (!line) continue
+    const isMint = extracted.mintIndices.has(i)
+    const parts = wrapLines(line, 35, Math.min(2, maxVisualRows - wrappedRows.length))
+    for (const part of parts) {
+      if (wrappedRows.length >= maxVisualRows) break
+      wrappedRows.push({ text: escAss(part), mint: isMint })
+    }
+  }
+
+  const bottomSource = options.sourceKind === 'card'
     ? 'From the card'
-    : `Quoted proof · ${escAss(sourceLabel.slice(0, 60))}`
+    : escAss(sourceLabel.slice(0, 56))
+  const assEvents = [
+    ...headlineLines.map((line, idx) =>
+      `Dialogue: 0,0:00:00.00,0:00:05.00,Headline,{\\pos(64,${topY + idx * headlineStep})}${escAss(line)}`),
+    ...wrappedRows.map((row, idx) => {
+      const style = row.mint ? 'ProofMint' : 'Proof'
+      return `Dialogue: 0,0:00:00.00,0:00:05.00,${style},{\\pos(64,${proofStartY + idx * rowStep})}${row.text}`
+    }),
+    `Dialogue: 0,0:00:00.00,0:00:05.00,Source,{\\pos(64,${sourceY})}${bottomSource}`,
+  ]
   const assLines = [
     '[Script Info]', 'ScriptType: v4.00+', `PlayResX: ${width}`, `PlayResY: ${height}`, '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV',
-    'Style: Source,DejaVu Sans Mono,22,&H00DBE361,&H00000000,&H00000000,1,1,0,0,7,0,0,0',
-    'Style: Quote,DejaVu Sans,30,&H00FBF7F3,&H00000000,&H00000000,0,1,0,0,5,0,0,0',
+    `Style: Headline,DejaVu Sans,${headlineFont},&H00FBF7F3,&H00000000,&H00000000,1,1,0,0,7,0,0,0`,
+    `Style: Proof,DejaVu Sans Mono,${rowFont},&H00E6DDD6,&H00000000,&H00000000,0,1,0,0,7,0,0,0`,
+    `Style: ProofMint,DejaVu Sans Mono,${rowFont},&H00A8D936,&H00000000,&H00000000,1,1,0,0,7,0,0,0`,
+    'Style: Source,DejaVu Sans Mono,26,&H00B5A59A,&H00000000,&H00000000,0,1,0,0,7,0,0,0',
     '',
     '[Events]', 'Format: Layer, Start, End, Style, Text',
-    `Dialogue: 0,0:00:00.00,0:00:05.00,Source,{\\pos(64,52)}${badge}`,
-    `Dialogue: 0,0:00:00.00,0:00:05.00,Quote,{\\pos(640,360)}${lines}`,
+    ...assEvents,
     '',
   ].join('\n')
 
@@ -584,7 +682,7 @@ export async function renderQuoteSlidePng(
       options,
       buildArgs: (tmp: string) => [
         '-hide_banner', '-nostats', '-f', 'lavfi', '-i', `color=c=0x101a23:s=${width}x${height}:d=1`,
-        '-vf', `drawbox=x=40:y=32:w=${width - 80}:h=${height - 64}:color=0x293844@0.9:t=2,subtitles=filename=${escapedAss}`,
+        '-vf', `drawbox=x=40:y=20:w=${width - 80}:h=${sourceY + 26}:color=0x293844@0.9:t=2,subtitles=filename=${escapedAss}`,
         '-frames:v', '1', '-y', tmp,
       ],
     })
@@ -883,7 +981,7 @@ function buildClipPlannerPrompt(input: {
     '2. Set side per sentence ("before", "after", or "none") ONLY when the image or card notes genuinely identify that file/time as before vs after. Never guess a before state.',
     '3. Every sentence MUST cite real proof on this card:',
     '   - For before_after: ONLY cite recordings (media_id + finite start_s & end_s inside duration) or pictures (media_id). No diagrams.',
-    '   - For walkthrough: cite pictures (media_id), recordings (media_id + start_s/end_s), verbatim quotes from attached text or card text (quote), and optionally a simple explanation diagram (heading, 2-4 boxes, exact arrows between existing boxes).',
+    '   - For walkthrough: cite pictures (media_id), recordings (media_id + start_s/end_s), verbatim whole-line quotes from attached text or card text (quote), and optionally a simple explanation diagram (heading, 2-4 boxes, exact arrows between existing boxes). For a sequence of steps or a flow, prefer an Explanation diagram over a text quote.',
     '4. Never invent file names, timestamps, measurements, private customer details, or quotes.',
     ...(extraWordNote ? ['', extraWordNote] : []),
     '',
@@ -922,6 +1020,7 @@ function buildClipVerifyPrompt(input: {
     'You are an independent verifier checking a proposed clip plan against the attached pictures, recording frames, and quotes.',
     'Rules:',
     '1. For each sentence in sentences_to_check: set confirmed=true ONLY if every claim in text is directly visible in the cited picture/frame or stated in the cited quote without exaggeration or contradiction. Otherwise confirmed=false.',
+    '   If a "before" sentence adds an unverified detail not stated in its quote/visual, but a shorter plain sentence IS directly proven by that exact quote/visual, set confirmed=true, side_confirmed=true, and return that shorter proven sentence in verified_text (at most 20 words). Never invent a claim outside the quote/visual.',
     '2. If claimed_side is "before" or "after": set side_confirmed=true ONLY if the cited visual or the card words about that file confirm it actually shows before vs after. Otherwise side_confirmed=false.',
     '3. Inspect EVERY cited picture/frame for customer private data (customer names, street/postal addresses, email addresses, phone numbers, or hardware serial numbers). Put any media_id showing such private data in private_data_media_ids.',
     '',
@@ -1173,6 +1272,7 @@ export async function runClipJobForCard(input: {
     const privateMedia = new Set(verifierResult?.private_data_media_ids ?? [])
     const finalKept: VerifiedSentence[] = []
     const dropReasons = [...verified.droppedReasons]
+    let keptWords = 0
     for (const [idx, s] of verified.kept.entries()) {
       if (s.media && privateMedia.has(s.media.media_id)) {
         dropReasons.push('The recording shows customer data.')
@@ -1184,11 +1284,24 @@ export async function runClipJobForCard(input: {
           dropReasons.push(check?.note ?? 'Sentence could not be confirmed by independent look.')
           continue
         }
+        let nextText = s.text
+        if (s.side === 'before' && check.side_confirmed && typeof check.verified_text === 'string' && check.verified_text.trim()) {
+          const shortened = cleanSentence(check.verified_text)
+          const wc = wordCount(shortened)
+          if (wc < 3 || wc > 22 || keptWords + wc > MAX_SPOKEN_WORDS) {
+            dropReasons.push(check.note ?? 'Shortened before sentence exceeded length limits.')
+            continue
+          }
+          nextText = shortened
+        }
+        keptWords += wordCount(nextText)
         finalKept.push({
           ...s,
+          text: nextText,
           sideConfirmed: s.side !== 'none' && check.side_confirmed,
         })
       } else {
+        keptWords += wordCount(s.text)
         finalKept.push({
           ...s,
           sideConfirmed: s.side !== 'none',
@@ -1258,16 +1371,12 @@ export async function runClipJobForCard(input: {
     let slideIdx = 0
     let hasExplanation = false
 
-    for (const s of finalKept) {
+    for (const [sceneIdx, s] of finalKept.entries()) {
       const spoken = spokenText(s.text)
       const voiceTrack = voiceFiles.get(spoken)!
       const lineDur = voiceTrack.seconds
-      const stepLabel = s.quoteSourceLabel ?? 'Proof'
-      const topLabel = effectiveKind === 'before_after' && s.sideConfirmed && (s.side === 'before' || s.side === 'after')
-        ? (s.side === 'before' ? 'Before' : 'After')
-        : s.proofKind === 'quote'
-          ? (s.quoteSourceKind === 'card' ? 'From the card' : `Quoted proof · ${stepLabel.slice(0, 24)}`)
-          : stepLabel.slice(0, 32)
+      const stepLabel = s.quoteSourceLabel ?? 'File'
+      const topLabel = stateLabelForScene(sceneIdx, finalKept.length, s.side, s.sideConfirmed)
       const hasDiag = effectiveKind === 'walkthrough' && Boolean(s.diagram)
       const voiceOnDiagramOnly = hasDiag && s.proofKind === 'quote'
 
@@ -1294,7 +1403,7 @@ export async function runClipJobForCard(input: {
           step_id: `step-${steps.length + 1}`,
           timestamp_label: `${startS.toFixed(1)}s`,
           timestamp_s: startS,
-          actor: 'Proof recording',
+          actor: 'Recording',
           action: s.media.filename,
           observation: s.text,
           decisive: true,
@@ -1310,7 +1419,14 @@ export async function runClipJobForCard(input: {
           slidePath = downloaded.get(s.media.media_id)!
         } else if (s.proofKind === 'quote' && s.quote) {
           slidePath = join(workDir, `quote-${++slideIdx}.png`)
-          await renderQuoteSlidePng(s.quote, stepLabel, slidePath, { ...input.clipJobs, sourceKind: s.quoteSourceKind ?? 'proof' })
+          const extracted = extractWholeQuoteLines(s.quote, s.quote)
+          await renderQuoteSlidePng(s.quote, stepLabel, slidePath, {
+            ...input.clipJobs,
+            sourceKind: s.quoteSourceKind ?? 'proof',
+            headline: s.text,
+            wholeLines: s.quoteLines?.length ? s.quoteLines : extracted.lines,
+            mintIndices: extracted.mintIndices,
+          })
         }
         if (slidePath) {
           const segDur = voiceOnDiagramOnly
@@ -1330,7 +1446,7 @@ export async function runClipJobForCard(input: {
             step_id: `step-${steps.length + 1}`,
             timestamp_label: `${at.toFixed(0)}s`,
             timestamp_s: at,
-            actor: s.quoteSourceKind === 'card' ? 'From the card' : 'Proof',
+            actor: s.quoteSourceKind === 'card' ? 'Card' : 'File',
             action: stepLabel,
             observation: s.quote ?? s.text,
             decisive: true,
@@ -1450,7 +1566,9 @@ export async function runClipJobForCard(input: {
       card_key: packet.card_key,
       title: verified.title,
       criterion_ids: packet.plan.map(p => p.criterion_id),
-      open_question: typeof verdict?.open_question === 'string' ? verdict.open_question : packet.recommendation.remaining_question,
+      open_question: verdict
+        ? (ownerDecision(verdict)?.question ?? (typeof verdict.open_question === 'string' && verdict.open_question.trim() ? verdict.open_question : null))
+        : null,
       proposed_action: proposedAction,
       request: packet.card_title,
       decisive_moment: finalKept.map(s => s.text).join(' '),
@@ -1496,7 +1614,7 @@ export async function runClipJobForCard(input: {
       chapter,
       clipPath: clipOutPath,
       posterPath: posterOutPath,
-      notes: dropReasons,
+      notes: [],
     })
 
     return {
