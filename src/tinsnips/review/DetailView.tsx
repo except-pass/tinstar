@@ -559,7 +559,7 @@ export function DetailView({
             {card.ownerNote.notPerfect ? <div><strong>Still open</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
             {card.ownerNote.question && card.ownerNote.question.trim() !== 'Accept this?' ? <p className="owner-question">{card.ownerNote.question}</p> : null}
           </div>
-        ) : showStillPreparing ? <p className="notice">This card is still being prepared.</p> : null}
+        ) : null}
         {actionsEnabled && ((!hasAnyClip && !gathering && !card.stale && onMakeSnip) || onSendBack) ? (
           <div className="detail-actions">
             {!hasAnyClip && !gathering && !card.stale && onMakeSnip ? (

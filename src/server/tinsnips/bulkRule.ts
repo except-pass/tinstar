@@ -23,6 +23,8 @@ export interface BulkRuleInput {
   secondLook: SecondLookResult | null
   skip: TinsnipsSkipRequest | null
   snipState: 'preparing' | 'ready' | 'fallback' | null
+  /** True when a Snip was already requested in this review cycle (even on an earlier packet/result). */
+  priorSnipRequested?: boolean
   /** True when the card is currently queued/running/waiting retry in intake. */
   inWork?: boolean
   /** True when intake already exhausted retries and moved the run to follow-up. */
@@ -203,8 +205,8 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
     }
   }
 
-  // Snip ready or written fallback -> moves out of Bulk and into Individual
-  if (snipState === 'ready' || snipState === 'fallback') {
+  // Snip ready, written fallback, or prior Snip in cycle -> stays out of Bulk and in Individual until decided
+  if (snipState === 'ready' || snipState === 'fallback' || input.priorSnipRequested) {
     return {
       bucket: 'individual',
       eligible: false,

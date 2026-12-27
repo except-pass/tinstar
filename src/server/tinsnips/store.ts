@@ -712,6 +712,29 @@ export class TinsnipsStore {
     return row ?? null
   }
 
+  snipPacketVersion(cardKey: string, reviewCycleId: string, resultVersion: string): string | null {
+    const row = this.db.prepare(`
+      SELECT packet_version FROM snip_requests
+      WHERE card_key = ? AND review_cycle_id = ? AND result_version = ?
+    `).get(cardKey, reviewCycleId, resultVersion) as { packet_version: string | null } | undefined
+    return row?.packet_version ?? null
+  }
+
+  hasSnipInCycle(cardKey: string, reviewCycleId: string): boolean {
+    const req = this.db.prepare(`
+      SELECT 1 AS found FROM snip_requests
+      WHERE card_key = ? AND review_cycle_id = ?
+      LIMIT 1
+    `).get(cardKey, reviewCycleId) as { found: number } | undefined
+    if (req?.found) return true
+    const fb = this.db.prepare(`
+      SELECT 1 AS found FROM clip_jobs
+      WHERE card_key = ? AND review_cycle_id = ? AND state = 'written_fallback'
+      LIMIT 1
+    `).get(cardKey, reviewCycleId) as { found: number } | undefined
+    return Boolean(fb?.found)
+  }
+
   snipRequestByOperation(operationId: string): (TinsnipsSnipAnswer & { fallback_line?: string | null }) | null {
     const row = this.db.prepare(`
       SELECT card_key, review_cycle_id, result_version, operation_id, requested_at, state, fallback_line
@@ -743,22 +766,24 @@ export class TinsnipsStore {
     return job ?? null
   }
 
-  /** Saves one Snip request per card result version; retrying a fallback resets it to preparing cleanly. */
+  /** Saves one Snip request per card result version; retrying an outdated or fallback version resets it cleanly. */
   saveSnipRequest(record: TinsnipsSnipAnswer & { packet_version?: string | null }): TinsnipsSnipAnswer {
     const existing = this.snipRequest(record.card_key, record.review_cycle_id, record.result_version)
     if (existing) {
-      if (record.packet_version) {
+      const existingPacket = this.snipPacketVersion(record.card_key, record.review_cycle_id, record.result_version)
+      if (record.packet_version && !existingPacket) {
         this.db.prepare(`
           UPDATE snip_requests SET packet_version = COALESCE(packet_version, ?)
           WHERE card_key = ? AND review_cycle_id = ? AND result_version = ?
         `).run(record.packet_version, record.card_key, record.review_cycle_id, record.result_version)
       }
-      if (existing.state === 'fallback' && record.state === 'preparing') {
+      const stalePacket = Boolean(record.packet_version && existingPacket && existingPacket !== record.packet_version)
+      if ((existing.state === 'fallback' || stalePacket) && record.state === 'preparing') {
         this.db.prepare(`
           UPDATE snip_requests SET state = 'preparing', fallback_line = NULL, requested_at = ?,
-            packet_version = COALESCE(?, packet_version)
+            packet_version = COALESCE(?, packet_version), operation_id = ?
           WHERE card_key = ? AND review_cycle_id = ? AND result_version = ?
-        `).run(record.requested_at, record.packet_version ?? null, record.card_key, record.review_cycle_id, record.result_version)
+        `).run(record.requested_at, record.packet_version ?? null, record.operation_id, record.card_key, record.review_cycle_id, record.result_version)
         return this.snipRequest(record.card_key, record.review_cycle_id, record.result_version)!
       }
       if (record.state === 'ready' && existing.state !== 'ready') {

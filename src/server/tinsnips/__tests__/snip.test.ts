@@ -302,7 +302,7 @@ it('marks state ready when a current clip chapter exists for this version and ig
   }, auth)).json).data
   expect(singleSel.items.map(i => i.card_key)).toEqual(['DEMO-202'])
 
-  // Changing the card result_version invalidates the old snip request.
+  // Changing the card result_version invalidates the old snip_state while keeping the card out of batches.
   const origVerdict = fixture.cards.find(c => c.packet.card_key === 'DEMO-202')!.verdict!
   const p202 = packets.find(p => p.card_key === 'DEMO-202')!
   p202.packet_version = 'pkt-demo-202-v2'
@@ -314,7 +314,7 @@ it('marks state ready when a current clip chapter exists for this version and ig
   const qChanged = tinsnipsQueueOkSchema.parse((await call('queue?scope=isolated&wait=1', undefined, auth)).json).data
   expect(qChanged.cards.find(c => c.card_key === 'DEMO-202')).toMatchObject({
     snip_state: null,
-    eligible: true,
-    bucket: 'recommended',
+    eligible: false,
+    bucket: 'needs_input',
   })
 })

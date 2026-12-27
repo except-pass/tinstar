@@ -24,7 +24,7 @@ import {
 } from './pendingDecisions'
 import { ContextAnchor } from './links'
 import { QueueView, type FailedSaveNotice, type QueueTab } from './QueueView'
-import { bulkGroups, individualCards, needsInput, recommended, refreshFlow, reviewFlow } from './queue'
+import { bulkGroups, individualCards, needsInput, preparingCards, recommended, refreshFlow, reviewFlow } from './queue'
 import { readCachedQueue, writeCachedQueue } from './queueCache'
 import { clearReturnState, loadReturnState, readingPlace, saveReturnState } from './returnState'
 import {
@@ -45,6 +45,8 @@ import { useTapGuard } from './tapGuard'
 import './tinsnips.css'
 
 const RETRY_MS = 30_000
+const PREPARING_POLL_MS = 5_000
+const IDLE_POLL_MS = 60_000
 const LIST_NOT_REFRESHED = 'Could not refresh the list.'
 const ACCEPT_LOCK_MS = 650
 export const MISSING_OPERATION_GRACE_MS = 30_000
@@ -347,7 +349,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const liveQueue = useMemo(() => {
     if (!queue) return null
     const merged = withPending(withTakenOut(withSnipRequests(queue, snipRequests), taken), hiddenIds, pending)
-    if (!merged.topics.length) return merged
+    if (!merged.topics.length && !frozenOpenTopic) return merged
     const seen = topicOrderRef.current
     const orderedNames = [...seen, ...merged.topics.map(group => group.name).filter(name => !seen.includes(name))]
     const filteredTopics = orderedNames.flatMap(name => {
@@ -359,7 +361,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       }
       return [group]
     })
-    return { ...merged, topics: filteredTopics }
+    const filteredCards = frozenOpenTopic && frozenOpenTopic.ids.size > 0
+      ? merged.cards.filter(card => card.topic !== frozenOpenTopic.topic || frozenOpenTopic.ids.has(card.id))
+      : merged.cards
+    return { ...merged, cards: filteredCards, topics: filteredTopics }
   }, [queue, snipRequests, taken, hiddenIds, pending, frozenOpenTopic])
 
   const fromTopic = Boolean(current && taken[current.id])
@@ -460,12 +465,20 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }
 
   const queueRead = useRef(0)
+  const queueLoadInFlight = useRef<Promise<QueueAnswer> | null>(null)
   const reloadQueue = async (onCount?: (count: number) => void) => {
     const read = ++queueRead.current
+    while (queueLoadInFlight.current) {
+      await queueLoadInFlight.current.catch(() => null)
+    }
+    const active = client.loadQueue(onCount, true)
+    queueLoadInFlight.current = active
     let next: QueueAnswer
-    try { next = await client.loadQueue(onCount, true) } catch (err) {
+    try { next = await active } catch (err) {
       if (read === queueRead.current) endRestoring([...awaitingList.current], [...restoringCardIds.current])
       throw err
+    } finally {
+      if (queueLoadInFlight.current === active) queueLoadInFlight.current = null
     }
     if (read !== queueRead.current) return next
     setQueueError(null)
@@ -479,6 +492,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   })
 
   const [lookAgain, setLookAgain] = useState(0)
+  const hasPreparing = Boolean(liveQueue && preparingCards(liveQueue).length > 0)
   useEffect(() => {
     if (!queue) return
     const reading = Boolean(queue.topicsReading)
@@ -490,31 +504,55 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       })
       return
     }
-    if (!reading && !queue.topicUnread?.length) return
+    const unreadTopics = Boolean(queue.topicUnread?.length)
+    const delay = reading ? 400 : unreadTopics ? RETRY_MS : hasPreparing ? PREPARING_POLL_MS : IDLE_POLL_MS
     let currentView = true
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const schedule = () => {
+      if (timer) clearTimeout(timer)
+      if (!currentView || (!reading && document.visibilityState !== 'visible')) return
+      timer = setTimeout(look, delay)
+    }
     const look = () => {
-      if (!reading && document.visibilityState !== 'visible') {
-        document.addEventListener('visibilitychange', look, { once: true })
+      if (!currentView) return
+      if (!reading && document.visibilityState !== 'visible') return
+      if (queueLoadInFlight.current) {
+        void queueLoadInFlight.current.finally(() => {
+          if (currentView) schedule()
+        })
         return
       }
       const read = ++queueRead.current
-      void (reading ? client.loadQueue() : client.loadQueue(undefined, true)).then(next => {
+      const active = reading ? client.loadQueue() : client.loadQueue(undefined, true)
+      queueLoadInFlight.current = active
+      void active.then(next => {
         if (!currentView || read !== queueRead.current) return
         setQueueError(null)
         applyQueue(next, !reading)
       }).catch(() => {
         if (!currentView) return
-        setQueueError(LIST_NOT_REFRESHED)
+        if (reading || unreadTopics) setQueueError(LIST_NOT_REFRESHED)
         setLookAgain(count => count + 1)
+      }).finally(() => {
+        if (queueLoadInFlight.current === active) queueLoadInFlight.current = null
       })
     }
-    const timer = setTimeout(look, reading ? 400 : RETRY_MS)
+    const onVisibility = () => {
+      if (document.visibilityState !== 'visible') {
+        if (timer) clearTimeout(timer)
+        timer = null
+        return
+      }
+      if (!reading) look()
+    }
+    schedule()
+    document.addEventListener('visibilitychange', onVisibility)
     return () => {
       currentView = false
-      clearTimeout(timer)
-      document.removeEventListener('visibilitychange', look)
+      if (timer) clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [client, queue, lookAgain])
+  }, [client, queue, hasPreparing, lookAgain])
 
   const markHandled = (ids: string[]) => {
     for (const id of ids) forgetCard(id)
@@ -572,12 +610,16 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       return
     }
     const read = ++queueRead.current
-    void client.loadQueue(setReadingCount).then(next => {
+    const active = client.loadQueue(setReadingCount)
+    queueLoadInFlight.current = active
+    void active.then(next => {
       if (read !== queueRead.current) return
       applyQueue(next)
       setQueueError(null)
     }).catch((err: unknown) => {
       setQueueError(errorMessage(err, 'The review queue could not be read.'))
+    }).finally(() => {
+      if (queueLoadInFlight.current === active) queueLoadInFlight.current = null
     })
   }, [client])
 

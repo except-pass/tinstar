@@ -132,6 +132,12 @@ export class Actions {
     return Boolean(cycle && rv && scope.store.snipRequest(cardKey, cycle, rv))
   }
 
+  private snipBatchBlocked(scope: Scope, cardKey: string, cycle: string | null | undefined, rv: string | null | undefined): boolean {
+    return Boolean(cycle && (this.snipActive(scope, cardKey, cycle, rv)
+      || scope.store.hasSnipInCycle(cardKey, cycle)
+      || scope.store.latestFallbackClip(cardKey, cycle)))
+  }
+
   /** Saves one Make Snip request per card result version; sending twice makes one request. */
   async requestSnip(body: unknown, login: string, req: IncomingMessage): Promise<TinsnipsSnipAnswer> {
     const request = tinsnipsSnipRequestSchema.parse(body)
@@ -288,6 +294,7 @@ export class Actions {
     const live = scope.source.kind === 'live'
     const rv = resultVersion(verdict, live ? readReleases(this.root).open[target.key] : undefined)
     const snipState = this.snipActive(scope, target.key, raw.review_cycle_id, rv) ? 'preparing' : null
+    const priorSnip = scope.store.hasSnipInCycle(target.key, raw.review_cycle_id)
     const packet = reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id), intakeRecord.second_look)
     const rule = evaluateBulkRule({
       packet,
@@ -298,6 +305,7 @@ export class Actions {
       secondLook: intakeRecord.second_look,
       skip,
       snipState,
+      priorSnipRequested: priorSnip,
     })
     if (rule.bucket !== 'bulk') return null
     return {
@@ -498,7 +506,7 @@ export class Actions {
       const released = live ? releasedResults(this.root) : undefined
       const verdict = scope.store.latestVerdict(frozen.card_key, frozen.target_id ? String(frozen.target_id) : undefined, released)
       const release = live ? readReleases(this.root).open[frozen.card_key] : undefined
-      if (this.snipActive(scope, frozen.card_key, raw.review_cycle_id, resultVersion(verdict, release))) {
+      if (this.snipBatchBlocked(scope, frozen.card_key, raw.review_cycle_id, resultVersion(verdict, release))) {
         this.logRefusal('snip_requested', frozen.card_key)
         throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
       }
@@ -517,8 +525,10 @@ export class Actions {
     const isIntake = Boolean(intakeRecord && verdict && intakeRecord.logged_at === verdict.logged_at)
     const release = live ? readReleases(this.root).open[target.key] : undefined
     const rv = resultVersion(verdict, release)
-    const snip = this.snipActive(scope, target.key, raw.review_cycle_id, rv)
-    if (purpose === 'batch' && snip) {
+    const snipRec = raw.review_cycle_id ? scope.store.snipRequest(target.key, raw.review_cycle_id, rv) : null
+    const snip = Boolean(snipRec)
+    const batchSnip = this.snipBatchBlocked(scope, target.key, raw.review_cycle_id, rv)
+    if (purpose === 'batch' && batchSnip) {
       this.logRefusal('snip_requested', frozen.card_key)
       throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
     }
@@ -553,6 +563,11 @@ export class Actions {
     }
     const skip = scope.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
     if (isIntake && intakeRecord) {
+      const snipPacket = snipRec ? scope.store.snipPacketVersion(target.key, raw.review_cycle_id, rv) : null
+      const snipOutdated = Boolean(snipRec && snipRec.state !== 'preparing' && snipPacket && snipPacket !== raw.packet_version)
+      const effectiveSnip = snipRec && !snipOutdated
+        ? (snipRec.state === 'preparing' && scope.hasClip && (await scope.hasClip(target, raw, verdict)) ? 'ready' : snipRec.state)
+        : null
       const rule = evaluateBulkRule({
         packet,
         readStatus: 'found',
@@ -561,7 +576,8 @@ export class Actions {
         verdict,
         secondLook: intakeRecord.second_look,
         skip: skip ?? null,
-        snipState: snip ? 'preparing' : null,
+        snipState: effectiveSnip,
+        priorSnipRequested: scope.store.hasSnipInCycle(target.key, raw.review_cycle_id),
         openPointDecision: release ? { text: rank.openText ?? '', destination: rank.destination ?? 'Done', approvalText: rank.approvalText ?? '' } : null,
       })
       if (purpose === 'batch' && rule.bucket !== 'bulk') {
@@ -643,7 +659,7 @@ export class Actions {
         for (const ref of request.items) {
           const listed = snapshot.data.topics?.flatMap(group => group.cards).find(card => card.card_key === ref.card_key)
           const row = snapshot.data.cards.find(card => card.card_key === ref.card_key)
-          if (row && (Boolean(row.snip_state) || this.snipActive(scope, ref.card_key, row.review_cycle_id, ref.result_version ?? row.result_version))) {
+          if (row && (Boolean(row.snip_state) || this.snipBatchBlocked(scope, ref.card_key, row.review_cycle_id, ref.result_version ?? row.result_version))) {
             this.logRefusal('snip_requested', ref.card_key)
             refused.push({ card_key: ref.card_key, card_title: row.card_title, reason: `${ref.card_key}: A Snip was requested for this card.` })
             continue
@@ -702,7 +718,7 @@ export class Actions {
             throw err
           }
           if (request.purpose === 'batch' && row && (Boolean(row.snip_state)
-            || this.snipActive(scope, ref.card_key, row.review_cycle_id, ref.result_version ?? row.result_version))) {
+            || this.snipBatchBlocked(scope, ref.card_key, row.review_cycle_id, ref.result_version ?? row.result_version))) {
             this.logRefusal('snip_requested', ref.card_key)
             rejectBatchItem(`${ref.card_key}: A Snip was requested for this card.`)
             continue

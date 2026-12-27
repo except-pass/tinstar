@@ -5,9 +5,11 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
 import {
+  tinsnipsCardOkSchema,
   tinsnipsOperationOkSchema,
   tinsnipsQueueOkSchema,
   tinsnipsSelectionOkSchema,
+  tinsnipsSnipOkSchema,
 } from '../../../shared/tinsnipsApi'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
@@ -443,6 +445,196 @@ describe('Part G server refusal classification and retry-once read', () => {
       ).data
       expect(aprSingle.items[0]).toMatchObject({ card_key: 'DEMO-703', result: 'accepted' })
       expect(ctx.source.writes).toEqual(['DEMO-702', 'DEMO-703'])
+    } finally {
+      await ctx.close()
+    }
+  })
+
+  it('treats an outdated Snip on a card with a current intake check as a written review, keeps batches out, refuses stale checks, and lets Accept or new Make Snip run', async () => {
+    const packet = structuredClone(fixture.cards.find(c => c.packet.card_key === 'DEMO-202')!.packet)
+    const verdictV1 = structuredClone(fixture.cards.find(c => c.packet.card_key === 'DEMO-202')!.verdict!)
+    const baseChapter = structuredClone(fixture.cards.find(c => c.packet.card_key === 'DEMO-202')!.chapters[0]!)
+    packet.card_key = 'DEMO-704'
+    packet.review_cycle_id = 'rc-704'
+    packet.packet_version = 'pkt-704-1'
+    verdictV1.card_key = 'DEMO-704'
+    verdictV1.review_cycle_id = 'rc-704'
+    verdictV1.packet_version = 'pkt-704-1'
+    verdictV1.recommendation = { ...verdictV1.recommendation, action: 'accept', destination: 'Done', eligible: true }
+    Object.assign(verdictV1, { topic: 'Checkout', line: 'Written result summary for DEMO-704.' })
+
+    const ctx = await setupServer([packet])
+    try {
+      ctx.source.sampleTopics = {}
+      const makeSecondLook = (pkt: typeof packet, v: typeof verdictV1) => ({
+        card_key: pkt.card_key,
+        review_cycle_id: pkt.review_cycle_id,
+        packet_version: pkt.packet_version,
+        verdict_logged_at: v.logged_at,
+        model: 'test-model',
+        sandbox: 'read-only' as const,
+        checked_at: v.logged_at,
+        tokens: { input: 1, output: 1, cached: 0, total: 2 },
+        criteria: pkt.plan.map(c => ({ criterion_id: c.criterion_id, confirmed: true, note: 'Verified.' })),
+        line_supported: true,
+        line_concern: null,
+        concerns: [],
+        summary: 'Verified.',
+      })
+      ctx.store.completeIntakeResult({
+        versionKey: 'vk-704-1',
+        packet,
+        verdict: verdictV1,
+        secondLook: makeSecondLook(packet, verdictV1),
+        inspectorTokens: null,
+        nowIso: '2026-12-27T01:00:00Z',
+      })
+
+      // Request Make Snip on v1 and save a clip chapter + fallback for pkt-704-1.
+      const qV1 = await ctx.queue()
+      const rowV1 = qV1.cards.find(c => c.card_key === 'DEMO-704')!
+      const snipV1 = tinsnipsSnipOkSchema.parse(
+        (await ctx.post('snip', {
+          scope: 'isolated',
+          operation_id: 'snip-704-v1',
+          card_key: 'DEMO-704',
+          review_cycle_id: 'rc-704',
+          result_version: rowV1.result_version,
+          packet_version: 'pkt-704-1',
+        })).json,
+      ).data
+      expect(snipV1.state).toBe('preparing')
+      ctx.store.saveChapter('DEMO-704', baseChapter.chapter_id, 'pkt-704-1', {
+        ...baseChapter,
+        packet_version: 'pkt-704-1',
+        current: true,
+        media_url: '/api/tinsnips/media/DEMO-704/clip?scope=isolated',
+      })
+
+      // Card edits to pkt-704-2 WITHOUT a new intake check yet -> stale check result, not acceptable.
+      packet.packet_version = 'pkt-704-2'
+      packet.card_title = 'Updated DEMO-704 title'
+      const qStale = await ctx.queue()
+      const rowStale = qStale.cards.find(c => c.card_key === 'DEMO-704')!
+      expect(rowStale.destination).toBeNull()
+      const selStaleSingle = await ctx.post('selection', {
+        operation_id: 'sel-stale-704',
+        scope: 'isolated',
+        snapshot_id: qStale.snapshot_id,
+        purpose: 'single',
+        items: [{
+          card_key: 'DEMO-704',
+          packet_version: rowStale.packet_version,
+          result_version: rowStale.result_version,
+          text_version: rowStale.text_version,
+          comment_marks: rowStale.comment_marks,
+          verdict_at: rowStale.verdict_at,
+          question: rowStale.owner_question,
+        }],
+        filter: null,
+      })
+      expect(selStaleSingle.status).toBe(409)
+
+      // Intake checks pkt-704-2 so the check result IS current while the v1 clip stays out of date.
+      const verdictV2 = {
+        ...structuredClone(verdictV1),
+        packet_version: 'pkt-704-2',
+        logged_at: '2026-12-27T02:00:00Z',
+        recommendation: { ...verdictV1.recommendation, action: 'accept' as const, destination: 'Done' as const, eligible: true, intent: 'Current check intent.' },
+      }
+      ctx.store.completeIntakeResult({
+        versionKey: 'vk-704-2',
+        packet,
+        verdict: verdictV2,
+        secondLook: makeSecondLook(packet, verdictV2),
+        inspectorTokens: null,
+        nowIso: '2026-12-27T02:00:00Z',
+      })
+
+      const qV2 = await ctx.queue()
+      const rowV2 = qV2.cards.find(c => c.card_key === 'DEMO-704')!
+      expect(rowV2).toMatchObject({
+        bucket: 'needs_input',
+        eligible: false,
+        snip_state: null,
+        has_clip: false,
+        fallback_line: null,
+        topic: null,
+        destination: 'Done',
+      })
+
+      const cardV2 = tinsnipsCardOkSchema.parse((await ctx.post('card/DEMO-704?scope=isolated')).json).data
+      expect(cardV2).toMatchObject({
+        bucket: 'needs_input',
+        verdict_currency: 'current',
+        snip_state: null,
+        destination: 'Done',
+        chapters: [],
+      })
+
+      // Batch selection still leaves DEMO-704 out by name.
+      const batchAttempt = await ctx.post('selection', {
+        operation_id: 'sel-batch-704-v2',
+        scope: 'isolated',
+        snapshot_id: qV2.snapshot_id,
+        purpose: 'batch',
+        items: [{
+          card_key: 'DEMO-704',
+          packet_version: rowV2.packet_version,
+          result_version: rowV2.result_version,
+          text_version: rowV2.text_version,
+          comment_marks: rowV2.comment_marks,
+          verdict_at: rowV2.verdict_at,
+          question: rowV2.owner_question,
+        }],
+        filter: { filter: 'recommended' },
+      })
+      expect(batchAttempt.status).toBe(409)
+      expect(JSON.stringify(batchAttempt.json)).toContain('DEMO-704')
+
+      // Fresh Make Snip for v2 starts a new preparing request cleanly; then Single Accept still saves once if accepted.
+      const snipV2 = tinsnipsSnipOkSchema.parse(
+        (await ctx.post('snip', {
+          scope: 'isolated',
+          operation_id: 'snip-704-v2',
+          card_key: 'DEMO-704',
+          review_cycle_id: 'rc-704',
+          result_version: rowV2.result_version,
+          packet_version: 'pkt-704-2',
+        })).json,
+      ).data
+      expect(snipV2.state).toBe('preparing')
+
+      // Single Accept on the current written review (before or after stale clip) saves once cleanly.
+      // Clear v2 preparing state so we also verify single accept on the pre-snip Individual state.
+      ctx.store.closeSnipRequest('DEMO-704', 'rc-704')
+      const selSingleV2 = tinsnipsSelectionOkSchema.parse(
+        (await ctx.post('selection', {
+          operation_id: 'sel-single-704-v2',
+          scope: 'isolated',
+          snapshot_id: qV2.snapshot_id,
+          purpose: 'single',
+          items: [{
+            card_key: 'DEMO-704',
+            packet_version: rowV2.packet_version,
+            result_version: rowV2.result_version,
+            text_version: rowV2.text_version,
+            comment_marks: rowV2.comment_marks,
+            verdict_at: rowV2.verdict_at,
+            question: rowV2.owner_question,
+          }],
+          filter: null,
+        })).json,
+      ).data
+      const aprSingleV2 = tinsnipsOperationOkSchema.parse(
+        (await ctx.post('approve', {
+          operation_id: 'apr-single-704-v2',
+          selection_id: selSingleV2.selection_id,
+          confirmed: true,
+        })).json,
+      ).data
+      expect(aprSingleV2.items[0]).toMatchObject({ card_key: 'DEMO-704', result: 'accepted' })
+      expect(ctx.source.writes).toEqual(['DEMO-704'])
     } finally {
       await ctx.close()
     }

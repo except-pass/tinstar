@@ -1,5 +1,5 @@
-import { act, fireEvent, render, screen } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
@@ -7,6 +7,8 @@ import type { ApproveIntent, ApproveItem, ApproveProgress, MakeSnipInput, SkipIn
 import type { CardAnswer, CardDetail, CardReceipt, QueueAnswer, QueueCard, TopicCard } from '../../src/tinsnips/review/types'
 
 afterEach(() => {
+  vi.useRealTimers()
+  vi.restoreAllMocks()
   sessionStorage.clear()
   localStorage.clear()
 })
@@ -22,6 +24,7 @@ function makeDetail(id: string, title: string): CardDetail {
   base.chapters = []
   base.media = []
   const detail = mapCardAnswer(base).card
+  detail.preparedTitle = null
   detail.destination = 'Done'
   return detail
 }
@@ -45,7 +48,7 @@ function makeTopicCard(id: string, title: string): TopicCard {
   }
 }
 
-function makeRow(id: string, title: string): QueueCard {
+function makeRow(id: string, title: string, overrides: Partial<QueueCard> = {}): QueueCard {
   return {
     id,
     area: 'Checkout',
@@ -66,6 +69,7 @@ function makeRow(id: string, title: string): QueueCard {
     resultVersion: `res-${id}`,
     commentMarks: [],
     liveActionAllowed: true,
+    ...overrides,
   }
 }
 
@@ -204,5 +208,289 @@ describe('Part G unread failure notice and Retry', () => {
     expect(await screen.findByText(/DEMO-803 changed/i)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Retry/i })).not.toBeInTheDocument()
     expect(client.writes).toEqual(['DEMO-801', 'DEMO-802'])
+  })
+})
+
+describe('Part G4 background polling, visibility, and stale-clip single-card view', () => {
+  it.each(['ready', 'fallback'] as const)(
+    'moves Preparing card to Individual automatically every 5s when server answers %s without a tap',
+    async finalState => {
+      vi.useFakeTimers()
+      let step = 0
+      const prepRow: QueueCard = {
+        ...makeRow('DEMO-810', 'Preparing clip card'),
+        group: 'gathering',
+        batchEligible: false,
+        topic: null,
+        snipState: 'preparing',
+        hasClip: false,
+      }
+      const client = new UnreadRetryClient('')
+      vi.spyOn(client, 'loadQueue').mockImplementation(async () => {
+        step++
+        const row: QueueCard = step === 1
+          ? prepRow
+          : {
+            ...prepRow,
+            group: 'needs_input',
+            snipState: finalState,
+            hasClip: finalState === 'ready',
+            fallbackLine: finalState === 'fallback' ? 'Written fallback proof summary.' : null,
+          }
+        return {
+          snapshotId: `snap-prep-${step}`,
+          label: null,
+          liveActionsEnabled: true,
+          sample: false,
+          refreshing: false,
+          complete: true,
+          pending: 0,
+          refreshedAt: '2026-01-01T10:00:00Z',
+          counts: { needs: step === 1 ? 0 : 1, recommended: 0, gathering: step === 1 ? 1 : 0 },
+          topics: [],
+          cards: [row],
+        }
+      })
+
+      render(<TinSnipsApp client={client} />)
+      await act(async () => { await Promise.resolve() })
+      expect(screen.getByRole('button', { name: /^Preparing\s*1$/i })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /^Individual\s*0$/i })).toBeInTheDocument()
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+      expect(step).toBe(2)
+      expect(screen.getByRole('button', { name: /^Preparing\s*0$/i })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /^Individual\s*1$/i })).toBeInTheDocument()
+    },
+  )
+
+  it('makes zero reads while page is hidden, does one on visible, avoids overlapping slow reads, and stays quiet on background failure', async () => {
+    vi.useFakeTimers()
+    let visible = 'hidden'
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visible as DocumentVisibilityState)
+
+    let releaseSlowRead!: (value: QueueAnswer) => void
+    let callNum = 0
+    const baseQueue: QueueAnswer = {
+      snapshotId: 'snap-vis-1',
+      label: null,
+      liveActionsEnabled: true,
+      sample: false,
+      refreshing: false,
+      complete: true,
+      pending: 0,
+      refreshedAt: '2026-01-01T10:00:00Z',
+      counts: { needs: 0, recommended: 0, gathering: 0 },
+      topics: [],
+      cards: [],
+    }
+    const client = new UnreadRetryClient('')
+    const loadSpy = vi.spyOn(client, 'loadQueue').mockImplementation(async () => {
+      callNum++
+      if (callNum === 1) return { ...baseQueue, snapshotId: 'snap-1' }
+      if (callNum === 2) return await new Promise<QueueAnswer>(resolve => { releaseSlowRead = resolve })
+      if (callNum === 3) throw new Error('Transient background failure')
+      return {
+        ...baseQueue,
+        snapshotId: 'snap-4',
+        counts: { needs: 1, recommended: 0, gathering: 0 },
+        cards: [makeRow('DEMO-812', 'Arrived quietly', { group: 'needs_input', topic: null, batchEligible: false })],
+      }
+    })
+
+    render(<TinSnipsApp client={client} />)
+    await act(async () => { await Promise.resolve() })
+    expect(loadSpy).toHaveBeenCalledTimes(1)
+
+    // Hidden: advancing well past 60s triggers no background read.
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000) })
+    expect(loadSpy).toHaveBeenCalledTimes(1)
+
+    // Become visible: triggers one slow read, and advancing another 65s does not start a concurrent second read.
+    visible = 'visible'
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'))
+      await Promise.resolve()
+    })
+    expect(loadSpy).toHaveBeenCalledTimes(2)
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(65_000) })
+    expect(loadSpy).toHaveBeenCalledTimes(2)
+
+    // Finish slow read; next 60s poll fails quietly (no error line), then next 60s poll succeeds.
+    await act(async () => {
+      releaseSlowRead({ ...baseQueue, snapshotId: 'snap-2' })
+      await Promise.resolve()
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+    expect(loadSpy).toHaveBeenCalledTimes(3)
+    expect(screen.queryByText(/Could not refresh the list\./i)).toBeNull()
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+    expect(loadSpy).toHaveBeenCalledTimes(4)
+    expect(screen.getByRole('button', { name: /^Individual\s*1$/i })).toBeInTheDocument()
+  })
+
+  it('preserves unticked cards, frozen open topic selection, and half-written Send Back reason across a background read', async () => {
+    vi.useFakeTimers()
+    let readCount = 0
+    const prepCard: QueueCard = { ...makeRow('DEMO-820', 'Preparing sibling'), group: 'gathering', batchEligible: false, topic: null, snipState: 'preparing', hasClip: false }
+    const indCard: QueueCard = { ...makeRow('DEMO-821', 'Open individual card'), group: 'needs_input', batchEligible: false, topic: null }
+    const topic1 = makeTopicCard('DEMO-822', 'Topic card one')
+    const topic2 = makeTopicCard('DEMO-823', 'Topic card two')
+    const topicLate = makeTopicCard('DEMO-824', 'Late arriving topic card')
+
+    const client = new UnreadRetryClient('')
+    const detail821 = makeDetail('DEMO-821', 'Open individual card')
+    detail821.packetVersion = indCard.packetVersion!
+    detail821.textVersion = indCard.textVersion!
+    detail821.resultVersion = indCard.resultVersion!
+    detail821.reviewCycleId = indCard.reviewCycleId!
+    detail821.verdictAt = indCard.verdictAt ?? null
+    detail821.ownerQuestion = indCard.ownerQuestion ?? null
+    vi.spyOn(client, 'loadCard').mockResolvedValue({ card: detail821 })
+    vi.spyOn(client, 'loadQueue').mockImplementation(async () => {
+      readCount++
+      return {
+        snapshotId: `snap-bg-${readCount}`,
+        label: null,
+        liveActionsEnabled: true,
+        sample: false,
+        refreshing: false,
+        complete: true,
+        pending: 0,
+        refreshedAt: '2026-01-01T10:00:00Z',
+        counts: { needs: 1, recommended: readCount === 1 ? 2 : 3, gathering: 1 },
+        topics: [{
+          name: 'Checkout',
+          cards: readCount === 1 ? [topic1, topic2] : [topic1, topic2, topicLate],
+        }],
+        cards: [prepCard, indCard, makeRow('DEMO-822', 'Topic card one'), makeRow('DEMO-823', 'Topic card two'),
+          ...(readCount > 1 ? [makeRow('DEMO-824', 'Late arriving topic card')] : [])],
+      }
+    })
+
+    render(<TinSnipsApp client={client} />)
+    await act(async () => { await Promise.resolve() })
+
+    // Untick DEMO-823 -> count drops from 2 to 1.
+    const secondCheckbox = screen.getByRole('checkbox', { name: /Topic card two/i })
+    await act(async () => { fireEvent.click(secondCheckbox) })
+    expect(screen.getByRole('button', { name: /Accept 1 card/i })).toBeInTheDocument()
+
+    // Background 5s read brings DEMO-824 in Checkout, but open selection stays at 2 cards with 1 ticked.
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+    expect(readCount).toBe(2)
+    expect(screen.getByRole('checkbox', { name: /Topic card two/i })).not.toBeChecked()
+    expect(screen.getByRole('button', { name: /Accept 1 card/i })).toBeInTheDocument()
+    expect(screen.queryByText('Late arriving topic card')).toBeNull()
+
+    // Open Individual card and type a half-written Send Back note -> survives next background read.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Individual/i })) })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Open individual card/i })) })
+    await act(async () => { await Promise.resolve() })
+    const detailDialog = screen.getByRole('dialog', { name: 'Open individual card' })
+    await act(async () => { fireEvent.click(within(detailDialog).getByRole('button', { name: 'Send Back' })) })
+    const sheet = screen.getByRole('dialog', { name: 'What should the team change?' })
+    const textarea = within(sheet).getByRole('textbox')
+    await act(async () => { fireEvent.change(textarea, { target: { value: 'Keep half-written draft' } }) })
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+    expect(readCount).toBe(3)
+    expect(within(screen.getByRole('dialog', { name: 'What should the team change?' })).getByRole('textbox')).toHaveValue('Keep half-written draft')
+  })
+
+  it('never shows "This card is still being prepared." twice and renders stale-clip current card as written review with Make Snip and Accept', async () => {
+    const client = new UnreadRetryClient('')
+    const stillPrepDetail = makeDetail('DEMO-830', 'Still preparing detail')
+    stillPrepDetail.preparedTitle = null
+    stillPrepDetail.gathering = true
+    stillPrepDetail.destination = null
+    stillPrepDetail.ownerNote = null
+    const prepRow: QueueCard = {
+      ...makeRow('DEMO-830', 'Still preparing detail'),
+      group: 'gathering',
+      topic: null,
+      destination: null,
+      batchEligible: false,
+      snipState: 'preparing',
+      hasClip: false,
+    }
+    const currentAfterStaleClipRow: QueueCard = {
+      ...makeRow('DEMO-831', 'Current check after old clip'),
+      group: 'needs_input',
+      topic: null,
+      batchEligible: false,
+      destination: 'Done',
+      snipState: null,
+      hasClip: false,
+      fallbackLine: null,
+    }
+    const currentAfterStaleClipDetail = makeDetail('DEMO-831', 'Current check after old clip')
+    currentAfterStaleClipDetail.preparedTitle = null
+    currentAfterStaleClipDetail.stale = false
+    currentAfterStaleClipDetail.gathering = false
+    currentAfterStaleClipDetail.chapters = []
+    currentAfterStaleClipDetail.fallbackLine = null
+    currentAfterStaleClipDetail.destination = 'Done'
+
+    vi.spyOn(client, 'loadQueue').mockResolvedValue({
+      snapshotId: 'snap-single-g4',
+      label: null,
+      liveActionsEnabled: true,
+      sample: false,
+      refreshing: false,
+      complete: true,
+      pending: 0,
+      refreshedAt: '2026-01-01T10:00:00Z',
+      counts: { needs: 1, recommended: 0, gathering: 1 },
+      topics: [],
+      cards: [prepRow, currentAfterStaleClipRow],
+    })
+    vi.spyOn(client, 'loadCard').mockImplementation(async id => ({
+      card: id === 'DEMO-830' ? stillPrepDetail : currentAfterStaleClipDetail,
+    }))
+
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/i }))
+    const rowBtn = screen.getByRole('button', { name: /Current check after old clip/i })
+    expect(within(rowBtn).getByText(/DEMO-831 · Written review/)).toBeInTheDocument()
+    expect(within(rowBtn).queryByText(/Narrated Snip/)).toBeNull()
+
+    fireEvent.click(rowBtn)
+    const dialog = await screen.findByRole('dialog', { name: 'Current check after old clip' })
+    expect(within(dialog).queryByText(/This card is still being prepared\./)).toBeNull()
+    expect(within(dialog).queryByText(/The card has changed since this clip was made\./)).toBeNull()
+    expect(within(dialog).getByRole('button', { name: /Make Snip/i })).toBeEnabled()
+    expect(within(dialog).getByRole('button', { name: 'Accept card' })).toBeEnabled()
+    expect(within(dialog).getByRole('button', { name: 'Send Back' })).toBeEnabled()
+    expect(within(dialog).getByRole('button', { name: 'Skip' })).toBeEnabled()
+
+    // Preparing message, when shown, appears at most once in the view.
+    stillPrepDetail.gathering = true
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }))
+    const qAnswer = await client.loadCard('DEMO-830')
+    expect(qAnswer.card.gathering).toBe(true)
+    // Open DEMO-830 directly by clicking accept-less Individual row with gathering=true
+    const prepIndividual: QueueAnswer = {
+      snapshotId: 'snap-prep-check',
+      label: null,
+      liveActionsEnabled: true,
+      sample: false,
+      refreshing: false,
+      complete: true,
+      pending: 0,
+      refreshedAt: '2026-01-01T10:00:00Z',
+      counts: { needs: 1, recommended: 0, gathering: 0 },
+      topics: [],
+      cards: [{ ...makeRow('DEMO-830', 'Still preparing detail'), group: 'needs_input', topic: null, batchEligible: false, destination: null }],
+    }
+    cleanup()
+    vi.spyOn(client, 'loadQueue').mockResolvedValue(prepIndividual)
+    const app2 = render(<TinSnipsApp client={client} />)
+    fireEvent.click(await app2.findByRole('button', { name: /^Individual/i }))
+    fireEvent.click(app2.getByRole('button', { name: /Still preparing detail/i }))
+    const prepDialog = await app2.findByRole('dialog', { name: 'Still preparing detail' })
+    expect(within(prepDialog).getAllByText('This card is still being prepared.')).toHaveLength(1)
   })
 })
