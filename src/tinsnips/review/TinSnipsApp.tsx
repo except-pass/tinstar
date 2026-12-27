@@ -94,6 +94,37 @@ type SendBackDrafts = Record<string, { packetVersion: string; note: string }>
 const draftKey = (sample: boolean) => sample ? 'tinsnips.sendBackDraft.sample' : 'tinsnips.sendBackDraft'
 const tabStoreKey = (sample: boolean) => sample ? 'tinsnips.tab.sample' : 'tinsnips.tab'
 const sentBackShownKey = (sample: boolean) => sample ? 'tinsnips.sentBackShown.sample' : 'tinsnips.sentBackShown'
+const bulkVisitKey = (sample: boolean) => sample ? 'tinsnips.bulkComplete.sample' : 'tinsnips.bulkComplete'
+
+function isReloadNavigation(): boolean {
+  try {
+    const nav = typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function'
+      ? (performance.getEntriesByType('navigation')[0] as { type?: string } | undefined)
+      : undefined
+    return nav?.type === 'reload'
+  } catch {
+    return false
+  }
+}
+
+function readAcceptedThisVisit(sample: boolean): boolean {
+  try {
+    if (!isReloadNavigation()) {
+      sessionStorage.removeItem(bulkVisitKey(sample))
+      return false
+    }
+    return sessionStorage.getItem(bulkVisitKey(sample)) === '1'
+  } catch {
+    return false
+  }
+}
+
+function writeAcceptedThisVisit(sample: boolean, value: boolean) {
+  try {
+    if (value) sessionStorage.setItem(bulkVisitKey(sample), '1')
+    else sessionStorage.removeItem(bulkVisitKey(sample))
+  } catch { /* Keeps visit state in memory if storage is unavailable. */ }
+}
 
 function readSavedTab(sample: boolean): QueueTab {
   try {
@@ -159,7 +190,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const [failedSnips, setFailedSnips] = useState<Record<string, SnipRequestEntry>>({})
   const [acceptedToday, setAcceptedToday] = useState<string[]>(() => readAcceptedToday(client.sample))
   const acceptedRef = useRef(acceptedToday)
-  const [acceptedThisVisit, setAcceptedThisVisit] = useState(false)
+  const [acceptedThisVisit, setAcceptedThisVisit] = useState(() => readAcceptedThisVisit(client.sample))
+  const updateAcceptedThisVisit = useCallback((value: boolean) => {
+    setAcceptedThisVisit(value)
+    writeAcceptedThisVisit(client.sample, value)
+  }, [client.sample])
   const [readingCount, setReadingCount] = useState<number | null>(null)
   const initialRead = useRef<TinSnipsClient | null>(null)
   const [queueError, setQueueError] = useState<string | null>(null)
@@ -252,7 +287,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     const next = recordAcceptedToday(client.sample, acceptedRef.current, keys)
     acceptedRef.current = next
     setAcceptedToday(next)
-    setAcceptedThisVisit(true)
+    updateAcceptedThisVisit(true)
   }
 
   const updateSnips = (change: (current: Record<string, SnipRequestEntry>) => Record<string, SnipRequestEntry>) => {
@@ -712,7 +747,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
 
     lockedUntilRef.current = Date.now() + ACCEPT_LOCK_MS
     setAcceptLocked(true)
-    setAcceptedThisVisit(true)
+    updateAcceptedThisVisit(true)
     if (lockTimerRef.current) clearTimeout(lockTimerRef.current)
     lockTimerRef.current = setTimeout(() => setAcceptLocked(false), ACCEPT_LOCK_MS)
 
@@ -816,6 +851,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     const acc = readAcceptedToday(client.sample)
     acceptedRef.current = acc
     setAcceptedToday(acc)
+    setAcceptedThisVisit(readAcceptedThisVisit(client.sample))
     const restoredOps = new Set<string>()
     for (const entry of stored) {
       if ((entry.state === 'saving' || entry.failureKind === 'uncertain') && !restoredOps.has(entry.intent.approveOperationId)) {
@@ -1482,7 +1518,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       return
     }
     if (!guardSend()) return
-    setAcceptedThisVisit(true)
+    updateAcceptedThisVisit(true)
     const frozen: PendingDecision = {
       cardId: detail.id,
       cardTitle: savedLine ?? detail.preparedTitle ?? detail.title,
@@ -1645,6 +1681,22 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }
 
   const bulkList = liveQueue ? bulkGroups(liveQueue) : []
+  const seenBulkEmptyAfterAcceptRef = useRef(false)
+  useEffect(() => {
+    if (!acceptedThisVisit) {
+      seenBulkEmptyAfterAcceptRef.current = false
+      return
+    }
+    if (!liveQueue) return
+    if (bulkList.length === 0) {
+      seenBulkEmptyAfterAcceptRef.current = true
+      return
+    }
+    if (seenBulkEmptyAfterAcceptRef.current) {
+      seenBulkEmptyAfterAcceptRef.current = false
+      updateAcceptedThisVisit(false)
+    }
+  }, [acceptedThisVisit, bulkList.length, liveQueue, updateAcceptedThisVisit])
   const resolvedOpenTopic = openTopic === null
     ? null
     : openTopic !== undefined && bulkList.some(group => group.name === openTopic)

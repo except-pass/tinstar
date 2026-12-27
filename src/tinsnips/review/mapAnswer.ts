@@ -65,6 +65,7 @@ function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     liveActionAllowed: card.live_action_allowed !== false,
     topic: card.topic ?? null,
     topicName: (card as { topic_label?: string | null }).topic_label ?? card.topic ?? null,
+    ...(supplied((card as { line?: string | null }).line) ? { line: supplied((card as { line?: string | null }).line)! } : {}),
     hasClip: (card as { snip_state?: string }).snip_state === 'fallback'
       ? false
       : (card as { has_clip?: boolean }).has_clip ?? (card.media_status === 'available' || Boolean(card.prepared_title) || (card as { snip_state?: string }).snip_state === 'ready'),
@@ -286,8 +287,10 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     .sort((a, b) => b.requested_at.localeCompare(a.requested_at))
     .map(item => item.state === 'blocked' ? `${item.text} · Blocked · ${item.result?.blocker}` : item.text)
     .join(' · ') || null
-  const originalSrc = sourceState === 'available' ? chapter?.original_url ?? media?.media_url ?? null : null
   const clipSrc = sourceState === 'available' && chapter?.current ? chapter.media_url : null
+  const originalSrc = sourceState === 'available'
+    ? (clipSrc ? chapter?.original_url ?? media?.media_url : media?.media_url ?? chapter?.original_url) ?? null
+    : null
   const workItem = context?.work_item
   const parentAssigned = Boolean(workItem && workItem.key !== 'not-recorded' && workItem.label !== 'Not recorded')
 
@@ -296,6 +299,9 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   const detail: CardDetail = {
     id: packet.card_key,
     topicName: (answer as { topic_label?: string | null }).topic_label ?? null,
+    line: supplied(typeof (verdict as { line?: unknown } | null)?.line === 'string'
+      ? (verdict as { line: string }).line
+      : (answer as { review_line?: string | null }).review_line ?? null),
     gathering: answer.bucket === 'gathering',
     fromCard: supplied(context?.from_card),
     area: answer.area ?? recorded(context?.area, 'Not recorded'),

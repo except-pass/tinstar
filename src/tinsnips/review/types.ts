@@ -168,6 +168,7 @@ export interface ReviewRunView {
 export interface CardDetail {
   id: string
   topicName?: string | null
+  line?: string | null
   area: string
   title: string
   preparedTitle: string | null

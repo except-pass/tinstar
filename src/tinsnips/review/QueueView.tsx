@@ -267,9 +267,9 @@ export function QueueView({
                   </span>
                 </button>
                 {fallbackRetryBar ? (
-                  <div className="base">
+                  <div className="base retry-bar">
                     <small>{card.fallbackLine}</small>
-                    <button type="button" className="snip" onClick={() => onRetrySnip!(card)}>
+                    <button type="button" className="retry" onClick={() => onRetrySnip!(card)}>
                       Retry
                     </button>
                   </div>

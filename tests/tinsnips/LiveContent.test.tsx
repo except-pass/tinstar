@@ -63,6 +63,7 @@ it.each(['pictures', 'recordings'] as const)('switches six %s by short labels an
   fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
   fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
   const dialog = within(await screen.findByRole('dialog', { name: answer.card.title }))
+  if (kind === 'recordings') fireEvent.click(dialog.getByText('more'))
   fireEvent.click(dialog.getByRole('button', { name: '6 of 6' }))
   expect(dialog.getByText(files[5]!.label)).toBeInTheDocument()
   expect(document.querySelector(kind === 'pictures' ? '.viewer img' : '.viewer video')).toHaveAttribute('src', files[5]!.src)

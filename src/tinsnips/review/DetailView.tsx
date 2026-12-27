@@ -200,11 +200,11 @@ export function DetailView({
     ? subtitle ?? activeChapter?.captions.map(c => c.text).join(' ') ?? activeChapter?.decisiveMoment ?? ''
     : ''
   const leadSentence = !hasAnyClip
-    ? [card.fallbackLine?.trim(), topicLine?.trim(), card.ownerNote?.got?.trim(), firstSentence(findingCandidate)]
+    ? [card.fallbackLine?.trim(), topicLine?.trim(), card.line?.trim(), card.ownerNote?.got?.trim(), firstSentence(findingCandidate)]
         .find((text): text is string => Boolean(text && text !== heading.trim())) ?? null
     : card.ownerNote?.got
       ? null
-      : [card.fallbackLine?.trim(), topicLine?.trim(), firstSentence(clipSentenceSource)]
+      : [card.fallbackLine?.trim(), topicLine?.trim(), card.line?.trim(), firstSentence(clipSentenceSource)]
           .find((text): text is string => Boolean(text && !normEq(text, heading) && !normEq(text, captionShownText))) ?? null
   const formatBlocks = (activeChapter?.blocks ?? []).filter(
     (block) => block.format !== 'demonstration' || !(card.media.kind === 'video' && mediaSrc),
@@ -212,7 +212,14 @@ export function DetailView({
   const localTime = Math.max(0, timeS - (activeChapter ? chapterTime(activeChapter) : 0))
 
   const pictures = card.pictures.filter(item => sameOriginMediaUrl(item.src))
-  const extraMediaBehindMore = Boolean(hasAnyClip && (pictures.length > 0 || recordings.length > 1))
+  const extraMediaBehindMore = Boolean(
+    (hasAnyClip && (pictures.length > 0 || recordings.length > 1))
+    || (card.media.kind === 'video' && Boolean(mediaSrc) && (
+      pictures.length > 0
+      || recordings.length > 2
+      || (recordings.length > 1 && Boolean(card.line || topicLine))
+    )),
+  )
   const leadPictures = extraMediaBehindMore ? [] : pictures
   const clipLabel = activeChapter?.narrated ? 'Narrated clip' : 'Clip'
   const noClipWords = fromTopic && !clipSrc
@@ -220,6 +227,7 @@ export function DetailView({
   const chapterNotes = noClipWords ? [] : card.chapterNotes.filter(note => note !== subtitle && note !== card.media.sourceNote &&
     !formatBlocks.some(block => block.summary === note) && note !== card.finding.remainingQuestion)
   const mediaLabel = hasAnyClip ? null
+    : card.media.kind === 'video' && mediaSrc ? 'Verified result'
     : pictures.length > 6 && card.media.kind === 'image' ? null
     : recordings.length > 1 ? 'Recording'
     : pictures.length > 1 && card.media.kind === 'image' ? 'Picture' : card.media.label
@@ -414,8 +422,8 @@ export function DetailView({
             ) : <>
             {((card.media.chapterUnavailable && !noClipWords) || (clipSrc && failure?.src === clipSrc)) &&
               <p className="subtitle">The saved clip needs to be refreshed.</p>}
-            {mediaLabel && <div className="ehead"><span>{mediaLabel}</span></div>}
-            {card.voiceNotice && !noClipWords && card.media.kind === 'video' && mediaSrc ? <p className="source-state">{card.voiceNotice}</p> : null}
+            {mediaLabel && <div className="ehead"><span className={mediaLabel === 'Verified result' ? 'mint' : undefined}>{mediaLabel}</span></div>}
+            {hasAnyClip && card.voiceNotice && !noClipWords && card.media.kind === 'video' && mediaSrc ? <p className="source-state">{card.voiceNotice}</p> : null}
             {card.media.kind === 'video' && mediaSrc ? (
               <>
                 {!extraMediaBehindMore && recordings.length > 1 && (
@@ -490,7 +498,6 @@ export function DetailView({
                     ? <div className="subtitle caption-room">{subtitle}</div>
                     : null}
                 </div>
-                {!hasAnyClip && recordingIndex >= 0 && <div className="subtitle">{recordings[recordingIndex]?.label}</div>}
                 {card.chapters.length > 1 ? (
                   <div className="chapters">
                     {card.chapters.map((chapter) => (
@@ -588,7 +595,7 @@ export function DetailView({
           <summary onClick={event => { event.preventDefault(); setMoreOpen(open => !open) }}>more</summary>
         {moreOpen ? <>
         {card.preparedTitle ? <p>{card.title}</p> : null}
-        {hasAnyClip && recordingIndex >= 0 ? <p className="subtitle">{recordings[recordingIndex]?.label}</p> : null}
+        {(hasAnyClip || (card.media.kind === 'video' && Boolean(mediaSrc))) && recordingIndex >= 0 ? <p className="subtitle">{recordings[recordingIndex]?.label}</p> : null}
         {hasAnyClip && !mediaMessage && !sourceNotice && originalSrc && !formatBlocks.some(b => b.format === 'demonstration' || b.format === 'sequence') ? <p><a href={originalSrc} target="_blank" rel="noopener noreferrer" onClick={leaveForEvidence}>Open original</a></p> : null}
         {hasAnyClip && formats}
         <div className="crumb">

@@ -43,6 +43,8 @@ main .title{padding:4px 0;font-weight:520;letter-spacing:-.2px}
 main .meta{color:var(--d);font-size:13px;letter-spacing:.25px}
 .snip{color:var(--m);align-self:center;border:1px solid #3c5554;padding:0 12px;white-space:nowrap}
 .snip svg{width:19px;height:19px}
+main .retry{color:var(--m);border:1px solid #3c5554;padding:0 12px;white-space:nowrap;flex:none;min-height:44px;min-width:44px}
+main .retry-bar small{flex:1;min-width:0}
 main .base{padding:14px 18px;background:#20262e;display:flex;align-items:center;justify-content:space-between;gap:8px}
 main .primary,main .primary:hover{background:var(--m);color:#0d2820;padding:0 20px;font-size:16px;min-height:48px}
 main .notice{background:#1f2c2c;padding:6px 12px;border-radius:10px;margin:8px 0;font-size:14px;min-height:46px}

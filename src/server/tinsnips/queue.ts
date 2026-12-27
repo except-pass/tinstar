@@ -14,6 +14,7 @@ import {
   type TinsnipsCardAnswer,
   type TinsnipsChapter,
   type TinsnipsHold,
+  type TinsnipsMediaDescriptor,
   type TinsnipsQueueAnswer,
   type TinsnipsQueueCard,
   type TinsnipsReviewRun,
@@ -23,6 +24,7 @@ import {
 import { ownerDecision, QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { runWithConcurrency, type InspectorCardTarget } from '../inspector/reader'
 import { findHold } from './chapters/written'
+import { buildRelation, evidenceFor, sourceBuild } from './chapters/plan'
 import { approvalDestination } from './hold'
 import { inspectorChecks } from './findings'
 import {
@@ -105,6 +107,45 @@ export function localInputs(cardKey: string, store: TinsnipsStore, files: LocalF
   } catch { /* No prepared clip. */ }
   return JSON.stringify([files?.results?.[cardKey], files?.open?.[cardKey], files?.topics[cardKey], verdict, store.latestSnipRequest(cardKey), fileBits(meta), named,
     fileBits(join(root, 'tinsnips', 'chapters', 'cards', `${encodeURIComponent(cardKey)}.json`))])
+}
+
+/** Places recordings cited by the current verdict for the submitted build first while preserving order within tiers. */
+function prioritizeCitedCurrentMedia(
+  media: TinsnipsMediaDescriptor[],
+  packet: ReviewPacket,
+  verdict: ReviewerVerdictRef | null,
+): TinsnipsMediaDescriptor[] {
+  if (media.length <= 1) return media
+  const submittedBuild = packet.build.revision
+  const findings = (verdict?.findings ?? packet.findings) as Array<{ basis?: string; evidence_ids?: string[]; opened_proof?: string | null; note?: string | null }>
+  const independent = findings.filter(f => f.basis === 'independent')
+  const checkFindings = independent.length > 0 ? independent : findings
+  const citedIds = new Set(checkFindings.flatMap(f => f.evidence_ids ?? []))
+  const mentionedTexts = checkFindings.flatMap(f => [f.opened_proof ?? '', f.note ?? '']).filter(Boolean)
+
+  const tierOf = (item: TinsnipsMediaDescriptor): number => {
+    const ev = evidenceFor(packet, item)
+    const build = sourceBuild(packet, item, media) ?? ev?.build_revision ?? null
+    const buildRel = build ? buildRelation(build, submittedBuild) : 'unknown'
+    const isCurrentBuild = buildRel === 'same'
+      || (buildRel === 'unknown' && Boolean(submittedBuild) && item.filename.includes(submittedBuild))
+    const isOldBuild = buildRel === 'different'
+    const isCited = Boolean(
+      (ev && citedIds.has(ev.evidence_id))
+      || mentionedTexts.some(t => t.includes(item.filename) || t.includes(item.media_id)),
+    )
+    const usable = item.current && item.access === 'available'
+    if (usable && isCited && isCurrentBuild) return 4
+    if (usable && isCurrentBuild) return 3
+    if (usable && isCited && !isOldBuild) return 2
+    if (usable && !isOldBuild) return 1
+    return 0
+  }
+
+  return media
+    .map((item, idx) => ({ item, idx, tier: tierOf(item) }))
+    .sort((a, b) => b.tier - a.tier || a.idx - b.idx)
+    .map(entry => entry.item)
 }
 
 export async function cardHasReadyClip(input: {
@@ -540,6 +581,7 @@ export async function buildQueueAnswer(input: {
         released: releasedResult, snipRequested: Boolean(snipState), entry: topicEntry,
       })
     const effectiveTopicLabel = topicEntry?.topic ?? intakeRecord?.topic ?? verdict?.topic ?? undefined
+    const effectiveReviewLine = topicEntry?.line ?? intakeRecord?.line ?? (verdict as { line?: string | null } | null)?.line ?? undefined
     const keepFallbackCardVisible = changedAfterFallback && !intakeRule
     const builtRow: TinsnipsQueueCard = {
       card_key: target.key,
@@ -549,6 +591,7 @@ export async function buildQueueAnswer(input: {
       text_version: packet ? textVersion(packet) : undefined,
       topic: intakeRule?.bucket === 'bulk' ? intakeRule.topic : inTopic ? topicEntry!.topic : null,
       ...(effectiveTopicLabel ? { topic_label: effectiveTopicLabel } : {}),
+      ...(effectiveReviewLine ? { line: effectiveReviewLine } : {}),
       contract_version: packet?.contract_version ?? null,
       target_id: target.id,
       verdict_at: verdict?.logged_at ?? null,
@@ -735,7 +778,7 @@ export async function buildCardAnswer(input: {
   })
   const skip = input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
   const skipped = Boolean(skip)
-  const media = listedMedia ?? []
+  const media = prioritizeCitedCurrentMedia(listedMedia ?? [], packet, ranked.verdict_currency === 'current' ? verdict : null)
   const run = input.store.reviewRun(target.key)
   const clips = readClips(target.key, () => {
     if (hidden) return { chapters: [], notes: [], unavailable_reason: undefined }
@@ -789,6 +832,7 @@ export async function buildCardAnswer(input: {
     })
     : null
   const effectiveTopicLabel = topicEntry?.topic ?? intakeRecord?.topic ?? verdict?.topic
+  const effectiveReviewLine = topicEntry?.line ?? intakeRecord?.line ?? (verdict as { line?: string | null } | null)?.line ?? null
   const answer = tinsnipsCardAnswerSchema.parse({
     schema: TINSNIPS_API_SCHEMA,
     snapshot_id: input.snapshotId,
@@ -796,6 +840,7 @@ export async function buildCardAnswer(input: {
     record_label: input.source.label,
     packet,
     ...(effectiveTopicLabel ? { topic_label: effectiveTopicLabel } : {}),
+    ...(effectiveReviewLine ? { review_line: effectiveReviewLine } : {}),
     area: facts?.area ? cardArea(facts.area) : '',
     presentation: buildPresentationOverlay({
       description: facts?.description,

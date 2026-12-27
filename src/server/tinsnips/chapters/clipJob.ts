@@ -103,7 +103,7 @@ export const CLIP_VERIFY_JSON_SCHEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['sentence_index', 'confirmed', 'side_confirmed', 'note'],
+        required: ['sentence_index', 'confirmed', 'side_confirmed', 'verified_text', 'note'],
         properties: {
           sentence_index: { type: 'integer' },
           confirmed: { type: 'boolean' },
@@ -187,6 +187,7 @@ export interface VerifiedSentence {
   endS: number | null
   quote: string | null
   quoteLines?: string[]
+  quoteMintIndices?: ReadonlySet<number>
   quoteSourceKind: 'proof' | 'card' | null
   quoteSourceLabel: string | null
   diagram: ExplanationDiagram | null
@@ -406,6 +407,7 @@ export function verifyClipPlan(input: {
         endS: null,
         quote: raw.quote.trim(),
         quoteLines: snapped.lines,
+        quoteMintIndices: snapped.mintIndices,
         quoteSourceKind: isFileProof ? 'proof' : 'card',
         quoteSourceLabel: isFileProof ? item!.filename : 'From the card',
         diagram: validatedDiagram,
@@ -1020,7 +1022,7 @@ function buildClipVerifyPrompt(input: {
     'You are an independent verifier checking a proposed clip plan against the attached pictures, recording frames, and quotes.',
     'Rules:',
     '1. For each sentence in sentences_to_check: set confirmed=true ONLY if every claim in text is directly visible in the cited picture/frame or stated in the cited quote without exaggeration or contradiction. Otherwise confirmed=false.',
-    '   If a "before" sentence adds an unverified detail not stated in its quote/visual, but a shorter plain sentence IS directly proven by that exact quote/visual, set confirmed=true, side_confirmed=true, and return that shorter proven sentence in verified_text (at most 20 words). Never invent a claim outside the quote/visual.',
+    '   If a "before" sentence adds an unverified detail not stated in its quote/visual, but a shorter plain sentence IS directly proven by that exact quote/visual, set confirmed=true, side_confirmed=true, and return that shorter proven sentence in verified_text (at most 20 words). Otherwise set verified_text=null. Never invent a claim outside the quote/visual.',
     '2. If claimed_side is "before" or "after": set side_confirmed=true ONLY if the cited visual or the card words about that file confirm it actually shows before vs after. Otherwise side_confirmed=false.',
     '3. Inspect EVERY cited picture/frame for customer private data (customer names, street/postal addresses, email addresses, phone numbers, or hardware serial numbers). Put any media_id showing such private data in private_data_media_ids.',
     '',
@@ -1419,12 +1421,17 @@ export async function runClipJobForCard(input: {
           slidePath = downloaded.get(s.media.media_id)!
         } else if (s.proofKind === 'quote' && s.quote) {
           slidePath = join(workDir, `quote-${++slideIdx}.png`)
-          const extracted = extractWholeQuoteLines(s.quote, s.quote)
+          const extracted = s.quoteLines?.length
+            ? {
+                lines: s.quoteLines,
+                mintIndices: s.quoteMintIndices ?? extractWholeQuoteLines(s.quoteLines.join('\n'), s.quote).mintIndices,
+              }
+            : extractWholeQuoteLines(s.quote, s.quote)
           await renderQuoteSlidePng(s.quote, stepLabel, slidePath, {
             ...input.clipJobs,
             sourceKind: s.quoteSourceKind ?? 'proof',
             headline: s.text,
-            wholeLines: s.quoteLines?.length ? s.quoteLines : extracted.lines,
+            wholeLines: extracted.lines,
             mintIndices: extracted.mintIndices,
           })
         }
