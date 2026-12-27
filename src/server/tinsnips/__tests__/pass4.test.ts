@@ -1,3 +1,5 @@
+import { seedAutomaticResult } from './liveApi'
+import { resultVersion } from '../queue'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
@@ -464,6 +466,19 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
           concerns: [],
           summary: 'Verified.',
         }),
+        invokeClipVerifier: async ({ cardKey, prompt }) => {
+          const rows = JSON.parse(prompt.split('sentences_to_check:\n')[1]!)
+          if (cardKey === 'DEMO-402') expect(rows[0].diagram).toEqual({
+            heading: 'Queue Flush Order', boxes: [{ id: 'b1', label: 'Intake' }, { id: 'b2', label: 'Clip' }],
+            arrows: [{ from: 'b1', to: 'b2', label: 'alt' }],
+          })
+          return {
+            tokens: { input: 1, output: 1, total: 2 },
+            output: { sentences: rows.map((_: unknown, sentence_index: number) => ({
+              sentence_index, confirmed: true, side_confirmed: true, diagram_confirmed: cardKey === 'DEMO-402' && sentence_index === 0,
+            })), private_data_media_ids: [] },
+          }
+        },
         invokeClipPlanner: async ({ cardKey }) => {
           executionOrder.push(`clip:${cardKey}`)
           if (cardKey === 'DEMO-401' || cardKey === 'DEMO-405') {
@@ -492,6 +507,11 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
                     boxes: [{ id: 'b1', label: 'Intake' }, { id: 'b2', label: 'Clip' }],
                     arrows: [{ from: 'b1', to: 'b2', label: 'alt' }],
                   },
+                }, {
+                  text: 'Pending requests remain in the queue.',
+                  media_id: 'm-txt',
+                  quote: 'without dropping pending requests',
+                  diagram: { heading: 'Unsupported', boxes: [{ id: 'a', label: 'Cache' }, { id: 'b', label: 'Backup' }], arrows: [] },
                 }],
                 missing_proof: null,
               },
@@ -559,7 +579,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
 
     // Verify DEMO-402 walkthrough card carries Explanation diagram label & real quote proof
     const card402 = (await invokeApi(api, 'GET', '/api/tinsnips/card/DEMO-402?scope=live')).json.data as { chapters: Array<{ blocks?: Array<{ steps: Array<{ actor: string }> }> }> }
-    expect(card402.chapters[0]!.blocks![0]!.steps.some(s => s.actor === 'Explanation')).toBe(true)
+    expect(card402.chapters[0]!.blocks![0]!.steps.filter(s => s.actor === 'Explanation')).toHaveLength(1)
 
     // DEMO-403 had no proof -> moved out of Preparing to Individual (`fallback`) with fixed fallback_line preserving title
     expect(row403.snip_state).toBe('fallback')
@@ -593,7 +613,9 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     const pA = makePacket({ card_key: 'DEMO-A', review_cycle_id: 'rA', packet_version: 'pA' })
     const pB = makePacket({ card_key: 'DEMO-B', review_cycle_id: 'rB', packet_version: 'pB' })
     const pC = makePacket({ card_key: 'DEMO-C', review_cycle_id: 'rC', packet_version: 'pC' })
-    const altSrc = new MemoryCardSource('live', [pA, pB, pC], null)
+    const altSrc = new MemoryCardSource('live', [pA, pB, pC], null, {},
+      { 'DEMO-A:ev-1-1': mp4Bytes, 'DEMO-B:ev-1-1': mp4Bytes },
+      { 'DEMO-A:ev-1-1': 'video/mp4', 'DEMO-B:ev-1-1': 'video/mp4' })
     const altWorker = new IntakeWorker(altSrc, storeAlt, {
       root: dir,
       snipsPerDay: 20,
@@ -613,8 +635,13 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
       [{ id: 'pA', key: 'DEMO-A', title: pA.card_title }, { id: 'pB', key: 'DEMO-B', title: pB.card_title }],
       new Map([['DEMO-A', pA], ['DEMO-B', pB]]),
     )
-    storeAlt.enqueueClipJob({ card_key: 'DEMO-A', review_cycle_id: 'rA', packet_version: 'pA', result_version: 'cA', priority: 1, nowIso: '2026-12-27T10:00:02Z' })
-    storeAlt.enqueueClipJob({ card_key: 'DEMO-B', review_cycle_id: 'rB', packet_version: 'pB', result_version: 'cB', priority: 1, nowIso: '2026-12-27T10:00:03Z' })
+    for (const card of [pA, pB]) {
+      storeAlt.saveSnipRequest({
+        card_key: card.card_key, review_cycle_id: card.review_cycle_id, packet_version: card.packet_version,
+        result_version: resultVersion(makeVerdict(card)), operation_id: 'snip-' + card.card_key,
+        requested_at: '2026-12-27T10:00:02Z', state: 'preparing',
+      })
+    }
     altWorker.wake()
     await altWorker.waitForIdle()
     expect(altOrder).toEqual(['review:DEMO-A', 'clip:DEMO-A', 'review:DEMO-B', 'clip:DEMO-B'])
@@ -757,6 +784,10 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
       chapters,
       dir: `${dir}/chapters`,
       resultVersion: 'rv-420-nv',
+      invokeVerifier: async () => ({
+        tokens: { input: 1, output: 1, total: 2 },
+        output: { sentences: [{ sentence_index: 0, confirmed: true, side_confirmed: true }], private_data_media_ids: [] },
+      }),
       clipJobs: lockOpts,
       speak: async () => null,
       invokePlanner: async () => ({
@@ -839,6 +870,10 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
 
     const store = new TinsnipsStore(join(dir, 't.sqlite'))
     let nowMs = Date.parse('2026-12-26T10:00:00Z')
+    const rv430 = resultVersion(makeVerdict(pQ))
+    const rv431 = resultVersion(makeVerdict(pSup1))
+    seedAutomaticResult(store, pQ, makeVerdict(pQ))
+    seedAutomaticResult(store, pSup1, makeVerdict(pSup1))
     let quotaCalls = 0
     const worker = new IntakeWorker(src, store, {
       root: dir,
@@ -846,6 +881,10 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
       quotaDelaysMs: [300_000, 1_800_000, 7_200_000],
       speak: async (_t, w) => makeTestWav(w, 0.7),
       clipJobs: { lockFilePath: join(dir, 'clip430.lock') },
+      invokeClipVerifier: async () => ({
+        tokens: { input: 1, output: 1, total: 2 },
+        output: { sentences: [{ sentence_index: 0, confirmed: true, side_confirmed: true }], private_data_media_ids: [] },
+      }),
       invokeClipPlanner: async ({ cardKey }) => {
         if (cardKey === 'DEMO-430') {
           quotaCalls++
@@ -862,30 +901,37 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
       },
     })
 
+    const obsolete = store.enqueueClipJob({ card_key: pQ.card_key, review_cycle_id: pQ.review_cycle_id,
+      packet_version: pQ.packet_version, result_version: resultVersion(makeVerdict(pQ, 'visual')), nowIso: new Date(nowMs).toISOString() })
+    worker.wake()
+    await worker.waitForIdle()
+    expect(store.clipJob(obsolete.job_key)).toBeNull()
+    expect(quotaCalls).toBe(0)
+
     // Enqueue Make Snip + clip job on DEMO-430
-    store.saveSnipRequest({ card_key: 'DEMO-430', review_cycle_id: 'rc-430-1', result_version: 'rv-430', operation_id: 'op-430', requested_at: new Date(nowMs).toISOString(), state: 'preparing' })
-    const job430 = store.enqueueClipJob({ card_key: 'DEMO-430', review_cycle_id: 'rc-430-1', packet_version: 'pkt-430-1', result_version: 'rv-430', priority: 1, nowIso: new Date(nowMs).toISOString() })
+    store.saveSnipRequest({ card_key: 'DEMO-430', review_cycle_id: 'rc-430-1', result_version: rv430, operation_id: 'op-430', requested_at: new Date(nowMs).toISOString(), state: 'preparing' })
+    const job430 = store.enqueueClipJob({ card_key: 'DEMO-430', review_cycle_id: 'rc-430-1', packet_version: 'pkt-430-1', result_version: rv430, priority: 1, nowIso: new Date(nowMs).toISOString() })
     worker.wake()
     await worker.waitForIdle()
     expect(quotaCalls).toBe(1)
     expect(store.clipJob(job430.job_key)?.state).toBe('queued')
     expect(store.clipJob(job430.job_key)?.attempts).toBe(0)
-    expect(store.snipRequest('DEMO-430', 'rc-430-1', 'rv-430')?.state).toBe('preparing')
+    expect(store.snipRequest('DEMO-430', 'rc-430-1', rv430)?.state).toBe('preparing')
 
     nowMs += 300_001
     worker.wake()
     await worker.waitForIdle()
     expect(store.clipJob(job430.job_key)?.state).toBe('completed')
-    expect(store.snipRequest('DEMO-430', 'rc-430-1', 'rv-430')?.state).toBe('ready')
+    expect(store.snipRequest('DEMO-430', 'rc-430-1', rv430)?.state).toBe('ready')
 
     // Point 12: DEMO-431 changes mid-clip -> stale job dropped without writing fallback line
     src.replace([pQ, pSup1])
-    store.saveSnipRequest({ card_key: 'DEMO-431', review_cycle_id: 'rc-431-1', result_version: 'rv-431', operation_id: 'op-431', requested_at: new Date(nowMs).toISOString(), state: 'preparing' })
-    const job431 = store.enqueueClipJob({ card_key: 'DEMO-431', review_cycle_id: 'rc-431-1', packet_version: 'pkt-431-1', result_version: 'rv-431', priority: 1, nowIso: new Date(nowMs).toISOString() })
+    store.saveSnipRequest({ card_key: 'DEMO-431', review_cycle_id: 'rc-431-1', result_version: rv431, operation_id: 'op-431', requested_at: new Date(nowMs).toISOString(), state: 'preparing' })
+    const job431 = store.enqueueClipJob({ card_key: 'DEMO-431', review_cycle_id: 'rc-431-1', packet_version: 'pkt-431-1', result_version: rv431, priority: 1, nowIso: new Date(nowMs).toISOString() })
     worker.wake()
     await worker.waitForIdle()
     expect(store.clipJob(job431.job_key)).toBeNull()
-    expect(store.snipRequest('DEMO-431', 'rc-431-1', 'rv-431')?.state).toBe('preparing')
+    expect(store.snipRequest('DEMO-431', 'rc-431-1', rv431)?.state).toBe('preparing')
 
     worker.stop()
     await worker.waitForIdle()
@@ -978,6 +1024,8 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     }
 
     const store16 = new TinsnipsStore(join(dir16, 'pt16.sqlite'))
+    seedAutomaticResult(store16, pFlaky, makeVerdict(pFlaky))
+    const rv443 = resultVersion(makeVerdict(pFlaky))
     let nowMs16 = Date.parse('2026-12-26T10:00:00Z')
     const worker16 = new IntakeWorker(src16, store16, {
       root: dir16,
@@ -986,6 +1034,10 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
       retryDelaysMs: [10, 20, 30],
       speak: async (_t, w) => makeTestWav(w, 0.7),
       clipJobs: { lockFilePath: join(dir16, 'clip16.lock') },
+      invokeClipVerifier: async () => ({
+        tokens: { input: 1, output: 1, total: 2 },
+        output: { sentences: [{ sentence_index: 0, confirmed: true, side_confirmed: true }], private_data_media_ids: [] },
+      }),
       invokeClipPlanner: async () => ({
         tokens: { input: 5, output: 5, total: 10 },
         output: { kind: 'walkthrough', title: 'OK', sentences: [{ text: 'Shot proved.', side: 'none', media_id: 'm-pic' }], missing_proof: null },
@@ -1000,8 +1052,8 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     store16.saveSnipRequest({ card_key: pDelisted.card_key, review_cycle_id: pDelisted.review_cycle_id, result_version: 'rv-442', packet_version: pDelisted.packet_version, operation_id: 'op-442', requested_at: new Date(nowMs16).toISOString(), state: 'preparing' })
     const job442 = store16.enqueueClipJob({ card_key: pDelisted.card_key, review_cycle_id: pDelisted.review_cycle_id, packet_version: pDelisted.packet_version, result_version: 'rv-442', priority: 1, nowIso: new Date(nowMs16).toISOString() })
     // 2) Flaky DEMO-443 -> retried once on transient read error, then completes
-    store16.saveSnipRequest({ card_key: 'DEMO-443', review_cycle_id: 'rc-443-1', result_version: 'rv-443', packet_version: 'pkt-443-1', operation_id: 'op-443', requested_at: new Date(nowMs16).toISOString(), state: 'preparing' })
-    const job443 = store16.enqueueClipJob({ card_key: 'DEMO-443', review_cycle_id: 'rc-443-1', packet_version: 'pkt-443-1', result_version: 'rv-443', priority: 1, nowIso: new Date(nowMs16).toISOString() })
+    store16.saveSnipRequest({ card_key: 'DEMO-443', review_cycle_id: 'rc-443-1', result_version: rv443, packet_version: 'pkt-443-1', operation_id: 'op-443', requested_at: new Date(nowMs16).toISOString(), state: 'preparing' })
+    const job443 = store16.enqueueClipJob({ card_key: 'DEMO-443', review_cycle_id: 'rc-443-1', packet_version: 'pkt-443-1', result_version: rv443, priority: 1, nowIso: new Date(nowMs16).toISOString() })
     // 3) Round changed DEMO-444 (job rc-444-1, packet rc-444-2) -> dropped and closes Preparing
     store16.saveSnipRequest({ card_key: 'DEMO-444', review_cycle_id: pRound1.review_cycle_id, result_version: 'rv-444', packet_version: pRound1.packet_version, operation_id: 'op-444', requested_at: new Date(nowMs16).toISOString(), state: 'preparing' })
     const job444 = store16.enqueueClipJob({ card_key: 'DEMO-444', review_cycle_id: pRound1.review_cycle_id, packet_version: pRound1.packet_version, result_version: 'rv-444', priority: 1, nowIso: new Date(nowMs16).toISOString() })
@@ -1016,7 +1068,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     expect(store16.snipRequest('DEMO-442', 'rc-442-1', 'rv-442')).toBeNull()
     expect(flakyReads).toBeGreaterThanOrEqual(2)
     expect(store16.clipJob(job443.job_key)?.state).toBe('completed')
-    expect(store16.snipRequest('DEMO-443', 'rc-443-1', 'rv-443')?.state).toBe('ready')
+    expect(store16.snipRequest('DEMO-443', 'rc-443-1', rv443)?.state).toBe('ready')
     expect(store16.clipJob(job444.job_key)).toBeNull()
     expect(store16.snipRequest('DEMO-444', 'rc-444-1', 'rv-444')).toBeNull()
 

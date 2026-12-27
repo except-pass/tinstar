@@ -1,10 +1,11 @@
+import { SnapshotKeeper } from '../snapshot'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import ffmpegStatic from 'ffmpeg-static'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../../shared/reviewPacket'
 import { tinsnipsOperationOkSchema, tinsnipsQueueOkSchema, tinsnipsSelectionOkSchema } from '../../../shared/tinsnipsApi'
 import { makeSegmentedClip, type FfmpegExecutor } from '../../inspector/producer'
@@ -193,9 +194,63 @@ describe('Part L1 server, result and proof fixes', () => {
     }).bucket).toBe('follow_up')
   })
 
+  it('keeps missing proof out of reviewer questions, including prior Snips', () => {
+    const packet = makePacket()
+    const verdict = makeVerdict(packet, {
+      recommendation: { ...packet.recommendation, action: 'needs_owner', eligible: false, remaining_question: 'Keep the short label?' },
+      findings: [{ ...packet.findings[0]!, state: 'missing', evidence_ids: [] }],
+    })
+    const input = { packet, verdict, readStatus: 'found' as const, readComplete: true, hold: null,
+      secondLook: makeSecondLook(packet, verdict), skip: null, snipState: null }
+    expect(evaluateBulkRule(input)).toMatchObject({ bucket: 'follow_up', followUp: { kind: 'missing_proof' } })
+    expect(evaluateBulkRule({ ...input, priorSnipRequested: true }).bucket).toBe('follow_up')
+    expect(evaluateBulkRule({ ...input, verdict: { ...verdict, findings: packet.findings } }).bucket).toBe('individual')
+  })
+
+  it('stores the fast replacement with its new topic while another card is still loading', async () => {
+    const dir = makeRoot({ tinsnips: { intake: true } })
+    const packet = makePacket()
+    const slow = makePacket({ card_key: 'DEMO-L2' })
+    const source = new MemoryCardSource('live', [packet, slow])
+    const store = new TinsnipsStore(join(dir, 'snap.sqlite'))
+    const keeper = new SnapshotKeeper(store, () => true, undefined, dir, undefined, undefined, () => true)
+    const seed = (p: ReviewPacket, topic: string, logged_at: string) => {
+      const verdict = makeVerdict(p, { topic, logged_at })
+      store.completeIntakeResult({ packet: p, versionKey: intakeVersionKey(p), verdict, secondLook: makeSecondLook(p, verdict), inspectorTokens: null })
+    }
+    seed(packet, 'Original', '2026-12-27T10:10:00Z')
+    seed(slow, 'Other', '2026-12-27T10:10:00Z')
+    const original = (await keeper.queue(source, { wait: true })).answer
+    seed(packet, 'Revised', '2026-12-27T10:11:00Z')
+    let release!: () => void
+    const paused = new Promise<void>(resolve => { release = resolve })
+    const read = source.readPacket.bind(source)
+    source.readPacket = async target => {
+      if (target.key === slow.card_key) await paused
+      return read(target)
+    }
+    const pending = keeper.queue(source, { wait: true })
+    try {
+      const fast = await vi.waitFor(async () => {
+        const answer = (await keeper.queue(source)).answer
+        expect(answer.snapshot_id).not.toBe(original.snapshot_id)
+        return answer
+      })
+      expect(fast.topics?.filter(group => group.cards.some(c => c.card_key === packet.card_key)).map(group => group.name)).toEqual(['Revised'])
+      expect(store.snapshot(fast.snapshot_id)).toEqual(JSON.parse(JSON.stringify(fast)))
+    } finally {
+      release()
+      await pending
+      store.close()
+    }
+  })
+
   it('R12: marks source attachments current only from packet build relation, restricts older build proof to Before, checks second look for unstated build, and sets source_build_revision accurately', async () => {
     const dir = makeRoot()
     const pngBytes = makePng(dir)
+    const recording = join(dir, 'old.mp4')
+    execFileSync(ffmpegStatic || 'ffmpeg', ['-f', 'lavfi', '-i', 'color=c=blue:s=320x240:d=2', '-y', recording], { stdio: 'ignore' })
+    const oldVideo = readFileSync(recording)
     const packet = makePacket({
       card_key: 'DEMO-L12',
       build: { kind: 'app', revision: 'rev-cur', url: null },
@@ -210,7 +265,7 @@ describe('Part L1 server, result and proof fixes', () => {
           build_revision: 'rev-old',
           source: { kind: 'jira_attachment', id: 'att-old', url: null },
           access: { status: 'available', reason: null },
-          media: [{ kind: 'image', url: null, caption: 'old.png' }],
+          media: [{ kind: 'video', url: null, caption: 'old.mp4' }],
         },
         {
           evidence_id: 'ev-unstated',
@@ -250,13 +305,15 @@ describe('Part L1 server, result and proof fixes', () => {
 
     const fakeJira = {
       listAttachments: async () => [
-        { id: 'att-old', filename: 'old.png', mime_type: 'image/png', size: pngBytes.length, created_at: '2026-12-27T08:00:00Z', author: null },
+        { id: 'att-old', filename: 'old.mp4', mime_type: 'video/mp4', size: oldVideo.length, created_at: '2026-12-27T08:00:00Z', author: null },
         { id: 'att-unstated', filename: 'unstated.png', mime_type: 'image/png', size: pngBytes.length, created_at: '2026-12-27T09:00:00Z', author: null },
         { id: 'att-cur', filename: 'cur.png', mime_type: 'image/png', size: pngBytes.length, created_at: '2026-12-27T10:00:00Z', author: null },
       ],
     } as unknown as JiraWork
-    const jiraSource = new JiraCardSource(fakeJira, async () => ({ targets: [], expected: 0, complete: true, reason: null }))
-    const descriptors = await jiraSource.listMedia({ id: '12', key: 'DEMO-L12', title: packet.card_title }, packet)
+    const target = { id: '12', key: packet.card_key, title: packet.card_title }
+    const jiraSource = new JiraCardSource(fakeJira, async () => ({ targets: [target], expected: 1, complete: true, reason: null }))
+    jiraSource.readPacket = async () => packet
+    const descriptors = await jiraSource.playbackMedia(target)
     expect(descriptors.find(d => d.media_id === 'att-old')?.current).toBe(false)
     expect(descriptors.find(d => d.media_id === 'att-unstated')?.current).toBe(false)
     expect(descriptors.find(d => d.media_id === 'att-cur')?.current).toBe(true)
@@ -268,13 +325,14 @@ describe('Part L1 server, result and proof fixes', () => {
     globalThis.fetch = (async () => Response.json({
       data: {
         attachments: [
-          { id: 'att-old', filename: 'old.png', mime_type: 'image/png', size: pngBytes.length, created_at: '2026-12-27T08:00:00Z', author: null },
+          { id: 'att-old', filename: 'old.mp4', mime_type: 'video/mp4', size: oldVideo.length, created_at: '2026-12-27T08:00:00Z', author: null },
           { id: 'att-cur', filename: 'cur.png', mime_type: 'image/png', size: pngBytes.length, created_at: '2026-12-27T10:00:00Z', author: null },
         ],
       },
     })) as typeof fetch
     try {
-      const remoteMedia = await remoteSource.listMedia({ id: '12', key: 'DEMO-L12', title: packet.card_title }, packet)
+      remoteSource.readPacket = async () => packet
+      const remoteMedia = await remoteSource.playbackMedia(target)
       expect(remoteMedia.find(d => d.media_id === 'att-old')?.current).toBe(false)
       expect(remoteMedia.find(d => d.media_id === 'att-cur')?.current).toBe(true)
     } finally {
@@ -283,7 +341,7 @@ describe('Part L1 server, result and proof fixes', () => {
 
     const memSource = new MemoryCardSource('live', [packet], null)
     memSource.listMedia = async (_t, p) => jiraSource.listMedia({ id: '12', key: p.card_key, title: p.card_title }, p)
-    memSource.openMedia = async () => ({ status: 200, headers: { 'Content-Type': 'image/png' }, body: pngBytes, closedReason: null } satisfies OpenedMedia)
+    memSource.openMedia = async (_target, id) => ({ status: 200, headers: { 'Content-Type': id === 'att-old' ? 'video/mp4' : 'image/png' }, body: id === 'att-old' ? oldVideo : pngBytes, closedReason: null } satisfies OpenedMedia)
 
     const verdict = makeVerdict(packet, { card_kind: 'visual' })
     const lockOpts = { lockFilePath: join(dir, 'l12.lock') }
@@ -305,7 +363,7 @@ describe('Part L1 server, result and proof fixes', () => {
         output: {
           kind: 'before_after',
           title: 'Bad after',
-          sentences: [{ text: 'Now shows badge.', side: 'after', media_id: 'att-old' }],
+          sentences: [{ text: 'Now shows badge.', side: 'after', media_id: 'att-old', start_s: 0, end_s: 1 }],
           missing_proof: null,
         },
       }),
@@ -357,7 +415,7 @@ describe('Part L1 server, result and proof fixes', () => {
           kind: 'before_after',
           title: 'Unstated confirmed',
           sentences: [
-            { text: 'Before had no badge.', side: 'before', media_id: 'att-old' },
+            { text: 'Before had no badge.', side: 'before', media_id: 'att-old', start_s: 0, end_s: 1 },
             { text: 'Now shows badge.', side: 'after', media_id: 'att-unstated' },
           ],
           missing_proof: null,
@@ -379,7 +437,12 @@ describe('Part L1 server, result and proof fixes', () => {
     const chNullRev = chaptersUnstated.chapters('DEMO-L12', packet.packet_version, [], null)[0]!
     expect(chNullRev.source_build_revision).toBeNull()
 
-    const chaptersCur = new ChapterService({ dir: `${dir}/ch-cur` })
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'] } }))
+    const live = new TinsnipsStore(join(dir, 'live.sqlite'))
+    const isolated = new TinsnipsStore(join(dir, 'sample.sqlite'))
+    live.completeIntakeResult({ packet, versionKey: intakeVersionKey(packet), verdict, secondLook: makeSecondLook(packet, verdict), inspectorTokens: null })
+    const api = new TinsnipsApi(jiraSource, new MemoryCardSource('isolated', []), live, dir, isolated)
+    const chaptersCur = api.clips.service
     const curConfirmed = await runClipJobForCard({
       source: memSource,
       target: { id: '12', key: 'DEMO-L12', title: packet.card_title },
@@ -390,6 +453,10 @@ describe('Part L1 server, result and proof fixes', () => {
       chapters: chaptersCur,
       dir: `${dir}/ch-cur`,
       resultVersion: 'rv-cur-1',
+      invokeVerifier: async () => ({
+        tokens: { input: 1, output: 1, total: 2 },
+        output: { sentences: [0, 1].map(sentence_index => ({ sentence_index, confirmed: true, side_confirmed: true })), private_data_media_ids: [] },
+      }),
       clipJobs: lockOpts,
       speak: async (_t, w) => makeWav(w),
       invokePlanner: async () => ({
@@ -398,7 +465,7 @@ describe('Part L1 server, result and proof fixes', () => {
           kind: 'before_after',
           title: 'Cur confirmed',
           sentences: [
-            { text: 'Before had no badge.', side: 'before', media_id: 'att-old' },
+            { text: 'Before had no badge.', side: 'before', media_id: 'att-old', start_s: 0, end_s: 1 },
             { text: 'Now shows badge.', side: 'after', media_id: 'att-cur' },
           ],
           missing_proof: null,
@@ -406,7 +473,30 @@ describe('Part L1 server, result and proof fixes', () => {
       }),
     })
     expect(curConfirmed.ok).toBe(true)
-    expect(chaptersCur.chapters('DEMO-L12', packet.packet_version, [], null)[0]!.source_build_revision).toBe('rev-cur')
+    const clip = chaptersCur.chapters(packet.card_key, packet.packet_version, descriptors, verdict.logged_at)[0]!
+    expect(clip).toMatchObject({ current: true, source_build_revision: 'rev-cur', source_media_id: 'att-cur', before_media_ids: ['att-old'] })
+    const video = readFileSync(chaptersCur.clipPath(packet.card_key, clip.media_id!)!)
+    packet.evidence.push({ ...packet.evidence[2]!, evidence_id: 'ev-video', source: { kind: 'jira_attachment', id: 'att-video', url: null } })
+    const attachments = await fakeJira.listAttachments(target.id)
+    fakeJira.listAttachments = async () => [...attachments, { ...attachments[0]!, id: 'att-video', filename: 'current.mp4', mime_type: 'video/mp4', size: video.length }]
+    jiraSource.openMedia = async (_target, id) => ({ status: 200, headers: {}, body: id === 'att-video' ? video : id === 'att-old' ? oldVideo : pngBytes, closedReason: null })
+    const server = createServer((req, res) => void api.handle(req, res))
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const base = 'http://127.0.0.1:' + (server.address() as { port: number }).port + '/api/tinsnips/media/DEMO-L12/'
+    const open = (id: string) => fetch(base + id, { headers: { 'Tailscale-User-Login': 'demo' } })
+    try {
+      for (const id of ['att-cur', 'att-video', 'att-cur?poster=1', clip.media_id!, clip.media_id + '-poster', 'att-old?before=1']) {
+        const response = await open(id)
+        expect(response.status, id).toBe(200)
+        expect((await response.arrayBuffer()).byteLength).toBeGreaterThan(0)
+      }
+      expect((await open('att-old')).status).toBe(403)
+      expect((await open('att-unstated?before=1')).status).toBe(403)
+    } finally {
+      server.close()
+      live.close()
+      isolated.close()
+    }
   })
 
   it('R11: requires confirmed After on visual cards, keeps missing-before walkthroughs saying so first, and treats kind as a planner rule', async () => {
@@ -453,6 +543,29 @@ describe('Part L1 server, result and proof fixes', () => {
     expect(noAfter.ok).toBe(false)
     expect(noAfter.noProof).toBe(true)
 
+    const confirmed = { sentence_index: 0, confirmed: true, side_confirmed: true }
+    for (const output of [
+      { sentences: [{ sentence_index: 0, confirmed: true }], private_data_media_ids: [] },
+      { sentences: [confirmed] },
+      { sentences: [confirmed, confirmed], private_data_media_ids: [] },
+      { sentences: [confirmed, { ...confirmed, sentence_index: 1 }], private_data_media_ids: [] },
+    ]) {
+      const long = output.sentences[1]?.sentence_index === 1
+      const result = await runClipJobForCard({
+        source, target: { id: '11', key: packet.card_key, title: packet.card_title }, packet, verdict,
+        cardKind: 'visual', chapters: noAfterChapters, dir: `${dir}/ch-no-after`, resultVersion: 'rv-incomplete',
+        clipJobs: lockOpts, speak: async (_t, w) => makeWav(w),
+        invokePlanner: async () => ({
+          tokens: { input: 1, output: 1, total: 2 },
+          output: { kind: 'before_after', title: 'Badge', missing_proof: null, sentences: [
+            ...(long ? [{ text: 'Context '.repeat(19), side: 'none', media_id: 'att-cur' }] : []),
+            { text: long ? 'Result '.repeat(19) : 'Badge is visible.', side: 'after', media_id: 'att-cur' },
+          ] },
+        }),
+        invokeVerifier: async () => ({ tokens: { input: 1, output: 1, total: 2 }, output }),
+      })
+      expect(result).toMatchObject({ ok: false, noProof: true })
+    }
     const spokenLines: string[] = []
     const afterOnlyChapters = new ChapterService({ dir: `${dir}/ch-after-only` })
     const afterOnly = await runClipJobForCard({
@@ -465,6 +578,10 @@ describe('Part L1 server, result and proof fixes', () => {
       chapters: afterOnlyChapters,
       dir: `${dir}/ch-after-only`,
       resultVersion: 'rv-after-only',
+      invokeVerifier: async () => ({
+        tokens: { input: 1, output: 1, total: 2 },
+        output: { sentences: [{ sentence_index: 0, confirmed: true, side_confirmed: true }], private_data_media_ids: [] },
+      }),
       clipJobs: lockOpts,
       speak: async (text, w) => { spokenLines.push(text); return makeWav(w) },
       invokePlanner: async () => ({
@@ -546,6 +663,13 @@ describe('Part L1 server, result and proof fixes', () => {
       headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1', 'X-Forwarded-For': '192.0.2.10', 'Content-Type': 'application/json' },
     })).json()
     try {
+      for (const path of ['snip', 'later', 'request_changes']) {
+        const refusal = await call(path === 'snip' ? 'snip' : 'skip', {
+          scope: 'live', operation_id: 'old-' + path, card_key: pSingle.card_key,
+          review_cycle_id: pSingle.review_cycle_id, packet_version: 'old', path, reason: 'Change the label.',
+        })
+        expect(refusal.error).toMatchObject({ code: 'CONFLICT', details: { recorded_at: expect.any(String) } })
+      }
       const q = tinsnipsQueueOkSchema.parse(await call('queue?scope=live&wait=1')).data
       const rowA = q.cards.find(c => c.card_key === 'DEMO-L13A')!
       const selA = tinsnipsSelectionOkSchema.parse(await call('selection', {

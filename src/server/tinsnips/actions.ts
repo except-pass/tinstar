@@ -194,10 +194,10 @@ export class Actions {
         }
         return tinsnipsSnipAnswerSchema.parse(byOpAfter)
       }
-      if (!target) throw new Conflict(changed)
+      if (!target) throw new Conflict(changed, now())
       if (!readPacket) throw new Refused(notChecked)
       const raw = readPacket
-      if (raw.read_failed) throw new Conflict(unread)
+      if (raw.read_failed) throw new Refused(unread)
       const live = scope.source.kind === 'live'
       const verdict = scope.store.latestVerdict(target.key, target.id, live)
       const rv = resultVersion(verdict)
@@ -205,7 +205,7 @@ export class Actions {
         || (request.packet_version && request.packet_version !== raw.packet_version)
         || (request.result_version && request.result_version !== rv)
         || staleReason(raw, verdict)) {
-        throw new Conflict(changed)
+        throw new Conflict(changed, now())
       }
       const hasClip = scope.hasClip ? await scope.hasClip(target, raw, verdict) : false
       const saved = scope.store.saveSnipRequest({
@@ -242,6 +242,9 @@ export class Actions {
     this.snipRunning.set(request.operation_id, { cardKey: request.card_key, promise: run })
     try {
       return await run
+    } catch (error) {
+      if (error instanceof Conflict && error.recordedAt) scope.onChangedRefusal?.([request.card_key])
+      throw error
     } finally {
       if (this.snipRunning.get(request.operation_id)?.promise === run) {
         this.snipRunning.delete(request.operation_id)
@@ -314,7 +317,11 @@ export class Actions {
     try { return await run } catch (error) {
       if (kind === 'skip' && error instanceof Conflict) {
         const request = tinsnipsSkipRequestSchema.parse(input)
-        this.scopes[request.scope].invalidate([request.card_key])
+        const scope = this.scopes[request.scope]
+        scope.invalidate([request.card_key])
+        const refusedAt = now()
+        scope.onChangedRefusal?.([request.card_key])
+        throw new Conflict(error.message, refusedAt)
       }
       if (kind === 'selection' && error instanceof Conflict) {
         const request = tinsnipsSelectionRequestSchema.parse(input)
@@ -804,7 +811,7 @@ export class Actions {
       }
       const selection = tinsnipsSelectionAnswerSchema.parse({
         selection_id: randomUUID(), snapshot_id: request.snapshot_id, scope: request.scope, owner: login,
-        ...(refused.length ? { refused } : {}),
+        ...(refused.length ? { refused, recorded_at: now() } : {}),
         purpose: request.purpose, filter: request.filter, items, destinations: items.map(({ card_key, verb, destination }) => ({ card_key, verb, destination })),
       })
       if (request.purpose === 'single') for (const frozen of selection.items) await this.checkApproval(scope, frozen, request.purpose)
@@ -866,9 +873,9 @@ export class Actions {
         if (error instanceof AuthRefused) throw error
         item.result = 'skipped'
         item.reason = refusal(error)
-        if (!isUnreadReason(item.reason)) refusedAt.add(frozen.card_key)
       }
       if (item.result === 'skipped' && !isUnreadReason(item.reason)) {
+        refusedAt.add(frozen.card_key)
         answer.recorded_at = now()
       }
       this.save(scope, entry, [frozen.card_key])
@@ -891,7 +898,7 @@ export class Actions {
       if (packet.packet_version !== request.packet_version || packet.review_cycle_id !== request.review_cycle_id
         || packet.card_key !== request.card_key || (request.text_version !== undefined && textVersion(packet) !== request.text_version)) throw new Conflict(changed)
       if (request.path !== 'later') {
-        if (packet.read_failed) throw new Conflict(unread)
+        if (packet.read_failed) throw new Refused(unread)
         if (!sameComments(packet.comment_marks, request.comment_marks)) throw new Conflict(changed)
         const intakeVerdict = live ? scope.store.intakeVerdictForPacket(packet) : null
         const verdict = live ? (intakeVerdict?.verdict ?? null) : scope.store.latestVerdict(target.key, target.id, false)
@@ -969,6 +976,11 @@ export class Actions {
           : `${item.card_key} moved to ${item.destination ?? 'the next status'} in Jira. If this was a mistake, move it back to Ready for Review in Jira.`
       } else if (result.outcome === 'not-saved') {
         // A skipped approval leaves the card alone. A refused return is a failure: the owner asked for it.
+        if (stale && !isUnreadReason(stale) && write.verb === 'Reject Review') {
+          entry.answer.recorded_at = now()
+          item.changed = true
+          scope.onChangedRefusal?.([item.card_key])
+        }
         item.result = stale && write.verb !== 'Reject Review' ? 'skipped' : 'failed'
         item.reason = stale ?? (scope.test && 'message' in result && result.message || 'The review workflow refused this change.')
       }

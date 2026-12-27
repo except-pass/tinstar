@@ -135,6 +135,16 @@ export function inspectorProvedAll(
 ): boolean {
   if (!verdict || hold?.trim() || reviewerVerdictCurrency(packet, verdict) !== 'current') return false
   const { recommendation } = verdict
+  return recommendation.action === 'accept' && recommendation.eligible === true && Boolean(approvalDestination(recommendation.destination))
+    && !recommendation.blockers.length && !recommendation.unmet_criterion_ids.length
+    && !verdict.doubt && !ownerDecision(verdict)
+    && inspectorProofComplete(packet, verdict, secondLook)
+    && (packet.owner_choice === null || (packet.owner_choice.kind === 'ship' && packet.owner_choice.destination === recommendation.destination))
+}
+
+export function inspectorProofComplete(
+  packet: ReviewPacket, verdict: ReviewerVerdictRef, secondLook?: SecondLookCriterionConfirmation | null,
+): boolean {
   const plan = inspectorPlan(packet, verdict, secondLook)
   const packetFindings = effectivePacketFindings(packet, verdict, secondLook)
   const maybeOpened = (verdict as { opened_evidence?: ReviewPacket['evidence'] }).opened_evidence
@@ -169,13 +179,13 @@ export function inspectorProvedAll(
     }
     return hasUsable
   }
-  return recommendation.action === 'accept' && recommendation.eligible === true && Boolean(approvalDestination(recommendation.destination))
-    && !recommendation.blockers.length && !recommendation.unmet_criterion_ids.length
-    && !verdict.doubt && !ownerDecision(verdict)
-    && plan !== null && plan.plan.length === packet.plan.length && plan.plan.every(item => item.owner_reserved === null)
+  const question = ownerDecision(verdict)
+  const ownerOnly = verdict.recommendation.action === 'needs_owner' && question?.asks === 'owner' && question.question
+  return plan !== null && plan.plan.length === packet.plan.length
+    && plan.plan.every(item => item.owner_reserved === null || ownerOnly)
     && [...plan.findings, ...packetFindings, ...(verdict.findings as ReviewFinding[])].every(item =>
-      item?.state === 'pass' && item.basis === 'independent' && Array.isArray(item.evidence_ids) && item.evidence_ids.length > 0
-      && evidenceSupportsCriterion(item))
+      (item?.state === 'pass' && item.basis === 'independent' && Array.isArray(item.evidence_ids) && item.evidence_ids.length > 0
+        && evidenceSupportsCriterion(item))
+      || (ownerOnly && item?.state === 'unknown' && plan.plan.some(c => c.criterion_id === item.criterion_id && c.owner_reserved)))
     && packet.evidence_requests.every(item => item.state === 'answered')
-    && (packet.owner_choice === null || (packet.owner_choice.kind === 'ship' && packet.owner_choice.destination === recommendation.destination))
 }

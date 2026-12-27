@@ -279,6 +279,10 @@ describe('Part L2 intake queue, snapshot & usage fixes', () => {
         concerns: [],
         summary: 'ok',
       }),
+      invokeClipVerifier: async () => ({
+        tokens: { input: 1, output: 1, total: 2 },
+        output: { sentences: [{ sentence_index: 0, confirmed: true, side_confirmed: true }], private_data_media_ids: [] },
+      }),
       invokeClipPlanner: async () => ({
         tokens: { input: 5, output: 5, total: 10 },
         output: { kind: 'walkthrough', title: 'OK', sentences: [{ text: 'Updated screen.', side: 'none', media_id: 'm-pic' }], missing_proof: null },
@@ -401,11 +405,15 @@ describe('Part L2 intake queue, snapshot & usage fixes', () => {
     ])
     await worker.waitForIdle()
 
+    for (const [i, total] of [100, 200].entries()) {
+      store.enqueueClipJob({ card_key: 'DEMO-L217B', review_cycle_id: 'rc', packet_version: 'pkt', result_version: String(i), nowIso: '2026-12-27T11:00:00Z' })
+      store.recordAiUsage({ day: '2026-12-27', cardKey: 'DEMO-L217B', kind: i ? 'clip_verify' : 'clip_plan', tokens: { input: total, output: 0, total } })
+    }
     const badUsage = store.todayClipUsage('2026-12-27', 10)
     // Usage route counts total recorded usage; check raw ai_usage rows directly via clip usage / SQL
     const rows = (store as unknown as { db: { prepare: (s: string) => { all: () => Array<{ card_key: string; kind: string; tokens_total: number }> } } })
       .db.prepare("SELECT card_key, kind, tokens_total FROM ai_usage WHERE kind = 'second_look' ORDER BY rowid").all()
-    expect(badUsage).toBeDefined()
+    expect(badUsage.clips.reduce((sum, clip) => sum + clip.tokens_total, 0)).toBe(300)
     expect(rows).toEqual([
       { card_key: 'DEMO-L217B', kind: 'second_look', tokens_total: 133 },
       { card_key: 'DEMO-L217G', kind: 'second_look', tokens_total: 133 },

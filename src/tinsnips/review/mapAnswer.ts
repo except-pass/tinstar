@@ -250,10 +250,11 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   const nonBlockingGap = Array.isArray(verdict?.limits_named_by_reviewer)
     ? verdict.limits_named_by_reviewer.flatMap(item => Array.isArray(item?.sentences) ? item.sentences : []).join(' ') : null
   const originalMedia = answer.media.find(item => item.media_url === chapter?.original_url) ?? media
+  const beforeOriginal = chapter?.current && originalMedia && chapter.before_media_ids?.includes(originalMedia.media_id)
   const originalPicture = originalMedia?.mime_type.startsWith('image/')
   const sourceState = mediaState(
     chapter?.fallback_reason === 'access_denied' ? 'inaccessible'
-      : chapter?.fallback_reason === 'stale_build' || originalMedia?.current === false ? 'stale'
+      : chapter?.fallback_reason === 'stale_build' || (originalMedia?.current === false && !beforeOriginal) ? 'stale'
       : chapter?.current === false && !chapter.original_url ? 'missing' : 'available',
     originalMedia?.access,
   )

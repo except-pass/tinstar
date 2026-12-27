@@ -111,19 +111,7 @@ export async function openSecondLookProof(
   const unopenedProof: Array<{ evidenceId: string; filename: string; reason: string }> = []
   const cleanup = () => rmSync(workDir, { recursive: true, force: true })
 
-  const seenIds = new Set<string>()
-  const descriptors: TinsnipsMediaDescriptor[] = []
-  for (const list of [
-    await source.listMedia?.(target, packet).catch(() => []) ?? [],
-    await source.playbackMedia?.(target).catch(() => []) ?? [],
-  ]) {
-    for (const item of list) {
-      if (seenIds.has(item.media_id)) continue
-      seenIds.add(item.media_id)
-      descriptors.push(item)
-    }
-  }
-
+  const descriptors = await source.listMedia?.(target, packet).catch(() => []) ?? []
   const cardDescriptors = descriptors.filter(item => item.card_key === packet.card_key)
   const evidenceIdFor = (item: TinsnipsMediaDescriptor) => {
     const matchingEv = packet.evidence.find(ev =>

@@ -47,7 +47,7 @@ import { cardVoiceState } from './voice'
 import { getConfigRoot } from '../configRoot'
 import { loadTinsnipsConfigSync, liveActionAllowed } from './config'
 import { preparedChapter, preparedClip } from './prepared'
-import { groupTopics, type TopicEntry } from './topics'
+import { groupTopics, sameComments, type TopicEntry } from './topics'
 import { evaluateBulkRule } from './bulkRule'
 import { canonicalVerdictForHash } from './verdictMedia'
 
@@ -449,7 +449,8 @@ export async function buildQueueAnswer(input: {
       } else {
         [packet, hold, facts] = await withSourceRead(target.key, async () => {
           const read = await input.source.readPacket(target)
-          return [read, cardHold(read, await input.source.readHold?.(target)), await input.source.readFacts?.(target).catch(() => null) ?? null] as const
+          const ownHold = await input.source.readHold?.(target).catch(() => ({ kind: 'unreadable' as const, text: 'Card hold could not be read' }))
+          return [read, cardHold(read, ownHold), await input.source.readFacts?.(target).catch(() => null) ?? null] as const
         }, input.priorityTarget?.(target) ? 'queue' : false)
       }
       failed = !readComplete(packet, hold, facts, input.source)
@@ -475,8 +476,17 @@ export async function buildQueueAnswer(input: {
       intakeTopics.set(target.key, entry)
       return entry
     }
-    const shownRow = () => input.previousInputs?.get(target.key) === inputs
-      ? input.previousAnswer?.cards.find(card => card.card_key === target.key && card.read_status === 'found') : undefined
+    const shownRow = () => {
+      if (input.previousInputs?.get(target.key) !== inputs) return
+      const row = input.previousAnswer?.cards.find(card => card.card_key === target.key && card.read_status === 'found')
+      if (!packet || !row) return row
+      if (packet.read_failed || row.review_cycle_id !== packet.review_cycle_id || row.packet_version !== packet.packet_version
+        || row.contract_version !== packet.contract_version || row.build_revision !== packet.build.revision
+        || row.text_version !== textVersion(packet) || !sameComments(row.comment_marks, packet.comment_marks)
+        || cardHold(packet, hold?.kind === 'unreadable' ? null : hold) || row.hold || facts?.has_blocker) return
+      if (live && !input.store.intakeVerdictForPacket(packet)) return
+      return row
+    }
     const previousRow = failed ? shownRow() : undefined
     if (!failed || previousRow) input.inputs?.set(target.key, inputs)
     // Opening the card may have renamed its result since.

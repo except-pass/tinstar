@@ -288,6 +288,7 @@ export const tinsnipsChapterSchema = z.object({
   poster_url: nullableText.optional(),
   source_media_id: nullableText.optional(),
   source_media_ids: z.array(shortLabel).optional(),
+  before_media_ids: z.array(shortLabel).optional(),
   source_card_key: nullableText.optional(),
   source_label: nullableText.optional(),
   source_build_revision: nullableText.optional(),
@@ -498,6 +499,7 @@ export const tinsnipsSelectionRequestSchema = z.object({
 export type TinsnipsSelectionRequest = z.infer<typeof tinsnipsSelectionRequestSchema>
 
 export const tinsnipsSelectionAnswerSchema = batchSelectionSchema.extend({
+  recorded_at: isoDateTime.optional(),
   scope: tinsnipsScopeSchema,
   destinations: z.array(z.object({
     card_key: shortLabel,
@@ -537,6 +539,7 @@ export const tinsnipsSkipRequestSchema = z.object({
 export type TinsnipsSkipRequest = z.infer<typeof tinsnipsSkipRequestSchema>
 
 export const tinsnipsSkipReceiptSchema = z.object({
+  changed: z.boolean().optional(),
   card_key: shortLabel,
   path: skipPathSchema,
   result: approvalItemResultSchema,
@@ -567,6 +570,7 @@ export const tinsnipsOperationAnswerSchema = z.object({
   items: z.array(z.object({
     card_key: shortLabel,
     card_title: nonEmptyText,
+    changed: z.boolean().optional(),
     result: approvalItemResultSchema,
     reason: z.string().max(12000).nullable(),
     receipt: nullableText,

@@ -62,7 +62,6 @@ export interface CardSource {
   readHold?(target: InspectorCardTarget): Promise<TinsnipsHold | null>
   /** Throws when the attachments could not be listed. For playing, such a list is empty. */
   listMedia?(target: InspectorCardTarget, packet: ReviewPacket): Promise<TinsnipsMediaDescriptor[]>
-  playbackMedia?(target: InspectorCardTarget): Promise<TinsnipsMediaDescriptor[]>
   openMedia?(target: InspectorCardTarget, mediaId: string, range?: string, signal?: AbortSignal): Promise<OpenedMedia>
 }
 
@@ -217,7 +216,7 @@ export class JiraCardSource implements CardSource {
       has_blocker: Boolean(result.card.blocker || (result.card as { prerequisite?: unknown }).prerequisite) }
   }
 
-  playbackMedia(target: InspectorCardTarget) { return this.listMedia(target).catch(() => []) }
+  playbackMedia(target: InspectorCardTarget) { return this.readPacket(target).then(packet => this.listMedia(target, packet)).catch(() => []) }
 
   async listMedia(target: InspectorCardTarget, packet?: ReviewPacket): Promise<TinsnipsMediaDescriptor[]> {
     const attachments = await this.jiraTarget.listAttachments(target.id)
@@ -389,7 +388,7 @@ export class RemoteTinStarSource implements CardSource {
     return result.data.attachments.filter(item => !/^tinstar-contract-[a-f0-9-]+\.json$/i.test(item.filename))
   }
 
-  playbackMedia(target: InspectorCardTarget) { return this.listMedia(target).catch(() => []) }
+  playbackMedia(target: InspectorCardTarget) { return this.readPacket(target).then(packet => this.listMedia(target, packet)).catch(() => []) }
 
   async listMedia(target: InspectorCardTarget, packet?: ReviewPacket): Promise<TinsnipsMediaDescriptor[]> {
     const items: TinsnipsMediaDescriptor[] = (await this.attachments(target)).map(item => ({

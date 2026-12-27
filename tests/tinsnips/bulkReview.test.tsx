@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
-import { UnknownOutcome, type ApproveIntent, type ApproveItem, type ApproveProgress, type MakeSnipInput, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
+import { SelectionChanged, UnknownOutcome, type ApproveIntent, type ApproveItem, type ApproveProgress, type MakeSnipInput, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 import type { CardAnswer, CardDetail, CardReceipt, QueueAnswer, QueueCard, TopicCard } from '../../src/tinsnips/review/types'
@@ -154,6 +154,45 @@ function receipt(id: string, result: CardReceipt['result'], reason: string | nul
 }
 
 describe('Bulk review queue (Part A points 3-6)', () => {
+  it('replays the complete frozen topic only when no receipt exists and counts accepted siblings once', async () => {
+    const cards = [topicCard('DEMO-111', 'One'), topicCard('DEMO-112', 'Two')]
+    const client = new BulkTestClient({ ...SAMPLE_QUEUE, sample: false, liveActionsEnabled: true,
+      cards: cards.map(card => queueRowFromTopic(card, 'Fleet')), topics: [{ name: 'Fleet', cards }] }, {})
+    const first = render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept 2 cards' }))
+    const sent = client.approveCalls[0]!
+    await act(async () => sent.reject(new Error('No receipt')))
+    first.unmount()
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Retry' }))[1]!)
+    await act(async () => client.followCalls[0]!.resolve(null))
+    expect(client.approveCalls[1]).toMatchObject({ items: sent.items, snapshotId: sent.snapshotId, intent: sent.intent })
+    const partial = [receipt('DEMO-111', 'accepted'), receipt('DEMO-112', 'failed')]
+    await act(async () => client.approveCalls[1]!.resolve(partial))
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await act(async () => client.followCalls[1]!.resolve(partial))
+    expect(client.approveCalls[2]!.items).toMatchObject([sent.items[1]!])
+    expect(client.approveCalls[2]!.intent.approveOperationId).not.toBe(sent.intent.approveOperationId)
+    expect(screen.getByText(/1 of 2 accepted/)).toBeInTheDocument()
+  })
+
+  it('keeps a refused Snip hidden through reload and incomplete reads', async () => {
+    const card = topicCard('DEMO-113', 'Old fleet line')
+    const client = new BulkTestClient({ ...SAMPLE_QUEUE, sample: false, liveActionsEnabled: true,
+      takenAt: '2026-12-27T10:00:00Z', cards: [queueRowFromTopic(card, 'Fleet')], topics: [{ name: 'Fleet', cards: [card] }] }, {})
+    client.autoMakeSnip = false
+    const first = render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Make Snip' }))
+    await act(async () => client.snipCalls[0]!.reject(new SelectionChanged('Changed', '2026-12-27T10:01:00Z')))
+    expect(screen.queryByText(card.line)).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+    first.unmount()
+    client.queue = { ...client.queue, complete: false, takenAt: '2026-12-27T10:03:00Z' }
+    render(<TinSnipsApp client={client} />)
+    await screen.findByText('Review queue')
+    expect(screen.getByRole('button', { name: /Bulk 0/ })).toBeInTheDocument()
+  })
+
   it('handles two topics, one unticked, one Make Snip, one-tap accept, double-tap lock, failure/Retry via followOperation, reload while saving, and late arrivals', async () => {
     const c1 = topicCard('DEMO-101', 'First fleet fix')
     const c2 = topicCard('DEMO-102', 'Unticked fleet fix')

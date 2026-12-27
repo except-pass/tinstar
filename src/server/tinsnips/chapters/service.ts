@@ -313,7 +313,7 @@ export class ChapterService {
       const source = media.find(item => item.card_key === chapter.card_key && item.media_id === id)
       if (!source) return close('missing_media', 'The original is no longer attached to the card.')
       if (source.access !== 'available') return close('access_denied', source.access_reason ?? 'The original can no longer be opened.')
-      if (!source.current) return close('stale_build', CHANGED_TEXT)
+      if (!source.current && !chapter.before_media_ids?.includes(id)) return close('stale_build', CHANGED_TEXT)
     }
     return chapter
   }

@@ -1,7 +1,5 @@
 import { join } from 'node:path'
 import type { ReviewPacket } from '../../../shared/reviewPacket'
-import type { TinsnipsMediaDescriptor } from '../../../shared/tinsnipsApi'
-import type { InspectorCardTarget } from '../../inspector/reader'
 import { clipResult, resolveCardTarget, reviewedPacket } from '../queue'
 import type { CardSource } from '../source'
 import type { TinsnipsStore } from '../store'
@@ -9,9 +7,6 @@ import { readMoments } from './moments'
 import { ChapterService, fetchThrough, type ChapterServiceOptions } from './service'
 import type { ChapterVerdict } from './types'
 import { preparedClip } from '../prepared'
-
-const listMedia = async (source: CardSource, target: InspectorCardTarget): Promise<TinsnipsMediaDescriptor[]> =>
-  source.playbackMedia ? source.playbackMedia(target) : await source.listMedia?.(target, await source.readPacket(target)) ?? []
 
 /**
  * Makes the clips of live cards in the background, one card at a time.
@@ -52,7 +47,7 @@ export class LiveClips {
     const verdict = saved && clipResult(raw, saved) !== 'stale' ? saved : null
     if (!verdict) return
     if (preparedClip(cardKey, verdict.logged_at, this.root)) return
-    const media = await listMedia(this.source, target)
+    const media = await this.source.listMedia?.(target, raw).catch(() => []) ?? []
     if (startupPacket && this.service.madeFor(cardKey, raw.packet_version, verdict.logged_at, media)) return
     const incoming = join(this.root, 'tinsnips', 'chapters', 'incoming')
     await this.service.make({

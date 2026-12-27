@@ -540,6 +540,22 @@ it('keeps the picture of a row when the attachment list is refused, and says tha
   expect(await read()).toMatchObject(shown)
 })
 
+it.each(['facts', 'media'])('does not reuse a previously eligible row after a changed packet and failed %s read', async failed => {
+  const { source, live, root } = await startLive()
+  const keeper = new SnapshotKeeper(live, () => true, { chapters: () => [] } as never, root)
+  const read = async () => (await keeper.queue(source, { wait: true })).answer
+  const original = await read()
+  expect(original.cards[0]?.eligible).toBe(true)
+  const get = source.readPacket
+  source.readPacket = async target => ({ ...await get(target), packet_version: 'changed-version' })
+  source.readHold = async () => ({ kind: 'blocker', text: 'Waiting for a dependency.' })
+  if (failed === 'facts') source.readFacts = async () => { throw new Error('Unavailable') }
+  else source.listMedia = async () => { throw new Error('Unavailable') }
+  const next = await read()
+  expect(next.cards.some(row => row.eligible)).toBe(false)
+  expect(next.topics?.flatMap(group => group.cards) ?? []).toEqual([])
+})
+
 it('reports a refused attachment list from both live sources, and still has an empty one for playing', async () => {
   const { root } = await startLive()
   const tokenFile = join(root, 'token')

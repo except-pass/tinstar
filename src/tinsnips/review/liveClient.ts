@@ -110,6 +110,10 @@ async function readJson(response: Response): Promise<unknown> {
 }
 
 async function readOk<T>(response: Response, parse: (value: unknown) => T): Promise<T> {
+  if (response.status === 409) {
+    const body = await response.json().catch(() => null) as { error?: { message?: string; details?: { recorded_at?: string } } } | null
+    throw new SelectionChanged(body?.error?.message, body?.error?.details?.recorded_at)
+  }
   const body = await readJson(response)
   if (!response.ok) {
     const errObj = body && typeof body === 'object' && 'error' in body
@@ -162,6 +166,7 @@ const settled = (operation: TinsnipsOperationAnswer) => operation.reconciled
 function skipReceiptFrom(operation: TinsnipsOperationAnswer, cardId: string): CardReceipt {
   const skip = operation.skip
   if (skip) {
+    if (skip.changed) throw new SelectionChanged(skip.reason ?? undefined, operation.recorded_at)
     return {
       id: skip.card_key,
       title: operation.items.find(entry => entry.card_key === skip.card_key)?.card_title ?? skip.card_key,
@@ -241,10 +246,6 @@ export class LiveTinSnipsClient implements TinSnipsClient {
             reason: input.path === 'request_changes' ? input.note : null,
           }),
         })
-        if (response.status === 409) {
-          const body = await response.json().catch(() => null) as { error?: { message?: string; details?: { recorded_at?: string } } } | null
-          throw new SelectionChanged(body?.error?.message, body?.error?.details?.recorded_at)
-        }
         const operation = await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))
         return skipReceiptFrom(operation.data, input.cardId)
       }
@@ -278,7 +279,10 @@ export class LiveTinSnipsClient implements TinSnipsClient {
         const read = card?.packetVersion && !queue.topicUnread?.some(item => item.id === cardId)
           && !queue.topics.some(group => group.name === card.topic && group.reading)
         if (read && card.skipId !== skipId) return
-      } catch {}
+      } catch (error) {
+        const { status, code } = error as { status?: number; code?: string }
+        if (status && isAuthRejected(status, code)) throw error
+      }
       throw new UnknownOutcome(MAY_HAVE_ARRIVED)
     }
   }
@@ -332,10 +336,6 @@ export class LiveTinSnipsClient implements TinSnipsClient {
             filter: purpose === 'batch' ? { filter: 'recommended' } : purpose === 'topic' ? { purpose: 'topic' } : null,
           }),
         })
-        if (selectionResponse.status === 409) {
-          const body = await selectionResponse.json().catch(() => null) as { error?: { message?: string; details?: { recorded_at?: string } } } | null
-          throw new SelectionChanged(body?.error?.message, body?.error?.details?.recorded_at)
-        }
         return readOk(selectionResponse, (value) => tinsnipsSelectionOkSchema.parse(value))
       }
 
@@ -350,7 +350,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
         if (frozen.refused?.length && frozen.refused.every(item => /^The card could not be (?:read|checked)\b/.test(item.reason ?? ''))) {
           throw new Error(reasons || 'The card could not be read. It stays on the list.')
         }
-        throw new SelectionChanged(reasons || undefined)
+        throw new SelectionChanged(reasons || undefined, frozen.recorded_at)
       }
       if (frozen.scope !== this.scope || frozen.snapshot_id !== snapshotId ||
           frozen.items.length !== kept.length || frozen.destinations.length !== kept.length ||

@@ -60,6 +60,7 @@ function makeQueue(cards: QueueCard[], overrides: Partial<QueueAnswer> = {}): Qu
   return {
     ...SAMPLE_QUEUE,
     snapshotId: 'snap-1',
+    takenAt: '2026-12-27T10:02:00Z',
     sample: false,
     liveActionsEnabled: true,
     liveActionsNotice: null,
@@ -363,7 +364,7 @@ describe('accept and immediate advance', () => {
 
     // A fails with SelectionChanged; B fails with TimeoutError. Reviewing C stays uninterrupted.
     await act(async () => {
-      callA!.reject(new SelectionChanged())
+      callA!.reject(new SelectionChanged(undefined, '2026-12-27T10:01:00Z'))
       callB!.reject(new UnknownOutcome('Timed out'))
     })
     const dialogC = screen.getByRole('dialog', { name: 'Sample card C' })
@@ -599,7 +600,7 @@ describe('accept and immediate advance', () => {
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
-    await act(async () => client.approveCalls[0]!.reject(new SelectionChanged()))
+    await act(async () => client.approveCalls[0]!.reject(new SelectionChanged(undefined, '2026-12-27T10:01:00Z')))
     let finish!: (queue: QueueAnswer) => void
     client.loadQueueImpl = () => new Promise(resolve => { finish = resolve })
     fireEvent.click(await screen.findByRole('button', { name: 'Look again' }))
@@ -643,6 +644,7 @@ describe('accept and immediate advance', () => {
     fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     const dialog = await screen.findByRole('dialog', { name: a.row.title })
     fireEvent.click(within(dialog).getByRole('button', { name: 'Try again' }))
+    await act(async () => client.followCalls[0]!.resolve([receipt(b.row.id, 'failed')]))
     client.queue = makeQueue([c.row, a.row])
     await act(async () => client.approveCalls[1]!.resolve([receipt(b.row.id, 'accepted')]))
     expect(within(dialog).queryByText('1 of 2')).toBeNull()
@@ -658,7 +660,7 @@ describe('accept and immediate advance', () => {
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
-    await act(async () => client.approveCalls[0]!.reject(new SelectionChanged()))
+    await act(async () => client.approveCalls[0]!.reject(new SelectionChanged(undefined, '2026-12-27T10:01:00Z')))
     const row = { ...a.row, topic: 'Checkout', group: 'gathering' as const, textVersion: 'new-text' }
     client.details[row.id] = { ...a.detail, gathering: true, textVersion: row.textVersion }
     client.queue = makeQueue([row, b.row], {
@@ -679,7 +681,7 @@ describe('accept and immediate advance', () => {
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
-    await act(async () => client.approveCalls[0]!.reject(new SelectionChanged()))
+    await act(async () => client.approveCalls[0]!.reject(new SelectionChanged(undefined, '2026-12-27T10:01:00Z')))
     client.queue = makeQueue([b.row], { coverageReason: 'Incomplete sample list' })
     fireEvent.click(await screen.findByRole('button', { name: 'Look again' }))
     expect(await screen.findByText(/Could not open Sample card A/)).toBeVisible()
@@ -698,7 +700,7 @@ describe('accept and immediate advance', () => {
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
-    await act(async () => client.approveCalls[0]!.reject(new SelectionChanged()))
+    await act(async () => client.approveCalls[0]!.reject(new SelectionChanged(undefined, '2026-12-27T10:01:00Z')))
     client.loadQueueImpl = async () => { throw new Error('List unavailable') }
     const card = within(await screen.findByRole('dialog', { name: b.row.title }))
     fireEvent.click(card.getByRole('button', { name: 'Look again' }))
@@ -951,7 +953,7 @@ describe('accept and immediate advance', () => {
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
-    await act(async () => client.approveCalls[0]!.reject(new SelectionChanged()))
+    await act(async () => client.approveCalls[0]!.reject(new SelectionChanged(undefined, '2026-12-27T10:01:00Z')))
     let finish!: (answer: QueueAnswer) => void
     client.loadQueueImpl = () => new Promise(resolve => { finish = resolve })
     const dialog = await screen.findByRole('dialog', { name: b.row.title })

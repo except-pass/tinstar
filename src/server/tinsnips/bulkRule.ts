@@ -7,7 +7,7 @@ import {
 } from '../../shared/reviewPacket'
 import type { TinsnipsFollowUpKind, TinsnipsHold, TinsnipsSkipRequest } from '../../shared/tinsnipsApi'
 import { approvalDestination } from './hold'
-import { indexUniqueSecondLookCriteria, inspectorPlan, inspectorProvedAll } from './inspectorPlan'
+import { indexUniqueSecondLookCriteria, inspectorPlan, inspectorProofComplete, inspectorProvedAll } from './inspectorPlan'
 import type { SecondLookResult } from './secondLook'
 import { textChanged } from './savedInput'
 import { hasAllComments } from './topics'
@@ -213,8 +213,8 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
       }
     }
     const hasOpenOrBlockedEvidence = packet.evidence_requests.some(item => item.state === 'open' || item.state === 'blocked')
-    const proved = inspectorProvedAll(packet, verdict, null, secondLook)
-    if (verdict.recommendation.action === 'gathering' || hasOpenOrBlockedEvidence || (!proved && verdict.recommendation.action === 'accept')) {
+    const proved = inspectorProofComplete(packet, verdict, secondLook)
+    if (verdict.recommendation.action === 'gathering' || hasOpenOrBlockedEvidence || !proved) {
       return {
         bucket: 'follow_up',
         eligible: false,

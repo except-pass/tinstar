@@ -433,11 +433,11 @@ export class TinsnipsStore {
     if (!Number.isFinite(nowMs)) return null
     const windowStart = new Date(nowMs - 3_600_000).toISOString()
     const count = (this.db.prepare(
-      'SELECT COUNT(DISTINCT version_key) AS n FROM intake_hourly_log WHERE started_at >= ?',
+      'SELECT COUNT(DISTINCT version_key) AS n FROM intake_hourly_log WHERE started_at > ?',
     ).get(windowStart) as { n: number }).n
     if (count < reviewsPerHour) return null
     const oldest = this.db.prepare(
-      'SELECT MIN(started_at) AS first_at FROM (SELECT version_key, MIN(started_at) AS started_at FROM intake_hourly_log WHERE started_at >= ? GROUP BY version_key)',
+      'SELECT MIN(started_at) AS first_at FROM (SELECT version_key, MIN(started_at) AS started_at FROM intake_hourly_log WHERE started_at > ? GROUP BY version_key)',
     ).get(windowStart) as { first_at: string | null } | undefined
     if (!oldest?.first_at) return null
     const oldestMs = Date.parse(oldest.first_at)
@@ -1278,14 +1278,11 @@ export class TinsnipsStore {
       tokens: daily.tokens,
       measured_tokens: daily.measured_tokens,
       estimated_tokens: daily.estimated_tokens,
-      clips: rows.map(r => ({
-        card_key: r.card_key,
-        kind: r.kind,
-        state: r.state,
-        tokens_total: byCard.get(r.card_key) ?? 0,
-        duration_s: r.duration_s,
-        fallback_line: r.fallback_line,
-      })),
+      clips: rows.map(r => {
+        const tokens_total = byCard.get(r.card_key) ?? 0
+        byCard.delete(r.card_key)
+        return { ...r, tokens_total }
+      }),
     }
   }
 

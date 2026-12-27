@@ -17,6 +17,7 @@ export interface PendingDecision {
   snapshotId: string
   purpose: 'single' | 'topic' | 'batch'
   item: ApproveItem & { reviewCycleId: string }
+  frozenCards?: TopicCard[]
   intent: ApproveIntent
   state: PendingOutcome
   error?: string
@@ -156,7 +157,7 @@ export const selectionVersion = (card: QueueCard | TopicCard | CardDetail | Pend
   JSON.stringify([card.reviewCycleId, card.packetVersion, card.textVersion, card.resultVersion, card.commentMarks ?? [], card.verdictAt, card.ownerQuestion])
 
 export function completeList(answer: QueueAnswer, fresh: boolean) {
-  return !answer.refreshing && (fresh || !answer.ageMs) && !answer.coverageReason && !answer.topicsReading &&
+  return answer.complete !== false && !answer.refreshing && (fresh || !answer.ageMs) && !answer.coverageReason && !answer.topicsReading &&
     !answer.topicUnread?.length && !answer.topics.some(group => group.reading)
 }
 

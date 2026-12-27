@@ -86,11 +86,12 @@ export const clipVerifyResultSchema = z.object({
   sentences: z.array(z.object({
     sentence_index: z.number().int().min(0),
     confirmed: z.boolean(),
-    side_confirmed: z.boolean().default(true),
+    side_confirmed: z.boolean().optional(),
+    diagram_confirmed: z.boolean().optional(),
     verified_text: z.string().max(240).nullable().optional(),
     note: z.string().max(400).nullable().optional(),
   })),
-  private_data_media_ids: z.array(z.string()).default([]),
+  private_data_media_ids: z.array(z.string()).optional(),
 })
 export type ClipVerifyResult = z.infer<typeof clipVerifyResultSchema>
 
@@ -104,11 +105,12 @@ export const CLIP_VERIFY_JSON_SCHEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['sentence_index', 'confirmed', 'side_confirmed', 'verified_text', 'note'],
+        required: ['sentence_index', 'confirmed', 'side_confirmed', 'diagram_confirmed', 'verified_text', 'note'],
         properties: {
           sentence_index: { type: 'integer' },
           confirmed: { type: 'boolean' },
           side_confirmed: { type: 'boolean' },
+          diagram_confirmed: { type: 'boolean' },
           verified_text: { type: ['string', 'null'] },
           note: { type: ['string', 'null'] },
         },
@@ -213,7 +215,7 @@ export function proofBuildProvenance(input: {
   const openedEvidence = Array.isArray(maybeOpened) ? maybeOpened : []
   const evPacket = openedEvidence.length > 0 ? { ...packet, evidence: [...packet.evidence, ...openedEvidence] } : packet
   const ev = evidenceFor(evPacket, item)
-  const rawBuild = ev?.build_revision ?? sourceBuild(evPacket, item, media)
+  const rawBuild = sourceBuild(evPacket, item, media)
   const known = rawBuild && !isUnstatedBuild(rawBuild) ? rawBuild.trim() : null
   const relation = buildRelation(rawBuild ?? null, packet.build.revision)
   if (relation === 'same') {
@@ -391,7 +393,7 @@ export function verifyClipPlan(input: {
     if (!wordCount(text)) continue
     const side = raw.side ?? 'none'
 
-    let validatedDiagram = plan.kind === 'walkthrough' ? raw.diagram ?? null : null
+    const validatedDiagram = plan.kind === 'walkthrough' ? raw.diagram ?? null : null
     if (validatedDiagram && !validateDiagramArrows(validatedDiagram)) {
       droppedReasons.push('Diagram arrow refers to a missing or undrawable box.')
       continue
@@ -1114,6 +1116,7 @@ function buildClipVerifyPrompt(input: {
     end_s: s.endS,
     quote: s.quote,
     quote_source: s.quoteSourceLabel,
+    diagram: s.diagram,
   }))
   const visualRows = citedVisuals.map((v, idx) =>
     `- image #${idx + 1}: media_id=${v.mediaId} time_s=${v.timeS === null ? 'still' : v.timeS.toFixed(2)} filename="${v.filename}"`,
@@ -1124,6 +1127,8 @@ function buildClipVerifyPrompt(input: {
     '1. For each sentence in sentences_to_check (in spoken order): set confirmed=true ONLY if every claim in text is directly visible in the cited picture/frame or stated in the cited quote without exaggeration or contradiction. Otherwise confirmed=false.',
     '   When a sentence adds an unverified detail not stated in its quote/visual, OR when a proven sentence could be mistaken by a listener for the wrong version (such as starting with "It..." without naming the version), if the core claim IS directly proven by that exact quote/visual, set confirmed=true, side_confirmed=true, and return the proven claim with its version/side explicitly named in verified_text (at most 20 words). Otherwise set verified_text=null. Never invent a claim outside the quote/visual.',
     '2. If claimed_side is "before" or "after": set side_confirmed=true ONLY if the cited visual or the card words about that file confirm it actually shows before vs after. Otherwise side_confirmed=false.',
+    'For a neutral visual set side_confirmed=true only when its use without a side is accurate.',
+    'Set diagram_confirmed=true only if the cited quote supports the heading, all box labels and every arrow, its direction and label.',
     '3. Inspect EVERY cited picture/frame for customer private data (customer names, street/postal addresses, email addresses, phone numbers, or hardware serial numbers). Put any media_id showing such private data in private_data_media_ids.',
     '',
     `Card title: ${packet.card_title}`,
@@ -1173,10 +1178,7 @@ export async function runClipJobForCard(input: {
 
   try {
     const facts = source.readFacts ? await source.readFacts(target).catch(() => null) : null
-    const rawMediaList = [
-      ...await source.listMedia?.(target, packet).catch(() => []) ?? [],
-      ...await source.playbackMedia?.(target).catch(() => []) ?? [],
-    ]
+    const rawMediaList = await source.listMedia?.(target, packet).catch(() => []) ?? []
     const seenMediaIds = new Set<string>()
     const media: TinsnipsMediaDescriptor[] = []
     for (const item of rawMediaList) {
@@ -1313,25 +1315,29 @@ export async function runClipJobForCard(input: {
     // Points 1, 2, 4: independent look verifies cited visuals/quotes, confirms before/after sides, and checks private customer data.
     const citedVisuals: SampledFrameMeta[] = []
     const seenCitedKeys = new Set<string>()
+    const submitted = new Set<VerifiedSentence>()
     for (const s of verified.kept) {
       if (!s.media || !downloaded.has(s.media.media_id)) continue
       if (s.proofKind === 'picture') {
         const key = `${s.media.media_id}:still`
-        if (seenCitedKeys.has(key)) continue
-        seenCitedKeys.add(key)
         const existing = sampledVisuals.find(v => v.mediaId === s.media!.media_id && v.timeS === null)
-        if (existing) citedVisuals.push(existing)
+        if (existing) {
+          if (!seenCitedKeys.has(key)) citedVisuals.push(existing)
+          seenCitedKeys.add(key)
+          submitted.add(s)
+        }
       } else if (s.proofKind === 'recording') {
         const tStart = s.startS ?? 0
         const tEnd = s.endS ?? tStart
         const tMid = Number(((tStart + tEnd) / 2).toFixed(2))
-        for (const t of [...new Set([tStart, tMid, Math.max(tStart, tEnd - 0.1)])]) {
-          const key = `${s.media.media_id}:${t.toFixed(2)}`
+        const times = [...new Set([tStart, tMid, Math.max(tStart, tEnd - 0.1)])]
+        for (const t of times) {
+          const key = `${s.media.media_id}:${t}`
           if (seenCitedKeys.has(key) || citedVisuals.length >= MAX_PLANNER_IMAGES) continue
-          seenCitedKeys.add(key)
-          const existing = sampledVisuals.find(v => v.mediaId === s.media!.media_id && v.timeS !== null && Math.abs(v.timeS - t) < 0.2)
+          const existing = sampledVisuals.find(v => v.mediaId === s.media!.media_id && v.timeS !== null && v.timeS >= tStart && v.timeS < tEnd && Math.abs(v.timeS - t) < 0.2)
           if (existing) {
             citedVisuals.push(existing)
+            seenCitedKeys.add(key)
             continue
           }
           const rawF = join(workDir, `verify-${citedVisuals.length + 1}.png`)
@@ -1354,8 +1360,10 @@ export async function runClipJobForCard(input: {
                 evidenceId: s.media.media_id,
               },
             })
+            seenCitedKeys.add(key)
           } catch { /* skip */ }
         }
+        if (times.every(t => seenCitedKeys.has(`${s.media!.media_id}:${t}`))) submitted.add(s)
       }
     }
 
@@ -1406,13 +1414,18 @@ export async function runClipJobForCard(input: {
         dropReasons.push('The recording shows customer data.')
         continue
       }
-      if (verifierResult) {
-        const check = verifierResult.sentences.find(item => item.sentence_index === idx)
+      if (!verifierResult && s.proofKind === 'quote' && s.side === 'none') {
+        keptWords += wordCount(s.text)
+        finalKept.push({ ...s, diagram: null })
+      } else if (verifierResult) {
+        const checks = verifierResult.sentences.filter(item => item.sentence_index === idx)
+        const check = checks.length === 1 ? checks[0] : undefined
         if (!check || !check.confirmed) {
           dropReasons.push(check?.note ?? 'Sentence could not be confirmed by independent look.')
           continue
         }
-        if (s.side !== 'none' && !check.side_confirmed) {
+        if ((s.proofKind !== 'quote' && (!submitted.has(s) || !verifierResult.private_data_media_ids || !check.side_confirmed))
+          || (s.side !== 'none' && !check.side_confirmed)) {
           dropReasons.push(check.note ?? 'Sentence side could not be confirmed by independent look.')
           continue
         }
@@ -1426,18 +1439,38 @@ export async function runClipJobForCard(input: {
           }
           nextText = rewritten
         }
+        if (keptWords + wordCount(nextText) > MAX_SPOKEN_WORDS) break
         keptWords += wordCount(nextText)
         finalKept.push({
           ...s,
           text: nextText,
-          sideConfirmed: s.side !== 'none' && check.side_confirmed,
+          diagram: check.diagram_confirmed && s.quote ? s.diagram : null,
+          sideConfirmed: s.side !== 'none' && check.side_confirmed === true,
         })
-      } else {
-        keptWords += wordCount(s.text)
-        finalKept.push({
-          ...s,
-          sideConfirmed: s.side !== 'none',
-        })
+      }
+    }
+
+    if (cardKind === 'visual' && !finalKept.some(s => s.side === 'before' && s.sideConfirmed && s.proofKind !== 'quote')
+      && finalKept.length > 0) {
+      const noBefore = 'There is no picture from before.'
+      const first = finalKept[0]!
+      if (!first.text.startsWith(noBefore)) {
+        const combined = `${noBefore} ${first.text}`.trim()
+        const combinedWords = wordCount(combined)
+        if (combinedWords <= MAX_SPOKEN_WORDS) {
+          finalKept[0] = { ...first, text: combined }
+          let total = combinedWords
+          let keepCount = 1
+          while (keepCount < finalKept.length && total + wordCount(finalKept[keepCount]!.text) <= MAX_SPOKEN_WORDS) {
+            total += wordCount(finalKept[keepCount]!.text)
+            keepCount++
+          }
+          finalKept.length = keepCount
+        } else {
+          const rest = trimSentenceWordsFromEnd(first.text, MAX_SPOKEN_WORDS - wordCount(noBefore))
+          finalKept[0] = { ...first, text: rest ? `${noBefore} ${rest}` : noBefore }
+          finalKept.length = 1
+        }
       }
     }
 
@@ -1475,29 +1508,6 @@ export async function runClipJobForCard(input: {
     const effectiveKind: 'before_after' | 'walkthrough' = verified.kind === 'before_after' && hasDistinctBeforeAfter
       ? 'before_after'
       : 'walkthrough'
-
-    if (cardKind === 'visual' && beforeProofs.length === 0 && afterProofs.length > 0 && finalKept.length > 0) {
-      const noBefore = 'There is no picture from before.'
-      const first = finalKept[0]!
-      if (!/\bno\b.{0,24}\b(?:before|earlier|prior|previous)\b/i.test(first.text)) {
-        const combined = `${noBefore} ${first.text}`.trim()
-        const combinedWords = wordCount(combined)
-        if (combinedWords <= MAX_SPOKEN_WORDS) {
-          finalKept[0] = { ...first, text: combined }
-          let total = combinedWords
-          let keepCount = 1
-          while (keepCount < finalKept.length && total + wordCount(finalKept[keepCount]!.text) <= MAX_SPOKEN_WORDS) {
-            total += wordCount(finalKept[keepCount]!.text)
-            keepCount++
-          }
-          finalKept.length = keepCount
-        } else {
-          const rest = trimSentenceWordsFromEnd(first.text, MAX_SPOKEN_WORDS - wordCount(noBefore))
-          finalKept[0] = { ...first, text: rest ? `${noBefore} ${rest}` : noBefore }
-          finalKept.length = 1
-        }
-      }
-    }
 
     // Point 8: generate ALL voice tracks; missing or failed voice refuses silent clip and falls back via normal retry.
     const voiceDir = join(dir, 'voice')
@@ -1579,7 +1589,7 @@ export async function runClipJobForCard(input: {
           observation: s.text,
           decisive: true,
           source_evidence_id: s.media.media_id,
-          media_url: s.media.media_url,
+          media_url: s.side === 'before' ? `${s.media.media_url}?before=1` : s.media.media_url,
           poster_url: null,
           media_caption: s.media.filename,
         })
@@ -1627,7 +1637,7 @@ export async function runClipJobForCard(input: {
             observation: s.quote ?? s.text,
             decisive: true,
             source_evidence_id: s.media?.media_id ?? null,
-            media_url: s.media?.media_url ?? null,
+            media_url: s.media && s.side === 'before' ? `${s.media.media_url}?before=1` : s.media?.media_url ?? null,
             poster_url: null,
             media_caption: s.media?.filename ?? stepLabel,
           })
@@ -1712,7 +1722,8 @@ export async function runClipJobForCard(input: {
 
     const recordings = finalKept.filter(s => s.proofKind === 'recording' && s.media)
     const proofMedia = [...new Map(finalKept.flatMap(s => s.media ? [[s.media.media_id, s.media]] : [])).values()]
-    const firstProof = proofMedia[0] ?? null
+    const beforeIds = proofMedia.filter(m => finalKept.every(s => s.media !== m || (s.side === 'before' && s.sideConfirmed && s.proofKind !== 'quote'))).map(m => m.media_id)
+    const firstProof = proofMedia.find(m => !beforeIds.includes(m.media_id)) ?? null
     const provenanceSentences = finalKept.some(s => s.side !== 'before')
       ? finalKept.filter(s => s.side !== 'before')
       : finalKept
@@ -1758,6 +1769,7 @@ export async function runClipJobForCard(input: {
       decisive_s: singleRec ? recordings[0]!.startS : null,
       source_media_id: firstProof?.media_id ?? null,
       source_media_ids: proofMedia.map(m => m.media_id),
+      before_media_ids: beforeIds,
       source_card_key: firstProof?.card_key ?? packet.card_key,
       source_label: firstProof?.filename ?? null,
       source_build_revision: sourceBuildRevision,

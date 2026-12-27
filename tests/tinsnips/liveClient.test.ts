@@ -312,6 +312,14 @@ describe('a lost answer to "Show it again"', () => {
   }
   const key = TINSNIPS_API_FIXTURE_V1.queue.cards[0]!.card_key
 
+  it('propagates a login refusal during lost Skip restoration', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/restore-skip')) throw new TypeError('Failed to fetch')
+      return Response.json({ ok: false, error: { code: 'OWNER_AUTH_REQUIRED', message: 'Login refused' } }, { status: 403 })
+    }))
+    await expect(new LiveTinSnipsClient().restoreSkip(key, 'skip-1')).rejects.toMatchObject({ status: 403, code: 'OWNER_AUTH_REQUIRED' })
+  })
+
   it('counts as done when the card was read and has no skip mark', async () => {
     await expect(restore({ packet_version: 'v' })).resolves.toBeUndefined()
   })

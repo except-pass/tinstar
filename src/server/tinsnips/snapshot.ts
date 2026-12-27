@@ -1,5 +1,5 @@
 import type { ReviewPacket } from '../../shared/reviewPacket'
-import { LIVE_ACTIONS_OFF_MESSAGE, TINSNIPS_API_SCHEMA, tinsnipsQueueAnswerSchema, type TinsnipsCardAnswer, type TinsnipsQueueAnswer, type TinsnipsQueueCard, type TinsnipsScope, type TinsnipsTopicCard } from '../../shared/tinsnipsApi'
+import { LIVE_ACTIONS_OFF_MESSAGE, TINSNIPS_API_SCHEMA, tinsnipsQueueAnswerSchema, type TinsnipsCardAnswer, type TinsnipsQueueAnswer, type TinsnipsQueueCard, type TinsnipsScope } from '../../shared/tinsnipsApi'
 import type { ChapterService } from './chapters/service'
 import type { CardListResult, CardSource } from './source'
 import type { TinsnipsStore } from './store'
@@ -99,19 +99,17 @@ export class SnapshotKeeper {
     const activeDeciding = fastLast ? (this.decidingKeys?.(scope) ?? new Set<string>()) : new Set<string>()
     const savedDecided = fastLast ? this.store.decidedCardKeys(answer.cards, answer.taken_at) : new Set<string>()
     const readyMap = fastLast ? this.readyRows.get(scope) : undefined
-    const omittedIds = new Set<string>()
-    const replacedTopics = new Map<string, { row: TinsnipsQueueCard; topicEntry: TopicEntry }>()
+    let replaced = false
+    const replacedTopics = new Map<string, TopicEntry>()
     let changed = false
 
     const mappedCards: TinsnipsQueueCard[] = []
     for (const baseCard of answer.cards) {
       if (fastLast && (activeDeciding.has(baseCard.card_key) || savedDecided.has(baseCard.card_key))) {
-        omittedIds.add(baseCard.card_key)
         changed = true
         continue
       }
       if (fastLast && listed?.complete && !listed.keys.has(baseCard.card_key)) {
-        omittedIds.add(baseCard.card_key)
         changed = true
         continue
       }
@@ -124,9 +122,10 @@ export class SnapshotKeeper {
       if (verdictChanged && rv !== null) {
         const ready = readyMap?.get(card.card_key)
         if (ready && ready.row.verdict_at === (verdict?.logged_at ?? null) && ready.row.result_version === rv) {
+          replaced = true
           card = ready.row
           if (card.topic && ready.topicEntry) {
-            replacedTopics.set(card.card_key, { row: card, topicEntry: ready.topicEntry })
+            replacedTopics.set(card.card_key, ready.topicEntry)
           }
           changed = true
         } else {
@@ -154,7 +153,6 @@ export class SnapshotKeeper {
         ? this.store.skip(card.card_key, cycle, card.packet_version)
         : null
       if (skip?.path === 'request_changes') {
-        omittedIds.add(card.card_key)
         changed = true
         continue
       }
@@ -224,31 +222,13 @@ export class SnapshotKeeper {
     const visibleTopicIds = new Set(mappedCards.filter(card => Boolean(card.topic)).map(card => card.card_key))
     const topicGroups = new Map((answer.topics ?? []).map(group => [group.name, {
       ...group,
-      cards: group.cards.filter(c => visibleTopicIds.has(c.card_key)),
+      cards: group.cards.filter(c => visibleTopicIds.has(c.card_key) && !replacedTopics.has(c.card_key)),
     }]))
 
-    for (const [cardKey, { row, topicEntry }] of replacedTopics) {
-      if (!visibleTopicIds.has(cardKey) || !row.topic || !row.packet_version || !row.text_version || !row.review_cycle_id || !row.build_revision) continue
-      const existingGroup = topicGroups.get(row.topic) ?? { name: row.topic, cards: [] as TinsnipsTopicCard[] }
-      const nextCard: TinsnipsTopicCard = {
-        card_key: row.card_key,
-        title: row.card_title,
-        line: topicEntry.line,
-        destination: topicEntry.destination,
-        live_action_allowed: row.live_action_allowed,
-        card_url: row.card_url ?? null,
-        review_cycle_id: row.review_cycle_id,
-        packet_version: row.packet_version,
-        text_version: row.text_version,
-        result_version: row.result_version,
-        comment_marks: row.comment_marks,
-        verdict_at: row.verdict_at ?? null,
-        owner_question: row.owner_question ?? null,
-        purpose: 'topic',
-      }
-      const nextCards = existingGroup.cards.filter(c => c.card_key !== cardKey)
-      nextCards.push(nextCard)
-      topicGroups.set(row.topic, { ...existingGroup, cards: nextCards })
+    for (const group of topicAnswer(Object.fromEntries(replacedTopics), mappedCards)) {
+      const existing = topicGroups.get(group.name)
+      if (existing) existing.cards.push(...group.cards)
+      else topicGroups.set(group.name, group)
     }
 
     const topics = [...topicGroups.values()].filter(group => group.cards.length > 0 || Boolean(group.reading))
@@ -265,6 +245,10 @@ export class SnapshotKeeper {
       topics,
       cards: sortedCards,
     })
+    if (replaced) {
+      nextAnswer.snapshot_id = `snap-${scope}-${crypto.randomUUID()}`
+      this.store.saveSnapshot(nextAnswer.snapshot_id, scope, nextAnswer)
+    }
     return { ...snapshot, answer: nextAnswer }
   }
 
@@ -592,7 +576,7 @@ export class SnapshotKeeper {
           readyMap = new Map()
           this.readyRows.set(source.kind, readyMap)
         }
-        readyMap.set(target.key, { row, topicEntry })
+        if (!hidden) readyMap.set(target.key, { row, topicEntry })
         from.onTargetRow?.(target, row, topicEntry, hidden)
       },
       // Record when the reading started (or keep held start time on phase 2).

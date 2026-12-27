@@ -89,7 +89,6 @@ export class IntakeWorker {
     const nowIso = new Date(this.nowMs()).toISOString()
     this.store.resetRunningIntakeJobs(nowIso)
     this.store.resetRunningClipJobs(nowIso)
-    this.recoverPreparingSnips(nowIso)
     const root = options.root ?? getConfigRoot()
     this.chapters = options.chapters ?? new ChapterService({ dir: `${root}/tinsnips/chapters`, speak: options.speak, clipJobs: options.clipJobs })
   }
@@ -300,7 +299,6 @@ export class IntakeWorker {
       })
       if (inserted) enqueued++
     }
-    this.recoverPreparingSnips(nowIso)
     return enqueued
   }
 
@@ -310,7 +308,9 @@ export class IntakeWorker {
     let recovered = 0
     for (const prep of this.store.listPreparingSnips()) {
       if (this.store.hasActiveIntakeJob(prep.card_key)) continue
-      const intakeV = this.store.latestIntakeVerdictForCard(prep.card_key)
+      const seen = this.store.getIntakeSeen(prep.card_key)
+      if (!seen?.version_key || !this.latestTargets.has(prep.card_key)) continue
+      const intakeV = this.store.intakeVerdict(seen.version_key)
       if (!intakeV) continue
       if (intakeV.review_cycle_id !== prep.review_cycle_id) {
         this.store.closeSnipRequest(prep.card_key, prep.review_cycle_id)
@@ -379,11 +379,13 @@ export class IntakeWorker {
     const reviewsEnabled = this.options.reviewsEnabled !== false
     try {
       while (!this.stopped) {
+        const recover = this.wakePending
         this.wakePending = false
         const nowIso = new Date(this.nowMs()).toISOString()
         const dayKey = nowIso.slice(0, 10)
         if (reviewsEnabled) {
           await this.syncObservedTargets()
+          if (recover) this.recoverPreparingSnips(nowIso)
           this.store.requeueFollowUpsOnNewDay(dayKey, nowIso)
         }
         const nextClip = this.store.nextRunnableClipJob(dayKey, this.snipsPerDayLimit(), nowIso)
@@ -445,21 +447,29 @@ export class IntakeWorker {
       }
       return
     }
+    const currentResult = (packet: ReviewPacket) => {
+      const record = this.store.intakeVerdictForPacket(packet)
+      return record?.second_look && !packet.read_failed && !this.store.hasOpenFollowUpForVersion(packet.card_key, record.version_key)
+        ? record : null
+    }
     const requeueForSameRoundChange = (freshPacket: ReviewPacket) => {
-      const freshIntake = this.store.intakeVerdictForPacket(freshPacket)
-      const freshVerdict = freshIntake?.verdict ?? this.store.latestVerdict(freshPacket.card_key, target.id)
-      const freshRv = resultVersion(freshVerdict)
-      const activeSnip = this.store.snipRequest(freshPacket.card_key, freshPacket.review_cycle_id, freshRv)?.state === 'preparing'
-        || (job.priority > 0 && Boolean(this.store.snipRequest(job.card_key, job.review_cycle_id, job.result_version)?.state === 'preparing') && freshRv === job.result_version)
-      const autoClipKind = freshIntake?.card_kind ?? ((freshVerdict as (ReviewerVerdictRef & { card_kind?: 'visual' | 'hard' | 'simple' }) | null)?.card_kind ?? null)
-      const shouldAuto = Boolean(freshIntake && (autoClipKind === 'visual' || autoClipKind === 'hard'))
-      if (activeSnip || shouldAuto) {
+      if (this.options.reviewsEnabled !== false && this.latestTargets.has(freshPacket.card_key)) {
+        this.cachedPackets.set(freshPacket.card_key, freshPacket)
+      }
+      const freshIntake = currentResult(freshPacket)
+      if (!freshIntake) return
+      const freshRv = resultVersion(freshIntake.verdict)
+      const activeSnip = this.store.carryForwardPreparingSnip({
+        card_key: freshPacket.card_key, review_cycle_id: freshPacket.review_cycle_id,
+        new_result_version: freshRv, packet_version: freshPacket.packet_version,
+      })
+      if (activeSnip || freshIntake.card_kind === 'visual' || freshIntake.card_kind === 'hard') {
         this.store.enqueueClipJob({
           card_key: freshPacket.card_key,
           review_cycle_id: freshPacket.review_cycle_id,
           packet_version: freshPacket.packet_version,
           result_version: freshRv,
-          priority: activeSnip ? Math.max(1, job.priority) : job.priority,
+          priority: activeSnip ? 1 : 0,
           nowIso: nowIso(),
         })
       }
@@ -483,20 +493,8 @@ export class IntakeWorker {
     }
 
     const root = this.options.root ?? getConfigRoot()
-    const intakeRec = this.store.intakeVerdictForPacket(packet)
-    const initialVerdict = intakeRec?.verdict ?? this.store.latestVerdict(packet.card_key, target.id)
-    const initialRv = resultVersion(initialVerdict)
+    const intakeRec = currentResult(packet)
     const initialVersionKey = intakeVersionKey(packet)
-    const initialIsIntake = Boolean(initialVerdict && this.store.isIntakeVerdict(job.card_key, initialVerdict.logged_at))
-    const staleForIntake = this.options.reviewsEnabled !== false
-      && !intakeRec
-      && (initialIsIntake || this.store.hasActiveIntakeJob(job.card_key))
-    const followUpForPacket = Boolean(
-      intakeRec
-      && this.store.hasOpenFollowUpForVersion(job.card_key, intakeRec.version_key)
-      && this.store.preparingSnipInCycle(job.card_key, job.review_cycle_id),
-    )
-    const enforceExactJobRv = job.result_version === initialRv
     let lastCheckReadFailed = false
     let latestObservedPacket: ReviewPacket | null = null
 
@@ -508,38 +506,35 @@ export class IntakeWorker {
         if (curPacket.review_cycle_id !== job.review_cycle_id || curPacket.packet_version !== job.packet_version) {
           return false
         }
-        if (this.options.reviewsEnabled !== false && intakeVersionKey(curPacket) !== initialVersionKey) {
+        if (intakeVersionKey(curPacket) !== initialVersionKey) {
           return false
         }
-        const curIntake = this.store.intakeVerdictForPacket(curPacket)
-        const curVerdict = curIntake?.verdict ?? this.store.latestVerdict(curPacket.card_key, target.id)
-        const curRv = resultVersion(curVerdict)
-        return enforceExactJobRv ? curRv === job.result_version : curRv === initialRv
+        const curIntake = currentResult(curPacket)
+        return Boolean(curIntake && resultVersion(curIntake.verdict) === job.result_version)
       } catch {
         lastCheckReadFailed = true
         return false
       }
     }
 
-    if (packet.review_cycle_id !== job.review_cycle_id || packet.packet_version !== job.packet_version || staleForIntake || followUpForPacket) {
+    if (packet.review_cycle_id !== job.review_cycle_id || packet.packet_version !== job.packet_version || !intakeRec || resultVersion(intakeRec.verdict) !== job.result_version) {
       this.store.dropClipJob(job.job_key)
       if (packet.review_cycle_id !== job.review_cycle_id) {
         this.store.closeSnipRequest(job.card_key, job.review_cycle_id)
-      } else if (this.options.reviewsEnabled === false || intakeRec) {
+      } else {
         requeueForSameRoundChange(packet)
       }
       this.options.onResult?.(job.card_key)
       return
     }
 
-    const verdict = initialVerdict
-    const cardKind = intakeRec?.card_kind ?? ((verdict as (ReviewerVerdictRef & { card_kind?: 'visual' | 'hard' | 'simple' }) | null)?.card_kind ?? null)
+    const { verdict, card_kind: cardKind } = intakeRec
     const outcome = await runClipJobForCard({
       source: this.source,
       target,
       packet,
       verdict,
-      secondLook: intakeRec?.second_look ?? null,
+      secondLook: intakeRec.second_look,
       cardKind,
       chapters: this.chapters,
       dir: `${root}/tinsnips/chapters`,
@@ -583,10 +578,8 @@ export class IntakeWorker {
       const cur = latestObservedPacket ?? await this.source.readPacket(target).catch(() => null)
       if (cur && cur.review_cycle_id !== job.review_cycle_id) {
         this.store.closeSnipRequest(job.card_key, job.review_cycle_id)
-      } else if (cur && cur.review_cycle_id === job.review_cycle_id && (cur.packet_version !== job.packet_version || (this.options.reviewsEnabled !== false && intakeVersionKey(cur) !== initialVersionKey))) {
-        if (this.options.reviewsEnabled === false || Boolean(this.store.intakeVerdictForPacket(cur))) {
-          requeueForSameRoundChange(cur)
-        }
+      } else if (cur) {
+        requeueForSameRoundChange(cur)
       }
       this.options.onResult?.(job.card_key)
       return

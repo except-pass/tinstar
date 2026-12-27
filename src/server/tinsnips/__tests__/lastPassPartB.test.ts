@@ -1,3 +1,4 @@
+import { seedAutomaticResult } from './liveApi'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -361,7 +362,10 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
     expect(ranOrder).toEqual(['DEMO-811:p1', 'DEMO-812:p2'])
 
     // Advance past 1 hour: C1 changes to p1-v2 and C5 arrives brand new -> changed (C1) and new (C5) run BEFORE C3, C4
-    nowMs += 3_600_001
+    const slot = store2.nextHourlySlotAt(2, new Date(nowMs).toISOString())!
+    expect(slot).toBe('2026-12-26T11:00:00.000Z')
+    nowMs = Date.parse(slot)
+    expect(store2.nextHourlySlotAt(2, slot)).toBeNull()
     const p1v2 = makePacket({ card_key: 'DEMO-811', packet_version: 'p1-v2', card_title: 'Edited' })
     const p5 = makePacket({ card_key: 'DEMO-815', packet_version: 'p5', card_title: 'New card' })
     src.replace([p1v2, p2, p3, p4, p5])
@@ -430,8 +434,9 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
     const store = new TinsnipsStore(join(dir, 'clip.sqlite'))
     const v821 = makeVerdict(pChange1)
     const v822 = makeVerdict(pFail)
-    store.saveVerdict('DEMO-821', v821)
-    store.saveVerdict('DEMO-822', v822)
+    const revised = makeVerdict(pChange2)
+    seedAutomaticResult(store, pChange1, v821)
+    seedAutomaticResult(store, pFail, v822)
 
     let nowMs = Date.parse('2026-12-26T10:00:00Z')
     const worker = new IntakeWorker(src, store, {
@@ -441,10 +446,15 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
       retryDelaysMs: [10, 20, 30],
       speak: async (_t, w) => makeTestWav(w, 0.7),
       clipJobs: { lockFilePath: join(dir, 'clip-pt7.lock') },
+      invokeClipVerifier: async () => ({
+        tokens: { input: 1, output: 1, total: 2 },
+        output: { sentences: [{ sentence_index: 0, confirmed: true, side_confirmed: true }], private_data_media_ids: [] },
+      }),
       invokeClipPlanner: async ({ cardKey }) => {
         if (cardKey === 'DEMO-821' && flipMidRun) {
           flipMidRun = false
           src.replace([pChange2, pFail])
+          seedAutomaticResult(store, pChange2, revised)
         }
         if (cardKey === 'DEMO-822' && failChecksRemaining > 0) {
           failChecksRemaining--
@@ -488,8 +498,9 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
 
     worker.wake()
     await worker.waitForIdle()
-    expect(store.snipRequest('DEMO-821', 'rc-821-1', r821)?.state).toBe('ready')
-    expect(store.clipJobForVersion('DEMO-821', 'rc-821-1', r821)?.packet_version).toBe('pkt-821-2')
+    expect(store.clipJobForVersion('DEMO-821', 'rc-821-1', r821)).toBeNull()
+    expect(store.snipRequest('DEMO-821', 'rc-821-1', resultVersion(revised))?.state).toBe('ready')
+    expect(store.clipJobForVersion('DEMO-821', 'rc-821-1', resultVersion(revised))?.packet_version).toBe('pkt-821-2')
 
     // Case B: readPacket fails during isStillCurrent -> retries later -> fallback appears -> retry succeeds
     store.saveSnipRequest({

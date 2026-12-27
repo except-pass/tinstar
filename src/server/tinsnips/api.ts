@@ -315,12 +315,17 @@ export class TinsnipsApi {
         }
         const target = await resolveCardTarget(source, cardKey)
         if (!target || !source.openMedia) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
-        const descriptors = source.playbackMedia ? await source.playbackMedia(target)
-          : await source.listMedia?.(target, await source.readPacket(target)) ?? []
+        const packet = await source.readPacket(target)
+        const descriptors = await source.listMedia?.(target, packet).catch(() => []) ?? []
         const isClip = scope === 'live' && mediaId.startsWith('clip-')
         const descriptor = descriptors.find(item => item.media_id === mediaId)
         if (!isClip && !descriptor) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
-        if (descriptor && (descriptor.access !== 'available' || !descriptor.current)) {
+        const resultAt = scope === 'live' && (isClip || !descriptor?.current)
+          ? clipResult(packet, this.actions.scopes.live.store.latestVerdict(cardKey, target.id, true)) : null
+        const before = scope === 'live' && url.searchParams.get('before') === '1'
+          && this.clips.service.chapters(cardKey, packet.packet_version, descriptors, resultAt)
+            .some(ch => ch.current && ch.media_url && ch.before_media_ids?.includes(mediaId))
+        if (descriptor && (descriptor.access !== 'available' || (!descriptor.current && !before))) {
           return fail(res, 'FORBIDDEN', descriptor.access_reason ?? 'This source cannot be opened', { headers })
         }
         const abort = new AbortController()
@@ -330,12 +335,11 @@ export class TinsnipsApi {
           const range = typeof req.headers.range === 'string' ? req.headers.range : undefined
           // The clip service checks the clip's original against the attachments read just now.
           const poster = scope === 'live' && url.searchParams.get('poster') === '1'
-          const packet = isClip ? await source.readPacket(target) : null
           const opened = poster && descriptor
             ? await this.posters.open(target.id, descriptor, () => source.openMedia!(target, mediaId, undefined, abort.signal), range)
-            : packet
+            : isClip
             ? this.clips.service.openMedia(cardKey, mediaId, packet.packet_version, {
-              range, media: descriptors, resultAt: clipResult(packet, this.actions.scopes.live.store.latestVerdict(cardKey, target.id, true)),
+              range, media: descriptors, resultAt,
             })
             : await source.openMedia(target, mediaId, range, abort.signal)
           if (opened.closedReason || !opened.body) {
