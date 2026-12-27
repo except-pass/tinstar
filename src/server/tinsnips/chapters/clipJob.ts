@@ -899,7 +899,7 @@ export interface SampledFrameMeta {
 
 /** Samples pictures + reduced recording frames (first, last, evenly spaced; <= 12 total) for planner & verifier (Point 1). */
 export async function samplePlannerVisuals(input: {
-  media: TinsnipsMediaDescriptor[]
+  media: (TinsnipsMediaDescriptor & { priority: number })[]
   downloaded: Map<string, string>
   probes: Record<string, RecordingProbe>
   workDir: string
@@ -907,15 +907,16 @@ export async function samplePlannerVisuals(input: {
   clipJobs?: ClipJobRunOptions
 }): Promise<SampledFrameMeta[]> {
   const { media, downloaded, probes, workDir, evidenceIdByMediaId, clipJobs } = input
-  const pictures = media.filter(m => m.access === 'available' && isPicture(m) && downloaded.has(m.media_id))
-  const recordings = media.filter(m => m.access === 'available' && isRecording(m) && downloaded.has(m.media_id) && (probes[m.media_id]?.duration_s ?? 0) > 0)
+  const ordered = [...media].sort((a, b) => b.priority - a.priority)
+  const pictures = ordered.filter(m => m.access === 'available' && isPicture(m) && downloaded.has(m.media_id))
+  const recordings = ordered.filter(m => m.access === 'available' && isRecording(m) && downloaded.has(m.media_id) && (probes[m.media_id]?.duration_s ?? 0) > 0)
 
   const result: SampledFrameMeta[] = []
   let num = 0
 
-  const picBudget = Math.min(pictures.length, Math.max(0, MAX_PLANNER_IMAGES - Math.min(recordings.length * 2, MAX_PLANNER_IMAGES)))
-  for (let i = 0; i < picBudget; i++) {
-    const pic = pictures[i]!
+  for (const [i, pic] of pictures.entries()) {
+    const reservedFrames = 2 * recordings.filter(rec => rec.priority >= pic.priority).length
+    if (i + reservedFrames >= MAX_PLANNER_IMAGES) break
     const evId = evidenceIdByMediaId?.get(pic.media_id) ?? pic.media_id
     const outPath = join(workDir, `plan-pic-${i + 1}.png`)
     const path = await scaleImageForModel(downloaded.get(pic.media_id)!, outPath, clipJobs)
@@ -1163,7 +1164,10 @@ export async function runClipJobForCard(input: {
     ].filter(Boolean).join('\n')
 
     const sampledVisuals = await samplePlannerVisuals({
-      media,
+      media: media.map(item => ({
+        ...item,
+        priority: proofBuildProvenance({ packet, verdict, secondLook: input.secondLook, media, item }).confirmedCurrent ? 2 : 0,
+      })),
       downloaded,
       probes,
       workDir,

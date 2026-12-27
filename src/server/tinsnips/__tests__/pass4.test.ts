@@ -68,7 +68,7 @@ function makePacket(overrides: Partial<ReviewPacket> = {}): ReviewPacket {
       reported_by: 'inspector:gpt-6.3-astra',
       captured_at: '2026-12-26T10:05:00Z',
       build_revision: 'rev-401',
-      source: { kind: 'jira_attachment', id: 'att-1', url: null },
+      source: { kind: 'jira_attachment', id: 'm-rec', url: null },
       access: { status: 'available', reason: null },
       media: [{ kind: 'video', url: 'https://example.invalid/demo.mp4', caption: 'before-after.mp4' }],
     }],
@@ -98,6 +98,12 @@ function makePacket(overrides: Partial<ReviewPacket> = {}): ReviewPacket {
     coverage_notes: { comments_complete: true, attachments_status: 'available' },
     ...overrides,
   }
+}
+
+const shot: ReviewPacket['evidence'][number] = {
+  ...makePacket().evidence[0]!,
+  source: { kind: 'jira_attachment', id: 'm-pic', url: null },
+  media: [{ kind: 'image', url: 'shot.png', caption: 'shot.png' }],
 }
 
 function makeVerdict(packet: ReviewPacket, cardKind: 'visual' | 'hard' | 'simple' = 'simple'): ReviewerVerdictRef {
@@ -333,7 +339,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
           reported_by: 'inspector:gpt-6.3-astra',
           captured_at: '2026-12-26T10:05:00Z',
           build_revision: 'rev-402',
-          source: { kind: 'jira_attachment', id: 'att-txt', url: null },
+          source: { kind: 'jira_attachment', id: 'm-txt', url: null },
           access: { status: 'available', reason: null },
           media: [{ kind: 'file', url: 'https://example.invalid/proof.txt', caption: 'proof.txt' }],
         },
@@ -345,7 +351,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
           reported_by: 'inspector:gpt-6.3-astra',
           captured_at: '2026-12-26T10:05:00Z',
           build_revision: 'rev-402',
-          source: { kind: 'jira_attachment', id: 'att-pic', url: null },
+          source: { kind: 'jira_attachment', id: 'm-pic', url: null },
           access: { status: 'available', reason: null },
           media: [{ kind: 'image', url: 'https://example.invalid/screen.png', caption: 'screen.png' }],
         },
@@ -392,7 +398,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
         reported_by: 'inspector:gpt-6.3-astra',
         captured_at: '2026-12-26T10:05:00Z',
         build_revision: 'rev-404',
-        source: { kind: 'jira_attachment', id: 'att-vpic', url: null },
+        source: { kind: 'jira_attachment', id: 'm-vpic', url: null },
         access: { status: 'available', reason: null },
         media: [{ kind: 'image', url: 'https://example.invalid/v.png', caption: 'v.png' }],
       }],
@@ -661,7 +667,15 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
       card_key: 'DEMO-420',
       card_title: 'Card headline text',
       recommendation: { action: 'accept', destination: 'Done', eligible: true, blockers: [], remaining_question: null, intent: 'Card summary body.', unmet_criterion_ids: [] },
-      evidence: [],
+      evidence: [
+        ...makePacket().evidence,
+        { ...shot, evidence_id: 'ev-pic', media: [{ kind: 'image', url: 'after-shot.png', caption: 'after-shot.png' }] },
+        {
+          ...shot, evidence_id: 'ev-txt',
+          source: { kind: 'jira_attachment', id: 'm-txt', url: null },
+          media: [{ kind: 'file', url: 'proof.log', caption: 'proof.log' }],
+        },
+      ],
     })
     const source = new MemoryCardSource('live', [pkt], null)
     source.listMedia = async () => [
@@ -861,9 +875,9 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
   it('repairs 9 & 12: clip quota pauses without counting attempt or leaving Preparing; version change mid-clip drops without fallback', async () => {
     const dir = makeRoot()
     const { pngBytes } = makeSampleMedia(dir)
-    const pQ = makePacket({ card_key: 'DEMO-430', review_cycle_id: 'rc-430-1', packet_version: 'pkt-430-1' })
-    const pSup1 = makePacket({ card_key: 'DEMO-431', review_cycle_id: 'rc-431-1', packet_version: 'pkt-431-1' })
-    const pSup2 = makePacket({ card_key: 'DEMO-431', review_cycle_id: 'rc-431-1', packet_version: 'pkt-431-2' })
+    const pQ = makePacket({ evidence: [shot], card_key: 'DEMO-430', review_cycle_id: 'rc-430-1', packet_version: 'pkt-430-1' })
+    const pSup1 = makePacket({ evidence: [shot], card_key: 'DEMO-431', review_cycle_id: 'rc-431-1', packet_version: 'pkt-431-1' })
+    const pSup2 = makePacket({ evidence: [shot], card_key: 'DEMO-431', review_cycle_id: 'rc-431-1', packet_version: 'pkt-431-2' })
     const src = new MemoryCardSource('live', [pQ], null)
     src.listMedia = async (_t, p) => [{ media_id: 'm-pic', card_key: p?.card_key ?? 'DEMO-430', filename: 'shot.png', mime_type: 'image/png', size_bytes: pngBytes.length, duration_s: null, media_url: '/m-pic', access: 'available', access_reason: null, current: true }]
     src.openMedia = async () => ({ status: 200, headers: { 'Content-Type': 'image/png' }, body: pngBytes, closedReason: null })
@@ -971,7 +985,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
       tinsnips: { intake: false, liveActions: true, no_write_hosts: ['demo-computer'], live_action_cards: ['DEMO-441'] },
     })
     const { pngBytes } = makeSampleMedia(dirWithPlan)
-    const p441 = makePacket({ card_key: 'DEMO-441', review_cycle_id: 'rc-441-1', packet_version: 'pkt-441-1' })
+    const p441 = makePacket({ evidence: [shot], card_key: 'DEMO-441', review_cycle_id: 'rc-441-1', packet_version: 'pkt-441-1' })
     const v441 = makeVerdict(p441)
     const src441 = new MemoryCardSource('live', [p441], null)
     src441.jiraTarget = fakeTargetWork()
@@ -1006,10 +1020,10 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
 
     // Point 16: card leaving queue drops clip quietly; transient read retries once; round change closes Preparing
     const dir16 = makeRoot()
-    const pDelisted = makePacket({ card_key: 'DEMO-442', review_cycle_id: 'rc-442-1', packet_version: 'pkt-442-1' })
-    const pFlaky = makePacket({ card_key: 'DEMO-443', review_cycle_id: 'rc-443-1', packet_version: 'pkt-443-1' })
-    const pRound1 = makePacket({ card_key: 'DEMO-444', review_cycle_id: 'rc-444-1', packet_version: 'pkt-444-1' })
-    const pRound2 = makePacket({ card_key: 'DEMO-444', review_cycle_id: 'rc-444-2', packet_version: 'pkt-444-2' })
+    const pDelisted = makePacket({ evidence: [shot], card_key: 'DEMO-442', review_cycle_id: 'rc-442-1', packet_version: 'pkt-442-1' })
+    const pFlaky = makePacket({ evidence: [shot], card_key: 'DEMO-443', review_cycle_id: 'rc-443-1', packet_version: 'pkt-443-1' })
+    const pRound1 = makePacket({ evidence: [shot], card_key: 'DEMO-444', review_cycle_id: 'rc-444-1', packet_version: 'pkt-444-1' })
+    const pRound2 = makePacket({ evidence: [shot], card_key: 'DEMO-444', review_cycle_id: 'rc-444-2', packet_version: 'pkt-444-2' })
     const src16 = new MemoryCardSource('live', [pFlaky, pRound2], null)
     src16.listMedia = async (_t, p) => [{ media_id: 'm-pic', card_key: p?.card_key ?? 'DEMO-443', filename: 'shot.png', mime_type: 'image/png', size_bytes: pngBytes.length, duration_s: null, media_url: '/m-pic', access: 'available', access_reason: null, current: true }]
     src16.openMedia = async () => ({ status: 200, headers: { 'Content-Type': 'image/png' }, body: pngBytes, closedReason: null })

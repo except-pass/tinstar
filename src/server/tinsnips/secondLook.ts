@@ -218,15 +218,15 @@ export async function openSecondLookProof(
   }
 
   const cited = citedEvidence(packet)
-  const selected = visualMedia.filter(item => {
-    if (isRecording(item)) return true
+  const selected = visualMedia.flatMap(item => {
     const ev = packet.evidence.find(e => e.evidence_id === evidenceIdFor(item))
     const relation = buildRelation(sourceBuild(packet, item, cardDescriptors), packet.build.revision)
-    return relation !== 'different' && (cited.has(evidenceIdFor(item))
-      || (relation === 'same' && Boolean(ev?.criterion_ids.length))
+    const eligible = relation !== 'different' && (cited.has(evidenceIdFor(item))
+      || (relation === 'same' && (isRecording(item) || Boolean(ev?.criterion_ids.length)))
       || packet.evidence.some(e => e.source.kind === 'jira_comment' && e.observation && attachmentSentences(e.observation, item.filename).length > 0
         && (e.evidence_id === packet.submission_evidence_id || buildRelation(e.build_revision, packet.build.revision) === 'same'))
       || packet.plan.some(c => attachmentSentences(c.proof_required, item.filename).length > 0))
+    return eligible || isRecording(item) ? [{ ...item, priority: relation === 'same' ? 2 : eligible ? 1 : 0 }] : []
   })
   if (selected.length > 0) {
     mkdirSync(workDir, { recursive: true })

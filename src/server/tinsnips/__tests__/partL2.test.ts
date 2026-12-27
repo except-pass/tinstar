@@ -250,6 +250,10 @@ describe('Part L2 intake queue, snapshot & usage fixes', () => {
     const store = new TinsnipsStore(join(dir, 'r10.sqlite'))
     const pWait = makePacket({ card_key: 'DEMO-L210C', packet_version: 'pkt-10c' })
     const pFollow = makePacket({ card_key: 'DEMO-L210F', packet_version: 'pkt-10f' })
+    for (const packet of [pWait, pFollow]) {
+      packet.evidence[0]!.source = { kind: 'jira_attachment', id: 'm-pic', url: null }
+      packet.evidence[0]!.media = [{ kind: 'image', url: 'shot.png', caption: 'shot.png' }]
+    }
     const source = new MemoryCardSource('live', [pWait, pFollow], null)
     source.listMedia = async (_t, p) => [{
       media_id: 'm-pic', card_key: p.card_key, filename: 'shot.png', mime_type: 'image/png',

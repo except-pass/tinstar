@@ -161,10 +161,16 @@ sandbox. Read the prompt from stdin and write JSON matching
 the step name and any image paths. Configure
 [`TINSNIPS_VOICE_COMMAND`](../../README.md#access-and-configuration) for narration.
 
-Visual reviews use real screenshots or recordings for before-and-after clips.
-The result needs confirmed evidence. If the earlier view is missing, the
-narration says so. Complex topics get explanations with sources. Routine
-cards get a short summary unless the owner requests a clip.
+The card lists only available screenshots and recordings from the submitted
+version. If an attachment's build is unknown, it counts as current only when
+Inspector's verdict cites that attachment for a criterion and the second
+reviewer confirms that criterion for the same verdict.
+
+Visual clips need a confirmed screenshot or recording of the result. The
+reviewers and clip planner give current proof priority over older comparisons
+when sampling images. If the earlier view is missing, the narration says so.
+Complex topics get explanations with sources. Routine cards get a short
+summary unless the owner requests a clip.
 
 For prepared media, put the [clip metadata](../../src/server/tinsnips/prepared.ts)
 in `prepared-clips/<card-key>.json` alongside the video, captions and optional

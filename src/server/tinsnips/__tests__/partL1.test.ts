@@ -12,10 +12,11 @@ import { makeSegmentedClip, type FfmpegExecutor } from '../../inspector/producer
 import type { JiraWork } from '../../reconciliation/jiraWork'
 import { TinsnipsApi } from '../api'
 import { evaluateBulkRule } from '../bulkRule'
-import { runClipJobForCard } from '../chapters/clipJob'
+import { proofBuildProvenance } from '../chapters/plan'
+import { runClipJobForCard, verifyClipPlan } from '../chapters/clipJob'
 import { ChapterService } from '../chapters/service'
 import { inspectorProvedAll } from '../inspectorPlan'
-import type { SecondLookResult } from '../secondLook'
+import { openSecondLookProof, type SecondLookResult } from '../secondLook'
 import { JiraCardSource, MemoryCardSource, RemoteTinStarSource, type OpenedMedia } from '../source'
 import { intakeVersionKey, TinsnipsStore } from '../store'
 
@@ -244,6 +245,92 @@ describe('Part L1 server, result and proof fixes', () => {
       store.close()
     }
   })
+
+  it('does not confirm uncited attachments sharing the only criterion with newer proof', () => {
+    const packet = makePacket()
+    const media = ['shot.png', 'log.txt'].map(filename => {
+      packet.evidence.push({
+        ...packet.evidence[0]!, evidence_id: filename, build_revision: 'unreported',
+        captured_at: '2026-12-27T08:00:00Z', source: { kind: 'jira_attachment', id: filename, url: null },
+        media: [],
+      })
+      return {
+        media_id: filename, filename, card_key: packet.card_key, current: false,
+        mime_type: filename.endsWith('.png') ? 'image/png' : 'text/plain',
+        access: 'available' as const, access_reason: null, size_bytes: 100, duration_s: null, media_url: '/' + filename,
+      }
+    })
+    const verdict = makeVerdict(packet)
+    packet.findings = [{ ...packet.findings[0]!, state: 'unknown', evidence_ids: ['ev-cur', 'shot.png', 'log.txt'] }]
+    const proof = { packet, verdict, secondLook: makeSecondLook(packet, verdict), media }
+    expect.soft(proofBuildProvenance({ ...proof, item: media[0]! }).confirmedCurrent).toBe(false)
+    const result = verifyClipPlan({
+      ...proof, probes: {}, cardCorpus: '', textByMediaId: { 'log.txt': 'Saved successfully' },
+      plan: {
+        kind: 'walkthrough', title: 'Save status', missing_proof: null,
+        sentences: [
+          { text: 'The badge appears.', side: 'after', media_id: 'shot.png' },
+          { text: 'The save succeeded.', media_id: 'log.txt', quote: 'Saved successfully' },
+        ],
+      },
+    })
+    expect(result.kept).toEqual([])
+  })
+
+  it.each([
+    ['rev-cur', 'rev-old'],
+    ['unreported', 'rev-old'],
+    ['rev-cur', 'unreported'],
+  ])('keeps the %s picture in both the check and clip ahead of six %s recordings', async (revision, recordingRevision) => {
+    const dir = makeRoot()
+    const packet = makePacket()
+    packet.evidence[0]!.build_revision = revision
+    const verdict = makeVerdict(packet)
+    const target = { id: 'sample', key: packet.card_key, title: packet.card_title }
+    const source = new MemoryCardSource('live', [packet], null)
+    const picture = makePng(dir)
+    const recording = join(dir, 'old.mp4')
+    execFileSync(ffmpegStatic || 'ffmpeg', ['-f', 'lavfi', '-i', 'color=c=blue:s=320x240:d=2', '-y', recording], { stdio: 'ignore' })
+    const video = readFileSync(recording)
+    const older = Array.from({ length: 6 }, (_, i) => 'old-' + i)
+    for (const id of older) {
+      packet.evidence.push({
+        ...packet.evidence[0]!, evidence_id: id, build_revision: recordingRevision,
+        source: { kind: 'jira_attachment', id, url: null }, media: [{ kind: 'video', caption: id + '.mp4', url: null }],
+      })
+    }
+    packet.findings = [{ ...packet.findings[0]!, state: 'unknown', evidence_ids: [...older, 'ev-cur'] }]
+    source.listMedia = async () => [...older, 'att-cur'].map(id => ({
+      media_id: id, card_key: packet.card_key, current: id === 'att-cur' && revision === 'rev-cur',
+      filename: id === 'att-cur' ? 'after.png' : id + '.mp4',
+      mime_type: id === 'att-cur' ? 'image/png' : 'video/mp4',
+      size_bytes: id === 'att-cur' ? picture.length : video.length, duration_s: null,
+      access: 'available', access_reason: null, media_url: '/' + id,
+    }))
+    source.openMedia = async (_target, id) => ({
+      status: 200, headers: {}, body: id === 'att-cur' ? picture : video, closedReason: null,
+    })
+    const clipJobs = { lockFilePath: join(dir, 'clip.lock') }
+    const proof = await openSecondLookProof(source, target, packet, clipJobs)
+    try {
+      expect.soft(proof.images.map(image => image.attachmentId)).toContain('att-cur')
+      expect(proof.images.length).toBeLessThanOrEqual(12)
+    } finally {
+      proof.cleanup()
+    }
+    let planned: string[] = []
+    await runClipJobForCard({
+      source, target, packet, verdict, secondLook: makeSecondLook(packet, verdict), cardKind: 'visual', dir, clipJobs,
+      chapters: new ChapterService({ dir }), resultVersion: 'sample',
+      invokePlanner: async ({ images }) => {
+        planned = (images ?? []).map(image => image.attachmentId)
+        return { output: { kind: 'before_after', title: 'Save', sentences: [], missing_proof: 'No plan' },
+          tokens: { input: 1, output: 1, total: 2 } }
+      },
+    })
+    expect(planned).toContain('att-cur')
+    expect(planned.length).toBeLessThanOrEqual(12)
+  }, 30000)
 
   it('R12: marks source attachments current only from packet build relation, restricts older build proof to Before, checks second look for unstated build, and sets source_build_revision accurately', async () => {
     const dir = makeRoot()

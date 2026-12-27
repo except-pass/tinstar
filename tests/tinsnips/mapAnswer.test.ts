@@ -68,6 +68,13 @@ describe('TinSnips answer mapping', () => {
     expect(card.criteria[0]).toMatchObject({ statusLabel: 'Reported pass', gap: 'Not checked independently.' })
   })
 
+  it('lists only recordings from the submitted version', () => {
+    const answer = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[1]!)
+    const video = answer.media[0]!
+    answer.media = [video, { ...video, media_id: 'old', filename: 'old.mp4', current: false }]
+    expect(mapCardAnswer(answer).card.recordings).toEqual([{ src: video.media_url, label: video.filename }])
+  })
+
   it('prefers a recording over a picture and ignores non-media attachments', () => {
     const answer = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[1]!)
     const video = answer.media[0]!
