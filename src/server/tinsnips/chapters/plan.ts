@@ -1,4 +1,5 @@
-import { commentAddedSince, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
+import { commentAddedSince, type EvidenceItem, type ReviewPacket, type ReviewerVerdictRef } from '../../../shared/reviewPacket'
+import type { SecondLookResult } from '../secondLook'
 import type { TinsnipsMediaDescriptor } from '../../../shared/tinsnipsApi'
 import { ownerDecision, QUESTION_INCOMPLETE } from '../../../shared/ownerDecision'
 import { NAMED_RECORDING, formatTime, mentionsMedia, scanCitations, type TimeCitation } from './citations'
@@ -60,6 +61,65 @@ export function sourceBuild(packet: ReviewPacket, media: TinsnipsMediaDescriptor
     .filter(item => knownBuild(item.build_revision) && item.observation && mentionsMedia(item.observation, media, files))
     .sort((a, b) => b.captured_at.localeCompare(a.captured_at))
   return naming[0]?.build_revision ?? null
+}
+
+export interface ProofBuildProvenance {
+  buildRevision: string | null
+  relation: 'same' | 'different' | 'unknown'
+  confirmedCurrent: boolean
+}
+
+export function proofBuildProvenance(input: {
+  packet: ReviewPacket
+  verdict?: ReviewerVerdictRef | null
+  secondLook?: SecondLookResult | null
+  media: TinsnipsMediaDescriptor[]
+  item: TinsnipsMediaDescriptor
+}): ProofBuildProvenance {
+  const { packet, verdict, secondLook, media, item } = input
+  const maybeOpened = (verdict as { opened_evidence?: ReviewPacket['evidence'] } | null)?.opened_evidence
+  const openedEvidence = Array.isArray(maybeOpened) ? maybeOpened : []
+  const evPacket = openedEvidence.length > 0 ? { ...packet, evidence: [...packet.evidence, ...openedEvidence] } : packet
+  const ev = evidenceFor(evPacket, item)
+  const rawBuild = sourceBuild(evPacket, item, media)
+  const known = rawBuild && !isUnstatedBuild(rawBuild) ? rawBuild.trim() : null
+  const relation = buildRelation(rawBuild ?? null, packet.build.revision)
+  if (relation === 'same') {
+    return { buildRevision: known ?? packet.build.revision, relation: 'same', confirmedCurrent: item.current }
+  }
+  if (relation === 'different') {
+    return { buildRevision: known, relation: 'different', confirmedCurrent: false }
+  }
+  const secondLookMatches = Boolean(
+    secondLook
+    && secondLook.review_cycle_id === packet.review_cycle_id
+    && secondLook.packet_version === packet.packet_version
+    && (!verdict || secondLook.verdict_logged_at === verdict.logged_at),
+  )
+  const criteriaConfirmed = new Map<string, boolean>()
+  if (secondLookMatches && secondLook) {
+    for (const c of secondLook.criteria) criteriaConfirmed.set(c.criterion_id, c.confirmed)
+  }
+  const findings = [
+    ...(Array.isArray(verdict?.findings) ? verdict.findings as ReviewPacket['findings'] : []),
+    ...packet.findings,
+  ]
+  let confirmedCurrent = false
+  if (ev) {
+    const citingFindings = findings.filter(f => f.evidence_ids.includes(ev.evidence_id))
+    if (secondLookMatches && criteriaConfirmed.size > 0) {
+      confirmedCurrent = citingFindings.length > 0
+        ? citingFindings.some(f => criteriaConfirmed.get(f.criterion_id) === true)
+        : ev.criterion_ids.length > 0
+          ? ev.criterion_ids.some(cid => criteriaConfirmed.get(cid) === true)
+          : [...criteriaConfirmed.values()].every(Boolean)
+    }
+  } else {
+    confirmedCurrent = item.current && !isUnstatedBuild(packet.build.revision)
+      ? true
+      : (secondLookMatches && criteriaConfirmed.size > 0 && [...criteriaConfirmed.values()].every(Boolean))
+  }
+  return { buildRevision: null, relation: 'unknown', confirmedCurrent }
 }
 
 /** A verdict for another review or build says nothing about this one. */

@@ -162,6 +162,11 @@ describe('Bulk review queue (Part A points 3-6)', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Accept 2 cards' }))
     const sent = client.approveCalls[0]!
     await act(async () => sent.reject(new Error('No receipt')))
+    const runs = JSON.parse(sessionStorage.getItem('tinsnips.topicRuns')!)
+    expect(runs).toMatchObject([{ id: sent.intent.approveOperationId, cards }])
+    const decisions = JSON.parse(sessionStorage.getItem('tinsnips.pendingDecisions')!)
+    expect(decisions.map((entry: { runId: string }) => entry.runId)).toEqual([runs[0].id, runs[0].id])
+    expect(decisions.every((entry: object) => !('frozenCards' in entry))).toBe(true)
     first.unmount()
     render(<TinSnipsApp client={client} />)
     fireEvent.click((await screen.findAllByRole('button', { name: 'Retry' }))[1]!)
@@ -174,6 +179,33 @@ describe('Bulk review queue (Part A points 3-6)', () => {
     expect(client.approveCalls[2]!.items).toMatchObject([sent.items[1]!])
     expect(client.approveCalls[2]!.intent.approveOperationId).not.toBe(sent.intent.approveOperationId)
     expect(screen.getByText(/1 of 2 accepted/)).toBeInTheDocument()
+    expect(JSON.parse(sessionStorage.getItem('tinsnips.topicRuns')!)).toEqual([])
+  })
+
+  it('keeps the original operation when writing its settled decisions fails', async () => {
+    const card = topicCard('DEMO-114', 'Fleet')
+    const client = new BulkTestClient({ ...SAMPLE_QUEUE, sample: false, liveActionsEnabled: true,
+      cards: [queueRowFromTopic(card, 'Fleet')], topics: [{ name: 'Fleet', cards: [card] }] }, {})
+    const first = render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept 1 card' }))
+    const sent = client.approveCalls[0]!
+    const write = Storage.prototype.setItem
+    const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+      if (key === 'tinsnips.pendingDecisions') throw new Error('Quota exceeded')
+      write.call(this, key, value)
+    })
+    try {
+      await act(async () => sent.resolve([receipt(card.id, 'accepted')]))
+      expect(JSON.parse(sessionStorage.getItem('tinsnips.topicRuns')!)).toMatchObject([{ id: sent.intent.approveOperationId }])
+    } finally {
+      spy.mockRestore()
+      first.unmount()
+    }
+    render(<TinSnipsApp client={client} />)
+    await waitFor(() => expect(client.followCalls).toHaveLength(1))
+    await act(async () => client.followCalls[0]!.resolve([receipt(card.id, 'accepted')]))
+    expect(client.approveCalls).toHaveLength(1)
+    expect(JSON.parse(sessionStorage.getItem('tinsnips.topicRuns')!)).toEqual([])
   })
 
   it('keeps a refused Snip hidden through reload and incomplete reads', async () => {

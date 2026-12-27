@@ -6,7 +6,7 @@ import { ok, fail } from '../api/envelope'
 import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsQueueQuerySchema, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders } from './identity'
 import { faultLine, TinsnipsNotFoundError, TinsnipsReadError } from './errors'
-import { cardHasReadyClip, clipResult, resolveCardTarget } from './queue'
+import { cardHasReadyClip, clipResult, playbackMedia, resolveCardTarget } from './queue'
 import type { CardSource } from './source'
 import { IsolatedSource } from './isolated'
 import { CardKeeper, SnapshotKeeper, prioritizeWarmCards } from './snapshot'
@@ -316,12 +316,12 @@ export class TinsnipsApi {
         const target = await resolveCardTarget(source, cardKey)
         if (!target || !source.openMedia) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
         const packet = await source.readPacket(target)
-        const descriptors = await source.listMedia?.(target, packet).catch(() => []) ?? []
+        const intake = scope === 'live' ? this.actions.scopes.live.store.intakeVerdictForPacket(packet) : null
+        const descriptors = playbackMedia(packet, await source.listMedia?.(target, packet).catch(() => []) ?? [], intake)
         const isClip = scope === 'live' && mediaId.startsWith('clip-')
         const descriptor = descriptors.find(item => item.media_id === mediaId)
         if (!isClip && !descriptor) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
-        const resultAt = scope === 'live' && (isClip || !descriptor?.current)
-          ? clipResult(packet, this.actions.scopes.live.store.latestVerdict(cardKey, target.id, true)) : null
+        const resultAt = clipResult(packet, intake?.verdict ?? null)
         const before = scope === 'live' && url.searchParams.get('before') === '1'
           && this.clips.service.chapters(cardKey, packet.packet_version, descriptors, resultAt)
             .some(ch => ch.current && ch.media_url && ch.before_media_ids?.includes(mediaId))

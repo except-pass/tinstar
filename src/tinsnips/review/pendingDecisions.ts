@@ -17,7 +17,7 @@ export interface PendingDecision {
   snapshotId: string
   purpose: 'single' | 'topic' | 'batch'
   item: ApproveItem & { reviewCycleId: string }
-  frozenCards?: TopicCard[]
+  runId?: string
   intent: ApproveIntent
   state: PendingOutcome
   error?: string

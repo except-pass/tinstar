@@ -323,11 +323,8 @@ export class SnapshotKeeper {
     if (!saved) return null
     const parsed = tinsnipsQueueAnswerSchema.safeParse(saved.payload)
     if (!parsed.success) return null
-    const root = this.root ?? getConfigRoot()
-    const matching = parsed.data.cards.filter(row => row.media_status !== 'inaccessible' && row.hold?.kind !== 'unreadable'
-      && row.result_version === resultVersion(this.store.latestVerdict(row.card_key, String(row.target_id), scope === 'live')))
     const restored = { valid: true, answer: parsed.data, packets: new Map<string, ReviewPacket>(), copies: new Map<string, QueueCopy>(),
-      inputs: new Map(matching.map(row => [row.card_key, localInputs(row.card_key, this.store, root)])) }
+      inputs: new Map<string, string>() }
     this.memory.set(scope, restored)
     return restored
   }
@@ -433,13 +430,6 @@ export class SnapshotKeeper {
     const carried = listed.complete ? [] : (previous?.answer.cards ?? [])
       .filter(row => !listed.targets.some(item => item.key === row.card_key))
       .map(row => ({ id: String(row.target_id), key: row.card_key, title: row.card_title }))
-    // A list without any card says nothing about the cards. The list that is shown stays, unless something changed since.
-    if (!listed.complete && !listed.targets.length && previous && this.current(previous)) {
-      const gap = { complete: false, reason: listed.reason ?? 'Queue coverage is incomplete' }
-      return { ...previous, answer: { ...previous.answer, coverage: { ...previous.answer.coverage, ...gap } },
-        built: previous.built && { ...previous.built, listed: { ...previous.built.listed, ...gap } } }
-    }
-
     const inputBase: ListInput = { listed, carried, rows: new Map(), liveActions, liveActionCards }
     const readableTargets = listed.targets.filter(target => {
       if (source.kind !== 'live') return true

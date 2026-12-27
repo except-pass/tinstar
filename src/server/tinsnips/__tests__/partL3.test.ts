@@ -237,7 +237,7 @@ describe('Part L3 server fixes and R7 test', () => {
     }
   }, 30_000)
 
-  it('R14: reused queue row after transient packet or media read failure preserves its topic and place', async () => {
+  it('withholds a card with no board revision after a failed packet read and keeps its sibling', async () => {
     const dir = makeRoot({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) }, tinsnips: { intake: true } })
     const p1 = makePacket({ card_key: 'DEMO-SL14A', card_title: 'Card A' })
     const p2 = makePacket({ card_key: 'DEMO-SL14B', card_title: 'Card B' })
@@ -252,7 +252,6 @@ describe('Part L3 server fixes and R7 test', () => {
     const prevAnswer = await buildQueueAnswer({ source, store, liveActions: true, root: dir, intakeEnabled: true, inputs: previousInputs })
     expect(prevAnswer.topics?.[0]?.cards.map(c => c.card_key)).toEqual(['DEMO-SL14A', 'DEMO-SL14B'])
 
-    // Transient failure on p1 packet read reuses previous row -> must keep DEMO-SL14A in topic Checkout flow at index 0
     const prevRead = source.readPacket.bind(source)
     source.readPacket = async target => {
       if (target.key === 'DEMO-SL14A') throw new Error('transient packet blip')
@@ -269,7 +268,7 @@ describe('Part L3 server fixes and R7 test', () => {
       previousInputs,
       inputs,
     })
-    expect(nextAnswer.topics?.[0]?.cards.map(c => c.card_key)).toEqual(['DEMO-SL14A', 'DEMO-SL14B'])
+    expect(nextAnswer.topics?.[0]?.cards.map(c => c.card_key)).toEqual(['DEMO-SL14B'])
     expect(nextAnswer.counts.needs_input).toBe(0)
     store.close()
   })

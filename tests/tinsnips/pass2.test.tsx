@@ -243,7 +243,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(await screen.findByText('DEMO-403 changed')).toBeInTheDocument()
   })
 
-  it('keeps typed Send Back reason and pending state across failure and reload while advancing at once', async () => {
+  it.each(['Skip', 'Send Back'])('replays %s unchanged across failure and reload while advancing at once', async action => {
     const queue = makeQueue([], SAMPLE_QUEUE.cards.filter(c => c.group === 'needs_input'))
     const details = {
       'DEMO-201': detailFor('DEMO-201'),
@@ -256,10 +256,12 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     const first = render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
-    fireEvent.click(await screen.findByRole('button', { name: 'Send Back' }))
-    const sheet = screen.getByRole('dialog', { name: 'What should the team change?' })
-    fireEvent.change(within(sheet).getByLabelText('Review note'), { target: { value: 'Fix summary row alignment.' } })
-    fireEvent.click(within(sheet).getByRole('button', { name: 'Send Back' }))
+    fireEvent.click(await screen.findByRole('button', { name: action }))
+    if (action === 'Send Back') {
+      const sheet = screen.getByRole('dialog', { name: 'What should the team change?' })
+      fireEvent.change(within(sheet).getByLabelText('Review note'), { target: { value: 'Fix summary row alignment.' } })
+      fireEvent.click(within(sheet).getByRole('button', { name: 'Send Back' }))
+    }
 
     // Next card opens immediately while Skip/Send Back saves in background.
     expect(screen.getByRole('dialog', { name: 'Wait for a blocked sample lab capture' })).toBeInTheDocument()
@@ -277,7 +279,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(secondClient.followCalls[0]!.opId).toBe(sendBackOp)
     await act(async () => { secondClient.followCalls[0]!.resolve(null) })
     await waitFor(() => expect(secondClient.skipCalls).toHaveLength(1))
-    expect(secondClient.skipCalls[0]!.note).toBe('Fix summary row alignment.')
+    expect(secondClient.skipCalls[0]).toEqual(client.skipCalls[0])
   })
 
   it('Findings 1-3: hides 0-card topics and Reading line, shows cards arriving one by one, and freezes on complete or first touch', async () => {
@@ -464,7 +466,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(screen.queryByText(/moved to Done in Jira/)).toBeNull()
   })
 
-  it('Finding 5: Retry checks receipt and queue first; clears if done by receipt, or uses a brand-new selection id for open card', async () => {
+  it('retries only the failed decision after the accepted sibling has been pruned', async () => {
     const c1 = makeTopicCard('DEMO-757', 'Done on server card', 'First line')
     const c2 = makeTopicCard('DEMO-758', 'Still open card', 'Second line')
     const queue = makeQueue([{ name: 'Batch A', cards: [c1, c2] }], [])
@@ -480,6 +482,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
         purpose: 'topic',
         item: { id: 'DEMO-757', title: 'Done on server card', destination: 'Done', reviewCycleId: 'rc-DEMO-757', packetVersion: 'pkt-DEMO-757-1', textVersion: 'First line', resultVersion: 'res-DEMO-757-1', commentMarks: [], verdictAt: '2026-12-26T12:00:00Z', ownerQuestion: null },
         intent: oldPairIntent,
+        runId: oldPairIntent.approveOperationId,
         state: 'failed',
         failureKind: 'missing',
         error: 'Not saved yet.',
@@ -493,16 +496,20 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
         purpose: 'topic',
         item: { id: 'DEMO-758', title: 'Still open card', destination: 'Done', reviewCycleId: 'rc-DEMO-758', packetVersion: 'pkt-DEMO-758-1', textVersion: 'Second line', resultVersion: 'res-DEMO-758-1', commentMarks: [], verdictAt: '2026-12-26T12:00:00Z', ownerQuestion: null },
         intent: oldPairIntent,
+        runId: oldPairIntent.approveOperationId,
         state: 'failed',
         failureKind: 'missing',
         error: 'Not saved yet.',
       },
     ]))
 
-    let retrying = '757'
+    sessionStorage.setItem('tinsnips.topicRuns', JSON.stringify([{
+      id: oldPairIntent.approveOperationId, selectionOperationId: oldPairIntent.selectionOperationId,
+      topic: 'Batch A', snapshotId: 'snap-1', purpose: 'topic', cards: [c1, c2],
+    }]))
     const client = new FaultClient(queue, {})
     client.loadQueue = async () => makeQueue([{ name: 'Batch A', cards: [c2] }], [])
-    client.followOperation = async () => retrying === '757' ? [receipt('DEMO-757', 'accepted')] : null
+    client.followOperation = async () => [receipt('DEMO-757', 'accepted'), receipt('DEMO-758', 'failed')]
     const baseApprove = client.approve.bind(client)
     client.approve = async (items, snapshotId, intent, purpose, onProgress) => {
       if (intent.selectionOperationId === 'old-sel-pair') throw new Error('409 old selection id reused')
@@ -521,7 +528,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(screen.getByText('1 of 2 accepted · 0 saving')).toBeInTheDocument()
 
     // Retry on DEMO-758 (still open on board): sends a single-item selection with brand-new operation IDs
-    retrying = '758'
+    expect(JSON.parse(sessionStorage.getItem('tinsnips.pendingDecisions')!)).toHaveLength(1)
     const notice758 = screen.getByText('DEMO-758 didn’t save')
     fireEvent.click(within(notice758.closest('.notice') as HTMLElement).getByRole('button', { name: 'Retry' }))
     await waitFor(() => expect(client.approveCalls).toHaveLength(1))
@@ -603,10 +610,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     await waitFor(() => expect(sentVersions).toHaveLength(2))
-    // Rule B: Retry sends the ORIGINAL tapped packetVersion (pkt-DEMO-802-1) with a new opId!
-    expect(sentVersions[1]!.packetVersion).toBe('pkt-DEMO-802-1')
-    expect(sentVersions[1]!.opId).not.toBe(sentVersions[0]!.opId)
-    expect(sentVersions[1]!.snapshotId).toBe('snap-pass2-updated')
+    expect(sentVersions[1]).toEqual(sentVersions[0])
 
     // Refused by name; nothing accepted; updated card goes back onto the list to be looked at again!
     expect(await screen.findByText('DEMO-802 changed')).toBeInTheDocument()
@@ -643,7 +647,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Retry' }))
     await waitFor(() => expect(clientSb.skipCalls).toHaveLength(1))
     expect(clientSb.skipCalls[0]!.packetVersion).toBe('pkt-201-old')
-    expect(clientSb.skipCalls[0]!.operationId).not.toBe('op-sb-1')
+    expect(clientSb.skipCalls[0]!.operationId).toBe('op-sb-1')
     expect(await screen.findByText('DEMO-201 changed')).toBeInTheDocument()
   })
 

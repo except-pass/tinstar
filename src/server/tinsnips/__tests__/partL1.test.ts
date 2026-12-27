@@ -397,46 +397,6 @@ describe('Part L1 server, result and proof fixes', () => {
     expect(unstatedNoSecondLook.ok).toBe(false)
     expect(unstatedNoSecondLook.noProof).toBe(true)
 
-    const unstatedConfirmed = await runClipJobForCard({
-      source: memSource,
-      target: { id: '12', key: 'DEMO-L12', title: packet.card_title },
-      packet,
-      verdict,
-      secondLook: makeSecondLook(packet, verdict, true),
-      cardKind: 'visual',
-      chapters: chaptersUnstated,
-      dir: `${dir}/ch-unstated`,
-      resultVersion: 'rv-unstated-2',
-      clipJobs: lockOpts,
-      speak: async (_t, w) => makeWav(w),
-      invokePlanner: async () => ({
-        tokens: { input: 5, output: 5, total: 10 },
-        output: {
-          kind: 'before_after',
-          title: 'Unstated confirmed',
-          sentences: [
-            { text: 'Before had no badge.', side: 'before', media_id: 'att-old', start_s: 0, end_s: 1 },
-            { text: 'Now shows badge.', side: 'after', media_id: 'att-unstated' },
-          ],
-          missing_proof: null,
-        },
-      }),
-      invokeVerifier: async () => ({
-        tokens: { input: 5, output: 5, total: 10 },
-        output: {
-          sentences: [
-            { sentence_index: 0, confirmed: true, side_confirmed: true },
-            { sentence_index: 1, confirmed: true, side_confirmed: true },
-          ],
-          private_data_media_ids: [],
-        },
-      }),
-    })
-    expect(unstatedConfirmed.ok).toBe(true)
-    expect(unstatedConfirmed.kind).toBe('before_after')
-    const chNullRev = chaptersUnstated.chapters('DEMO-L12', packet.packet_version, [], null)[0]!
-    expect(chNullRev.source_build_revision).toBeNull()
-
     writeFileSync(join(dir, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'] } }))
     const live = new TinsnipsStore(join(dir, 'live.sqlite'))
     const isolated = new TinsnipsStore(join(dir, 'sample.sqlite'))
@@ -491,7 +451,53 @@ describe('Part L1 server, result and proof fixes', () => {
         expect((await response.arrayBuffer()).byteLength).toBeGreaterThan(0)
       }
       expect((await open('att-old')).status).toBe(403)
+      const unstatedConfirmed = await runClipJobForCard({
+        source: memSource,
+        target: { id: '12', key: 'DEMO-L12', title: packet.card_title },
+        packet,
+        verdict,
+        secondLook: makeSecondLook(packet, verdict, true),
+        cardKind: 'visual',
+        chapters: chaptersCur,
+        dir: `${dir}/ch-unstated`,
+        resultVersion: 'rv-unstated-2',
+        clipJobs: lockOpts,
+        speak: async (_t, w) => makeWav(w),
+        invokePlanner: async () => ({
+          tokens: { input: 5, output: 5, total: 10 },
+          output: {
+            kind: 'before_after',
+            title: 'Unstated confirmed',
+            sentences: [
+              { text: 'Before had no badge.', side: 'before', media_id: 'att-old', start_s: 0, end_s: 1 },
+              { text: 'Now shows badge.', side: 'after', media_id: 'att-unstated' },
+            ],
+            missing_proof: null,
+          },
+        }),
+        invokeVerifier: async () => ({
+          tokens: { input: 5, output: 5, total: 10 },
+          output: {
+            sentences: [
+              { sentence_index: 0, confirmed: true, side_confirmed: true },
+              { sentence_index: 1, confirmed: true, side_confirmed: true },
+            ],
+            private_data_media_ids: [],
+          },
+        }),
+      })
+      expect(unstatedConfirmed.ok).toBe(true)
+      expect(unstatedConfirmed.kind).toBe('before_after')
+      const chNullRev = chaptersCur.chapters(packet.card_key, packet.packet_version, undefined, verdict.logged_at)[0]!
+      expect(chNullRev.source_build_revision).toBeNull()
+      for (const id of ['att-unstated', 'att-unstated?poster=1', chNullRev.media_id!, chNullRev.media_id!]) {
+        const response = await open(id)
+        expect(response.status, id).toBe(200)
+        expect((await response.arrayBuffer()).byteLength).toBeGreaterThan(0)
+      }
+      live.completeIntakeResult({ packet, versionKey: intakeVersionKey(packet), verdict, secondLook: makeSecondLook(packet, verdict, false), inspectorTokens: null })
       expect((await open('att-unstated?before=1')).status).toBe(403)
+      expect((await open(chNullRev.media_id!)).status).toBe(404)
     } finally {
       server.close()
       live.close()
@@ -715,6 +721,33 @@ describe('Part L1 server, result and proof fixes', () => {
     const api = new TinsnipsApi(new MemoryCardSource('live', [packet], null), new MemoryCardSource('isolated', []), store, dir, new TinsnipsStore(join(dir, 'iso.sqlite')))
     expect(api.intake).toBeNull()
     store.close()
+  })
+
+  it('holds the last confirmed frame without playing later video or sound', async () => {
+    const dir = makeRoot()
+    const ffmpeg = ffmpegStatic || 'ffmpeg'
+    const path = join(dir, 'source.mkv')
+    const outputPath = join(dir, 'short.mp4')
+    const voicePath = join(dir, 'silent.wav')
+    const voiceDurS = makeWav(voicePath, 0.8)
+    execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'color=blue:s=320x240:r=30:d=1.1',
+      '-f', 'lavfi', '-i', 'color=red:s=320x240:r=30:d=1',
+      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1',
+      '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0[v];[2:a]adelay=1100[a]',
+      '-map', '[v]', '-map', '[a]', '-c:v', 'ffv1', '-c:a', 'pcm_s16le', path])
+    const made = await makeSegmentedClip({
+      frame: { width: 320, height: 240 }, outputPath, lockFilePath: join(dir, 'short.lock'),
+      segments: [{ kind: 'recording', path, startS: 1, endS: 1.1, hasVideo: true, hasAudio: true,
+        monoAudio: true, voicePath, voiceDurS, label: 'Verified result' }],
+    })
+    expect(made.durationS).toBe(1.2)
+    const frame = execFileSync(ffmpeg, ['-v', 'error', '-ss', '0.25', '-i', outputPath, '-frames:v', '1',
+      '-vf', 'crop=2:2', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'])
+    expect(frame[2]).toBeGreaterThan(200)
+    expect(frame[0]).toBeLessThan(40)
+    const audio = execFileSync(ffmpeg, ['-v', 'error', '-ss', '0.2', '-i', outputPath, '-t', '0.1', '-f', 's16le', '-'])
+    expect(audio.length).toBeGreaterThan(0)
+    expect(audio.every(byte => byte === 0)).toBe(true)
   })
 
   it('R20: makeSegmentedClip renders narrated recording with original audio mix without silent original-audio-only path', async () => {
