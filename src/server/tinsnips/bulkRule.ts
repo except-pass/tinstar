@@ -214,7 +214,8 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
     }
     const hasOpenOrBlockedEvidence = packet.evidence_requests.some(item => item.state === 'open' || item.state === 'blocked')
     const proved = inspectorProofComplete(packet, verdict, secondLook)
-    if (verdict.recommendation.action === 'gathering' || hasOpenOrBlockedEvidence || !proved) {
+    if (verdict.recommendation.action === 'gathering' || hasOpenOrBlockedEvidence || !proved
+      || (verdict.recommendation.action === 'accept' && verdict.recommendation.eligible && decision)) {
       return {
         bucket: 'follow_up',
         eligible: false,

@@ -113,7 +113,7 @@ class FakeClient implements TinSnipsClient {
 
   async restoreSkip(): Promise<void> {}
 
-  async followOperation() { return null }
+  async followOperation(): Promise<CardReceipt[] | null> { return null }
 
   approve(
     items: ApproveItem[],
@@ -442,6 +442,7 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Accept 2 cards' }))
     expect(await screen.findByText('DEMO-202 didn’t save')).toBeInTheDocument()
     expect(screen.getByText('DEMO-203 didn’t save')).toBeInTheDocument()
+    client.followOperation = async () => [receipt('DEMO-202', 'accepted'), receipt('DEMO-203', 'failed')]
     client.approveImpl = async (items, _snapshot, _intent, purpose) => {
       expect(items.map(item => item.id)).toEqual(['DEMO-203'])
       expect(purpose).toBe('topic')
@@ -535,7 +536,10 @@ it('retries definite refusals with new ids and uncertain approvals and skips wit
   fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
   await screen.findByText('Approval failed')
 
-  client.approveImpl = async items => [receipt(items[0]!.id, 'skipped', 'Approval skipped')]
+  client.approveImpl = async items => {
+    client.queue = { ...queue, takenAt: '2026-12-27T10:01:00Z' }
+    return [{ ...receipt(items[0]!.id, 'skipped', 'Approval skipped'), recordedAt: '2026-12-27T10:00:00Z' }]
+  }
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
   await screen.findByText('Approval skipped')
   fireEvent.click(screen.getByRole('button', { name: 'Look again' }))

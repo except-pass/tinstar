@@ -334,7 +334,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
       const note = answer.verdict_currency === 'current' ? readOwnerNote(answer.owner_note ?? verdict) : null
       return note ? { askedFor: note.asked_for, got: note.got, notPerfect: note.not_perfect ?? null, question: note.question, more: note.more } : null
     })(),
-    recordings: answer.media.filter(item => item.current && item.access === 'available' && item.mime_type.startsWith('video/'))
+    recordings: answer.media.filter(item => item.access === 'available' && item.mime_type.startsWith('video/'))
       .map(item => ({ src: item.media_url, label: item.filename })),
     pictures: answer.media.filter(item => item.current && item.access === 'available' && item.mime_type.startsWith('image/'))
       .map(item => ({ src: item.media_url, label: item.filename })),

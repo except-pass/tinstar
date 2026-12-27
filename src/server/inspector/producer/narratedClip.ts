@@ -74,7 +74,7 @@ export const labelStrip = (width: number) => Math.ceil(width * 0.045) * 2
 export function labelsAsAss(spec: Pick<NarratedClipSpec, 'labels' | 'frame'>): string {
   const { width } = spec.frame
   const height = spec.frame.height + labelStrip(width)
-  const size = Math.max(46, Math.round(width * 0.044))
+  const size = Math.round(width * 0.044)
   const edge = Math.round(width * 0.025)
   return [
     '[Script Info]', 'ScriptType: v4.00+', `PlayResX: ${width}`, `PlayResY: ${height}`, 'WrapStyle: 0', '',

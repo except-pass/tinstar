@@ -1399,7 +1399,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
 
   const listScroll = useRef(0)
 
-  const openFlow = (cards: QueueCard[], index = 0) => {
+  const openFlow = (cards: QueueCard[], index: number) => {
     const target = cards[index]
     if (!target) return
     if (!restored.current) {
@@ -1779,7 +1779,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         state: 'failed',
         lost: false,
         error: msg,
-        failureKind: unknown ? 'uncertain' : 'missing',
+        failureKind: unknown ? 'uncertain' : isSkip && mode === 'send' ? undefined : 'missing',
       })
       if (!unknown) void refreshQueue()
     } finally {
@@ -2181,7 +2181,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             if (card.group === 'skipped' && card.skipId) {
               restoreSkip(card.id, card.skipId)
             }
-            openFlow(reviewFlow(liveQueue, card.id))
+            const items = reviewFlow(liveQueue, card.id)
+            openFlow(items, items.findIndex(item => item.id === card.id))
           }}
           queueError={queueError}
           onRetryQueue={() => void refreshQueue()}

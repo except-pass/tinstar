@@ -102,8 +102,7 @@ export function reviewFlow(answer: QueueAnswer, id: string): QueueCard[] {
   if (!row) return []
   const active = displayed.filter(card => card.group !== 'skipped')
   if (row.group === 'skipped') return [{ ...row, group: 'needs_input' }, ...active]
-  const start = active.indexOf(row)
-  return [...active.slice(start), ...active.slice(0, start)]
+  return active
 }
 
 export function refreshFlow(items: QueueCard[], current: QueueCard, answer: QueueAnswer, complete: boolean) {

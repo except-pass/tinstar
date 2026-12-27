@@ -567,7 +567,7 @@ describe('Part I UI repairs', () => {
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     fireEvent.click(screen.getByRole('button', { name: /Checks finished without a next Jira column/ }))
 
-    expect(await screen.findByRole('dialog')).toBeInTheDocument()
+    expect(await screen.findByRole('dialog', { name: detail.line })).toBeInTheDocument()
     expect(screen.queryByText(/No destination recorded/i)).toBeNull()
     expect(screen.getByText('Accept card is off because the next Jira step is missing.')).toBeInTheDocument()
   })
@@ -669,13 +669,13 @@ describe('Part I UI repairs', () => {
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     fireEvent.click(screen.getByRole('button', { name: /Clip keeps its height while poster loads/ }))
 
-    const dialog1 = await screen.findByRole('dialog')
+    const dialog1 = await screen.findByRole('dialog', { name: row.line! })
     const video1 = dialog1.querySelector('video')!
     expect(video1.style.aspectRatio).toBe('16 / 10')
 
     fireEvent.click(within(dialog1).getByRole('button', { name: 'Close' }))
     fireEvent.click(screen.getByRole('button', { name: /Sized clip uses known picture dimensions/ }))
-    const dialog2 = await screen.findByRole('dialog')
+    const dialog2 = await screen.findByRole('dialog', { name: rowSized.line! })
     await waitFor(() => expect(dialog2.querySelector('video')).not.toBeNull())
     const video2 = dialog2.querySelector('video')!
     expect(video2.style.aspectRatio).toBe('720 / 1280')

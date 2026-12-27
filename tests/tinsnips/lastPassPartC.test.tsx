@@ -28,7 +28,8 @@ function makeDetail(id: string, title: string, overrides: Partial<CardDetail> = 
   return { ...detail, ...overrides }
 }
 
-function makeRow(id: string, title: string, overrides: Partial<QueueCard> = {}): QueueCard {
+function makeRow(detail: CardDetail): QueueCard {
+  const { id, title } = detail
   return {
     id,
     area: 'Portal',
@@ -42,14 +43,17 @@ function makeRow(id: string, title: string, overrides: Partial<QueueCard> = {}):
     destination: 'Done',
     batchEligible: false,
     poster: null,
-    reviewCycleId: `rc-${id}`,
-    resultVersion: `res-${id}-1`,
-    packetVersion: `pkt-${id}-1`,
+    reviewCycleId: detail.reviewCycleId,
+    resultVersion: detail.resultVersion,
+    packetVersion: detail.packetVersion,
+    textVersion: detail.textVersion,
+    commentMarks: detail.commentMarks,
+    verdictAt: detail.verdictAt,
+    ownerQuestion: detail.ownerQuestion,
     liveActionAllowed: true,
     topic: null,
     snipState: null,
     hasClip: false,
-    ...overrides,
   }
 }
 
@@ -100,9 +104,11 @@ class PartCTestClient implements TinSnipsClient {
 
 describe('Last pass Part C UI guarantees (Points 8-11)', () => {
   it('Point 8: keeps next two Individual cards prefetched and opens prepared cards immediately even while a topic save is in flight', async () => {
-    const r1 = makeRow('DEMO-931', 'Individual card 1')
-    const r2 = makeRow('DEMO-932', 'Individual card 2')
-    const r3 = makeRow('DEMO-933', 'Individual card 3')
+    const details = {
+      'DEMO-931': makeDetail('DEMO-931', 'Individual card 1'),
+      'DEMO-932': makeDetail('DEMO-932', 'Individual card 2'),
+      'DEMO-933': makeDetail('DEMO-933', 'Individual card 3'),
+    }
     const tCard: TopicCard = {
       id: 'DEMO-930', title: 'Bulk card 0', line: 'Bulk card 0', destination: 'Done',
       cardUrl: 'https://example.test/browse/DEMO-930', liveActionAllowed: true,
@@ -115,14 +121,10 @@ describe('Last pass Part C UI guarantees (Points 8-11)', () => {
       liveActionsEnabled: true,
       liveActionsNotice: null,
       topics: [{ name: 'Portal', cards: [tCard] }],
-      cards: [r1, r2, r3],
+      cards: Object.values(details).map(makeRow),
       counts: { needs: 3, recommended: 0, gathering: 0 },
     }
-    const client = new PartCTestClient(queue, {
-      'DEMO-931': makeDetail('DEMO-931', 'Individual card 1'),
-      'DEMO-932': makeDetail('DEMO-932', 'Individual card 2'),
-      'DEMO-933': makeDetail('DEMO-933', 'Individual card 3'),
-    })
+    const client = new PartCTestClient(queue, details)
     let finishTopicSave!: (r: CardReceipt[]) => void
     client.approve = () => new Promise(resolve => { finishTopicSave = resolve })
 
@@ -133,10 +135,12 @@ describe('Last pass Part C UI guarantees (Points 8-11)', () => {
     // Start slow Bulk topic save (never resolves yet), switch to Individual, open DEMO-931 -> opens immediately!
     fireEvent.click(await screen.findByRole('button', { name: 'Accept 1 card' }))
     fireEvent.click(screen.getByRole('button', { name: /^Individual/ }))
+    const firstCard = screen.getByRole('button', { name: /Individual card 1/ })
     const started = performance.now()
-    fireEvent.click(screen.getByRole('button', { name: /Individual card 1/ }))
-    const dialog1 = await screen.findByRole('dialog', { name: 'Individual card 1' })
-    expect(performance.now() - started).toBeLessThan(150)
+    fireEvent.click(firstCard)
+    const elapsed = performance.now() - started
+    const dialog1 = screen.getByRole('dialog', { name: 'Individual card 1' })
+    expect(elapsed).toBeLessThan(150)
     expect(within(dialog1).getByRole('button', { name: 'Accept card' })).toBeEnabled()
 
     // While viewing DEMO-931, DEMO-933 (the 2nd ahead card) is prefetched automatically
@@ -151,7 +155,7 @@ describe('Last pass Part C UI guarantees (Points 8-11)', () => {
       cardUrl: 'https://example.test/browse/DEMO-950', liveActionAllowed: true,
       reviewCycleId: 'rc-950', packetVersion: 'pkt-950', textVersion: 'txt-950', resultVersion: 'res-950', commentMarks: [],
     }
-    const indRow = makeRow('DEMO-951', 'Single card open in detail')
+    const detail = makeDetail('DEMO-951', 'Single card open in detail')
     const queue: QueueAnswer = {
       ...SAMPLE_QUEUE,
       snapshotId: 'snap-c10',
@@ -159,10 +163,10 @@ describe('Last pass Part C UI guarantees (Points 8-11)', () => {
       liveActionsEnabled: true,
       liveActionsNotice: null,
       topics: [{ name: 'Portal', cards: [bulkCard] }],
-      cards: [indRow],
+      cards: [makeRow(detail)],
       counts: { needs: 1, recommended: 0, gathering: 0 },
     }
-    const client = new PartCTestClient(queue, { 'DEMO-951': makeDetail('DEMO-951', 'Single card open in detail') })
+    const client = new PartCTestClient(queue, { 'DEMO-951': detail })
     let rejectBulk!: (e: unknown) => void
     client.approve = () => new Promise((_, reject) => { rejectBulk = reject })
 

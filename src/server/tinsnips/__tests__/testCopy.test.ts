@@ -126,7 +126,7 @@ it('shows the banner and reads only the listed cards', async () => {
   const pkt201 = await copyOpen.source.readPacket(listed.targets.find(t => t.key === 'DEMO-201')!)
   const initStore = new TinsnipsStore(tinsnipsStorePath(root))
   const v201 = { ...fixture.cards[0]!.verdict!, packet_version: pkt201.packet_version, review_cycle_id: pkt201.review_cycle_id,
-    plan: pkt201.plan, findings: pkt201.findings }
+    plan: fixture.cards[0]!.packet.plan, findings: fixture.cards[0]!.packet.findings }
   seedAutomaticResult(initStore, pkt201, v201)
   initStore.close()
   asked.clear()
@@ -135,7 +135,7 @@ it('shows the banner and reads only the listed cards', async () => {
   const url = 'http://127.0.0.1:' + (server.address() as { port: number }).port
   const get = (path: string) => fetch(url + path, { headers: { 'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1' } })
   expect(await (await get('/tinsnips.html?scope=live')).text()).toContain(TEST_BANNER)
-  const queue = tinsnipsQueueOkSchema.parse(await (await get('/api/tinsnips/queue?scope=live')).json()).data
+  const queue = tinsnipsQueueOkSchema.parse(await (await get('/api/tinsnips/queue?scope=live&wait=1')).json()).data
   // DEMO-202 is not ready for review. Both listed cards were read, and no other one.
   expect(queue.cards.map(card => card.card_key)).toEqual(['DEMO-201'])
   expect(queue.live_actions_enabled).toBe(true)
