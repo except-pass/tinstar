@@ -899,7 +899,7 @@ export interface SampledFrameMeta {
 
 /** Samples pictures + reduced recording frames (first, last, evenly spaced; <= 12 total) for planner & verifier (Point 1). */
 export async function samplePlannerVisuals(input: {
-  media: TinsnipsMediaDescriptor[]
+  media: (TinsnipsMediaDescriptor & { priority: number })[]
   downloaded: Map<string, string>
   probes: Record<string, RecordingProbe>
   workDir: string
@@ -907,23 +907,16 @@ export async function samplePlannerVisuals(input: {
   clipJobs?: ClipJobRunOptions
 }): Promise<SampledFrameMeta[]> {
   const { media, downloaded, probes, workDir, evidenceIdByMediaId, clipJobs } = input
-  const ordered = [...media].sort((a, b) => Number(b.current) - Number(a.current))
+  const ordered = [...media].sort((a, b) => b.priority - a.priority)
   const pictures = ordered.filter(m => m.access === 'available' && isPicture(m) && downloaded.has(m.media_id))
   const recordings = ordered.filter(m => m.access === 'available' && isRecording(m) && downloaded.has(m.media_id) && (probes[m.media_id]?.duration_s ?? 0) > 0)
 
   const result: SampledFrameMeta[] = []
   let num = 0
 
-  // Reserve two frames per current recording before letting older recordings compete with current pictures.
-  const pictureSlots = (count: number) => Math.max(0, MAX_PLANNER_IMAGES - count * 2)
-  const currentPictures = pictures.filter(m => m.current).length
-  const currentRecordings = recordings.filter(m => m.current).length
-  const picBudget = Math.max(
-    Math.min(currentPictures, pictureSlots(currentRecordings)),
-    Math.min(pictures.length, pictureSlots(recordings.length)),
-  )
-  for (let i = 0; i < picBudget; i++) {
-    const pic = pictures[i]!
+  for (const [i, pic] of pictures.entries()) {
+    const reservedFrames = 2 * recordings.filter(rec => rec.priority >= pic.priority).length
+    if (i + reservedFrames >= MAX_PLANNER_IMAGES) break
     const evId = evidenceIdByMediaId?.get(pic.media_id) ?? pic.media_id
     const outPath = join(workDir, `plan-pic-${i + 1}.png`)
     const path = await scaleImageForModel(downloaded.get(pic.media_id)!, outPath, clipJobs)
@@ -1173,7 +1166,7 @@ export async function runClipJobForCard(input: {
     const sampledVisuals = await samplePlannerVisuals({
       media: media.map(item => ({
         ...item,
-        current: proofBuildProvenance({ packet, verdict, secondLook: input.secondLook, media, item }).confirmedCurrent,
+        priority: proofBuildProvenance({ packet, verdict, secondLook: input.secondLook, media, item }).confirmedCurrent ? 2 : 0,
       })),
       downloaded,
       probes,

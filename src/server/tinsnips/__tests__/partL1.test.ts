@@ -277,7 +277,11 @@ describe('Part L1 server, result and proof fixes', () => {
     expect(result.kept).toEqual([])
   })
 
-  it.each(['rev-cur', 'unreported'])('keeps the %s picture in both the check and clip ahead of six older recordings', async revision => {
+  it.each([
+    ['rev-cur', 'rev-old'],
+    ['unreported', 'rev-old'],
+    ['rev-cur', 'unreported'],
+  ])('keeps the %s picture in both the check and clip ahead of six %s recordings', async (revision, recordingRevision) => {
     const dir = makeRoot()
     const packet = makePacket()
     packet.evidence[0]!.build_revision = revision
@@ -291,10 +295,11 @@ describe('Part L1 server, result and proof fixes', () => {
     const older = Array.from({ length: 6 }, (_, i) => 'old-' + i)
     for (const id of older) {
       packet.evidence.push({
-        ...packet.evidence[0]!, evidence_id: id, build_revision: 'rev-old',
+        ...packet.evidence[0]!, evidence_id: id, build_revision: recordingRevision,
         source: { kind: 'jira_attachment', id, url: null }, media: [{ kind: 'video', caption: id + '.mp4', url: null }],
       })
     }
+    packet.findings = [{ ...packet.findings[0]!, state: 'unknown', evidence_ids: [...older, 'ev-cur'] }]
     source.listMedia = async () => [...older, 'att-cur'].map(id => ({
       media_id: id, card_key: packet.card_key, current: id === 'att-cur' && revision === 'rev-cur',
       filename: id === 'att-cur' ? 'after.png' : id + '.mp4',
