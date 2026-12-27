@@ -160,7 +160,7 @@ describe('Part G server refusal classification and retry-once read', () => {
     }
   })
 
-  it('handles snapshot row with packet_version: null on selection retry: reads fresh or refuses as unread (403), then saves once', async () => {
+  it('refuses a topic selection with an unread snapshot row (packet_version: null) as unread (403), then Retry saves once', async () => {
     const ctx = await setupServer()
     try {
       const warnSpy = vi.spyOn(log, 'warn')
@@ -175,19 +175,16 @@ describe('Part G server refusal classification and retry-once read', () => {
       row703.read_status = 'failed'
       ctx.store.saveSnapshot('snap-null-row', 'isolated', degradedSnapshot)
 
-      // Source also returns read_failed on initial retry check -> selection must refuse as FORBIDDEN (unread), NOT CONFLICT (changed).
-      const origPacket = ctx.packets[2]!
-      ctx.packets[2]!.read_failed = true
       const selUnready = await ctx.post('selection', { ...selFirst, snapshot_id: 'snap-null-row', operation_id: 'sel-unready' })
       expect(selUnready.status).toBe(403)
       expect(JSON.stringify(selUnready.json)).toContain('The card could not be read.')
       expect(JSON.stringify(selUnready.json)).not.toContain('changed')
-      expect(warnSpy.mock.calls.flat().join('\n')).toMatch(/Refused DEMO-703: read_failed/)
+      expect(warnSpy.mock.calls.flat().join('\n')).toMatch(/Refused DEMO-703: snapshot_row_unread/)
       expect(ctx.source.writes).toEqual([])
 
-      // Source recovers -> even using the degraded snapshot_id (packet_version: null), fresh complete read lets Retry succeed once.
-      origPacket.read_failed = false
-      const selRecover = await ctx.post('selection', { ...selFirst, snapshot_id: 'snap-null-row', operation_id: 'sel-recover' })
+      // Retry reloads the queue to get a ready snapshot and saves DEMO-703 once.
+      const qRetry = await ctx.queue()
+      const selRecover = await ctx.post('selection', selectTopicBody(qRetry, ['DEMO-703'], 'sel-recover'))
       expect(selRecover.status).toBe(200)
       const selData = tinsnipsSelectionOkSchema.parse(selRecover.json).data
       const apr = tinsnipsOperationOkSchema.parse((await ctx.post('approve', { operation_id: 'apr-recover', selection_id: selData.selection_id, confirmed: true })).json).data
@@ -276,6 +273,51 @@ describe('Part G server refusal classification and retry-once read', () => {
       })
       expect(warnSpy.mock.calls.flat().join('\n')).toMatch(/Refused DEMO-703: text_version_changed/)
       expect(ctx.source.writes).toEqual([])
+    } finally {
+      await ctx.close()
+    }
+  })
+
+  it('single accept still accepts a card with incomplete comment history or unavailable attachments as before G', async () => {
+    const packet = structuredClone(fixture.cards.find(c => c.packet.card_key === 'DEMO-202')!.packet)
+    const verdict = structuredClone(fixture.cards.find(c => c.packet.card_key === 'DEMO-202')!.verdict!)
+    packet.coverage_notes = { comments_complete: false, comments_reason: 'Comment pagination cap reached', attachments_status: 'available' }
+    const ctx = await setupServer([packet])
+    try {
+      ctx.source.sampleTopics = {}
+      ctx.store.saveVerdict(packet.card_key, verdict)
+      const q = await ctx.queue()
+      const row = q.cards.find(c => c.card_key === packet.card_key)!
+      const selRes = await ctx.post('selection', {
+        operation_id: 'sel-single-long-comments',
+        scope: 'isolated',
+        snapshot_id: q.snapshot_id,
+        purpose: 'single',
+        items: [{
+          card_key: row.card_key,
+          packet_version: row.packet_version,
+          result_version: row.result_version,
+          text_version: row.text_version,
+          comment_marks: row.comment_marks,
+          verdict_at: row.verdict_at,
+          question: row.owner_question,
+        }],
+        filter: null,
+      })
+      expect(selRes.status).toBe(200)
+      const selData = tinsnipsSelectionOkSchema.parse(selRes.json).data
+
+      // Also simulate comments_complete: false without truncation reason and attachments_status: unavailable during approve check.
+      ctx.packets[0]!.coverage_notes = { comments_complete: false, attachments_status: 'unavailable' }
+      const aprRes = await ctx.post('approve', {
+        operation_id: 'apr-single-long-comments',
+        selection_id: selData.selection_id,
+        confirmed: true,
+      })
+      expect(aprRes.status).toBe(200)
+      const aprData = tinsnipsOperationOkSchema.parse(aprRes.json).data
+      expect(aprData.items[0]).toMatchObject({ card_key: 'DEMO-202', result: 'accepted' })
+      expect(ctx.source.writes).toEqual(['DEMO-202'])
     } finally {
       await ctx.close()
     }
