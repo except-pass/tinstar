@@ -277,7 +277,7 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
 
   // Point 7: Missing proof goes to follow-up BEFORE any owner question.
   const hasOpenOrBlockedEvidence = packet.evidence_requests.some(item => item.state === 'open' || item.state === 'blocked')
-  const proved = inspectorProvedAll(packet, verdict, null)
+  const proved = inspectorProvedAll(packet, verdict, null, secondLook)
   if ((verdict.recommendation.action === 'gathering' || hasOpenOrBlockedEvidence || (!proved && verdict.recommendation.action === 'accept')) && !input.openPointDecision) {
     return {
       bucket: 'follow_up',

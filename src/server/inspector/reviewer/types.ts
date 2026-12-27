@@ -463,6 +463,8 @@ export interface ReviewerPacketContext {
   contractText?: string | null
   attachedImages?: OpenedImageAttachment[]
   attachedTextFiles?: OpenedTextAttachment[]
+  unopenedProof?: Array<{ evidenceId: string; filename: string; reason: string }>
+  recordingFramesSupplied?: boolean
   videoRecordingCount?: number
   pictureSelectionSummary?: string | null
   unopenedLinkedCards?: string[]

@@ -323,10 +323,19 @@ export class Actions {
     const { entry, fromIntake } = resolved
     if (!sameTopicEntry(entry, frozen as { topic?: string; line?: string; destination?: string; text_version?: string; comment_marks?: typeof entry.comment_marks }))
       throw new Conflict(topicLineChanged)
-    const rank = rankCard({ packet: raw, verdict, readStatus: 'found', hold: hold?.text, release: live ? readReleases(this.root).open[target.key] : undefined })
+    const intakeRec = scope.store.intakeVerdictForPacket(raw)
+    const packetForTopic = intakeRec ? reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id), intakeRec.second_look) : raw
+    const rank = rankCard({
+      packet: packetForTopic,
+      verdict,
+      readStatus: 'found',
+      hold: hold?.text,
+      release: live ? readReleases(this.root).open[target.key] : undefined,
+      secondLook: intakeRec?.second_look,
+    })
     if (textVersion(raw) !== frozen.text_version || !sameComments(raw.comment_marks, frozen.comment_marks)
       || raw.packet_version !== frozen.packet_version || !belongsToTopic({
-        packet: raw, readStatus: 'found', hold, skipped: Boolean(skip), ownerQuestion: rank.decision?.question ?? null,
+        packet: packetForTopic, readStatus: 'found', hold, skipped: Boolean(skip), ownerQuestion: rank.decision?.question ?? null,
         released: !fromIntake && Boolean(live && released?.[target.key]), entry,
       })) throw new Conflict(topicChanged)
     return raw
@@ -371,8 +380,8 @@ export class Actions {
     if (textVersion(raw) !== frozen.text_version) throw new Conflict(changed)
     if (stale && frozen.verdict_currency === 'current') throw new Conflict(stale)
     if (!Array.isArray(frozen.comment_marks) || !sameComments(raw.comment_marks, frozen.comment_marks)) throw new Conflict(changed)
-    const packet = reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id))
-    const rank = rankCard({ packet, verdict, readStatus: 'found', hold: hold?.text, release })
+    const packet = reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id), intakeRecord?.second_look)
+    const rank = rankCard({ packet, verdict, readStatus: 'found', hold: hold?.text, release, secondLook: intakeRecord?.second_look })
     if (rank.decision?.answerable === false) throw new Conflict(QUESTION_INCOMPLETE)
     const skip = scope.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
     if (isIntake && intakeRecord) {

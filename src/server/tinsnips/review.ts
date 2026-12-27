@@ -12,6 +12,7 @@ import type { RawWorkCardRecord } from '../inspector/reviewer/types'
 import type { InspectorCardTarget } from '../inspector/reader'
 import type { EvidenceRequest, ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import { REVIEWER_QUOTA_MESSAGE, type TinsnipsReviewAnswer } from '../../shared/tinsnipsApi'
+import type { OpenedSecondLookProof } from './secondLook'
 import type { CardSource } from './source'
 import type { Scope } from './actions'
 
@@ -26,6 +27,8 @@ export interface InspectOptions {
   invokeModel?: ReviewerRunnerOptions['invokeModel']
   invokePlanner?: ReviewerRunnerOptions['invokePlanner']
   onModelUsage?: (usage: TokenUsage & { call: string }) => void
+  prefetchedProof?: OpenedSecondLookProof
+  prefetchedReviewerInput?: ReviewerInput
   now?: () => string
 }
 
@@ -42,16 +45,22 @@ export const inspect: Reviewer = async (source, target, packet, options = {}) =>
       evidence_request_resolution: request && { request_id: request.request_id, state: ids.length ? 'answered' : 'blocked',
         evidence_ids: ids, blocker: ids.length ? null : 'No current sample proof is available.' } }
   }
-  const { record, deps } = await source.reviewerInput!(target)
+  const { record, deps } = options.prefetchedReviewerInput ?? await source.reviewerInput!(target)
   const card = record?.card
   const contract = record?.implementation_contract
   const open = createReadOnlyEvidenceOpener({ ...deps, allowedProjects: cardProjects([target.key]) })
   const opened: ReviewPacket['evidence'] = []
+  const proof = options.prefetchedProof
+  const recordingFramesSupplied = Boolean(proof?.images.some(img => typeof img.timeS === 'number'))
   const verdict = await reviewSinglePacket({
     packet, cardId: target.id, cardOwner: card?.owner, cardUrl: card?.url, cardLinks: card?.links,
     cardDescription: card?.description, recentComments: record?.comments, flagged: card?.flagged,
     contractIncomplete: Boolean(contract?.next_offset || record?.more_comments),
     contractText: contract?.chunks?.map(chunk => chunk.text).join(''),
+    attachedImages: proof?.images,
+    attachedTextFiles: proof?.textFiles,
+    unopenedProof: proof?.unopenedProof,
+    recordingFramesSupplied,
     existingTopics: options.existingTopics,
     playbookLessons: retrievePlaybookLessons(seedDefaultPlaybook(), {
       productScope: card?.area ?? target.key.split('-')[0]!, text: packet.card_title + ' ' + (card?.description ?? ''),
@@ -67,7 +76,11 @@ export const inspect: Reviewer = async (source, target, packet, options = {}) =>
     now: options.now,
     independentCheck: async input => {
       const result = await open(input)
-      if (result) opened.push(...result.newEvidence)
+      if (result) {
+        if (result.newEvidence.length > 0) opened.push(...result.newEvidence)
+        const proofItems = input.packet.evidence.filter(e => e.reported_by.startsWith('inspector:') && !result.newEvidence.some(n => n.evidence_id === e.evidence_id))
+        if (proofItems.length > 0) opened.push(...proofItems)
+      }
       return result
     },
   })

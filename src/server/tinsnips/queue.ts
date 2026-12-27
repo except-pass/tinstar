@@ -25,7 +25,12 @@ import { runWithConcurrency, type InspectorCardTarget } from '../inspector/reade
 import { findHold } from './chapters/written'
 import { approvalDestination } from './hold'
 import { inspectorChecks } from './findings'
-import { inspectorPlan, inspectorProvedAll } from './inspectorPlan'
+import {
+  inspectorPlan,
+  inspectorProvedAll,
+  reportedFailClearedByBothLooks,
+  type SecondLookCriterionConfirmation,
+} from './inspectorPlan'
 import { openApprovalText, openDecision, readReleases, type OpenRelease } from './openPoints'
 import { createHash } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
@@ -156,14 +161,17 @@ export function resultVersion(verdict: ReviewerVerdictRef | null, release?: Open
   return createHash('sha256').update(JSON.stringify([verdict, release])).digest('hex')
 }
 
-export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0] & { release?: OpenRelease }) {
+export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0] & {
+  release?: OpenRelease
+  secondLook?: SecondLookCriterionConfirmation | null
+}) {
   if (input.packet && input.verdict && (input.packet.read_failed || textChanged(input.packet, input.verdict)))
     return { bucket: 'gathering' as const, eligible: false, destination: null, verdict_currency: 'stale' as const,
       decision: null, blocker: null, approvalText: null, openText: null }
   const rank = rankReviewQueueCard(input)
-  if (input.packet && input.readStatus === 'found' && inspectorProvedAll(input.packet, input.verdict, input.hold))
+  if (input.packet && input.readStatus === 'found' && inspectorProvedAll(input.packet, input.verdict, input.hold, input.secondLook))
     Object.assign(rank, { bucket: 'recommended', eligible: true, destination: input.verdict!.recommendation.destination })
-  const open = input.packet && input.readStatus === 'found' ? openDecision(input.packet, input.verdict, input.release, input.hold) : null
+  const open = input.packet && input.readStatus === 'found' ? openDecision(input.packet, input.verdict, input.release, input.hold, input.secondLook) : null
   // Never recommended and never offered with other cards. Inspector's question to the worker is not one for the owner.
   if (open) return { ...rank, bucket: 'needs_input' as const, eligible: false, destination: open.destination as string | null,
     decision: null, blocker: null, approvalText: open.approvalText, openText: open.text }
@@ -205,15 +213,21 @@ export function reusable(packet: ReviewPacket, hold: TinsnipsHold | null, facts:
     && (facts ? !facts.has_blocker : !readsFacts)
 }
 
-export function reviewedPacket(card: ReviewPacket, verdict: ReviewerVerdictRef | null, requests: EvidenceRequest[] = []): ReviewPacket {
+export function reviewedPacket(
+  card: ReviewPacket,
+  verdict: ReviewerVerdictRef | null,
+  requests: EvidenceRequest[] = [],
+  secondLook?: SecondLookCriterionConfirmation | null,
+): ReviewPacket {
   const raw = !requests.length ? card : { ...card, evidence_requests: [
     ...card.evidence_requests.filter(item => !requests.some(request => request.request_id === item.request_id)), ...requests,
   ] }
   if (!verdict || clipResult(raw, verdict) === 'stale' || !Array.isArray(verdict.findings)) return raw
-  const found = inspectorPlan(raw, verdict)
+  const found = inspectorPlan(raw, verdict, secondLook)
   const findings = found?.findings ?? raw.findings.map(original => {
     const result = reviewFindingSchema.safeParse((verdict.findings as ReviewPacket['findings']).find(item => item.criterion_id === original.criterion_id))
-    if (!result.success || original.state === 'fail' || original.state === 'waived') return original
+    const cleared = reportedFailClearedByBothLooks(raw, verdict, secondLook, original.criterion_id)
+    if (!result.success || (!cleared && (original.state === 'fail' || original.state === 'waived'))) return original
     return result.data
   })
   const evidence = new Map(raw.evidence.map(item => [item.evidence_id, item]))
@@ -442,8 +456,11 @@ export async function buildQueueAnswer(input: {
       ? `/api/tinsnips/media/${encodeURIComponent(target.key)}/${encodeURIComponent(picture.source.id)}?poster=1`
       : queueChapters.find(item => item.current && item.poster_url)?.poster_url
     const cardHasClip = Boolean(prepared) || queueChapters.some(item => item.current && Boolean(item.media_url))
-    if (packet) packet = reviewedPacket(packet, verdict, input.store.requests(target.key, packet.review_cycle_id))
-    const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null, release: input.open?.[target.key] })
+    const intakeRecord = packet && !topicEntry && !releasedResult
+      ? input.store.intakeVerdictForPacket(packet)
+      : null
+    if (packet) packet = reviewedPacket(packet, verdict, input.store.requests(target.key, packet.review_cycle_id), intakeRecord?.second_look)
+    const ranked = rankCard({ packet, readStatus, verdict, hold: hold?.text ?? null, release: input.open?.[target.key], secondLook: intakeRecord?.second_look })
     const skip = packet && input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
     const skipped = Boolean(skip)
     const rv = resultVersion(verdict, input.open?.[target.key])
@@ -460,9 +477,6 @@ export async function buildQueueAnswer(input: {
       : clipJob?.state === 'written_fallback' && !cardHasClip
         ? clipJob.fallback_line
         : null
-    const intakeRecord = packet && !topicEntry && !releasedResult
-      ? input.store.intakeVerdictForPacket(packet)
-      : null
     const intakeJob = !intakeRecord && !topicEntry && !releasedResult
       ? input.store.latestIntakeJob(target.key)
       : null
@@ -477,7 +491,7 @@ export async function buildQueueAnswer(input: {
         skip: skip || null,
         snipState,
         openPointDecision: packet && input.open?.[target.key]
-          ? openDecision(packet, verdict, input.open[target.key], hold?.text ?? null)
+          ? openDecision(packet, verdict, input.open[target.key], hold?.text ?? null, intakeRecord.second_look)
           : null,
       })
       : intakeEnabled && !topicEntry && !releasedResult && !topicCopy
@@ -664,7 +678,7 @@ export async function buildCardAnswer(input: {
   const holdNow = live && !note && !topicEntry && !intakeRecord ? null : cardHold(raw, await input.source.readHold?.(target))
   const skipNow = input.store.skip(target.key, raw.review_cycle_id, raw.packet_version)
   const rankedNow = rankCard({
-    packet: raw, readStatus: 'found', verdict, hold: holdNow?.text ?? null, release: input.open?.[target.key],
+    packet: raw, readStatus: 'found', verdict, hold: holdNow?.text ?? null, release: input.open?.[target.key], secondLook: intakeRecord?.second_look,
   })
   const rv = resultVersion(verdict, input.open?.[target.key])
   const snipReq = rankedNow.verdict_currency !== 'stale'
@@ -678,7 +692,7 @@ export async function buildCardAnswer(input: {
   const hidden = live && !note && !topicMatches && !intakeRecord
   const packet: ReviewPacket = hidden ? { ...raw, recommendation: { ...raw.recommendation, action: 'gathering',
     eligible: false, destination: null, remaining_question: null, intent: 'Still gathering evidence.', blockers: [] } }
-    : reviewedPacket(raw, verdict, input.store.requests(target.key, raw.review_cycle_id))
+    : reviewedPacket(raw, verdict, input.store.requests(target.key, raw.review_cycle_id), intakeRecord?.second_look)
   const hold = hidden ? null : holdNow
   const facts = input.source.readFacts ? await input.source.readFacts(target) : null
   const ranked = rankCard({
@@ -687,6 +701,7 @@ export async function buildCardAnswer(input: {
     verdict,
     hold: hold?.text ?? null,
     release: input.open?.[target.key],
+    secondLook: intakeRecord?.second_look,
   })
   const skip = input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
   const skipped = Boolean(skip)
@@ -741,7 +756,7 @@ export async function buildCardAnswer(input: {
       secondLook: intakeRecord.second_look,
       skip: skip || null,
       snipState,
-      openPointDecision: input.open?.[target.key] ? openDecision(packet, verdict, input.open[target.key], hold?.text ?? null) : null,
+      openPointDecision: input.open?.[target.key] ? openDecision(packet, verdict, input.open[target.key], hold?.text ?? null, intakeRecord.second_look) : null,
     })
     : null
   const effectiveTopicLabel = topicEntry?.topic ?? intakeRecord?.topic ?? verdict?.topic

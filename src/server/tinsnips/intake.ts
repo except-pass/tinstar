@@ -461,110 +461,121 @@ export class IntakeWorker {
       }
 
       const inspectFn = this.options.runInspector ?? inspect
-      const inspectOpts: InspectOptions = {
-        existingTopics: this.existingTopicNames(),
-        modelCommand: this.options.modelCommand,
-        invokeModel: this.options.invokeInspector,
-        invokePlanner: this.options.invokePlanner,
-        now: () => new Date(this.nowMs()).toISOString(),
-        onModelUsage: usage => {
-          inspectorTokens = {
-            input: inspectorTokens.input + usage.input,
-            output: inspectorTokens.output + usage.output,
-            ...(usage.cached !== undefined ? { cached: (inspectorTokens.cached ?? 0) + usage.cached } : {}),
-            total: inspectorTokens.total + usage.total,
-          }
-        },
-      }
-      const runFirstLook = async () => {
-        let seenCallbacks = 0
-        const raw = await inspectFn(this.source, target, packet, {
-          ...inspectOpts,
+      const slProof = await openSecondLookProof(this.source, target, packet, this.options.clipJobs)
+      let secondLook!: Awaited<ReturnType<typeof runSecondLook>>
+      let verdictWithTokens!: IntakeVerdictShape
+      let afterSecond!: ReviewPacket
+      let rawVerdict!: IntakeVerdictShape
+      let changedMidRun = false
+      try {
+        const reviewerInput = this.source.reviewerInput
+          ? await this.source.reviewerInput(target).catch(() => undefined)
+          : undefined
+        const inspectOpts: InspectOptions = {
+          existingTopics: this.existingTopicNames(),
+          modelCommand: this.options.modelCommand,
+          invokeModel: this.options.invokeInspector,
+          invokePlanner: this.options.invokePlanner,
+          prefetchedProof: slProof,
+          prefetchedReviewerInput: reviewerInput,
+          now: () => new Date(this.nowMs()).toISOString(),
           onModelUsage: usage => {
-            seenCallbacks++
-            inspectOpts.onModelUsage?.(usage)
+            inspectorTokens = {
+              input: inspectorTokens.input + usage.input,
+              output: inspectorTokens.output + usage.output,
+              ...(usage.cached !== undefined ? { cached: (inspectorTokens.cached ?? 0) + usage.cached } : {}),
+              total: inspectorTokens.total + usage.total,
+            }
           },
-        }) as IntakeVerdictShape
-        if (seenCallbacks === 0 && raw.tokens) {
-          inspectorTokens = {
-            input: inspectorTokens.input + raw.tokens.input,
-            output: inspectorTokens.output + raw.tokens.output,
-            ...(raw.tokens.cached !== undefined ? { cached: (inspectorTokens.cached ?? 0) + raw.tokens.cached } : {}),
-            total: inspectorTokens.total + raw.tokens.total,
-          }
         }
-        return raw
-      }
-      let rawVerdict = await runFirstLook()
-      if (!hasRequiredModelFields(rawVerdict)) {
+        const runFirstLook = async () => {
+          let seenCallbacks = 0
+          const raw = await inspectFn(this.source, target, packet, {
+            ...inspectOpts,
+            onModelUsage: usage => {
+              seenCallbacks++
+              inspectOpts.onModelUsage?.(usage)
+            },
+          }) as IntakeVerdictShape
+          if (seenCallbacks === 0 && raw.tokens) {
+            inspectorTokens = {
+              input: inspectorTokens.input + raw.tokens.input,
+              output: inspectorTokens.output + raw.tokens.output,
+              ...(raw.tokens.cached !== undefined ? { cached: (inspectorTokens.cached ?? 0) + raw.tokens.cached } : {}),
+              total: inspectorTokens.total + raw.tokens.total,
+            }
+          }
+          return raw
+        }
         rawVerdict = await runFirstLook()
         if (!hasRequiredModelFields(rawVerdict)) {
-          throw new Error('Model response omitted required topic, card_kind, or 20-word line.')
+          rawVerdict = await runFirstLook()
+          if (!hasRequiredModelFields(rawVerdict)) {
+            throw new Error('Model response omitted required topic, card_kind, or 20-word line.')
+          }
         }
-      }
-      const verdictWithTokens = rawVerdict
+        verdictWithTokens = rawVerdict
 
-      // Check whether the card changed while the first look ran.
-      const afterFirst = await this.source.readPacket(target)
-      const afterFirstKey = intakeVersionKey(afterFirst)
-      if (afterFirstKey !== job.version_key) {
-        this.store.enqueueIntakeJob({
-          version_key: afterFirstKey,
-          card_key: afterFirst.card_key,
-          review_cycle_id: afterFirst.review_cycle_id,
-          packet_version: afterFirst.packet_version,
-          text_version: textVersion(afterFirst),
-          comments_hash: commentsMarksHash(afterFirst),
-          last_edited: listedTarget.lastEdited ?? null,
-          nowIso: new Date(this.nowMs()).toISOString(),
-        })
-        return
-      }
-
-      // Run independent second look in fresh context to open actual proof files and try to refute the first result.
-      const slProof = await openSecondLookProof(this.source, target, afterFirst, this.options.clipJobs)
-      const secondOptions: RunSecondLookOptions = {
-        modelCommand: this.options.modelCommand,
-        invokeModel: this.options.invokeSecondLook,
-        now: () => new Date(this.nowMs()).toISOString(),
-        topic: verdictWithTokens.topic ?? null,
-        line: verdictWithTokens.line ?? null,
-      }
-      const facts = await readFactsSafe(this.source, target)
-      const secondLook = await (async () => {
-        try {
-          return await runSecondLook({
+        // Check whether the card changed while the first look ran.
+        const afterFirst = await this.source.readPacket(target)
+        const afterFirstKey = intakeVersionKey(afterFirst)
+        if (afterFirstKey !== job.version_key) {
+          this.store.enqueueIntakeJob({
+            version_key: afterFirstKey,
+            card_key: afterFirst.card_key,
+            review_cycle_id: afterFirst.review_cycle_id,
+            packet_version: afterFirst.packet_version,
+            text_version: textVersion(afterFirst),
+            comments_hash: commentsMarksHash(afterFirst),
+            last_edited: listedTarget.lastEdited ?? null,
+            nowIso: new Date(this.nowMs()).toISOString(),
+          })
+          changedMidRun = true
+        } else {
+          // Run independent second look in fresh context reusing the opened proof files and comments.
+          const secondOptions: RunSecondLookOptions = {
+            modelCommand: this.options.modelCommand,
+            invokeModel: this.options.invokeSecondLook,
+            now: () => new Date(this.nowMs()).toISOString(),
+            topic: verdictWithTokens.topic ?? null,
+            line: verdictWithTokens.line ?? null,
+            recentComments: reviewerInput?.record?.comments,
+          }
+          const facts = await readFactsSafe(this.source, target)
+          secondLook = await runSecondLook({
             packet: afterFirst,
             verdict: rawVerdict,
-            cardDescription: facts?.description ?? null,
+            cardDescription: reviewerInput?.record?.card?.description ?? facts?.description ?? null,
+            recentComments: reviewerInput?.record?.comments,
             topic: verdictWithTokens.topic ?? null,
             line: verdictWithTokens.line ?? null,
             textFiles: slProof.textFiles,
             images: slProof.images,
             unopenedProof: slProof.unopenedProof,
           }, secondOptions)
-        } finally {
-          slProof.cleanup()
-        }
-      })()
-      secondLookTokens = secondLook.tokens.total
+          secondLookTokens = secondLook.tokens.total
 
-      // Check again whether the card changed while the second look ran.
-      const afterSecond = await this.source.readPacket(target)
-      const afterSecondKey = intakeVersionKey(afterSecond)
-      if (afterSecondKey !== job.version_key) {
-        this.store.enqueueIntakeJob({
-          version_key: afterSecondKey,
-          card_key: afterSecond.card_key,
-          review_cycle_id: afterSecond.review_cycle_id,
-          packet_version: afterSecond.packet_version,
-          text_version: textVersion(afterSecond),
-          comments_hash: commentsMarksHash(afterSecond),
-          last_edited: listedTarget.lastEdited ?? null,
-          nowIso: new Date(this.nowMs()).toISOString(),
-        })
-        return
+          // Check again whether the card changed while the second look ran.
+          afterSecond = await this.source.readPacket(target)
+          const afterSecondKey = intakeVersionKey(afterSecond)
+          if (afterSecondKey !== job.version_key) {
+            this.store.enqueueIntakeJob({
+              version_key: afterSecondKey,
+              card_key: afterSecond.card_key,
+              review_cycle_id: afterSecond.review_cycle_id,
+              packet_version: afterSecond.packet_version,
+              text_version: textVersion(afterSecond),
+              comments_hash: commentsMarksHash(afterSecond),
+              last_edited: listedTarget.lastEdited ?? null,
+              nowIso: new Date(this.nowMs()).toISOString(),
+            })
+            changedMidRun = true
+          }
+        }
+      } finally {
+        slProof.cleanup()
       }
+      if (changedMidRun) return
 
       const ownHold = await this.source.readHold?.(target).catch(() => ({ kind: 'unreadable' as const, text: 'Card hold could not be read' })) ?? null
       const hold = cardHold(afterSecond, ownHold)

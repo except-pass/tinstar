@@ -4,7 +4,7 @@ import { z } from 'zod'
 import { reviewerVerdictCurrency, type ReviewFinding, type ReviewPacket, type ReviewerVerdictRef } from '../../shared/reviewPacket'
 import { readOwnerNote } from '../../shared/ownerNote'
 import { getConfigRoot } from '../configRoot'
-import { inspectorPlan } from './inspectorPlan'
+import { inspectorPlan, type SecondLookCriterionConfirmation } from './inspectorPlan'
 
 const openReleaseSchema = z.object({
   result: z.string().min(1),
@@ -40,11 +40,17 @@ export function openApprovalText(openCount: number, text: string, destination: s
  * What the owner decides on when Inspector does not recommend the card, but the release names every open point.
  * Null when the named points are not exactly the unproven ones, or anything else stands in the way.
  */
-export function openDecision(packet: ReviewPacket, verdict: ReviewerVerdictRef | null, release: OpenRelease | undefined, hold?: string | null) {
+export function openDecision(
+  packet: ReviewPacket,
+  verdict: ReviewerVerdictRef | null,
+  release: OpenRelease | undefined,
+  hold?: string | null,
+  secondLook?: SecondLookCriterionConfirmation | null,
+) {
   if (!release || !verdict || release.result !== verdict.logged_at || hold?.trim()) return null
   if (reviewerVerdictCurrency(packet, verdict) !== 'current' || !['gathering', 'return'].includes(verdict.recommendation.action)) return null
   const text = readOwnerNote(verdict)?.not_perfect?.replace(/\s+/g, ' ').trim()
-  const judged = inspectorPlan(packet, verdict)
+  const judged = inspectorPlan(packet, verdict, secondLook)
   if (!text || !judged || judged.plan.length !== packet.plan.length || judged.plan.some(item => item.owner_reserved !== null)) return null
   if ((verdict.model_draft as { question_for?: unknown } | undefined)?.question_for === 'owner' || packet.owner_choice !== null
     || packet.evidence_requests.some(item => item.state !== 'answered')) return null
