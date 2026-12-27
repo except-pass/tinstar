@@ -142,6 +142,13 @@ export class Actions {
     const request = tinsnipsSnipRequestSchema.parse(body)
     const scope = this.scopes[request.scope]
     await this.authorize(scope, req, login)
+    const byOpEarly = scope.store.snipRequestByOperation(request.operation_id)
+    if (byOpEarly) {
+      if (byOpEarly.card_key !== request.card_key) {
+        throw new Conflict('This operation ID was already used for a different request.')
+      }
+      return tinsnipsSnipAnswerSchema.parse(byOpEarly)
+    }
     await this.assertLiveCard(scope, request.card_key)
     const target = await resolveCardTarget(scope.source, request.card_key)
     if (!target) throw new Conflict(changed)

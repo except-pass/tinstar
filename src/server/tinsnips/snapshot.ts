@@ -92,13 +92,94 @@ export class SnapshotKeeper {
     private readonly onTargetsListed?: (targets: CardListResult['targets'], packets?: Map<string, ReviewPacket>, complete?: boolean) => void,
   ) {}
 
+  private serve(snapshot: CachedSnapshot): CachedSnapshot {
+    const answer = snapshot.answer
+    const released = answer.scope === 'live' ? readReleases(this.root).results : undefined
+    const overlaidIds = new Set<string>()
+    let changed = false
+
+    const cards = answer.cards.map(card => {
+      const cycle = card.review_cycle_id
+        ?? this.store.latestVerdict(card.card_key, String(card.target_id), released)?.review_cycle_id
+        ?? null
+      if (!cycle) return card
+
+      const exact = card.result_version
+        ? this.store.snipRequestReconciled(card.card_key, cycle, card.result_version)
+        : null
+      const prep = !exact ? this.store.preparingSnipInCycle(card.card_key, cycle) : null
+      const prior = !exact && !prep && this.store.hasSnipInCycle(card.card_key, cycle)
+      if (!exact && !prep && !prior) return card
+
+      overlaidIds.add(card.card_key)
+      const state = exact ? exact.state : prep ? 'preparing' : card.snip_state ?? null
+      const hasClip = state === 'ready' ? true : (state === 'preparing' || state === 'fallback' ? false : card.has_clip ?? false)
+      const fallbackLine = state === 'fallback'
+        ? (exact?.fallback_line ?? card.fallback_line ?? 'A clip could not be made for this change.')
+        : state === 'preparing' || state === 'ready'
+          ? null
+          : card.fallback_line ?? null
+      const nextBucket = card.skip_path === 'later'
+        ? 'skipped' as const
+        : state === 'preparing'
+          ? 'gathering' as const
+          : (state === 'ready' || state === 'fallback' || prior)
+            ? 'needs_input' as const
+            : card.bucket
+
+      if (
+        card.topic !== null
+        || card.eligible
+        || card.snip_state !== state
+        || card.has_clip !== hasClip
+        || card.fallback_line !== fallbackLine
+        || card.bucket !== nextBucket
+      ) {
+        changed = true
+      }
+
+      return {
+        ...card,
+        topic: null,
+        eligible: false,
+        snip_state: state,
+        has_clip: hasClip,
+        fallback_line: fallbackLine,
+        bucket: nextBucket,
+      }
+    })
+
+    if (!changed) return snapshot
+
+    const topics = (answer.topics ?? [])
+      .map(group => {
+        const remaining = group.cards.filter(c => !overlaidIds.has(c.card_key))
+        return remaining.length === group.cards.length ? group : { ...group, cards: remaining }
+      })
+      .filter(group => group.cards.length > 0 || Boolean(group.reading))
+
+    const sortedCards = [...cards].sort((a, b) => Number(a.bucket === 'skipped') - Number(b.bucket === 'skipped'))
+    const single = sortedCards.filter(card => !card.topic)
+    const nextAnswer = tinsnipsQueueAnswerSchema.parse({
+      ...answer,
+      counts: {
+        needs_input: single.filter(card => card.bucket === 'needs_input').length,
+        recommended: single.filter(card => card.bucket === 'recommended').length,
+        gathering: single.filter(card => card.bucket === 'gathering').length,
+      },
+      topics,
+      cards: sortedCards,
+    })
+    return { ...snapshot, answer: nextAnswer }
+  }
+
   async queue(source: CardSource, options: { fresh?: boolean; wait?: boolean; onListed?: (count: number) => void } = {}): Promise<CachedSnapshot> {
     const scope = source.kind
     const last = this.restore(scope)
     if (!options.fresh && !options.wait && last && this.current(last)) {
       options.onListed?.(last.answer.cards.length)
       if (!this.inflight.has(scope)) void this.start(source).catch(() => {})
-      return this.withAge(last)
+      return this.serve(this.withAge(last))
     }
     const allowPartial = !options.fresh && !options.wait && !last
     // While cards are being accepted, a decision can overtake a read. The list is then read again.
@@ -106,14 +187,14 @@ export class SnapshotKeeper {
     for (let attempt = 0; attempt < 3; attempt++) {
       const snapshot = await this.start(source, options.onListed, allowPartial)
       if (allowPartial && snapshot.answer.refreshing && this.inflight.has(scope)) {
-        return snapshot
+        return this.serve(snapshot)
       }
       latest = this.memory.get(scope) ?? snapshot
-      if (this.current(latest)) return latest
+      if (this.current(latest)) return this.serve(latest)
     }
     const fallback = this.memory.get(scope) ?? last ?? latest!
     void this.start(source).catch(() => {})
-    return this.withAge(fallback)
+    return this.serve(this.withAge(fallback))
   }
 
   private current(snapshot: CachedSnapshot) {

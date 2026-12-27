@@ -146,7 +146,7 @@ async function setupLiveAndIsolated(withTopics = false) {
     const res = await fetch(base + route, { method: body ? 'POST' : 'GET', body: body ? JSON.stringify(body) : undefined, headers })
     return { status: res.status, json: await res.json() }
   }
-  return { call, liveStore, isolatedStore, packets, liveBacked }
+  return { root, call, liveStore, isolatedStore, packets, liveBacked }
 }
 
 it('enforces owner auth, UI handshake, and write gate on POST /api/tinsnips/snip', async () => {
@@ -364,4 +364,104 @@ it('marks state ready when a current clip chapter exists for this version and ig
     eligible: false,
     bucket: 'needs_input',
   })
+})
+
+it('returns saved snip row on operation replay when board read fails, and overlays saved snips on stale/restored/early snapshots', async () => {
+  const { root, call, liveStore, liveBacked } = await setupLiveAndIsolated(true)
+  const phoneAuth = { ip: phone, login: 'demo' }
+
+  const qBefore = tinsnipsQueueOkSchema.parse((await call('queue?scope=live&wait=1', undefined, phoneAuth)).json).data
+  const row202 = qBefore.cards.find(c => c.card_key === 'DEMO-202')!
+  expect(row202.topic).toBe('Fleet portal')
+
+  // First Make Snip request saves one snip row and one clip job.
+  const first = await call('snip', {
+    scope: 'live',
+    card_key: 'DEMO-202',
+    operation_id: 'op-replay-1',
+    review_cycle_id: row202.review_cycle_id,
+    result_version: row202.result_version,
+    packet_version: row202.packet_version,
+  }, phoneAuth)
+  expect(first.status).toBe(200)
+  const firstData = tinsnipsSnipOkSchema.parse(first.json).data
+  expect((liveStore.db.prepare("SELECT COUNT(*) AS n FROM snip_requests WHERE card_key = 'DEMO-202'").get() as { n: number }).n).toBe(1)
+  expect((liveStore.db.prepare("SELECT COUNT(*) AS n FROM clip_jobs WHERE card_key = 'DEMO-202'").get() as { n: number }).n).toBe(1)
+
+  // Same operation ID sent again while the board read fails must return 200 with the saved row (never 409/500).
+  const origReadPacket = liveBacked.readPacket.bind(liveBacked)
+  const origResolveCard = liveBacked.resolveCard.bind(liveBacked)
+  liveBacked.readPacket = async () => {
+    throw new Error('board read failed temporarily')
+  }
+  liveBacked.resolveCard = async () => {
+    throw new Error('board lookup failed temporarily')
+  }
+  const replay = await call('snip', {
+    scope: 'live',
+    card_key: 'DEMO-202',
+    operation_id: 'op-replay-1',
+    review_cycle_id: 'changed-cycle',
+    result_version: 'changed-rv',
+    packet_version: 'changed-pkt',
+  }, phoneAuth)
+  expect(replay.status).toBe(200)
+  expect(tinsnipsSnipOkSchema.parse(replay.json).data).toEqual(firstData)
+  expect((liveStore.db.prepare("SELECT COUNT(*) AS n FROM snip_requests WHERE card_key = 'DEMO-202'").get() as { n: number }).n).toBe(1)
+  expect((liveStore.db.prepare("SELECT COUNT(*) AS n FROM clip_jobs WHERE card_key = 'DEMO-202'").get() as { n: number }).n).toBe(1)
+
+  // Reusing the same operation ID for a different card still conflicts with 409.
+  const wrongCard = await call('snip', {
+    scope: 'live',
+    card_key: 'DEMO-203',
+    operation_id: 'op-replay-1',
+  }, phoneAuth)
+  expect(wrongCard.status).toBe(409)
+
+  // Snapshot taken before Make Snip, then request saved while rebuild is held back -> memory & restored snapshots show Preparing and strip Bulk.
+  liveBacked.readPacket = origReadPacket
+  liveBacked.resolveCard = origResolveCard
+  const { SnapshotKeeper } = await import('../snapshot')
+  liveStore.db.prepare('DELETE FROM snip_requests').run()
+  liveStore.db.prepare('DELETE FROM clip_jobs').run()
+
+  const keeper1 = new SnapshotKeeper(liveStore, () => true, undefined, root)
+  const snapBefore = await keeper1.queue(liveBacked, { wait: true })
+  expect((snapBefore.answer.topics ?? []).some(t => t.cards.some(c => c.card_key === 'DEMO-202'))).toBe(true)
+
+  liveStore.saveSnipRequest({
+    card_key: 'DEMO-202',
+    review_cycle_id: row202.review_cycle_id!,
+    result_version: row202.result_version!,
+    packet_version: row202.packet_version!,
+    operation_id: 'op-snap-overlay',
+    requested_at: new Date().toISOString(),
+    state: 'preparing',
+  })
+
+  liveBacked.listReviewCards = async () => {
+    throw new Error('rebuild held back')
+  }
+
+  // Memory snapshot served while rebuild is held back shows DEMO-202 out of Bulk and in Preparing.
+  const servedMemory = await keeper1.queue(liveBacked)
+  expect((servedMemory.answer.topics ?? []).flatMap(t => t.cards).some(c => c.card_key === 'DEMO-202')).toBe(false)
+  expect(servedMemory.answer.cards.find(c => c.card_key === 'DEMO-202')).toMatchObject({
+    topic: null,
+    eligible: false,
+    snip_state: 'preparing',
+    bucket: 'gathering',
+  })
+
+  // Restored snapshot (fresh keeper reading snapshot from SQLite) with rebuild held back does the exact same overlay.
+  const keeper2 = new SnapshotKeeper(liveStore, () => true, undefined, root)
+  const servedRestored = await keeper2.queue(liveBacked)
+  expect((servedRestored.answer.topics ?? []).flatMap(t => t.cards).some(c => c.card_key === 'DEMO-202')).toBe(false)
+  expect(servedRestored.answer.cards.find(c => c.card_key === 'DEMO-202')).toMatchObject({
+    topic: null,
+    eligible: false,
+    snip_state: 'preparing',
+    bucket: 'gathering',
+  })
+  expect(servedRestored.answer.counts.gathering).toBe(servedMemory.answer.counts.gathering)
 })

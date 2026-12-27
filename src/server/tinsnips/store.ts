@@ -754,12 +754,44 @@ export class TinsnipsStore {
     return Boolean(fb?.found)
   }
 
+  snipRequestReconciled(cardKey: string, reviewCycleId: string, resultVersion: string): (TinsnipsSnipAnswer & { fallback_line?: string | null }) | null {
+    const row = this.db.prepare(`
+      SELECT card_key, review_cycle_id, result_version, packet_version, operation_id, requested_at, state, fallback_line
+      FROM snip_requests WHERE card_key = ? AND review_cycle_id = ? AND result_version = ?
+    `).get(cardKey, reviewCycleId, resultVersion) as (TinsnipsSnipAnswer & { packet_version?: string | null; fallback_line?: string | null }) | undefined
+    if (!row) return null
+    if (row.state === 'preparing' && this.reconcileFulfilledPreparingSnip(row)) {
+      return this.snipRequest(cardKey, reviewCycleId, resultVersion)
+    }
+    return {
+      card_key: row.card_key,
+      review_cycle_id: row.review_cycle_id,
+      result_version: row.result_version,
+      operation_id: row.operation_id,
+      requested_at: row.requested_at,
+      state: row.state,
+      fallback_line: row.fallback_line ?? null,
+    }
+  }
+
   snipRequestByOperation(operationId: string): (TinsnipsSnipAnswer & { fallback_line?: string | null }) | null {
     const row = this.db.prepare(`
-      SELECT card_key, review_cycle_id, result_version, operation_id, requested_at, state, fallback_line
+      SELECT card_key, review_cycle_id, result_version, packet_version, operation_id, requested_at, state, fallback_line
       FROM snip_requests WHERE operation_id = ?
-    `).get(operationId) as (TinsnipsSnipAnswer & { fallback_line?: string | null }) | undefined
-    return row ?? null
+    `).get(operationId) as (TinsnipsSnipAnswer & { packet_version?: string | null; fallback_line?: string | null }) | undefined
+    if (!row) return null
+    if (row.state === 'preparing' && this.reconcileFulfilledPreparingSnip(row)) {
+      return this.snipRequest(row.card_key, row.review_cycle_id, row.result_version)
+    }
+    return {
+      card_key: row.card_key,
+      review_cycle_id: row.review_cycle_id,
+      result_version: row.result_version,
+      operation_id: row.operation_id,
+      requested_at: row.requested_at,
+      state: row.state,
+      fallback_line: row.fallback_line ?? null,
+    }
   }
 
   latestSnipRequest(cardKey: string): (TinsnipsSnipAnswer & { fallback_line?: string | null }) | null {
