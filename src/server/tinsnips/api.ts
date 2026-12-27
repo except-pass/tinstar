@@ -103,11 +103,15 @@ export class TinsnipsApi {
   }
 
   private boardRefreshInFlight: Promise<void> | null = null
+  private boardRefreshQueued = false
 
   /** Feeds background intake from an already-triggered board refresh without polling separately. */
   async refreshIntakeFromBoard(): Promise<void> {
     if (!this.intake) return
-    if (this.boardRefreshInFlight) return this.boardRefreshInFlight
+    if (this.boardRefreshInFlight) {
+      this.boardRefreshQueued = true
+      return this.boardRefreshInFlight
+    }
     this.boardRefreshInFlight = this.liveSource.listReviewCards()
       .then(listed => {
         this.intake?.observeListed(listed.targets, undefined, listed.complete)
@@ -115,6 +119,10 @@ export class TinsnipsApi {
       .catch(() => {})
       .finally(() => {
         this.boardRefreshInFlight = null
+        if (this.boardRefreshQueued) {
+          this.boardRefreshQueued = false
+          void this.refreshIntakeFromBoard()
+        }
       })
     return this.boardRefreshInFlight
   }

@@ -5,16 +5,25 @@ import {
 } from '../../shared/reviewPacket'
 import { ownerDecision } from '../../shared/ownerDecision'
 import { approvalDestination } from './hold'
-import { buildRelation } from './chapters/plan'
-
-const UNKNOWN_BUILD = new Set(['', 'unreported', 'unidentified', 'unknown', 'unspecified'])
-const isUnstatedBuild = (rev: string | null | undefined) => UNKNOWN_BUILD.has((rev ?? '').trim().toLowerCase())
+import { buildRelation, isUnstatedBuild } from './chapters/plan'
 
 export interface SecondLookCriterionConfirmation {
   review_cycle_id: string
   packet_version: string
   verdict_logged_at: string
   criteria: Array<{ criterion_id: string; confirmed: boolean }>
+}
+
+/** Rejects duplicate or contradictory second-look rows; returns entries only when every criterion appears once. */
+export function indexUniqueSecondLookCriteria<T extends { criterion_id: string; confirmed: boolean }>(
+  criteria: ReadonlyArray<T>,
+): Map<string, T> | null {
+  const byId = new Map<string, T>()
+  for (const entry of criteria) {
+    if (byId.has(entry.criterion_id)) return null
+    byId.set(entry.criterion_id, entry)
+  }
+  return byId
 }
 
 const planSchema = z.array(planCriterionSchema).min(1)
@@ -55,7 +64,8 @@ export function reportedFailClearedByBothLooks(
   if (current.data.state !== 'pass' || current.data.basis !== 'independent' || current.data.evidence_ids.length === 0) {
     return false
   }
-  return secondLook.criteria.some(entry => entry.criterion_id === criterionId && entry.confirmed === true)
+  const byId = indexUniqueSecondLookCriteria(secondLook.criteria)
+  return Boolean(byId?.get(criterionId)?.confirmed === true)
 }
 
 export function effectivePacketFindings(
@@ -136,6 +146,8 @@ export function inspectorProvedAll(
     && secondLook.packet_version === packet.packet_version
     && secondLook.verdict_logged_at === verdict.logged_at,
   )
+  const uniqueSecondLook = secondLook ? indexUniqueSecondLookCriteria(secondLook.criteria) : null
+  if (secondLook && !uniqueSecondLook) return false
   const evidenceSupportsCriterion = (finding: ReviewFinding): boolean => {
     let hasUsable = finding.evidence_ids.length > 0 && !finding.evidence_ids.some(id => evById.has(id))
     for (const id of finding.evidence_ids) {
@@ -150,7 +162,7 @@ export function inspectorProvedAll(
       } else if (
         isUnstatedBuild(ev.build_revision)
         && secondLookMatches
-        && secondLook!.criteria.some(c => c.criterion_id === finding.criterion_id && c.confirmed === true)
+        && uniqueSecondLook?.get(finding.criterion_id)?.confirmed === true
       ) {
         hasUsable = true
       }

@@ -54,21 +54,26 @@ import { canonicalVerdictForHash } from './verdictMedia'
 interface Waiting { key: string; go: () => void }
 let sourceReads = 0
 const openingWait: Waiting[] = []
+const priorityWait: Waiting[] = []
 const otherWait: Waiting[] = []
 
 /**
  * At most two cards are read at once for openings, warming and queue rows, and an opening goes first.
  * Decision checks and clips read the source outside this limit. So does the topic reader, which has its own places.
  */
-export async function withSourceRead<T>(key: string, read: () => Promise<T>, opening = false): Promise<T> {
+export async function withSourceRead<T>(key: string, read: () => Promise<T>, opening: boolean | 'queue' = false): Promise<T> {
   // Interactive card openings get extra concurrency so background warming or queue reads never stall a tap.
-  const limit = opening ? 4 : 2
-  if (sourceReads >= limit) await new Promise<void>(go => (opening ? openingWait : otherWait).push({ key, go }))
-  else sourceReads++
+  const limit = opening === true ? 4 : 2
+  if (sourceReads >= limit) {
+    const queue = opening === true ? openingWait : opening === 'queue' ? priorityWait : otherWait
+    await new Promise<void>(go => queue.push({ key, go }))
+  } else {
+    sourceReads++
+  }
   try {
     return await read()
   } finally {
-    const next = openingWait.shift() ?? (sourceReads <= 2 ? otherWait.shift() : undefined)
+    const next = openingWait.shift() ?? (sourceReads <= 2 ? (priorityWait.shift() ?? otherWait.shift()) : undefined)
     if (next) next.go()
     else sourceReads--
   }
@@ -344,13 +349,15 @@ export async function buildQueueAnswer(input: {
   carried?: CardListResult['targets']
   /** Rows of an earlier answer for the same listing. */
   keptRows?: Map<string, TinsnipsQueueCard>
+  /** Classification state carried alongside reused rows so topic membership and follow-up hiding match one-pass assembly. */
+  keptMeta?: Map<string, { topicEntry?: TopicEntry; hidden: boolean }>
   rows?: Map<string, TinsnipsQueueCard>
   /** When true for a target, emits a gathering placeholder without reading the card source yet. */
   deferTarget?: (target: CardListResult['targets'][number]) => boolean
   /** When true, puts the target's source read in the priority lane ahead of queued background reads. */
   priorityTarget?: (target: CardListResult['targets'][number]) => boolean
   /** Invoked as each non-placeholder target settles, before the full queue finishes building. */
-  onTargetRow?: (target: CardListResult['targets'][number], row: TinsnipsQueueCard, topicEntry?: TopicEntry) => void
+  onTargetRow?: (target: CardListResult['targets'][number], row: TinsnipsQueueCard, topicEntry?: TopicEntry, hidden?: boolean) => void
   /** When true, intake mode classifies live cards and hides pending/unreviewed gathering cards and follow-ups from the page. */
   intakeEnabled?: boolean
 }): Promise<TinsnipsQueueAnswer> {
@@ -381,7 +388,12 @@ export async function buildQueueAnswer(input: {
   input.onListed?.(listed.targets.length)
   const cards = await runWithConcurrency([...listed.targets, ...input.carried ?? []], 6, async (target): Promise<TinsnipsQueueCard> => {
     const kept = input.keptRows?.get(target.key)
-    if (kept) return kept
+    if (kept) {
+      const meta = input.keptMeta?.get(target.key)
+      if (meta?.topicEntry) intakeTopics.set(target.key, meta.topicEntry)
+      if (meta?.hidden) hiddenIntakeKeys.add(target.key)
+      return kept
+    }
     const saved = input.store.latestVerdict(target.key, target.id, live)
     const ready = live ? Boolean(saved) : true
     const allowed = input.source.kind === 'isolated' || (input.liveActionCards == null
@@ -438,7 +450,7 @@ export async function buildQueueAnswer(input: {
         [packet, hold, facts] = await withSourceRead(target.key, async () => {
           const read = await input.source.readPacket(target)
           return [read, cardHold(read, await input.source.readHold?.(target)), await input.source.readFacts?.(target).catch(() => null) ?? null] as const
-        }, Boolean(input.priorityTarget?.(target)))
+        }, input.priorityTarget?.(target) ? 'queue' : false)
       }
       failed = !readComplete(packet, hold, facts, input.source)
       if (!failed && target.lastEdited && reusable(packet, hold, facts, Boolean(input.source.readFacts)))
@@ -457,16 +469,17 @@ export async function buildQueueAnswer(input: {
     const latest = input.store.latestVerdict(target.key, target.id, live)
     const match = () => matchSavedInput(input.source, input.store, target, packet!, latest)
     // Only a result with another version can need the source here.
-    const verdict = !packet || !latest ? latest : (latest.packet_version === packet.packet_version && latest.review_cycle_id === packet.review_cycle_id)
+    const matchedVerdict = !packet || !latest ? latest : (latest.packet_version === packet.packet_version && latest.review_cycle_id === packet.review_cycle_id)
       ? await match() : await withSourceRead(target.key, match)
     const intakeRecord = packet ? input.store.intakeVerdictForPacket(packet) : null
+    const verdict = intakeRecord ? intakeRecord.verdict : matchedVerdict
     const hidden = live && !intakeRecord
     const revision = packet?.build.revision
     const picture = packet?.evidence.find(item => item.source.kind === 'jira_attachment'
       && item.access.status === 'available' && item.media.some(media => media.kind === 'image')
       && (item.build_revision === 'unreported' || revision === 'unreported' || item.build_revision === revision))
     const prepared = live ? preparedClip(target.key, verdict?.logged_at, root) : null
-    const clipMedia = !picture && !prepared && packet && verdict && input.clips && input.source.listMedia
+    const clipMedia = !prepared && packet && verdict && input.clips && input.source.listMedia
       ? await withSourceRead(target.key, () => input.source.listMedia!(target, packet!)).catch(() => null) : []
     if (!clipMedia) {
       const row = shownRow()
@@ -667,7 +680,7 @@ export async function buildQueueAnswer(input: {
       read_status: readStatus,
       live_action_allowed: allowed,
     }
-    input.onTargetRow?.(target, builtRow, intakeTopics.get(target.key))
+    input.onTargetRow?.(target, builtRow, intakeTopics.get(target.key), hiddenIntakeKeys.has(target.key))
     return builtRow
   })
 
@@ -757,7 +770,7 @@ export async function buildCardAnswer(input: {
     input.source.listMedia ? input.source.listMedia(target, raw).catch(() => null) : Promise.resolve(packetMediaFallback(raw)),
   ])
   const intakeRecord = (live && !intakeEnabled) ? null : input.store.intakeVerdictForPacket(raw)
-  const verdict = live ? (intakeRecord ? saved : null) : saved
+  const verdict = live ? (intakeRecord ? intakeRecord.verdict : null) : (intakeRecord ? intakeRecord.verdict : saved)
   const holdNow = live && (!intakeEnabled || !intakeRecord) ? null : cardHold(raw, sourceHold)
   const rankedNow = rankCard({
     packet: raw, readStatus: 'found', verdict, hold: holdNow?.text ?? null, secondLook: intakeRecord?.second_look,

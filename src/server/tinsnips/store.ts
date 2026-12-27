@@ -37,10 +37,6 @@ export interface ClipJobRecord {
   next_retry_at?: string | null
   kind: 'before_after' | 'walkthrough' | null
   fallback_line: string | null
-  tokens_input: number
-  tokens_output: number
-  tokens_cached: number
-  tokens_total: number
   planner_model: string | null
   duration_s: number | null
   error: string | null
@@ -62,10 +58,23 @@ export interface IntakeJobRecord {
   follow_up_day?: string | null
   next_retry_at: string | null
   last_error: string | null
-  inspector_tokens: number
-  second_look_tokens: number
   created_at: string
   updated_at: string
+}
+
+export type AiUsageKind = 'inspector' | 'second_look' | 'clip_plan' | 'clip_verify'
+
+export interface AiUsageRow {
+  id: number
+  day: string
+  card_key: string
+  kind: AiUsageKind
+  tokens_input: number
+  tokens_output: number
+  cached_tokens: number
+  tokens_total: number
+  measured: number
+  recorded_at: string
 }
 
 export interface IntakeVerdictRecord {
@@ -183,10 +192,6 @@ export class TinsnipsStore {
         next_retry_at TEXT,
         kind TEXT,
         fallback_line TEXT,
-        tokens_input INTEGER NOT NULL DEFAULT 0,
-        tokens_output INTEGER NOT NULL DEFAULT 0,
-        tokens_cached INTEGER NOT NULL DEFAULT 0,
-        tokens_total INTEGER NOT NULL DEFAULT 0,
         planner_model TEXT,
         duration_s REAL,
         error TEXT,
@@ -209,11 +214,22 @@ export class TinsnipsStore {
         follow_up_day TEXT,
         next_retry_at TEXT,
         last_error TEXT,
-        inspector_tokens INTEGER NOT NULL DEFAULT 0,
-        second_look_tokens INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS ai_usage (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        day TEXT NOT NULL,
+        card_key TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('inspector', 'second_look', 'clip_plan', 'clip_verify')),
+        tokens_input INTEGER NOT NULL,
+        tokens_output INTEGER NOT NULL,
+        cached_tokens INTEGER NOT NULL DEFAULT 0,
+        tokens_total INTEGER NOT NULL,
+        measured INTEGER NOT NULL DEFAULT 1,
+        recorded_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS ai_usage_day ON ai_usage (day, card_key);
       CREATE INDEX IF NOT EXISTS intake_jobs_card ON intake_jobs (card_key, updated_at);
       CREATE TABLE IF NOT EXISTS intake_hourly_log (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -427,6 +443,7 @@ export class TinsnipsStore {
     comments_hash: string
     last_edited?: string | null
     priority?: number
+    recheck?: boolean
     nowIso?: string
   }): { inserted: boolean; job: IntakeJobRecord } {
     const nowIso = input.nowIso ?? new Date().toISOString()
@@ -437,7 +454,11 @@ export class TinsnipsStore {
       || this.db.prepare('SELECT 1 FROM intake_verdicts WHERE card_key = ? LIMIT 1').get(input.card_key),
     )
     const priority = typeof input.priority === 'number' ? input.priority : hasPrior ? 2 : 0
-    if (existing?.state === 'superseded' && !this.intakeVerdict(input.version_key)) {
+    if (existing && (input.recheck ? existing.state !== 'queued' && existing.state !== 'running' : existing.state === 'superseded' && !this.intakeVerdict(input.version_key))) {
+      if (input.recheck) {
+        this.db.prepare('DELETE FROM intake_verdicts WHERE version_key = ?').run(input.version_key)
+        this.resolveFollowUps(input.card_key, input.version_key, nowIso)
+      }
       this.db.prepare(`
         UPDATE intake_jobs SET state = 'queued', attempts = 0, next_retry_at = NULL, last_error = NULL,
           priority = MAX(priority, ?), last_edited = COALESCE(?, last_edited), updated_at = ?
@@ -448,8 +469,8 @@ export class TinsnipsStore {
     const inserted = this.db.prepare(`
       INSERT INTO intake_jobs (
         version_key, card_key, review_cycle_id, packet_version, text_version, comments_hash,
-        last_edited, state, attempts, quota_pauses, priority, follow_up_day, next_retry_at, last_error, inspector_tokens, second_look_tokens, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, ?, NULL, NULL, NULL, 0, 0, ?, ?)
+        last_edited, state, attempts, quota_pauses, priority, follow_up_day, next_retry_at, last_error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, ?, NULL, NULL, NULL, ?, ?)
       ON CONFLICT(version_key) DO NOTHING
     `).run(
       input.version_key, input.card_key, input.review_cycle_id, input.packet_version, input.text_version,
@@ -492,22 +513,21 @@ export class TinsnipsStore {
     return this.intakeJob(versionKey)
   }
 
-  rescheduleIntakeJob(versionKey: string, nextRetryAt: string, errorMessage: string, nowIso = new Date().toISOString(), tokens?: { inspector?: number; secondLook?: number }) {
+  rescheduleIntakeJob(versionKey: string, nextRetryAt: string, errorMessage: string, nowIso = new Date().toISOString()) {
     this.db.prepare(`
-      UPDATE intake_jobs SET state = 'retry_wait', next_retry_at = ?, last_error = ?,
-        inspector_tokens = inspector_tokens + ?, second_look_tokens = second_look_tokens + ?, updated_at = ?
+      UPDATE intake_jobs SET state = 'retry_wait', next_retry_at = ?, last_error = ?, updated_at = ?
       WHERE version_key = ? AND state != 'superseded'
-    `).run(nextRetryAt, errorMessage.slice(0, 500), tokens?.inspector ?? 0, tokens?.secondLook ?? 0, nowIso, versionKey)
+    `).run(nextRetryAt, errorMessage.slice(0, 500), nowIso, versionKey)
   }
 
   /** Pauses the whole intake line at a quota refusal without counting an attempt on this card. */
-  pauseIntakeForQuota(versionKey: string, pauseUntilIso: string, errorMessage: string, nowIso = new Date().toISOString(), tokens?: { inspector?: number; secondLook?: number }) {
+  pauseIntakeForQuota(versionKey: string, pauseUntilIso: string, errorMessage: string, nowIso = new Date().toISOString()) {
     this.setQuotaPausedUntil(pauseUntilIso)
     this.db.prepare(`
       UPDATE intake_jobs SET state = 'queued', attempts = MAX(0, attempts - 1), quota_pauses = quota_pauses + 1,
-        next_retry_at = ?, last_error = ?, inspector_tokens = inspector_tokens + ?, second_look_tokens = second_look_tokens + ?, updated_at = ?
+        next_retry_at = ?, last_error = ?, updated_at = ?
       WHERE version_key = ? AND state != 'superseded'
-    `).run(pauseUntilIso, errorMessage.slice(0, 500), tokens?.inspector ?? 0, tokens?.secondLook ?? 0, nowIso, versionKey)
+    `).run(pauseUntilIso, errorMessage.slice(0, 500), nowIso, versionKey)
   }
 
   failIntakeJobToFollowUp(input: {
@@ -518,17 +538,14 @@ export class TinsnipsStore {
     reason: string
     kind?: TinsnipsFollowUpKind
     nowIso?: string
-    inspectorTokens?: number
-    secondLookTokens?: number
   }) {
     const nowIso = input.nowIso ?? new Date().toISOString()
     const current = this.intakeJob(input.versionKey)
     if (current?.state === 'superseded') return
     this.db.prepare(`
-      UPDATE intake_jobs SET state = 'follow_up', follow_up_day = ?, last_error = ?,
-        inspector_tokens = inspector_tokens + ?, second_look_tokens = second_look_tokens + ?, updated_at = ?
+      UPDATE intake_jobs SET state = 'follow_up', follow_up_day = ?, last_error = ?, updated_at = ?
       WHERE version_key = ? AND state != 'superseded'
-    `).run(nowIso.slice(0, 10), input.reason.slice(0, 500), input.inspectorTokens ?? 0, input.secondLookTokens ?? 0, nowIso, input.versionKey)
+    `).run(nowIso.slice(0, 10), input.reason.slice(0, 500), nowIso, input.versionKey)
     this.saveFollowUp({
       card_key: input.cardKey,
       version_key: input.versionKey,
@@ -560,10 +577,9 @@ export class TinsnipsStore {
     }
     const slTokens = input.secondLook?.tokens ?? null
     this.db.prepare(`
-      UPDATE intake_jobs SET state = 'completed', last_error = NULL,
-        inspector_tokens = inspector_tokens + ?, second_look_tokens = second_look_tokens + ?, updated_at = ?
+      UPDATE intake_jobs SET state = 'completed', last_error = NULL, updated_at = ?
       WHERE version_key = ? AND state != 'superseded'
-    `).run(input.inspectorTokens?.total ?? 0, slTokens?.total ?? 0, nowIso, input.versionKey)
+    `).run(nowIso, input.versionKey)
     this.db.prepare(`
       INSERT INTO intake_verdicts (
         version_key, card_key, review_cycle_id, packet_version, text_version, comments_hash,
@@ -1055,9 +1071,9 @@ export class TinsnipsStore {
     this.db.prepare(`
       INSERT INTO clip_jobs (
         job_key, card_key, review_cycle_id, packet_version, result_version, day_key,
-        priority, state, attempts, quota_pauses, next_retry_at, kind, fallback_line, tokens_input, tokens_output, tokens_cached, tokens_total,
+        priority, state, attempts, quota_pauses, next_retry_at, kind, fallback_line,
         planner_model, duration_s, error, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, NULL, NULL, NULL, 0, 0, 0, 0, NULL, NULL, NULL, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)
     `).run(jobKey, input.card_key, input.review_cycle_id, input.packet_version, input.result_version, dayKey, input.priority ?? 0, nowIso, nowIso)
     return this.clipJob(jobKey)!
   }
@@ -1118,15 +1134,13 @@ export class TinsnipsStore {
     `).run(nowIso.slice(0, 10), nowIso, jobKey)
   }
 
-  pauseClipJobForQuota(jobKey: string, pauseUntilIso: string, error: string, tokens?: { input: number; output: number; cached?: number; total: number }, nowIso = new Date().toISOString()) {
+  pauseClipJobForQuota(jobKey: string, pauseUntilIso: string, error: string, nowIso = new Date().toISOString()) {
     this.setQuotaPausedUntil(pauseUntilIso)
     this.db.prepare(`
       UPDATE clip_jobs SET state = 'queued', attempts = MAX(0, attempts - 1), quota_pauses = quota_pauses + 1,
-        next_retry_at = ?, error = ?,
-        tokens_input = tokens_input + ?, tokens_output = tokens_output + ?, tokens_cached = tokens_cached + ?, tokens_total = tokens_total + ?,
-        updated_at = ?
+        next_retry_at = ?, error = ?, updated_at = ?
       WHERE job_key = ?
-    `).run(pauseUntilIso, error.slice(0, 500), tokens?.input ?? 0, tokens?.output ?? 0, tokens?.cached ?? 0, tokens?.total ?? 0, nowIso, jobKey)
+    `).run(pauseUntilIso, error.slice(0, 500), nowIso, jobKey)
   }
 
   dropClipJob(jobKey: string) {
@@ -1136,16 +1150,13 @@ export class TinsnipsStore {
   requeueClipJob(
     jobKey: string,
     error: string,
-    tokens?: { input: number; output: number; cached?: number; total: number },
     nowIso = new Date().toISOString(),
     nextRetryAt: string | null = null,
   ) {
     this.db.prepare(`
-      UPDATE clip_jobs SET state = 'queued', next_retry_at = ?, error = ?,
-        tokens_input = tokens_input + ?, tokens_output = tokens_output + ?, tokens_cached = tokens_cached + ?, tokens_total = tokens_total + ?,
-        updated_at = ?
+      UPDATE clip_jobs SET state = 'queued', next_retry_at = ?, error = ?, updated_at = ?
       WHERE job_key = ?
-    `).run(nextRetryAt, error, tokens?.input ?? 0, tokens?.output ?? 0, tokens?.cached ?? 0, tokens?.total ?? 0, nowIso, jobKey)
+    `).run(nextRetryAt, error, nowIso, jobKey)
   }
 
   completeClipJob(input: {
@@ -1153,20 +1164,13 @@ export class TinsnipsStore {
     kind: 'before_after' | 'walkthrough'
     model: string | null
     durationS: number | null
-    tokens?: { input: number; output: number; cached?: number; total: number } | null
     nowIso?: string
   }) {
     const nowIso = input.nowIso ?? new Date().toISOString()
     this.db.prepare(`
-      UPDATE clip_jobs SET state = 'completed', day_key = ?, kind = ?, planner_model = ?, duration_s = ?, error = NULL,
-        tokens_input = tokens_input + ?, tokens_output = tokens_output + ?, tokens_cached = tokens_cached + ?, tokens_total = tokens_total + ?,
-        updated_at = ?
+      UPDATE clip_jobs SET state = 'completed', day_key = ?, kind = ?, planner_model = ?, duration_s = ?, error = NULL, updated_at = ?
       WHERE job_key = ?
-    `).run(
-      nowIso.slice(0, 10), input.kind, input.model, input.durationS,
-      input.tokens?.input ?? 0, input.tokens?.output ?? 0, input.tokens?.cached ?? 0, input.tokens?.total ?? 0,
-      nowIso, input.jobKey,
-    )
+    `).run(nowIso.slice(0, 10), input.kind, input.model, input.durationS, nowIso, input.jobKey)
   }
 
   failClipJobFallback(input: {
@@ -1175,55 +1179,95 @@ export class TinsnipsStore {
     fallbackLine: string
     model?: string | null
     error?: string | null
-    tokens?: { input: number; output: number; cached?: number; total: number } | null
     nowIso?: string
   }) {
     const nowIso = input.nowIso ?? new Date().toISOString()
     this.db.prepare(`
       UPDATE clip_jobs SET state = 'written_fallback', day_key = ?, kind = COALESCE(?, kind), fallback_line = ?, planner_model = COALESCE(?, planner_model),
-        error = ?, tokens_input = tokens_input + ?, tokens_output = tokens_output + ?, tokens_cached = tokens_cached + ?, tokens_total = tokens_total + ?,
-        updated_at = ?
+        error = ?, updated_at = ?
       WHERE job_key = ?
+    `).run(nowIso.slice(0, 10), input.kind ?? null, input.fallbackLine, input.model ?? null, input.error ?? null, nowIso, input.jobKey)
+  }
+
+  recordAiUsage(input: {
+    day?: string
+    cardKey: string
+    kind: AiUsageKind
+    tokens: { input: number; output: number; cached?: number; total: number; measured?: boolean }
+    recordedAt?: string
+  }) {
+    const recordedAt = input.recordedAt ?? new Date().toISOString()
+    const day = input.day ?? recordedAt.slice(0, 10)
+    this.db.prepare(`
+      INSERT INTO ai_usage (day, card_key, kind, tokens_input, tokens_output, cached_tokens, tokens_total, measured, recorded_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      nowIso.slice(0, 10), input.kind ?? null, input.fallbackLine, input.model ?? null,
-      input.error ?? null, input.tokens?.input ?? 0, input.tokens?.output ?? 0, input.tokens?.cached ?? 0, input.tokens?.total ?? 0,
-      nowIso, input.jobKey,
+      day,
+      input.cardKey,
+      input.kind,
+      input.tokens.input,
+      input.tokens.output,
+      input.tokens.cached ?? 0,
+      input.tokens.total,
+      input.tokens.measured === false ? 0 : 1,
+      recordedAt,
     )
+  }
+
+  aiUsageRows(dayKey = new Date().toISOString().slice(0, 10)): AiUsageRow[] {
+    return this.db.prepare(`
+      SELECT id, day, card_key, kind, tokens_input, tokens_output, cached_tokens, tokens_total, measured, recorded_at
+      FROM ai_usage WHERE day = ? ORDER BY id ASC
+    `).all(dayKey) as unknown as AiUsageRow[]
+  }
+
+  dailyAiUsage(dayKey = new Date().toISOString().slice(0, 10)) {
+    const rows = this.aiUsageRows(dayKey)
+    const sum = (list: AiUsageRow[]) => ({
+      input: list.reduce((s, r) => s + r.tokens_input, 0),
+      output: list.reduce((s, r) => s + r.tokens_output, 0),
+      cached: list.reduce((s, r) => s + r.cached_tokens, 0),
+      total: list.reduce((s, r) => s + r.tokens_total, 0),
+    })
+    return {
+      day: dayKey,
+      tokens: sum(rows),
+      measured_tokens: sum(rows.filter(r => r.measured === 1)),
+      estimated_tokens: sum(rows.filter(r => r.measured === 0)),
+      rows,
+    }
   }
 
   todayClipUsage(dayKey = new Date().toISOString().slice(0, 10), limit = 20) {
     const rows = this.db.prepare(`
-      SELECT card_key, kind, state, tokens_input, tokens_output, tokens_cached, tokens_total, duration_s, fallback_line
+      SELECT card_key, kind, state, duration_s, fallback_line
       FROM clip_jobs WHERE day_key = ?
       ORDER BY created_at ASC, rowid ASC
     `).all(dayKey) as Array<{
       card_key: string
       kind: 'before_after' | 'walkthrough' | null
       state: ClipJobState
-      tokens_input: number
-      tokens_output: number
-      tokens_cached: number
-      tokens_total: number
       duration_s: number | null
       fallback_line: string | null
     }>
+    const daily = this.dailyAiUsage(dayKey)
+    const clipRows = daily.rows.filter(r => r.kind === 'clip_plan' || r.kind === 'clip_verify')
+    const byCard = new Map<string, number>()
+    for (const r of clipRows) byCard.set(r.card_key, (byCard.get(r.card_key) ?? 0) + r.tokens_total)
     const used = rows.filter(r => r.state === 'completed' || r.state === 'running').length
     return {
       day: dayKey,
       limit,
       used,
       remaining: Math.max(0, limit - used),
-      tokens: {
-        input: rows.reduce((s, r) => s + r.tokens_input, 0),
-        output: rows.reduce((s, r) => s + r.tokens_output, 0),
-        cached: rows.reduce((s, r) => s + r.tokens_cached, 0),
-        total: rows.reduce((s, r) => s + r.tokens_total, 0),
-      },
+      tokens: daily.tokens,
+      measured_tokens: daily.measured_tokens,
+      estimated_tokens: daily.estimated_tokens,
       clips: rows.map(r => ({
         card_key: r.card_key,
         kind: r.kind,
         state: r.state,
-        tokens_total: r.tokens_total,
+        tokens_total: byCard.get(r.card_key) ?? 0,
         duration_s: r.duration_s,
         fallback_line: r.fallback_line,
       })),

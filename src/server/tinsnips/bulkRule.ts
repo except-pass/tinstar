@@ -7,7 +7,7 @@ import {
 } from '../../shared/reviewPacket'
 import type { TinsnipsFollowUpKind, TinsnipsHold, TinsnipsSkipRequest } from '../../shared/tinsnipsApi'
 import { approvalDestination } from './hold'
-import { inspectorPlan, inspectorProvedAll } from './inspectorPlan'
+import { indexUniqueSecondLookCriteria, inspectorPlan, inspectorProvedAll } from './inspectorPlan'
 import type { SecondLookResult } from './secondLook'
 import { textChanged } from './savedInput'
 import { hasAllComments } from './topics'
@@ -98,7 +98,14 @@ export function secondLookPassed(
     return { ok: false, kind: 'disagreement', reason: 'The second look belongs to another review version.' }
   }
   const plan = inspectorPlan(packet, verdict)?.plan ?? packet.plan
-  const byId = new Map(secondLook.criteria.map(item => [item.criterion_id, item]))
+  const byId = indexUniqueSecondLookCriteria(secondLook.criteria)
+  if (!byId) {
+    return {
+      ok: false,
+      kind: 'disagreement',
+      reason: 'The second look returned duplicate entries for a criterion.',
+    }
+  }
   for (const criterion of plan) {
     const entry = byId.get(criterion.criterion_id)
     if (!entry || !entry.confirmed) {
@@ -142,6 +149,96 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
       followUp: { kind: 'run_failed', reason: oneSentence(input.intakeFailedReason, 'Review did not finish after three retries.') },
     }
   }
+
+  const notes = packet?.coverage_notes as { attachments_status?: string; comments_complete?: boolean } | undefined
+  const inaccessibleAttachment = packet?.evidence.some(item => item.source.kind === 'jira_attachment' && item.access.status !== 'available')
+  const packetReadable = Boolean(
+    packet
+    && input.readStatus === 'found'
+    && packet.read_failed !== true
+    && hold?.kind !== 'unreadable'
+    && input.readComplete
+    && (notes?.attachments_status === undefined || notes.attachments_status === 'available')
+    && !inaccessibleAttachment,
+  )
+  const packetCurrent = Boolean(
+    packetReadable
+    && packet
+    && hasAllComments(packet)
+    && verdict
+    && reviewerVerdictCurrency(packet, verdict) === 'current'
+    && !textChanged(packet, verdict)
+    && !commentAddedSince(packet, verdict),
+  )
+
+  const verdictExt = (verdict ?? {}) as ReviewerVerdictRef & {
+    topic?: string
+    line?: string
+    card_kind?: 'visual' | 'hard' | 'simple'
+    open_question?: string | null
+    model_draft?: { question_for?: unknown }
+    doubt?: boolean
+  }
+
+  const holdBlocking = Boolean(hold && hold.kind !== 'decision' && hold.kind !== 'unreadable')
+  const decision = verdict ? ownerDecision(verdict) : null
+  const ownerQuestionText = decision?.question ?? (hold?.kind === 'decision' ? hold.text : verdictExt.open_question ?? verdict?.recommendation.remaining_question ?? null)
+  const withQuestionSuffix = (reason: string) => {
+    const base = oneSentence(reason, reason)
+    if (!ownerQuestionText || base.includes(ownerQuestionText)) return base
+    const qClean = oneSentence(ownerQuestionText, '')
+    return qClean ? `${base.replace(/[.!?]+$/, '')} — Question: ${qClean}` : base
+  }
+
+  // Team reasons (second look not confirmed, fault, missing proof, hold) take priority over preparing and skipped.
+  if (packetCurrent && packet && verdict && secondLook) {
+    const slCheck = secondLookPassed(packet, verdict, secondLook)
+    if (!slCheck.ok) {
+      return {
+        bucket: 'follow_up',
+        eligible: false,
+        destination: null,
+        followUp: { kind: slCheck.kind, reason: withQuestionSuffix(slCheck.reason) },
+      }
+    }
+    if (verdict.recommendation.action === 'return') {
+      return {
+        bucket: 'follow_up',
+        eligible: false,
+        destination: null,
+        followUp: {
+          kind: 'fault',
+          reason: withQuestionSuffix(oneSentence(verdict.recommendation.blockers[0] ?? verdict.recommendation.intent, 'Inspector found a fault that needs to be fixed.')),
+        },
+      }
+    }
+    const hasOpenOrBlockedEvidence = packet.evidence_requests.some(item => item.state === 'open' || item.state === 'blocked')
+    const proved = inspectorProvedAll(packet, verdict, null, secondLook)
+    if (verdict.recommendation.action === 'gathering' || hasOpenOrBlockedEvidence || (!proved && verdict.recommendation.action === 'accept')) {
+      return {
+        bucket: 'follow_up',
+        eligible: false,
+        destination: null,
+        followUp: {
+          kind: 'missing_proof',
+          reason: withQuestionSuffix(oneSentence(verdict.recommendation.blockers[0] ?? verdict.recommendation.remaining_question ?? verdict.recommendation.intent, 'Proof is missing for one or more criteria.')),
+        },
+      }
+    }
+  }
+  if (holdBlocking) {
+    return {
+      bucket: 'follow_up',
+      eligible: false,
+      destination: null,
+      followUp: {
+        kind: 'hold',
+        reason: withQuestionSuffix(oneSentence(hold?.text, 'The card is on hold and cannot move yet.')),
+      },
+    }
+  }
+
+  // "Check still running", "not readable just now", and "older result" stay after preparing and skipped.
   if (snipState === 'preparing') {
     return { bucket: 'preparing', eligible: false, destination: null, followUp: null }
   }
@@ -152,18 +249,7 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
     return { bucket: 'in_work', eligible: false, destination: null, followUp: null }
   }
 
-  // Unreadable card or attachment or truncated attachment read
-  const notes = packet?.coverage_notes as { attachments_status?: string; comments_complete?: boolean } | undefined
-  const inaccessibleAttachment = packet?.evidence.some(item => item.source.kind === 'jira_attachment' && item.access.status !== 'available')
-  if (
-    !packet
-    || input.readStatus !== 'found'
-    || packet.read_failed === true
-    || hold?.kind === 'unreadable'
-    || !input.readComplete
-    || (notes?.attachments_status !== undefined && notes.attachments_status !== 'available')
-    || inaccessibleAttachment
-  ) {
+  if (!packetReadable || !packet) {
     return {
       bucket: 'follow_up',
       eligible: false,
@@ -175,7 +261,6 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
     }
   }
 
-  // Incomplete or unverified comment history
   if (!hasAllComments(packet)) {
     return {
       bucket: 'follow_up',
@@ -203,25 +288,6 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
     }
   }
 
-  const verdictExt = verdict as ReviewerVerdictRef & {
-    topic?: string
-    line?: string
-    card_kind?: 'visual' | 'hard' | 'simple'
-    open_question?: string | null
-    model_draft?: { question_for?: unknown }
-    doubt?: boolean
-  }
-
-  const holdBlocking = Boolean(hold && hold.kind !== 'decision')
-  const decision = ownerDecision(verdict)
-  const ownerQuestionText = decision?.question ?? (hold?.kind === 'decision' ? hold.text : verdictExt.open_question ?? verdict.recommendation.remaining_question ?? null)
-  const withQuestionSuffix = (reason: string) => {
-    const base = oneSentence(reason, reason)
-    if (!ownerQuestionText || base.includes(ownerQuestionText)) return base
-    const qClean = oneSentence(ownerQuestionText, '')
-    return qClean ? `${base.replace(/[.!?]+$/, '')} — Question: ${qClean}` : base
-  }
-
   const hasOwnerQuestion = Boolean(
     hold?.kind === 'decision'
     || decision
@@ -237,57 +303,7 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
     return { bucket: 'in_work', eligible: false, destination: null, followUp: null }
   }
 
-  // Point 7: second look not confirmed counts whatever Inspector proposed, before owner question.
-  const slCheck = secondLookPassed(packet, verdict, secondLook)
-  if (!slCheck.ok) {
-    return {
-      bucket: 'follow_up',
-      eligible: false,
-      destination: null,
-      followUp: { kind: slCheck.kind, reason: withQuestionSuffix(slCheck.reason) },
-    }
-  }
-
-  // Point 7: Fault reported by Inspector goes to follow-up BEFORE any owner question.
-  if (verdict.recommendation.action === 'return') {
-    return {
-      bucket: 'follow_up',
-      eligible: false,
-      destination: null,
-      followUp: {
-        kind: 'fault',
-        reason: withQuestionSuffix(oneSentence(verdict.recommendation.blockers[0] ?? verdict.recommendation.intent, 'Inspector found a fault that needs to be fixed.')),
-      },
-    }
-  }
-
-  // Point 7: Missing proof goes to follow-up BEFORE any owner question.
-  const hasOpenOrBlockedEvidence = packet.evidence_requests.some(item => item.state === 'open' || item.state === 'blocked')
   const proved = inspectorProvedAll(packet, verdict, null, secondLook)
-  if (verdict.recommendation.action === 'gathering' || hasOpenOrBlockedEvidence || (!proved && verdict.recommendation.action === 'accept')) {
-    return {
-      bucket: 'follow_up',
-      eligible: false,
-      destination: null,
-      followUp: {
-        kind: 'missing_proof',
-        reason: withQuestionSuffix(oneSentence(verdict.recommendation.blockers[0] ?? verdict.recommendation.remaining_question ?? verdict.recommendation.intent, 'Proof is missing for one or more criteria.')),
-      },
-    }
-  }
-
-  // Hold/blocker without owner decision -> follow-up, never Bulk or Individual.
-  if (holdBlocking) {
-    return {
-      bucket: 'follow_up',
-      eligible: false,
-      destination: null,
-      followUp: {
-        kind: 'hold',
-        reason: withQuestionSuffix(oneSentence(hold?.text, 'The card is on hold and cannot move yet.')),
-      },
-    }
-  }
 
   // Snip ready, written fallback, or prior Snip in cycle -> stays out of Bulk and in Individual until decided
   if (snipState === 'ready' || snipState === 'fallback' || input.priorSnipRequested) {

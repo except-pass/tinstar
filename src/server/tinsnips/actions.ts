@@ -467,6 +467,18 @@ export class Actions {
       throw read.unread ? new Refused(read.reason) : new Conflict(read.reason)
     }
     const { target, raw, hold } = read
+    if (frozen.review_cycle_id && raw.review_cycle_id !== frozen.review_cycle_id) {
+      this.logRefusal('review_cycle_id_changed', frozen.card_key)
+      throw new Conflict(topicChanged)
+    }
+    if (frozen.contract_version !== undefined && raw.contract_version !== frozen.contract_version) {
+      this.logRefusal('contract_version_changed', frozen.card_key)
+      throw new Conflict(topicChanged)
+    }
+    if (frozen.build_revision !== undefined && raw.build.revision !== frozen.build_revision) {
+      this.logRefusal('build_revision_changed', frozen.card_key)
+      throw new Conflict(topicChanged)
+    }
     if (textVersion(raw) !== frozen.text_version) {
       this.logRefusal('text_version_changed', frozen.card_key)
       throw new Conflict(topicChanged)
@@ -481,10 +493,19 @@ export class Actions {
     }
     const live = scope.source.kind === 'live'
     const skip = scope.store.skip(target.key, raw.review_cycle_id, raw.packet_version)
-    const verdict = scope.store.latestVerdict(target.key, target.id, live)
+    const intakeRecord = live ? scope.store.intakeVerdictForPacket(raw) : scope.store.intakeVerdictForPacket(raw)
+    const verdict = live ? (intakeRecord?.verdict ?? null) : (intakeRecord?.verdict ?? scope.store.latestVerdict(target.key, target.id, false))
+    const rv = resultVersion(verdict)
+    if (frozen.result_version !== undefined && rv !== frozen.result_version) {
+      this.logRefusal('result_version_changed', frozen.card_key)
+      throw new Conflict(topicLineChanged)
+    }
+    if (frozen.verdict_at !== undefined && (verdict?.logged_at ?? null) !== frozen.verdict_at) {
+      this.logRefusal('verdict_at_changed', frozen.card_key)
+      throw new Conflict(topicLineChanged)
+    }
     const entry = await this.resolveLiveTopicEntry(scope, target, raw, hold, verdict, skip)
     if (!entry) {
-      const rv = resultVersion(verdict)
       if (this.snipBatchBlocked(scope, frozen.card_key, raw.review_cycle_id, rv)) {
         this.logRefusal('snip_requested', frozen.card_key)
         throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
@@ -503,7 +524,8 @@ export class Actions {
     if (purpose === 'topic') {
       const raw = await this.checkTopicApproval(scope, frozen, true)
       const live = scope.source.kind === 'live'
-      const verdict = scope.store.latestVerdict(frozen.card_key, frozen.target_id ? String(frozen.target_id) : undefined, live)
+      const intakeRecord = scope.store.intakeVerdictForPacket(raw)
+      const verdict = live ? (intakeRecord?.verdict ?? null) : (intakeRecord?.verdict ?? scope.store.latestVerdict(frozen.card_key, frozen.target_id ? String(frozen.target_id) : undefined, false))
       if (this.snipBatchBlocked(scope, frozen.card_key, raw.review_cycle_id, resultVersion(verdict))) {
         this.logRefusal('snip_requested', frozen.card_key)
         throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
@@ -517,8 +539,9 @@ export class Actions {
     }
     const { target, raw, hold } = read
     const live = scope.source.kind === 'live'
-    const verdict = scope.store.latestVerdict(target.key, target.id, live)
     const intakeRecord = scope.store.intakeVerdictForPacket(raw)
+    const latest = live ? (intakeRecord?.verdict ?? null) : (intakeRecord?.verdict ?? scope.store.latestVerdict(target.key, target.id, false))
+    const verdict = latest
     const isIntake = Boolean(intakeRecord && verdict && intakeRecord.logged_at === verdict.logged_at)
     const rv = resultVersion(verdict)
     const snipRec = raw.review_cycle_id ? scope.store.snipRequest(target.key, raw.review_cycle_id, rv) : null
@@ -651,6 +674,7 @@ export class Actions {
           const snapshotDiff = ref.packet_version !== row.packet_version ? 'snapshot_packet_version_changed'
             : (ref.text_version !== undefined && ref.text_version !== listed.text_version) ? 'snapshot_text_version_changed'
             : (ref.result_version !== undefined && ref.result_version !== row.result_version) ? 'snapshot_result_version_changed'
+            : (ref.verdict_at !== undefined && ref.verdict_at !== (row.verdict_at ?? null)) ? 'snapshot_verdict_at_changed'
             : (ref.comment_marks && !sameComments(listed.comment_marks, ref.comment_marks)) ? 'snapshot_comment_marks_changed'
             : null
           if (snapshotDiff) {
@@ -837,8 +861,9 @@ export class Actions {
       if (request.path !== 'later') {
         if (packet.read_failed) throw new Conflict(unread)
         if (!sameComments(packet.comment_marks, request.comment_marks)) throw new Conflict(changed)
-        const verdict = scope.store.latestVerdict(target.key, target.id, live)
-        const isIntake = Boolean(verdict && scope.store.isIntakeVerdict(target.key, verdict.logged_at))
+        const intakeVerdict = live ? scope.store.intakeVerdictForPacket(packet) : null
+        const verdict = live ? (intakeVerdict?.verdict ?? null) : scope.store.latestVerdict(target.key, target.id, false)
+        const isIntake = Boolean(intakeVerdict && verdict && intakeVerdict.logged_at === verdict.logged_at)
         if (!verdict || (live && !isIntake)
           || clipResult(packet, verdict) === 'stale' || verdict.logged_at !== request.verdict_at
           || resultVersion(verdict) !== request.result_version

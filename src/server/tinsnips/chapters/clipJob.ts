@@ -51,7 +51,7 @@ export const diagramBoxSchema = z.object({
 export const diagramArrowSchema = z.object({
   from: z.string().trim().min(1).max(32),
   to: z.string().trim().min(1).max(32),
-  label: z.string().trim().max(32).optional(),
+  label: z.string().trim().max(32).nullable().optional(),
 })
 
 export const explanationDiagramSchema = z.object({
@@ -252,7 +252,7 @@ export function extractWholeQuoteLines(corpus: string, quote: string): { lines: 
 /** Returns prototype state labels (`Before`, `What changed`, `Verified result`) used across clips from recordings and written proof. */
 export function stateLabelForScene(index: number, total: number, side: 'before' | 'after' | 'none', sideConfirmed: boolean): 'Before' | 'What changed' | 'Verified result' {
   if (side === 'before' && sideConfirmed) return 'Before'
-  if (index >= total - 1) return 'Verified result'
+  if ((side === 'after' && sideConfirmed) || index >= total - 1) return 'Verified result'
   return 'What changed'
 }
 const wordCount = (text: string) => text.trim().split(/\s+/).filter(Boolean).length
@@ -1052,6 +1052,7 @@ export async function runClipJobForCard(input: {
   maxAttachmentBytes?: number
   isStillCurrent?: () => Promise<boolean>
   now?: () => string
+  onUsage?: (entry: { kind: 'clip_plan' | 'clip_verify'; tokens: TokenUsage }) => void
 }): Promise<RunClipJobResult> {
   const { source, target, packet, verdict, cardKind, chapters, dir } = input
   const nowIso = (input.now ?? (() => new Date().toISOString()))()
@@ -1133,6 +1134,7 @@ export async function runClipJobForCard(input: {
           images: plannerImages,
         })
         totalTokens = addTokens(totalTokens, planned.tokens)
+        input.onUsage?.({ kind: 'clip_plan', tokens: planned.tokens })
         if (planned.model) plannerModel = planned.model
         return modelClipPlanSchema.parse(planned.output)
       }
@@ -1149,6 +1151,7 @@ export async function runClipJobForCard(input: {
           cardKey: packet.card_key,
         })
         totalTokens = addTokens(totalTokens, planned.tokens)
+        input.onUsage?.({ kind: 'clip_plan', tokens: planned.tokens })
         return modelClipPlanSchema.parse(planned.output)
       }
       throw new Error('No clip planner configured')
@@ -1245,6 +1248,7 @@ export async function runClipJobForCard(input: {
           images: verifyImages,
         })
         totalTokens = addTokens(totalTokens, res.tokens)
+        input.onUsage?.({ kind: 'clip_verify', tokens: res.tokens })
         verifierResult = clipVerifyResultSchema.parse(res.output)
       } else if (input.modelCommand) {
         const res = await runStructuredModelCommand({
@@ -1259,6 +1263,7 @@ export async function runClipJobForCard(input: {
           cardKey: packet.card_key,
         })
         totalTokens = addTokens(totalTokens, res.tokens)
+        input.onUsage?.({ kind: 'clip_verify', tokens: res.tokens })
         verifierResult = clipVerifyResultSchema.parse(res.output)
       }
     }
@@ -1278,8 +1283,12 @@ export async function runClipJobForCard(input: {
           dropReasons.push(check?.note ?? 'Sentence could not be confirmed by independent look.')
           continue
         }
+        if (s.side !== 'none' && !check.side_confirmed) {
+          dropReasons.push(check.note ?? 'Sentence side could not be confirmed by independent look.')
+          continue
+        }
         let nextText = s.text
-        if ((s.side === 'none' || check.side_confirmed) && typeof check.verified_text === 'string' && check.verified_text.trim()) {
+        if (typeof check.verified_text === 'string' && check.verified_text.trim()) {
           const rewritten = cleanSentence(check.verified_text)
           const wc = wordCount(rewritten)
           if (wc < 3 || wc > 22 || keptWords + wc > MAX_SPOKEN_WORDS) {
@@ -1303,22 +1312,35 @@ export async function runClipJobForCard(input: {
       }
     }
 
-    if (finalKept.length === 0) {
+    const beforeProofs = finalKept.filter(s => s.side === 'before' && s.sideConfirmed && (s.proofKind === 'recording' || s.proofKind === 'picture'))
+    const afterProofs = finalKept.filter(s => s.side === 'after' && s.sideConfirmed && (s.proofKind === 'recording' || s.proofKind === 'picture'))
+    const proofKey = (s: VerifiedSentence) => s.proofKind === 'picture'
+      ? `pic:${s.media?.media_id ?? ''}`
+      : `rec:${s.media?.media_id ?? ''}:${s.startS ?? 0}:${s.endS ?? 0}`
+    const beforeKeys = new Set(beforeProofs.map(proofKey))
+    const hasDistinctBeforeAfter = beforeProofs.length > 0 && afterProofs.some(item => !beforeKeys.has(proofKey(item)))
+    const onlyBeforeConfirmed = beforeProofs.length > 0 && afterProofs.length === 0
+    const sameSideOnly = verified.kind === 'before_after' && beforeProofs.length > 0 && afterProofs.length > 0 && !hasDistinctBeforeAfter
+
+    if (finalKept.length === 0 || onlyBeforeConfirmed || sameSideOnly) {
+      const reason = onlyBeforeConfirmed
+        ? 'Before proof was present without a confirmed After recording or picture.'
+        : sameSideOnly
+          ? 'Before and after require separate confirmed recording moments or pictures.'
+          : (dropReasons[0] ?? 'no_verified_proof')
       return {
         ok: false,
         noProof: true,
         kind: verified.kind,
         durationS: null,
-        fallbackLine: chooseFallbackLine(verified.kind, media, dropReasons),
+        fallbackLine: chooseFallbackLine(verified.kind, media, [...dropReasons, reason]),
         model: plannerModel,
         tokens: totalTokens,
-        error: dropReasons[0] ?? 'no_verified_proof',
+        error: dropReasons[0] ?? (onlyBeforeConfirmed ? 'no_verified_proof' : 'no_verified_proof'),
       }
     }
 
-    // Point 2: never claim "before_after" or a "Before" label unless at least one genuine Before sentence was confirmed.
-    const hasConfirmedBefore = finalKept.some(s => s.side === 'before' && s.sideConfirmed)
-    const effectiveKind: 'before_after' | 'walkthrough' = verified.kind === 'before_after' && hasConfirmedBefore
+    const effectiveKind: 'before_after' | 'walkthrough' = verified.kind === 'before_after' && hasDistinctBeforeAfter
       ? 'before_after'
       : 'walkthrough'
 

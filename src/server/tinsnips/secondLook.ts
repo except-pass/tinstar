@@ -41,6 +41,7 @@ export const secondLookTokenSchema = z.object({
   output: z.number().int().nonnegative(),
   cached: z.number().int().nonnegative().optional(),
   total: z.number().int().nonnegative(),
+  measured: z.boolean().optional(),
 })
 
 export const secondLookResultSchema = secondLookDraftSchema.extend({
@@ -356,6 +357,7 @@ export async function runSecondLook(input: {
     input: Math.max(1, Math.ceil(prompt.length / 4)),
     output: 1,
     total: Math.max(2, Math.ceil(prompt.length / 4) + 1),
+    measured: false,
   }
   const onUsage = (usage: TokenUsage) => { recordedTokens = usage }
 
@@ -390,6 +392,20 @@ export async function runSecondLook(input: {
     })
 
   const draft = secondLookDraftSchema.parse(raw)
+  const counts = new Map<string, number>()
+  for (const entry of draft.criteria) {
+    counts.set(entry.criterion_id, (counts.get(entry.criterion_id) ?? 0) + 1)
+  }
+  if ([...counts.values()].some(count => count > 1)) {
+    const seen = new Set<string>()
+    draft.criteria = draft.criteria.filter(entry => {
+      if (seen.has(entry.criterion_id)) return false
+      seen.add(entry.criterion_id)
+      return true
+    }).map(entry => (counts.get(entry.criterion_id) ?? 0) > 1
+      ? { ...entry, confirmed: false, note: 'Second look returned duplicate entries for this criterion.' }
+      : entry)
+  }
   const unopened = input.unopenedProof ?? options.unopenedProof ?? []
   if (unopened.length > 0) {
     const unopenedIds = new Set(unopened.map(u => u.evidenceId))

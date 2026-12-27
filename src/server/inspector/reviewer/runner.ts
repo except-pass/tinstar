@@ -38,6 +38,7 @@ import {
 } from './history'
 import { maskLogSecrets } from './opener'
 import { trimCommentsForPrompt, trimPacketForPrompt } from './promptTrim'
+import { buildRelation, isUnstatedBuild } from '../../tinsnips/chapters/plan'
 import {
   countQuestionWords,
   formatPlainQuestion,
@@ -511,6 +512,7 @@ export interface TokenUsage {
   output: number
   cached?: number
   total: number
+  measured?: boolean
 }
 
 interface ModelRequest {
@@ -588,7 +590,8 @@ function parseTokenUsage(stdout: string, stderr: string, promptChars: number, ou
     const output = typeof t.output === 'number' && Number.isFinite(t.output) ? Math.max(0, Math.round(t.output)) : 0
     const cached = typeof t.cached === 'number' && Number.isFinite(t.cached) ? Math.max(0, Math.round(t.cached)) : undefined
     const total = typeof t.total === 'number' && Number.isFinite(t.total) ? Math.max(0, Math.round(t.total)) : input + output
-    return { input, output, ...(cached !== undefined ? { cached } : {}), total }
+    const measured = typeof t.measured === 'boolean' ? t.measured : true
+    return { input, output, ...(cached !== undefined ? { cached } : {}), total, measured }
   }
   const combined = `${stderr}\n${stdout}`
   const jsonLine = combined.match(/TINSNIPS_TOKENS=(\{[^\n]+\})/)
@@ -602,12 +605,12 @@ function parseTokenUsage(stdout: string, stderr: string, promptChars: number, ou
     const total = Number(codexTotal[1]!.replace(/,/g, ''))
     if (Number.isFinite(total) && total > 0) {
       const estOutput = Math.min(total, Math.max(1, Math.ceil(outputChars / 4)))
-      return { input: Math.max(0, total - estOutput), output: estOutput, total }
+      return { input: Math.max(0, total - estOutput), output: estOutput, total, measured: true }
     }
   }
   const input = Math.max(1, Math.ceil(promptChars / 4))
   const output = Math.max(1, Math.ceil(outputChars / 4))
-  return { input, output, total: input + output }
+  return { input, output, total: input + output, measured: false }
 }
 
 /**
@@ -741,34 +744,12 @@ export function latestAvailableProofTime(packet: ReviewPacket, submittedAt?: str
   return times.sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null
 }
 
-const UNKNOWN_EVIDENCE_BUILD = new Set(['', 'unreported', 'unidentified', 'unknown', 'unspecified'])
-
-function isUnstatedBuildRevision(value: string | null | undefined): boolean {
-  return UNKNOWN_EVIDENCE_BUILD.has((value ?? '').trim().toLowerCase())
-}
-
-function evidenceBuildRelation(
-  evidenceBuild: string | null | undefined,
-  packetBuild: string | null | undefined,
-): 'same' | 'different' | 'unknown' {
-  const left = (evidenceBuild ?? '').trim()
-  const right = (packetBuild ?? '').trim()
-  if (isUnstatedBuildRevision(left) || isUnstatedBuildRevision(right)) return 'unknown'
-  const a = left.toLowerCase()
-  const b = right.toLowerCase()
-  if (a === b) return 'same'
-  const kind = (value: string) => /^https?:/.test(value) ? 'link' : /^[0-9a-f]{7,40}$/.test(value) ? 'commit' : 'label'
-  if (kind(a) !== kind(b)) return 'unknown'
-  if (kind(a) === 'commit' && (a.startsWith(b) || b.startsWith(a))) return 'same'
-  return 'different'
-}
-
 function stripFrameSuffix(filename: string): string {
   return filename.replace(/\s*\(frame @ [^)]+\)\s*$/i, '').trim()
 }
 
 function looksLikeBuildVersion(value: string): boolean {
-  if (isUnstatedBuildRevision(value)) return false
+  if (isUnstatedBuild(value)) return false
   if (/^(?=.*\d)[0-9a-f]{7,40}$/i.test(value)) return true
   return /\d/.test(value)
 }
@@ -789,7 +770,7 @@ function resolveAttachmentBuildRevision(input: {
   packet: ReviewPacket
   context: ReviewerPacketContext
 }): string {
-  if (!isUnstatedBuildRevision(input.orig?.build_revision)) {
+  if (!isUnstatedBuild(input.orig?.build_revision)) {
     return input.orig!.build_revision.trim()
   }
   const baseName = stripFrameSuffix(input.filename)
@@ -820,7 +801,7 @@ function resolveAttachmentBuildRevision(input: {
     if (found) return found
   }
   for (const item of input.packet.evidence) {
-    if (isUnstatedBuildRevision(item.build_revision) || !item.observation || !needle) continue
+    if (isUnstatedBuild(item.build_revision) || !item.observation || !needle) continue
     if (item.observation.toLowerCase().includes(needle)) return item.build_revision.trim()
   }
   return 'unreported'
@@ -850,12 +831,12 @@ function openedInspectorEvidenceIds(
     if (!item.reported_by.startsWith('inspector:')) return false
     if (item.access.status !== 'available') return false
     if (!item.criterion_ids.includes(criterionId)) return false
-    const relation = evidenceBuildRelation(item.build_revision, packet.build.revision)
+    const relation = buildRelation(item.build_revision, packet.build.revision)
     if (relation === 'different') return false
-    if (isUnstatedBuildRevision(item.build_revision)) {
+    if (isUnstatedBuild(item.build_revision)) {
       const attachmentScope = item.opened_scope === 'image_attachment_readback' || item.opened_scope === 'text_attachment_readback'
       if (!allowUnstatedBuild || !attachmentScope) return false
-      if (isUnstatedBuildRevision(packet.build.revision)) return false
+      if (isUnstatedBuild(packet.build.revision)) return false
     } else if (isEvidenceStaleForBuild(item, packet.build.revision) && relation !== 'same') {
       return false
     }

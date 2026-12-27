@@ -26,9 +26,13 @@ export function isRecording(media: TinsnipsMediaDescriptor): boolean {
     || (media.mime_type === 'application/octet-stream' && RECORDING_FILE.test(media.filename))
 }
 
+export function isUnstatedBuild(value: string | null | undefined): boolean {
+  return UNKNOWN_BUILD.has((value ?? '').trim().toLowerCase())
+}
+
 function knownBuild(value: string | null | undefined): string | null {
   const text = value?.trim() ?? ''
-  return UNKNOWN_BUILD.has(text.toLowerCase()) ? null : text
+  return isUnstatedBuild(text) ? null : text
 }
 
 /** Short and full commit ids of one commit are the same build. A link and a commit cannot be compared. */

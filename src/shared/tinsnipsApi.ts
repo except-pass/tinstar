@@ -635,17 +635,21 @@ export const tinsnipsOperationOkSchema = tinsnipsOkSchema(tinsnipsOperationAnswe
 export const tinsnipsReelOkSchema = tinsnipsOkSchema(tinsnipsReelAnswerSchema)
 export const tinsnipsSnipOkSchema = tinsnipsOkSchema(tinsnipsSnipAnswerSchema)
 
+export const tinsnipsTokenCountsSchema = z.object({
+  input: z.number().int().min(0),
+  output: z.number().int().min(0),
+  cached: z.number().int().min(0),
+  total: z.number().int().min(0),
+})
+
 export const tinsnipsClipUsageAnswerSchema = z.object({
   day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   limit: z.number().int().min(0),
   used: z.number().int().min(0),
   remaining: z.number().int().min(0),
-  tokens: z.object({
-    input: z.number().int().min(0),
-    output: z.number().int().min(0),
-    cached: z.number().int().min(0),
-    total: z.number().int().min(0),
-  }),
+  tokens: tinsnipsTokenCountsSchema,
+  measured_tokens: tinsnipsTokenCountsSchema.optional(),
+  estimated_tokens: tinsnipsTokenCountsSchema.optional(),
   clips: z.array(z.object({
     card_key: shortLabel,
     kind: z.enum(['before_after', 'walkthrough']).nullable(),
