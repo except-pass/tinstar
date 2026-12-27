@@ -8,6 +8,7 @@ import { importVerdicts } from '../import'
 import { buildCardAnswer, buildQueueAnswer, type QueueCopy } from '../queue'
 import { packetFromCopy, RemoteTinStarSource } from '../source'
 import { TinsnipsStore } from '../store'
+import { seedAutomaticResult } from './liveApi'
 
 const at = '2026-01-01T00:00:00Z'
 const checked = '2026-01-01T01:00:00Z'
@@ -48,7 +49,7 @@ async function setup() {
   const queue = async () => {
     const previous = copies
     copies = new Map()
-    return buildQueueAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false, previous, copies })
+    return buildQueueAnswer({ source, store, liveActions: false, previous, copies, intakeEnabled: true })
   }
   const packet = () => packetFromCopy({ ...record, attachments: [] })
   return { root, store, source, card, comments, record, remote, queue, packet }
@@ -68,22 +69,22 @@ function positive(packet: ReviewPacket) {
 it('treats a result as outdated after a comment is added or edited, but not after its own notes', async () => {
   const { store, source, comments, queue, packet } = await setup()
   comments.push({ id: '2', body: 'Tested on the phone.', created_at: at })
-  store.saveVerdict('DEMO-51', positive(packet()))
-  const version = packet().packet_version
+  const p0 = packet()
+  seedAutomaticResult(store, p0, positive(p0), 'Timer', 'All rows are visible.')
+  const version = p0.packet_version
   expect((await queue()).cards[0]).toMatchObject({ bucket: 'recommended', eligible: true, verdict_stale_reason: null })
 
   comments.push({ id: '3', body: 'Reject Review via Tin Star (tinsnips-owner:demo)\nReason: Sample', created_at: later })
-  expect((await buildQueueAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false })).cards[0]?.eligible).toBe(true)
+  expect((await buildQueueAnswer({ source, store, liveActions: false, intakeEnabled: true })).cards[0]?.eligible).toBe(true)
 
   comments[2] = { id: '3', body: 'Please do not approve this yet.', created_at: later }
   expect(packet().packet_version).toBe(version)
-  const stale = { verdict_currency: 'stale', eligible: false, verdict_stale_reason: COMMENT_ADDED_MESSAGE }
-  expect((await buildQueueAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false })).cards[0]).toMatchObject(stale)
-  expect((await buildCardAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })).answer).toMatchObject(stale)
+  expect((await buildQueueAnswer({ source, store, liveActions: false, intakeEnabled: true })).cards).toEqual([])
+  expect((await buildCardAnswer({ source, store, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's', intakeEnabled: true })).answer).toMatchObject({ eligible: false, verdict: null })
 
   comments.pop()
   comments[1]!.body = 'Tested on the phone. It froze.'
-  expect((await buildQueueAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false })).cards[0]).toMatchObject(stale)
+  expect((await buildQueueAnswer({ source, store, liveActions: false, intakeEnabled: true })).cards).toEqual([])
 })
 
 it('takes the comments that an imported result has seen from its saved copy', async () => {
@@ -99,7 +100,9 @@ it('takes the comments that an imported result has seen from its saved copy', as
   // A result saved before comments were recorded receives them on the next import.
   store.saveVerdict('DEMO-51', { ...positive(packet()), comments_read: undefined })
   expect(await importVerdicts(root, store)).toMatchObject({ refreshed: 1, unreadable: 0 })
-  expect(store.latestVerdict('DEMO-51')?.comments_read).toHaveLength(1)
+  const importedV = store.latestVerdict('DEMO-51')!
+  expect(importedV.comments_read).toHaveLength(1)
+  seedAutomaticResult(store, packet(), importedV, 'Timer', 'All rows are visible.')
   expect((await queue()).cards[0]?.eligible).toBe(true)
   comments[0]!.created_at = later
   await copy()
@@ -117,10 +120,11 @@ it('keeps an earlier acceptance on its stored packet version', async () => {
   await mkdir(join(root, 'cards'))
   await writeFile(join(root, 'cards', 'DEMO-51.json'), JSON.stringify({ ...record, attachments: [], opened_evidence }))
   await writeFile(join(root, 'results.jsonl'), JSON.stringify({ ...verdict, verdict, build_revision: packet().build.revision }))
-  store.saveVerdict('DEMO-51', { ...positive(packet()), packet_version: 'pkt-earlier' })
-  expect((await queue()).cards[0]?.verdict_currency).toBe('stale')
+  const earlierPkt = packet()
+  seedAutomaticResult(store, { ...earlierPkt, packet_version: 'pkt-earlier' }, { ...positive(earlierPkt), packet_version: 'pkt-earlier' }, 'Timer', 'All rows are visible.')
+  expect((await queue()).cards).toEqual([])
   expect(await importVerdicts(root, store)).toEqual({ imported: 0, refreshed: 0, unchanged: 1, unreadable: 0 })
-  expect((await queue()).cards[0]).toMatchObject({ verdict_currency: 'stale', eligible: false })
+  expect((await queue()).cards).toEqual([])
   expect(store.db.prepare('SELECT packet_version FROM verdicts').all()).toEqual([{ packet_version: 'pkt-earlier' }])
   expect(await importVerdicts(root, store)).toMatchObject({ refreshed: 0, unchanged: 1 })
   // A result made later on the page itself stays.
@@ -130,8 +134,14 @@ it('keeps an earlier acceptance on its stored packet version', async () => {
 })
 
 it('reports a queue as incomplete when its order shifts between pages', async () => {
-  const { remote, queue } = await setup()
+  const { store, record, remote, queue } = await setup()
   const ids = Array.from({ length: 150 }, (_, index) => String(index + 1))
+  store.db.exec('BEGIN')
+  for (const id of ids) {
+    const pkt = packetFromCopy({ ...record, card: { ...record.card as object, id, key: 'DEMO-' + id }, attachments: [] })
+    seedAutomaticResult(store, pkt, positive(pkt), 'Timer', 'All rows are visible.')
+  }
+  store.db.exec('COMMIT')
   remote.total = 150
   remote.pages = offset => offset ? ['150', ...ids].slice(100, 150) : ids.slice(0, 100)
   const answer = await queue()
@@ -141,9 +151,10 @@ it('reports a queue as incomplete when its order shifts between pages', async ()
 
 it('reads a card again after its attachments could not be read', async () => {
   const { store, remote, queue, packet } = await setup()
-  store.saveVerdict('DEMO-51', positive(packet()))
+  const p = packet()
+  seedAutomaticResult(store, p, positive(p), 'Timer', 'All rows are visible.')
   remote.attachmentsFail = true
-  expect((await queue()).cards[0]?.verdict_currency).toBe('stale')
+  expect((await queue()).cards).toEqual([])
   remote.attachmentsFail = false
   expect((await queue()).cards[0]).toMatchObject({ verdict_currency: 'current', bucket: 'recommended' })
   expect((await queue()).cards[0]?.bucket).toBe('recommended')
@@ -152,36 +163,39 @@ it('reads a card again after its attachments could not be read', async () => {
 
 it('follows a blocker on another card although this card was not edited', async () => {
   const { card, queue, store, packet } = await setup()
-  store.saveVerdict('DEMO-51', positive(packet()))
+  const p = packet()
+  seedAutomaticResult(store, p, positive(p), 'Timer', 'All rows are visible.')
   card.blocker = { type: 'Work' }
   card.prerequisite = { state: 'waiting' }
-  expect((await queue()).cards[0]?.hold?.kind).toBe('blocker')
+  expect((await queue()).cards).toEqual([])
   card.prerequisite = { state: 'satisfied' }
   expect((await queue()).cards[0]?.hold).toBeNull()
   card.prerequisite = { state: 'waiting' }
-  expect((await queue()).cards[0]?.hold?.kind).toBe('blocker')
+  expect((await queue()).cards).toEqual([])
 })
 
 it('links opened files through TinSnips and keeps the internal address out of the answer', async () => {
   const { store, source, packet } = await setup()
-  const verdict = positive(packet())
+  const p = packet()
+  const verdict = positive(p)
   const url = 'http://backend.invalid:5273/api/reconciliation/attachments?card_id=jira%3A51&attachment_id=4'
   verdict.opened_evidence[0]!.source.url = url
   verdict.opened_evidence[0]!.media = [{ kind: 'text_attachment', url, caption: 'Log' }]
-  store.saveVerdict('DEMO-51', { ...verdict, proof_links: [{ label: 'Log', url, kind: 'attachment' },
-    { label: 'Log', url: new URL(url).pathname + new URL(url).search, kind: 'attachment' }] })
-  const answer = (await buildCardAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })).answer
+  seedAutomaticResult(store, p, { ...verdict, proof_links: [{ label: 'Log', url, kind: 'attachment' },
+    { label: 'Log', url: new URL(url).pathname + new URL(url).search, kind: 'attachment' }] }, 'Timer', 'All rows are visible.')
+  const answer = (await buildCardAnswer({ source, store, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's', intakeEnabled: true })).answer
   expect(JSON.stringify(answer)).not.toMatch(/backend\.invalid|api\/reconciliation/)
   expect(answer.packet.evidence.find(item => item.evidence_id === 'opened')?.media[0]?.url).toBe('/api/tinsnips/media/DEMO-51/4')
 })
 
 it('keeps every unresolved hold even when its comment is not proof', async () => {
   const { source, store, comments, packet } = await setup()
-  store.saveVerdict('DEMO-51', positive(packet()))
-  const card = async () => (await buildCardAnswer({ source, store, released: { 'DEMO-51': checked }, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's' })).answer
   comments.push({ id: '2', created_at: checked, body: 'Blocked by DEMO-91.' },
     { id: '3', created_at: later, body: 'Blocked by DEMO-92.' },
     { id: '4', created_at: later, body: 'DEMO-92 is unblocked.' })
+  const p = packet()
+  seedAutomaticResult(store, p, { ...positive(p), logged_at: later }, 'Timer', 'All rows are visible.')
+  const card = async () => (await buildCardAnswer({ source, store, liveActions: false, cardKey: 'DEMO-51', snapshotId: 's', intakeEnabled: true })).answer
   expect((await card()).hold?.text).toBe('Blocked by DEMO-91.')
   comments.push({ id: '5', created_at: later, body: 'DEMO-91 is unblocked.' })
   expect((await card()).hold).toBeNull()

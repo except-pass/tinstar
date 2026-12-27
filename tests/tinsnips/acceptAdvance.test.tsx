@@ -131,10 +131,6 @@ class ControlledClient implements TinSnipsClient {
     return this.loadCardImpl(cardId)
   }
 
-  refreshEvidence(cardId: string): Promise<CardAnswer> {
-    return this.loadCardImpl(cardId)
-  }
-
   skip(input: SkipInput): Promise<CardReceipt> {
     this.skipCalls.push(input)
     return this.skipImpl(input)

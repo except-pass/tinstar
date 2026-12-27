@@ -124,10 +124,6 @@ class PartIClient implements TinSnipsClient {
     return { card: makeDetail(cardId, `Detail for ${cardId}`) }
   }
 
-  async refreshEvidence(cardId: string): Promise<CardAnswer> {
-    return this.loadCard(cardId)
-  }
-
   async skip(_input: SkipInput): Promise<CardReceipt> {
     return { id: _input.cardId, destination: 'To Do', result: 'skipped', receipt: null, reason: null }
   }

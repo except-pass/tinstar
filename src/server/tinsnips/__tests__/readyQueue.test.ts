@@ -10,6 +10,7 @@ import { TinsnipsApi } from '../api'
 import { MemoryCardSource } from '../source'
 import { TinsnipsStore } from '../store'
 import { SnapshotKeeper } from '../snapshot'
+import { seedAutomaticResult } from './liveApi'
 
 const roots: string[] = []
 const servers: Server[] = []
@@ -31,7 +32,7 @@ it('returns the first queue content under two seconds with 100 slow cards', asyn
   process.env.TINSTAR_CONFIG_HOME = root
   await writeFile(join(root, 'config.json'), JSON.stringify({
     ask: { ownerLogins: ['demo-owner'], bridgeToken: 'x'.repeat(32) },
-    tinsnips: { liveActions: false },
+    tinsnips: { liveActions: false, intake: true },
   }))
   const template = TINSNIPS_API_FIXTURE_V1.cards[1]!
   const packets = Array.from({ length: 100 }, (_, index) => {
@@ -44,13 +45,10 @@ it('returns the first queue content under two seconds with 100 slow cards', asyn
   })
   const store = new TinsnipsStore(join(root, 'live.sqlite'))
   stores.push(store)
-  const released: Record<string, string> = {}
   for (const packet of packets.slice(0, 2)) {
     const verdict = { ...template.verdict!, review_cycle_id: packet.review_cycle_id, packet_version: packet.packet_version }
-    store.saveVerdict(packet.card_key, verdict)
-    released[packet.card_key] = verdict.logged_at
+    seedAutomaticResult(store, packet, verdict)
   }
-  await writeFile(join(root, 'released.json'), JSON.stringify(released))
   const source = new MemoryCardSource('live', packets)
   const read = source.readPacket.bind(source)
   source.readPacket = async target => {
@@ -59,7 +57,7 @@ it('returns the first queue content under two seconds with 100 slow cards', asyn
   }
   const isolated = new TinsnipsStore(join(root, 'isolated.sqlite'))
   stores.push(isolated)
-  const api = new TinsnipsApi(source, new MemoryCardSource('isolated', []), store, root, isolated)
+  const api = new TinsnipsApi(source, new MemoryCardSource('isolated', []), store, root, isolated, undefined, { intake: { reviewsEnabled: false } })
   const server = createServer((req, res) => {
     void api.handle(req, res).then(handled => { if (!handled) { res.writeHead(404); res.end() } })
   })
@@ -69,25 +67,23 @@ it('returns the first queue content under two seconds with 100 slow cards', asyn
   seedOriginAllowlist(port)
   const started = Date.now()
   const body = tinsnipsQueueOkSchema.parse(await (await fetch(`http://127.0.0.1:${port}/api/tinsnips/queue`, { headers: ownerHeaders })).json())
+  const { data: { cards } } = body
   expect(Date.now() - started).toBeLessThan(2000)
-  expect(body.data.cards).toHaveLength(100)
-  expect(body.data.cards.filter(card => card.bucket !== 'gathering')).toHaveLength(2)
-  expect(body.data.cards.find(card => card.card_key === 'DEMO-300')?.card_title).toBe('Sample card 1')
-  expect(body.data.cards.find(card => card.card_key === 'DEMO-399')).toMatchObject({
-    card_title: 'Sample card 100', bucket: 'gathering', packet_version: null,
-  })
+  expect(cards).toHaveLength(2)
+  expect(cards.every(card => card.eligible)).toBe(true)
+  expect(cards.find(card => card.card_key === 'DEMO-300')?.card_title).toBe('Sample card 1')
 })
 
 it('gives the last saved queue at once after a restart and refreshes behind it', async () => {
   const root = await mkdtemp(join(tmpdir(), 'tinsnips-restart-'))
   roots.push(root)
   process.env.TINSTAR_CONFIG_HOME = root
+  await writeFile(join(root, 'config.json'), JSON.stringify({ tinsnips: { intake: true } }))
   const packet = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[1]!.packet)
   const verdict = TINSNIPS_API_FIXTURE_V1.cards[1]!.verdict!
-  await writeFile(join(root, 'released.json'), JSON.stringify({ [packet.card_key]: verdict.logged_at }))
   const store = new TinsnipsStore(join(root, 'live.sqlite'))
   stores.push(store)
-  store.saveVerdict(packet.card_key, verdict)
+  seedAutomaticResult(store, packet, verdict)
   const source = new MemoryCardSource('live', [packet])
   const first = new SnapshotKeeper(store, () => false, undefined, root)
   const saved = await first.queue(source)
@@ -110,23 +106,19 @@ it('gives the last saved queue at once after a restart and refreshes behind it',
   expect(reads).toBe(1)
 })
 
-it.each([false, true])('rechecks the release and saved result on cached reads, restart %s', async restart => {
+it.each([false, true])('rechecks the intake result on cached reads, restart %s', async restart => {
   const root = await mkdtemp(join(tmpdir(), 'tinsnips-release-'))
   roots.push(root)
+  await writeFile(join(root, 'config.json'), JSON.stringify({ tinsnips: { intake: true } }))
   const { packet, verdict } = TINSNIPS_API_FIXTURE_V1.cards[1]!
   const store = new TinsnipsStore(':memory:')
   stores.push(store)
-  store.saveVerdict(packet.card_key, verdict!)
+  seedAutomaticResult(store, packet, verdict!)
   const source = new MemoryCardSource('live', [packet])
   const keeper = () => new SnapshotKeeper(store, () => false, undefined, root)
   const first = keeper()
-  const release = () => writeFile(join(root, 'released.json'), JSON.stringify({ [packet.card_key]: verdict!.logged_at }))
-  await release()
-  expect((await first.queue(source)).answer.counts.recommended).toBe(1)
-  await writeFile(join(root, 'released.json'), '{}')
+  expect((await first.queue(source)).answer.topics).toHaveLength(1)
+  seedAutomaticResult(store, packet, { ...verdict!, logged_at: '2026-12-23T00:00:00Z', card_kind: 'visual' })
   expect((await (restart ? keeper() : first).queue(source)).answer.counts.gathering).toBe(1)
-  await release()
-  await first.queue(source, { wait: true })
-  store.saveVerdict(packet.card_key, { ...verdict!, logged_at: '2026-12-23T00:00:00Z' })
-  expect((await (restart ? keeper() : first).queue(source)).answer.counts.gathering).toBe(1)
+  expect((await (restart ? keeper() : first).queue(source, { wait: true })).answer.counts.needs_input).toBe(1)
 })

@@ -34,7 +34,7 @@ it.each<[string, Record<string, unknown>]>([
 ])('does not accept the card when %s', { timeout: 15000 }, async (_name, patch) => {
   const { jira, check, row, card, accept: tap } = await importedCard()
   await check(patch)
-  expect((await row()).eligible).toBe(false)
+  expect((await row())?.eligible ?? false).toBe(false)
   expect((await card()).eligible).toBe(false)
   expect(await tap()).toBe('CONFLICT')
   expect(jira.moved).toEqual([])
@@ -42,7 +42,10 @@ it.each<[string, Record<string, unknown>]>([
 
 it('leaves a point that is kept for the owner to the owner, and never offers the card with others', { timeout: 15000 }, async () => {
   const { check, row } = await importedCard()
-  await check({ plan: [point('P-01'), { ...point('P-02'), owner_reserved: 'Look at it yourself.' }] })
+  await check({
+    plan: [point('P-01'), { ...point('P-02'), owner_reserved: 'Look at it yourself.' }],
+    recommendation: { action: 'needs_owner', eligible: false, intent: 'Owner checks P-02.', destination: 'Done', blockers: [], remaining_question: 'Look at it yourself.', unmet_criterion_ids: ['P-02'] },
+  })
   expect(await row()).toMatchObject({ bucket: 'needs_input', eligible: false })
 })
 
@@ -50,7 +53,7 @@ it('does not use a plan that misses a point of the card', { timeout: 15000 }, as
   const { jira, check, row, card, accept: tap } = await importedCard()
   jira.description = '## Acceptance criteria\n- AC-01: Show the timer'
   await check()
-  expect((await row()).eligible).toBe(false)
+  expect((await row())?.eligible ?? false).toBe(false)
   expect((await card()).packet.plan.map(item => item.criterion_id)).toEqual(['AC-01'])
   expect(await tap()).toBe('CONFLICT')
 })
@@ -60,6 +63,6 @@ it('does not accept the card while it is on hold', async () => {
   await check()
   expect((await row()).eligible).toBe(true)
   jira.comments.push({ ...jira.comments[0], id: '2', body: 'On hold until DEMO-9 is done.', created: '2026-01-01T09:00:00.000Z' })
-  expect((await row()).eligible).toBe(false)
+  expect((await row())?.eligible ?? false).toBe(false)
   expect(await tap()).toBe('CONFLICT')
 })

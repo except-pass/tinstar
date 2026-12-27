@@ -11,6 +11,7 @@ import { seedOriginAllowlist } from '../../api/originAllowlist'
 import { TinsnipsApi } from '../api'
 import { MemoryCardSource, packetFromCopy } from '../source'
 import { TinsnipsStore } from '../store'
+import { seedAutomaticResult } from './liveApi'
 
 const roots: string[] = []
 const servers: Server[] = []
@@ -30,7 +31,7 @@ async function startApi() {
   roots.push(root)
   await writeFile(join(root, 'config.json'), JSON.stringify({
     ask: { ownerLogins: ['demo-owner'], bridgeToken: 'x'.repeat(32) },
-    tinsnips: { liveActions: false },
+    tinsnips: { liveActions: false, intake: true },
   }))
   process.env.TINSTAR_CONFIG_HOME = root
   const store = new TinsnipsStore(join(root, 'tinsnips.sqlite'))
@@ -48,6 +49,8 @@ async function startApi() {
     liveStore,
     root,
     store,
+    undefined,
+    { intake: { reviewsEnabled: false } },
   )
   const server = createServer((req, res) => {
     void api.handle(req, res).then(handled => {
@@ -110,7 +113,7 @@ describe('TinSnips queue and card source', () => {
     roots.push(root)
     await writeFile(join(root, 'config.json'), JSON.stringify({
       ask: { ownerLogins: ['demo-owner'], bridgeToken: 'x'.repeat(32) },
-      tinsnips: { liveActions: false },
+      tinsnips: { liveActions: false, intake: true },
     }))
     process.env.TINSTAR_CONFIG_HOME = root
     const store = new TinsnipsStore(join(root, 'tinsnips.sqlite'))
@@ -120,6 +123,9 @@ describe('TinSnips queue and card source', () => {
       new MemoryCardSource('isolated', []),
       store,
       root,
+      undefined,
+      undefined,
+      { intake: { reviewsEnabled: false } },
     )
     const server = createServer((req, res) => {
       void api.handle(req, res).then(handled => {
@@ -169,14 +175,12 @@ it('reuses unchanged card copies across searches while refreshing edited cards',
   const root = await mkdtemp(join(tmpdir(), 'tinsnips-copies-'))
   roots.push(root)
   process.env.TINSTAR_CONFIG_HOME = root
+  await writeFile(join(root, 'config.json'), JSON.stringify({ tinsnips: { intake: true } }))
   const store = new TinsnipsStore(':memory:')
   stores.push(store)
   const cards = TINSNIPS_API_FIXTURE_V1.cards.slice(0, 2)
   const packets = cards.map(row => row.packet)
-  for (const card of cards) if (card.verdict) store.saveVerdict(card.packet.card_key, card.verdict)
-  await writeFile(join(root, 'released.json'), JSON.stringify(Object.fromEntries(
-    cards.filter(card => card.verdict).map(card => [card.packet.card_key, card.verdict!.logged_at]),
-  )))
+  for (const card of cards) if (card.verdict) seedAutomaticResult(store, card.packet, card.verdict)
   const source = new MemoryCardSource('live', packets)
   const listed = await source.listReviewCards()
   const targets = listed.targets.map(target => ({ ...target, lastEdited: 'first' }))
@@ -232,13 +236,10 @@ it('reports a malformed server answer with only the key and field path', async (
 })
 
 it('returns the count before two concurrent reads finish and shares them with GET', async () => {
-  const { base, source, liveStore, root } = await startApi()
+  const { base, source, liveStore } = await startApi()
   for (const card of TINSNIPS_API_FIXTURE_V1.cards) {
-    if (card.verdict) liveStore.saveVerdict(card.packet.card_key, card.verdict)
+    if (card.verdict) seedAutomaticResult(liveStore, card.packet, card.verdict)
   }
-  await writeFile(join(root, 'released.json'), JSON.stringify(Object.fromEntries(
-    TINSNIPS_API_FIXTURE_V1.cards.filter(card => card.verdict).map(card => [card.packet.card_key, card.verdict!.logged_at]),
-  )))
   const read = source.readPacket.bind(source)
   const list = vi.spyOn(source, 'listReviewCards')
   let release!: () => void
@@ -257,29 +258,22 @@ it('returns the count before two concurrent reads finish and shares them with GE
     expect(reads.mock.calls.length).toBe(TINSNIPS_API_FIXTURE_V1.cards.length)
   })
   expect(list).toHaveBeenCalledTimes(1)
-  expect((await fetch(url, { headers: ownerHeaders })).status).toBe(200)
+  const get = tinsnipsQueueOkSchema.parse(await (await fetch(url, { headers: ownerHeaders })).json())
   await vi.waitFor(() => {
-    expect(reads.mock.calls.length).toBe(TINSNIPS_API_FIXTURE_V1.cards.length * 3)
+    expect(reads.mock.calls.length).toBe(TINSNIPS_API_FIXTURE_V1.cards.length * 2 + get.data.cards.length)
   })
 })
 
 it('keeps picture bytes out of the queue, sizes a private poster once and checks access on every read', async () => {
   const { default: sharp } = await import('sharp')
-  const { source, base, liveStore, root } = await startApi()
+  const { source, base, liveStore } = await startApi()
   const ready = TINSNIPS_API_FIXTURE_V1.cards.find(item => item.packet.card_key === 'DEMO-202')!
-  liveStore.saveVerdict('DEMO-202', ready.verdict!)
-  await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': ready.verdict!.logged_at }))
+  const readPacketObj = structuredClone(ready.packet)
+  readPacketObj.evidence[0]!.source = { kind: 'jira_attachment', id: '42', url: null }
+  readPacketObj.evidence[0]!.media[0]!.kind = 'image'
+  source.replace([readPacketObj])
+  seedAutomaticResult(liveStore, readPacketObj, ready.verdict!)
   const picture = await sharp({ create: { width: 800, height: 400, channels: 3, background: 'blue' } }).png().toBuffer()
-  const read = source.readPacket.bind(source)
-  source.readPacket = async target => {
-    const packet = await read(target)
-    if (target.key === 'DEMO-202') {
-      const evidence = packet.evidence[0]!
-      evidence.source = { kind: 'jira_attachment', id: '42', url: null }
-      evidence.media[0]!.kind = 'image'
-    }
-    return packet
-  }
   const open = vi.spyOn(source, 'openMedia').mockResolvedValue({ status: 200, body: picture, headers: {}, closedReason: null })
   const descriptor = { media_id: '42', filename: 'sample.png', card_key: 'DEMO-202', mime_type: 'image/png',
     current: true, access: 'available' as const, access_reason: null, size_bytes: picture.length, duration_s: null, media_url: '/picture' }
@@ -302,41 +296,22 @@ it('keeps picture bytes out of the queue, sizes a private poster once and checks
   expect((await get()).status).toBe(403)
 })
 
-it('resumes only current saved reviews and remembers versions with no clip to produce', async () => {
-  const { api, liveStore, source, root } = await startApi()
-  const card = TINSNIPS_API_FIXTURE_V1.cards.find(item => item.packet.card_key === 'DEMO-202')!
-  liveStore.saveVerdict(card.packet.card_key, card.verdict!)
-  await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': card.verdict!.logged_at }))
-  liveStore.saveVerdict('DEMO-201', { ...card.verdict!, packet_version: 'old' })
-  source.listMedia = async () => []
-  const make = vi.spyOn(api.clips.service, 'make')
-  await api.resumeClips()
-  expect(make).toHaveBeenCalledTimes(1)
-  expect(make.mock.calls[0]![0].packet.card_key).toBe('DEMO-202')
-  await api.resumeClips()
-  expect(make).toHaveBeenCalledTimes(1)
-  expect(api.clips.service.madeFor('DEMO-202', 'changed')).toBe(false)
-})
-
 it('honours a blocker comment in queue and detail without overriding the card’s own hold', async () => {
-  const { source, base, liveStore, root } = await startApi()
-  await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': TINSNIPS_API_FIXTURE_V1.cards[1]!.verdict!.logged_at }))
+  const { source, base, liveStore } = await startApi()
   const card = structuredClone(TINSNIPS_API_FIXTURE_V1.cards.find(item => item.packet.card_key === 'DEMO-202')!)
   const text = 'Blocked by DEMO-99.'
   card.packet.evidence.push(demoComment('7', text))
   source.replace([card.packet])
-  liveStore.saveVerdict(card.packet.card_key, card.verdict!)
+  seedAutomaticResult(liveStore, card.packet, card.verdict!)
   const read = async (path: string) => (await (await fetch(base + '/api/tinsnips/' + path, { headers: ownerHeaders })).json()).data
-  const expected = { hold: { kind: 'blocker', text }, eligible: false, destination: null, bucket: 'needs_input' }
-  expect((await read('queue')).cards[0]).toMatchObject(expected)
-  expect(await read('card/DEMO-202?wait=1')).toMatchObject(expected)
+  expect((await read('queue')).cards.filter((c: { card_key: string }) => c.card_key === 'DEMO-202')).toEqual([])
+  expect(await read('card/DEMO-202?wait=1')).toMatchObject({ hold: { kind: 'blocker', text }, eligible: false, destination: null })
   vi.spyOn(source, 'readHold').mockResolvedValue({ kind: 'decision', text: 'Which colour?' })
   expect((await read('card/DEMO-202?wait=1')).hold.kind).toBe('decision')
 })
 
 it('uses only labelled context or the saved review for the two story headings', async () => {
-  const { source, base, liveStore, root } = await startApi()
-  await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': TINSNIPS_API_FIXTURE_V1.cards[1]!.verdict!.logged_at }))
+  const { source, base, liveStore } = await startApi()
   const card = TINSNIPS_API_FIXTURE_V1.cards.find(item => item.packet.card_key === 'DEMO-202')!
   vi.spyOn(source, 'readFacts').mockResolvedValue({
     description: 'These rows overlap. The timer is unrelated.', area: null, card_url: null, parent: null,
@@ -345,30 +320,23 @@ it('uses only labelled context or the saved review for the two story headings', 
     base + '/api/tinsnips/card/DEMO-202', { headers: ownerHeaders },
   )).json()).data.presentation!.context
   expect(await context()).toMatchObject({ from_card: 'These rows overlap. The timer is unrelated.', problem: 'Not recorded' })
-  liveStore.saveVerdict(card.packet.card_key, { ...card.verdict!, problem: 'Rows overlap.', asked_for: 'Increase row spacing.' })
+  seedAutomaticResult(liveStore, card.packet, { ...card.verdict!, problem: 'Rows overlap.', asked_for: 'Increase row spacing.' })
   expect(await context()).toMatchObject({ problem: 'Rows overlap.', original_design_intent: 'Increase row spacing.' })
   expect((await context()).from_card).toBeUndefined()
 })
 
-it('shows only the released live result even across cached queue reads', async () => {
-  const { base, source, liveStore, root } = await startApi()
+it('shows only current intake live results even across cached queue reads', async () => {
+  const { base, source, liveStore } = await startApi()
   const { packet, verdict } = TINSNIPS_API_FIXTURE_V1.cards[0]!
   source.replace([packet])
   liveStore.saveVerdict(packet.card_key, verdict!)
-  const row = async () => tinsnipsQueueOkSchema.parse(await (await fetch(base + '/api/tinsnips/queue', { headers: ownerHeaders })).json()).data.cards[0]
-  const hidden = { bucket: 'gathering', eligible: false, remaining_question: null, destination: null, owner_question: null }
-  expect(await row()).toMatchObject(hidden)
-  await writeFile(join(root, 'released.json'), '{}')
-  expect(await row()).toMatchObject(hidden)
-  await writeFile(join(root, 'released.json'), JSON.stringify({ [packet.card_key]: verdict!.logged_at }))
-  const released = tinsnipsQueueOkSchema.parse(await (await fetch(base + '/api/tinsnips/queue?wait=1', { headers: ownerHeaders })).json()).data.cards[0]
+  const queueCards = async () => tinsnipsQueueOkSchema.parse(await (await fetch(base + '/api/tinsnips/queue?wait=1', { headers: ownerHeaders })).json()).data.cards
+  expect(await queueCards()).toEqual([])
+  seedAutomaticResult(liveStore, packet, verdict!)
+  const released = (await queueCards())[0]
   expect(released).toMatchObject({ bucket: 'needs_input', owner_question: verdict!.recommendation.remaining_question })
-  liveStore.saveVerdict(packet.card_key, { ...verdict!, logged_at: '2026-12-23T12:00:00Z' })
-  vi.spyOn(source, 'readHold').mockResolvedValue({ kind: 'decision', text: 'Which lamp?' })
-  const stale = tinsnipsQueueOkSchema.parse(await (await fetch(base + '/api/tinsnips/queue?wait=1', { headers: ownerHeaders })).json()).data.cards[0]
-  expect(stale).toMatchObject(hidden)
-  const card = await (await fetch(base + '/api/tinsnips/card/' + packet.card_key, { headers: ownerHeaders })).json()
-  expect(card.data).toMatchObject({ bucket: 'gathering', verdict: null, decision: null, hold: null, chapters: [] })
+  const card = await (await fetch(base + '/api/tinsnips/card/' + packet.card_key + '?wait=1', { headers: ownerHeaders })).json()
+  expect(card.data).toMatchObject({ bucket: 'needs_input', owner_note: { asked_for: expect.any(String) } })
 })
 
 it('leaves TEST CARD titles out of the live list and its counts', async () => {
@@ -377,15 +345,25 @@ it('leaves TEST CARD titles out of the live list and its counts', async () => {
   process.env.TINSTAR_CONFIG_HOME = root
   const store = new TinsnipsStore(':memory:')
   stores.push(store)
-  const packets = structuredClone(TINSNIPS_API_FIXTURE_V1.cards.map(card => card.packet))
+  const packets = structuredClone(TINSNIPS_API_FIXTURE_V1.cards.slice(1, 3).map(card => card.packet))
+  for (const card of TINSNIPS_API_FIXTURE_V1.cards.slice(1, 3)) {
+    const packet = packets.find(p => p.card_key === card.packet.card_key)!
+    if (card.verdict) seedAutomaticResult(store, packet, card.verdict)
+  }
   packets[0]!.card_title = 'TEST CARD hide from the live list'
   const { buildQueueAnswer } = await import('../queue')
   const live = await buildQueueAnswer({
-    source: new MemoryCardSource('live', packets), store, liveActions: false, root,
+    source: new MemoryCardSource('live', packets), store, liveActions: false, root, intakeEnabled: true,
   })
   expect(live.cards.some(card => card.card_title.startsWith('TEST CARD'))).toBe(false)
   expect(live.cards).toHaveLength(packets.length - 1)
-  expect(live.counts.needs_input + live.counts.recommended + live.counts.gathering).toBe(live.cards.length)
+  const topicCardsCount = live.topics.reduce((sum, topic) => sum + topic.cards.length, 0)
+  expect(live.counts.needs_input + live.counts.recommended + live.counts.gathering + topicCardsCount).toBe(live.cards.length)
+  const liveOff = await buildQueueAnswer({
+    source: new MemoryCardSource('live', packets), store, liveActions: false, root, intakeEnabled: false,
+  })
+  expect(liveOff.cards).toEqual([])
+  expect(liveOff.topics).toEqual([])
   const isolated = await buildQueueAnswer({
     source: new MemoryCardSource('isolated', packets), store, liveActions: false, root,
   })

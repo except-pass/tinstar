@@ -71,9 +71,6 @@ export async function startPilot(page: string, port: number, results?: string, r
     const sample = createSamples(root, isolated)
     const api = new TinsnipsApi(source, sample, live, root, isolated, undefined, { test: copy?.identity })
     apiRef = api
-    if (savedReviews && live.db.prepare('SELECT 1 FROM verdicts LIMIT 1').get()) {
-      void api.resumeClips().catch(() => console.error('Could not resume saved review clips.'))
-    }
     if (api.intake) {
       void api.refreshIntakeFromBoard()
       pilotTimer = setInterval(() => {

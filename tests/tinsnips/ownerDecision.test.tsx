@@ -14,8 +14,8 @@ function show(question: string, extra: object = {}, change: Partial<(typeof TINS
   const { card } = mapCardAnswer({ ...answer, ...change })
   const none = vi.fn()
   render(<DetailView card={card} gathering={false} sample actionsEnabled changedMeanwhile={false} stagedApproval={false}
-    restore={null} busy={false} actionError={null} receiptMessage={null} refreshing={false} onClose={none} onSkip={none}
-    onApprove={none} onStageApproval={none} onRefreshEvidence={none} onLeaveForEvidence={none} onRestoreUsed={none} />)
+    restore={null} busy={false} actionError={null} receiptMessage={null} onClose={none} onSkip={none}
+    onApprove={none} onStageApproval={none} onLeaveForEvidence={none} onRestoreUsed={none} />)
   fireEvent.click(screen.getByText('more'))
   return screen.queryByRole('heading', { name: 'Your decision' })?.parentElement ?? null
 }

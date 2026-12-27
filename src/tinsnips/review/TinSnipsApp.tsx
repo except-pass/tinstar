@@ -60,12 +60,6 @@ const cardOpenInAnswer = (answer: QueueAnswer, cardId: string) =>
 const topicFreezeReady = (answer: QueueAnswer | null, group: TopicGroup) =>
   Boolean(answer && !answer.refreshing && !answer.topicsReading && !group.reading && group.cards.length > 0)
 
-function intentFor<T>(ref: { current: { key: string; value: T } | null }, input: unknown, create: () => T) {
-  const key = JSON.stringify(input)
-  if (ref.current?.key !== key) ref.current = { key, value: create() }
-  return ref.current.value
-}
-
 function approvalIds(): ApproveIntent {
   return { selectionOperationId: newOperationId(), approveOperationId: newOperationId() }
 }
@@ -250,7 +244,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     setMessages(lines => [...lines, line])
   }, [])
   const dismiss = useCallback((line: Message) => setMessages(lines => lines.filter(item => item !== line)), [])
-  const [refreshing, setRefreshing] = useState(false)
   const [stagedApproval, setStagedApproval] = useState(false)
   const [restore, setRestore] = useState<PlaybackSnapshot | null>(null)
   const [changedMeanwhile, setChangedMeanwhile] = useState(false)
@@ -413,7 +406,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     movedOn.current = false
     approveTap.changed()
   }, [detailReady, current?.id])
-  const refreshIntent = useRef<{ key: string; value: string } | null>(null)
   const runsUnderWay = useRef(new Set<string>())
   const versionReloadFor = useRef<string | null>(null)
   const restored = useRef(false)
@@ -1165,8 +1157,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }, [client, current?.id, queue, modalBusy])
 
   useEffect(() => {
-    refreshIntent.current = null
-    setRefreshing(false)
     setCardError(null)
     setSkipError(null)
     setStagedApproval(false)
@@ -2066,7 +2056,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           busy={modalBusy}
           actionError={cardError}
           receiptMessage={messageList}
-          refreshing={refreshing}
           pendingBanner={detailPendingBanner}
           sessionAutoplay={clipSessionStarted}
           onPlaybackStarted={() => setClipSessionStarted(true)}
@@ -2101,29 +2090,6 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             liveActionAllowed: current?.liveActionAllowed,
             area: detail.area,
           }, newOperationId()), true)}
-          onRefreshEvidence={() => {
-            if (!detailReady || !detail) return
-            const operationId = intentFor(refreshIntent, [detail.id, detail.packetVersion], newOperationId)
-            navigation.current++
-            setRefreshing(true)
-            setCardError(null)
-            void client.refreshEvidence(detail.id, operationId).then((answer) => {
-              if (reviewRef.current.card?.id !== detail.id) return
-              refreshIntent.current = null
-              const card = answer.card
-              if (setDetail(card)) setChangedMeanwhile(true)
-              if (card.reviewRun.state !== 'running') void refreshQueue()
-            }).catch((err: unknown) => {
-              if (reviewRef.current.card?.id !== detail.id) return
-              if (cardMissing(err)) {
-                forgetCard(detail.id)
-                setDetail(null)
-              }
-              setCardError(errorMessage(err, 'Could not refresh evidence.'))
-            }).finally(() => {
-              if (reviewRef.current.card?.id === detail.id) setRefreshing(false)
-            })
-          }}
           onOpenEvidence={() => { navigation.current++ }}
           onLeaveForEvidence={(snapshot) => {
             navigation.current++

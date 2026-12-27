@@ -4,7 +4,6 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { getConfigRoot } from '../configRoot'
 import { askConfigSchema } from '../ask/routes'
-import { readReleases } from './openPoints'
 
 export const TINSNIPS_OWNER_PATH = 'tinsnips-owner' as const
 
@@ -97,8 +96,4 @@ export async function loadTinsnipsConfig(root = getConfigRoot()): Promise<Loaded
   } catch {
     return parseLoadedConfig({})
   }
-}
-
-export function releasedResults(root = getConfigRoot()): Record<string, string> {
-  return readReleases(root).results
 }

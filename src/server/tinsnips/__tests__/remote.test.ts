@@ -7,6 +7,7 @@ import { INSPECTOR_VERDICT_SCHEMA } from '../../inspector/reviewer/types'
 import { importVerdicts } from '../import'
 import { configuredSource, packetFromCopy, RemoteTinStarSource } from '../source'
 import { TinsnipsStore } from '../store'
+import { seedAutomaticResult } from './liveApi'
 
 it('reads remote contract and media, handles ignored Range, and keeps an edited report stale', async () => {
   const root = await mkdtemp(join(tmpdir(), 'review-copy-'))
@@ -15,7 +16,7 @@ it('reads remote contract and media, handles ignored Range, and keeps an edited 
   const at = '2026-01-01T00:00:00Z'
   const key = 'DEMO-51'
   const card = { projectName: 'Board', key, id: 'record', name: 'Timer', updated_at: at, status: 'Ready for Review',
-    blocker: null, decision_questions: [], description: 'AC-01: Display the timer' }
+    blocker: null, decision_questions: [], description: '## Acceptance criteria\n- AC-01: Display the timer' }
   const record = { card, comments: [{ id: '1', body: 'Independent check: PASS AC-01 Build: abc. All rows.', created_at: at }],
     implementation_contract: { outcome: 'available', manifest: { version: '1', hash: 'original-contract' } } }
   const attachments = [{ id: '21', filename: 'timer.mp4', mime_type: 'video/mp4', size: 10, created_at: at, author: null }]
@@ -52,32 +53,47 @@ it('reads remote contract and media, handles ignored Range, and keeps an edited 
     await mkdir(join(root, 'cards'))
     await writeFile(join(root, 'cards', key + '.json'), JSON.stringify(copy))
     const verdict = { schema: INSPECTOR_VERDICT_SCHEMA, card_key: key, review_cycle_id: packet.review_cycle_id,
-      recommendation: packet.recommendation, proposed_verb: 'Gather Evidence', proposed_next_status: card.status,
+      recommendation: { action: 'accept' as const, destination: 'Done' as const, eligible: true, blockers: [], remaining_question: null, unmet_criterion_ids: [], intent: 'Accept timer.' },
+      proposed_verb: 'Accept Final', proposed_next_status: 'Done',
       problem: 'The timer disappears.', asked_for: 'Keep the timer visible.',
-      short_reason: 'More proof needed.', exact_consequence: 'Stays open.', findings: packet.findings,
+      short_reason: 'All rows visible.', exact_consequence: 'Moves to Done.',
+      findings: [{ criterion_id: 'AC-01', state: 'pass' as const, basis: 'independent' as const, verifier: 'inspector:sample', checked_at: at, evidence_ids: ['opened-1'], note: 'Verified.' }],
+      opened_evidence: [{ evidence_id: 'opened-1', criterion_ids: ['AC-01'], source: { kind: 'recording' as const, id: 'opened-1', url: null }, captured_at: at,
+        environment: 'lab', role: 'inspector', build_revision: packet.build.revision, reported_by: 'inspector:sample', basis: 'independent' as const,
+        observation: 'All rows.', access: { status: 'available' as const, reason: null }, media: [] }],
       proof_links: [], falsifying_tests: [], effort_saved_estimate: 'None',
       exception_record: { needed: false, key_question: null, proposed_next_action: null },
       logged_at: at, model: 'sample', sandbox: 'read-only',
-      owner_note: { asked_for: 'Keep the timer visible.', got: 'The timer disappears.', not_perfect: null, question: 'Accept this?', more: 'More proof needed.' } }
+      owner_note: { asked_for: 'Keep the timer visible.', got: 'All rows visible.', not_perfect: null, question: 'Accept this?', more: 'More proof needed.' } }
     await writeFile(join(root, 'results.jsonl'), JSON.stringify({ ...verdict, verdict, build_revision: packet.build.revision }))
     const reads = vi.spyOn(source, 'readPacket')
     const lists = vi.spyOn(source, 'listReviewCards')
     expect(await importVerdicts(root, store)).toMatchObject({ imported: 1 })
-    expect(store.latestVerdict(key)).toMatchObject({ problem: verdict.problem, asked_for: verdict.asked_for })
+    const saved = store.latestVerdict(key)!
+    expect(saved).toMatchObject({ problem: verdict.problem, asked_for: verdict.asked_for })
     expect(store.latestVerdict(key, 'another-record')).toBeNull()
     expect(await importVerdicts(root, store)).toMatchObject({ unchanged: 1 })
     expect(lists).not.toHaveBeenCalled()
     expect(reads).not.toHaveBeenCalled()
-    const queue = () => buildQueueAnswer({ source, store, released: { [key]: at }, liveActions: false })
+    seedAutomaticResult(store, packet, saved)
+    const queue = () => buildQueueAnswer({ source, store, liveActions: false, intakeEnabled: true })
     expect((await queue()).cards[0]?.verdict_currency).toBe('current')
     expect(reads).toHaveBeenCalledTimes(1)
     record.comments[0]!.body += ' Correction: only one row.'
-    expect((await queue()).cards[0]?.verdict_currency).toBe('stale')
+    expect((await queue()).cards).toEqual([])
     expect(reads).toHaveBeenCalledTimes(2)
     const parent = { state: 'assigned', title: 'Checkout', key: 'DEMO-11', url: null, note: 'Sample' }
     Object.assign(card, { initiative: parent })
+    const updatedPacket = await source.readPacket(target)
+    seedAutomaticResult(store, updatedPacket, {
+      ...saved, packet_version: updatedPacket.packet_version, comments_read: updatedPacket.comment_marks, logged_at: '2026-01-01T01:00:00Z',
+    })
     expect((await queue()).cards[0]?.area).toBe('Checkout')
     Object.assign(card, { epic: { ...parent, title: 'Order timer', key: 'DEMO-12' } })
+    const epicPacket = await source.readPacket(target)
+    seedAutomaticResult(store, epicPacket, {
+      ...saved, packet_version: epicPacket.packet_version, comments_read: epicPacket.comment_marks, logged_at: '2026-01-01T02:00:00Z',
+    })
     expect((await queue()).cards[0]?.area).toBe('Order timer')
   } finally {
     vi.unstubAllGlobals()

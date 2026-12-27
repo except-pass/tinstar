@@ -104,10 +104,6 @@ class Pass4Client implements TinSnipsClient {
     throw new Error('not used')
   }
 
-  async refreshEvidence(cardId: string): Promise<CardAnswer> {
-    return this.loadCard(cardId)
-  }
-
   async restoreSkip(): Promise<void> {}
 
   async approve(

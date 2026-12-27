@@ -29,8 +29,6 @@ export interface BulkRuleInput {
   inWork?: boolean
   /** True when intake already exhausted retries and moved the run to follow-up. */
   intakeFailedReason?: string | null
-  /** Optional open-point release override when present in legacy files. */
-  openPointDecision?: { text: string; destination: string; approvalText: string } | null
 }
 
 export type BulkRuleClassification =
@@ -227,7 +225,6 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
   const hasOwnerQuestion = Boolean(
     hold?.kind === 'decision'
     || decision
-    || input.openPointDecision
     || verdict.recommendation.action === 'needs_owner'
     || verdictExt.model_draft?.question_for === 'owner'
     || packet.plan.some(c => c.owner_reserved !== null)
@@ -252,7 +249,7 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
   }
 
   // Point 7: Fault reported by Inspector goes to follow-up BEFORE any owner question.
-  if (verdict.recommendation.action === 'return' && !input.openPointDecision) {
+  if (verdict.recommendation.action === 'return') {
     return {
       bucket: 'follow_up',
       eligible: false,
@@ -267,7 +264,7 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
   // Point 7: Missing proof goes to follow-up BEFORE any owner question.
   const hasOpenOrBlockedEvidence = packet.evidence_requests.some(item => item.state === 'open' || item.state === 'blocked')
   const proved = inspectorProvedAll(packet, verdict, null, secondLook)
-  if ((verdict.recommendation.action === 'gathering' || hasOpenOrBlockedEvidence || (!proved && verdict.recommendation.action === 'accept')) && !input.openPointDecision) {
+  if (verdict.recommendation.action === 'gathering' || hasOpenOrBlockedEvidence || (!proved && verdict.recommendation.action === 'accept')) {
     return {
       bucket: 'follow_up',
       eligible: false,
@@ -307,13 +304,13 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
 
   // Point 7 & 8: Real owner question (with complete proof) or verified visual/hard card -> Individual.
   if (hasOwnerQuestion || needsJudgmentKind) {
-    const dest = (input.openPointDecision?.destination ?? approvalDestination(verdict.recommendation.destination)) as 'Done' | 'Waiting for Prod Release' | null
+    const dest = approvalDestination(verdict.recommendation.destination) as 'Done' | 'Waiting for Prod Release' | null
     return {
       bucket: 'individual',
       eligible: false,
       destination: dest,
       ownerQuestion: ownerQuestionText,
-      openText: input.openPointDecision?.text ?? null,
+      openText: null,
       reason: oneSentence(verdict.recommendation.intent, packet.card_title),
       followUp: null,
     }

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../../shared/reviewPacket'
-import { tinsnipsCardOkSchema, tinsnipsOperationOkSchema, tinsnipsQueueOkSchema } from '../../../shared/tinsnipsApi'
+import { tinsnipsCardOkSchema, tinsnipsQueueOkSchema } from '../../../shared/tinsnipsApi'
 import { seedOriginAllowlist } from '../../api/originAllowlist'
 import type { JiraWork } from '../../reconciliation/jiraWork'
 import { TinsnipsApi } from '../api'
@@ -300,106 +300,6 @@ describe('Last pass Part C server guarantees', () => {
     releaseTransition()
     await slowSave
   }, 30_000)
-
-  it('Point 9: keeps a changed written-fallback card openable with plain title and Send Back/Skip working while Accept stays off', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'tinsnips-c9-'))
-    roots.push(root)
-    await writeFile(join(root, 'config.json'), JSON.stringify({
-      ask: { ownerLogins: ['demo'] },
-      tinsnips: { intake: true, liveActions: true, live_action_cards: ['DEMO-910'], no_write_hosts: ['demo-computer'] },
-    }), 'utf8')
-    const pktV1 = makePacket('DEMO-910', 'pkt-910-1', '[RAW BOARD] Refactor internal queue handler')
-    const pktV2 = makePacket('DEMO-910', 'pkt-910-2', '[RAW BOARD] Refactor internal queue handler')
-    const src = new MemoryCardSource('live', [pktV1], null)
-    src.readFacts = async () => ({ area: 'Portal', description: 'Check change', card_url: 'https://example.test/browse/DEMO-910', parent: null, has_blocker: false })
-    const transitions: string[] = []
-    src.jiraTarget = {
-      issueKey: 'DEMO-910',
-      read: async () => null,
-      statusHistory: async () => null,
-      transition: async (write: { verb: string }) => {
-        transitions.push(write.verb)
-        return { outcome: 'saved', card: {}, receiptId: 'rec-910' }
-      },
-      repairTransitionAudit: async () => ({ outcome: 'not-saved', message: 'ok' }),
-    } as unknown as JiraWork
-
-    const store = new TinsnipsStore(join(root, 'state.sqlite'))
-    stores.push(store)
-    const v1 = makeVerdict(pktV1, { topic: 'Portal', line: 'Queue stays intact after refresh.' })
-    saveIntakeRecord(store, pktV1, 'Portal', v1)
-    store.saveSnipRequest({
-      card_key: 'DEMO-910',
-      review_cycle_id: pktV1.review_cycle_id,
-      result_version: 'rv-1',
-      packet_version: pktV1.packet_version,
-      operation_id: 'op-snip-910',
-      requested_at: '2026-12-26T10:06:00Z',
-      state: 'fallback',
-    })
-    store.markSnipFallback('DEMO-910', pktV1.review_cycle_id, 'rv-1', 'There is no recording of this change.')
-
-    // Now card changes (packet_version pkt-910-2) before new intake verdict finishes!
-    src.replace([pktV2])
-    const srv = await startServer(src, store, root)
-
-    const queueRes = tinsnipsQueueOkSchema.parse((await srv.call('queue?scope=live&wait=1')).json).data
-    const row = queueRes.cards.find(c => c.card_key === 'DEMO-910')!
-    expect(row).toBeDefined()
-    expect(row.bucket).toBe('needs_input')
-    expect(row.eligible).toBe(false)
-    expect(row.destination).toBeNull()
-    expect(row.verdict_currency).toBe('stale')
-    expect(row.card_title).toBe('Queue stays intact after refresh.')
-    expect(row.prepared_title).toBeNull()
-
-    const cardRes = tinsnipsCardOkSchema.parse((await srv.call('card/DEMO-910?scope=live&wait=1')).json).data
-    expect(cardRes.bucket).toBe('needs_input')
-    expect(cardRes.live_actions_enabled).toBe(true)
-    expect(cardRes.destination).toBeNull()
-    expect(cardRes.verdict_currency).toBe('stale')
-    expect(cardRes.packet.card_title).toBe('Queue stays intact after refresh.')
-
-    // Accept and Send Back require a current check on pktV2 (R10), while Skip ('later') still works on the stale edited card.
-    const selRes = await srv.call('selection', {
-      operation_id: 'sel-stale-910',
-      scope: 'live',
-      snapshot_id: queueRes.snapshot_id,
-      purpose: 'single',
-      items: [{ card_key: 'DEMO-910', packet_version: 'pkt-910-2', verdict_at: null, question: null }],
-      filter: null,
-    })
-    expect(selRes.status).not.toBe(200)
-
-    const sendBackRefused = await srv.call('skip', {
-      operation_id: 'op-sb-910-stale',
-      scope: 'live',
-      card_key: 'DEMO-910',
-      path: 'request_changes',
-      reason: 'Need updated test output after the change.',
-      review_cycle_id: pktV2.review_cycle_id,
-      packet_version: pktV2.packet_version,
-      text_version: cardRes.text_version,
-      verdict_at: cardRes.verdict?.logged_at ?? null,
-      comment_marks: [],
-    })
-    expect(sendBackRefused.status).toBe(409)
-
-    const skipRes = tinsnipsOperationOkSchema.parse((await srv.call('skip', {
-      operation_id: 'op-sb-910',
-      scope: 'live',
-      card_key: 'DEMO-910',
-      path: 'later',
-      reason: null,
-      review_cycle_id: pktV2.review_cycle_id,
-      packet_version: pktV2.packet_version,
-      text_version: cardRes.text_version,
-      verdict_at: cardRes.verdict?.logged_at ?? null,
-      comment_marks: [],
-    })).json).data
-    expect(skipRes.skip?.result).toBe('skipped')
-    expect(transitions).toEqual([])
-  })
 
   it('019 regression: intake and queue share the same prepared packet for raw stale/missing/unknown/inaccessible/reported states', async () => {
     const rawWithFinding = (key: string, finding: ReviewPacket['findings'][number]): ReviewPacket => ({

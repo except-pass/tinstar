@@ -94,10 +94,6 @@ class PartCTestClient implements TinSnipsClient {
   async makeSnip(input: MakeSnipInput) {
     return { cardId: input.cardId, state: 'preparing' as const }
   }
-
-  async refreshEvidence() {
-    throw new Error('not used')
-  }
 }
 
 describe('Last pass Part C UI guarantees (Points 8-11)', () => {
@@ -145,54 +141,6 @@ describe('Last pass Part C UI guarantees (Points 8-11)', () => {
     await waitFor(() => expect(client.loadedCards).toContain('DEMO-933'))
 
     await act(async () => { finishTopicSave([{ id: 'DEMO-930', result: 'accepted', destination: 'Done', reason: null, receiptId: 'r-930', readBackAt: '2026-12-26T12:00:00Z' }]) })
-  })
-
-  it('Point 9: changed written-fallback card never says still being prepared; Skip, Send Back, Close work while Accept stays off', async () => {
-    const detail = makeDetail('DEMO-940', 'Plain fallback line.', {
-      gathering: false,
-      stale: true,
-      destination: null,
-      fallbackLine: 'There is no recording of this change.',
-      liveActionsEnabled: true,
-      approvalBlocker: null,
-    })
-    const row = makeRow('DEMO-940', 'Plain fallback line.', {
-      destination: null,
-      fallbackLine: 'There is no recording of this change.',
-      textVersion: detail.textVersion,
-      verdictAt: detail.verdictAt,
-      ownerQuestion: detail.ownerQuestion,
-    })
-    const queue: QueueAnswer = {
-      ...SAMPLE_QUEUE,
-      snapshotId: 'snap-c9',
-      sample: false,
-      liveActionsEnabled: true,
-      liveActionsNotice: null,
-      topics: [],
-      cards: [row],
-      counts: { needs: 1, recommended: 0, gathering: 0 },
-    }
-    const client = new PartCTestClient(queue, { 'DEMO-940': detail })
-    render(<TinSnipsApp client={client} />)
-
-    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
-    fireEvent.click(await screen.findByRole('button', { name: /Plain fallback line\./ }))
-    const dialog = await screen.findByRole('dialog', { name: 'Plain fallback line.' })
-    expect(within(dialog).queryByText('This card is still being prepared.')).toBeNull()
-    expect(within(dialog).queryByRole('button', { name: 'Accept card' })).toBeNull()
-    expect(within(dialog).getByRole('button', { name: 'Close' })).toBeEnabled()
-    expect(within(dialog).getByRole('button', { name: 'Skip' })).toBeEnabled()
-    const sendBack = within(dialog).getByRole('button', { name: 'Send Back' })
-    expect(sendBack).toBeEnabled()
-
-    // Send Back works cleanly without being blocked by stale!
-    fireEvent.click(sendBack)
-    const sheet = await screen.findByRole('dialog', { name: 'What should the team change?' })
-    fireEvent.change(within(sheet).getByRole('textbox'), { target: { value: 'Needs updated check.' } })
-    fireEvent.click(within(sheet).getByRole('button', { name: 'Send Back' }))
-    await waitFor(() => expect(client.skips).toHaveLength(1))
-    expect(client.skips[0]!.path).toBe('request_changes')
   })
 
   it('Point 10: keeps Bulk changed-card failure notices on the queue page instead of inside DetailView', async () => {

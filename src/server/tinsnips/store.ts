@@ -1259,6 +1259,29 @@ export class TinsnipsStore {
     `).run({ cardKey, loggedAt, cycle, version })
   }
 
+  /** Aligns an imported intake record with the live reader's identical card version. */
+  syncRenamedIntakeVerdict(cardKey: string, loggedAt: string, packet: ReviewPacket) {
+    const existing = this.db.prepare('SELECT version_key FROM intake_verdicts WHERE card_key = ? AND logged_at = ? LIMIT 1')
+      .get(cardKey, loggedAt) as { version_key: string } | undefined
+    if (!existing) return
+    const nextKey = intakeVersionKey(packet)
+    if (existing.version_key === nextKey) return
+    this.db.prepare(`
+      UPDATE OR REPLACE intake_verdicts
+      SET version_key = ?, review_cycle_id = ?, packet_version = ?, text_version = ?, comments_hash = ?,
+        verdict_json = json_set(verdict_json, '$.review_cycle_id', ?, '$.packet_version', ?),
+        second_look_json = CASE WHEN second_look_json IS NOT NULL
+          THEN json_set(second_look_json, '$.review_cycle_id', ?, '$.packet_version', ?)
+          ELSE NULL END
+      WHERE card_key = ? AND logged_at = ?
+    `).run(
+      nextKey, packet.review_cycle_id, packet.packet_version, textVersion(packet), commentsMarksHash(packet),
+      packet.review_cycle_id, packet.packet_version,
+      packet.review_cycle_id, packet.packet_version,
+      cardKey, loggedAt,
+    )
+  }
+
   isIntakeVerdict(cardKey: string, loggedAt: string): boolean {
     const row = this.db.prepare(`
       SELECT 1 AS found FROM intake_verdicts WHERE card_key = ? AND logged_at = ? LIMIT 1
@@ -1266,16 +1289,21 @@ export class TinsnipsStore {
     return Boolean(row?.found)
   }
 
-  latestVerdict(cardKey: string, cardId?: string, released?: Record<string, string>): ReviewerVerdictRef | null {
-    const row = this.db.prepare(`
-      SELECT payload FROM verdicts WHERE card_key = ? ORDER BY logged_at DESC LIMIT 1
-    `).get(cardKey) as { payload: string } | undefined
+  latestVerdict(cardKey: string, cardId?: string, intakeOnly = false): ReviewerVerdictRef | null {
+    const row = (intakeOnly
+      ? this.db.prepare(`
+        SELECT v.payload FROM verdicts v
+        WHERE v.card_key = ?
+          AND EXISTS (SELECT 1 FROM intake_verdicts iv WHERE iv.card_key = v.card_key AND iv.logged_at = v.logged_at)
+        ORDER BY v.logged_at DESC LIMIT 1
+      `)
+      : this.db.prepare(`
+        SELECT payload FROM verdicts WHERE card_key = ? ORDER BY logged_at DESC LIMIT 1
+      `)).get(cardKey) as { payload: string } | undefined
     if (!row) return null
     // Inspector opens files through an internal address that the page cannot use.
     const payload = rewriteVerdictAttachmentLinksJson(cardKey, row.payload)
     const verdict = JSON.parse(payload) as ReviewerVerdictRef
-    // A key reused for another record must not inherit the saved review.
-    if (released && released[cardKey] !== verdict.logged_at && !this.isIntakeVerdict(cardKey, verdict.logged_at)) return null
     if (cardId && verdict.saved_card_id && verdict.saved_card_id !== cardId) return null
     return verdict
   }

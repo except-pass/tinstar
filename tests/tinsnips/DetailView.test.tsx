@@ -45,9 +45,9 @@ describe('TinSnips detail screen', () => {
     const props = {
       gathering: false, sample: false, actionsEnabled: true, changedMeanwhile: false,
       stagedApproval: false, restore: null, busy: false, actionError: null,
-      receiptMessage: null, refreshing: false,
+      receiptMessage: null,
       onClose: vi.fn(), onSkip: vi.fn(), onApprove: vi.fn(), onStageApproval: vi.fn(),
-      onRefreshEvidence: vi.fn(), onLeaveForEvidence: vi.fn(), onRestoreUsed: vi.fn(),
+      onLeaveForEvidence: vi.fn(), onRestoreUsed: vi.fn(),
     }
     const { rerender } = render(<DetailView {...props} card={{ ...base, area: 'Portal' }} topic="Fleet portal" />)
     expect(screen.getByText('DEMO-201 · Fleet portal')).toBeInTheDocument()
@@ -71,9 +71,9 @@ describe('TinSnips detail screen', () => {
     const props = {
       gathering: false, sample: false, actionsEnabled: true, changedMeanwhile: false,
       stagedApproval: false, restore: null, busy: false, actionError: null,
-      receiptMessage: null, refreshing: false,
+      receiptMessage: null,
       onClose: vi.fn(), onSkip: vi.fn(), onApprove: vi.fn(), onStageApproval: vi.fn(),
-      onRefreshEvidence: vi.fn(), onLeaveForEvidence: vi.fn(), onRestoreUsed: vi.fn(),
+      onLeaveForEvidence: vi.fn(), onRestoreUsed: vi.fn(),
     }
 
     // 1. Shows the plain sentence as consistent title and ownerNote.got once under it.
@@ -112,7 +112,6 @@ describe('TinSnips detail screen', () => {
     expect(screen.queryByText('Worker report')).not.toBeInTheDocument()
     expect(screen.queryByText('Independent result')).not.toBeInTheDocument()
     expect(screen.getByText('Not checked')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Refresh evidence' })).toBeInTheDocument()
   })
 
   it('shows a prepared clip title and keeps the full card title under more', async () => {

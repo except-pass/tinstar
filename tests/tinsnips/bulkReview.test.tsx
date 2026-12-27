@@ -117,10 +117,6 @@ class BulkTestClient implements TinSnipsClient {
     }
   }
 
-  async refreshEvidence(cardId: string): Promise<CardAnswer> {
-    return this.loadCard(cardId)
-  }
-
   async skip(input: SkipInput): Promise<CardReceipt> {
     return { id: input.cardId, title: input.cardId, destination: null, result: 'skipped', reason: input.note, receipt: 'ok' }
   }

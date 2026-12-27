@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { IncomingMessage } from 'node:http'
 import {
-  tinsnipsReviewRequestSchema, tinsnipsReviewAnswerSchema, LIVE_ACTIONS_OFF_MESSAGE, tinsnipsApproveRequestSchema, tinsnipsOperationAnswerSchema,
+  tinsnipsReviewAnswerSchema, LIVE_ACTIONS_OFF_MESSAGE, tinsnipsApproveRequestSchema, tinsnipsOperationAnswerSchema,
   tinsnipsQueueAnswerSchema, tinsnipsSelectionAnswerSchema, tinsnipsSelectionRequestSchema,
   tinsnipsSkipRequestSchema, tinsnipsSnipAnswerSchema, tinsnipsSnipRequestSchema, type TinsnipsOperationAnswer, type TinsnipsScope,
   type TinsnipsSelectionAnswer, type TinsnipsSkipRequest, type TinsnipsSnipAnswer,
@@ -11,7 +11,7 @@ import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import type { JiraWork } from '../reconciliation/jiraWork'
 import type { JiraTransition } from '../reconciliation/jiraWorkRules'
-import { releasedResults, loadTinsnipsConfig, loadTinsnipsConfigSync, liveActionAllowed } from './config'
+import { loadTinsnipsConfig, loadTinsnipsConfigSync, liveActionAllowed } from './config'
 import type { TestIdentity } from './config'
 import { testActor, writeAs } from './testIdentity'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed } from './identity'
@@ -19,9 +19,7 @@ import { log } from '../logger'
 import { approvalDestination } from './hold'
 import { cardHold, clipResult, isCardReadComplete, rankCard, resultVersion, resolveCardTarget, reviewedPacket, staleReason } from './queue'
 import { textVersion } from './savedInput'
-import { cardReady } from './ready'
 import { Reviews, type Reviewer } from './review'
-import { readReleases } from './openPoints'
 import { hasAllComments, sameComments, sameTopicEntry, type TopicEntry } from './topics'
 import { evaluateBulkRule } from './bulkRule'
 import { IsolatedSource } from './isolated'
@@ -194,10 +192,8 @@ export class Actions {
       const raw = readPacket
       if (raw.read_failed) throw new Conflict(unread)
       const live = scope.source.kind === 'live'
-      const released = live ? releasedResults(this.root) : undefined
-      const verdict = scope.store.latestVerdict(target.key, target.id, released)
-      const open = live ? readReleases(this.root).open[target.key] : undefined
-      const rv = resultVersion(verdict, open)
+      const verdict = scope.store.latestVerdict(target.key, target.id, live)
+      const rv = resultVersion(verdict)
       if ((request.review_cycle_id && request.review_cycle_id !== raw.review_cycle_id)
         || (request.packet_version && request.packet_version !== raw.packet_version)
         || (request.result_version && request.result_version !== rv)
@@ -278,9 +274,8 @@ export class Actions {
     return tinsnipsOperationAnswerSchema.parse(entry.answer)
   }
 
-  async submit(kind: Operation['kind'], body: unknown, login: string, req: IncomingMessage, cardKey?: string) {
-    const input = kind === 'review' ? { ...tinsnipsReviewRequestSchema.parse(body), card_key: cardKey }
-      : kind === 'selection' ? tinsnipsSelectionRequestSchema.parse(body)
+  async submit(kind: Exclude<Operation['kind'], 'review'>, body: unknown, login: string, req: IncomingMessage) {
+    const input = kind === 'selection' ? tinsnipsSelectionRequestSchema.parse(body)
       : kind === 'skip' ? tinsnipsSkipRequestSchema.parse(body) : tinsnipsApproveRequestSchema.parse(body)
     const id = input.operation_id
     const pending = this.running.get(id)
@@ -289,7 +284,6 @@ export class Actions {
     if (previous) {
       if (previous.entry.login !== login || previous.entry.answer.kind !== kind || !isDeepStrictEqual(previous.entry.request, input))
         throw new Conflict('This operation ID was already used for a different request.')
-      if (kind === 'review') return previous.entry.answer.review
       return kind === 'selection' ? previous.scope.store.selection(previous.entry.answer.selection_id!)
         : this.read(id, login, req)
     }
@@ -350,8 +344,7 @@ export class Actions {
     verdict: ReviewerVerdictRef | null, skip: TinsnipsSkipRequest | null): Promise<TopicEntry | null> {
     const intakeRecord = scope.store.intakeVerdictForPacket(raw)
     if (!intakeRecord) return null
-    const live = scope.source.kind === 'live'
-    const rv = resultVersion(verdict, live ? readReleases(this.root).open[target.key] : undefined)
+    const rv = resultVersion(verdict)
     const snipState = this.snipActive(scope, target.key, raw.review_cycle_id, rv) ? 'preparing' : null
     const priorSnip = scope.store.hasSnipInCycle(target.key, raw.review_cycle_id)
     const packet = reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id), intakeRecord.second_look)
@@ -487,12 +480,11 @@ export class Actions {
       throw new Conflict(topicChanged)
     }
     const live = scope.source.kind === 'live'
-    const released = live ? releasedResults(this.root) : undefined
     const skip = scope.store.skip(target.key, raw.review_cycle_id, raw.packet_version)
-    const verdict = scope.store.latestVerdict(target.key, target.id, released)
+    const verdict = scope.store.latestVerdict(target.key, target.id, live)
     const entry = await this.resolveLiveTopicEntry(scope, target, raw, hold, verdict, skip)
     if (!entry) {
-      const rv = resultVersion(verdict, live ? readReleases(this.root).open[target.key] : undefined)
+      const rv = resultVersion(verdict)
       if (this.snipBatchBlocked(scope, frozen.card_key, raw.review_cycle_id, rv)) {
         this.logRefusal('snip_requested', frozen.card_key)
         throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
@@ -511,10 +503,8 @@ export class Actions {
     if (purpose === 'topic') {
       const raw = await this.checkTopicApproval(scope, frozen, true)
       const live = scope.source.kind === 'live'
-      const released = live ? releasedResults(this.root) : undefined
-      const verdict = scope.store.latestVerdict(frozen.card_key, frozen.target_id ? String(frozen.target_id) : undefined, released)
-      const release = live ? readReleases(this.root).open[frozen.card_key] : undefined
-      if (this.snipBatchBlocked(scope, frozen.card_key, raw.review_cycle_id, resultVersion(verdict, release))) {
+      const verdict = scope.store.latestVerdict(frozen.card_key, frozen.target_id ? String(frozen.target_id) : undefined, live)
+      if (this.snipBatchBlocked(scope, frozen.card_key, raw.review_cycle_id, resultVersion(verdict))) {
         this.logRefusal('snip_requested', frozen.card_key)
         throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
       }
@@ -527,19 +517,17 @@ export class Actions {
     }
     const { target, raw, hold } = read
     const live = scope.source.kind === 'live'
-    const released = live ? releasedResults(this.root) : undefined
-    const verdict = scope.store.latestVerdict(target.key, target.id, released)
+    const verdict = scope.store.latestVerdict(target.key, target.id, live)
     const intakeRecord = scope.store.intakeVerdictForPacket(raw)
     const isIntake = Boolean(intakeRecord && verdict && intakeRecord.logged_at === verdict.logged_at)
-    const release = live ? readReleases(this.root).open[target.key] : undefined
-    const rv = resultVersion(verdict, release)
+    const rv = resultVersion(verdict)
     const snipRec = raw.review_cycle_id ? scope.store.snipRequest(target.key, raw.review_cycle_id, rv) : null
     const batchSnip = this.snipBatchBlocked(scope, target.key, raw.review_cycle_id, rv)
     if (purpose === 'batch' && batchSnip) {
       this.logRefusal('snip_requested', frozen.card_key)
       throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
     }
-    if (!cardReady(target.key, verdict, released, live, isIntake)) {
+    if (!verdict || (live && !isIntake)) {
       this.logRefusal('not_ready', frozen.card_key)
       throw new Conflict(changed)
     }
@@ -558,7 +546,7 @@ export class Actions {
       throw new Conflict(changed)
     }
     const packet = reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id), intakeRecord?.second_look)
-    const rank = rankCard({ packet, verdict, readStatus: 'found', hold: hold?.text, release, secondLook: intakeRecord?.second_look })
+    const rank = rankCard({ packet, verdict, readStatus: 'found', hold: hold?.text, secondLook: intakeRecord?.second_look })
     if (rank.decision?.answerable === false) {
       this.logRefusal('question_incomplete', frozen.card_key)
       throw new Conflict(QUESTION_INCOMPLETE)
@@ -580,7 +568,6 @@ export class Actions {
         skip: skip ?? null,
         snipState: effectiveSnip,
         priorSnipRequested: scope.store.hasSnipInCycle(target.key, raw.review_cycle_id),
-        openPointDecision: release ? { text: rank.openText ?? '', destination: rank.destination ?? 'Done', approvalText: rank.approvalText ?? '' } : null,
       })
       if (purpose === 'batch' && rule.bucket !== 'bulk') {
         this.logRefusal(`bucket_${rule.bucket}`, frozen.card_key)
@@ -631,23 +618,6 @@ export class Actions {
     const { test } = this.scopes.live
     const answer = operation(input.operation_id, kind, test ? testActor(test) : login)
     const entry: RecordEntry = { request: input, answer, login, writes: {} }
-    if (kind === 'review') {
-      const request = tinsnipsReviewRequestSchema.parse(input)
-      const scope = this.scopes[request.scope]
-      const authorize = async () => {
-        await this.authorize(scope, req, login)
-        await this.assertLiveCard(scope, String(request.card_key))
-      }
-      await authorize()
-      const target = await resolveCardTarget(scope.source, String(request.card_key))
-      if (!target) throw new TinsnipsNotFoundError('Card not in review.')
-      const packet = await scope.source.readPacket(target)
-      answer.approved_by = null
-      answer.review = this.reviewAnswer(request.operation_id, target.key, request.kind, packet.packet_version)
-      const waiting = scope.store.requests(target.key, packet.review_cycle_id).find(item => item.state !== 'answered') ?? null
-      await this.reviews.run(scope, target, packet, answer.review, waiting, () => this.save(scope, entry), authorize)
-      return tinsnipsReviewAnswerSchema.parse(answer.review)
-    }
     if (kind === 'selection') {
       const request = tinsnipsSelectionRequestSchema.parse(input)
       const scope = this.scopes[request.scope]
@@ -867,12 +837,11 @@ export class Actions {
       if (request.path !== 'later') {
         if (packet.read_failed) throw new Conflict(unread)
         if (!sameComments(packet.comment_marks, request.comment_marks)) throw new Conflict(changed)
-        const release = live ? readReleases(this.root) : undefined
-        const verdict = scope.store.latestVerdict(target.key, target.id, release?.results)
+        const verdict = scope.store.latestVerdict(target.key, target.id, live)
         const isIntake = Boolean(verdict && scope.store.isIntakeVerdict(target.key, verdict.logged_at))
-        if (!verdict || !cardReady(target.key, verdict, release?.results, live, isIntake)
+        if (!verdict || (live && !isIntake)
           || clipResult(packet, verdict) === 'stale' || verdict.logged_at !== request.verdict_at
-          || resultVersion(verdict, release?.open[target.key]) !== request.result_version
+          || resultVersion(verdict) !== request.result_version
           || request.text_version === undefined) throw new Conflict(changed)
       }
       await this.authorize(scope, req, entry.login)

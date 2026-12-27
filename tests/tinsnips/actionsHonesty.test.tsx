@@ -75,7 +75,6 @@ class FakeClient implements TinSnipsClient {
   details: Record<string, CardDetail>
   approveImpl: TinSnipsClient['approve']
   skipImpl: TinSnipsClient['skip']
-  refreshImpl: TinSnipsClient['refreshEvidence']
   loadCardImpl: TinSnipsClient['loadCard']
   approveCalls: ApproveIntent[] = []
   skipCalls: SkipInput[] = []
@@ -85,7 +84,6 @@ class FakeClient implements TinSnipsClient {
     this.details = details
     this.approveImpl = async (items) => items.map((item) => receipt(item.id, 'accepted'))
     this.skipImpl = async (input) => receipt(input.cardId, 'skipped')
-    this.refreshImpl = async (cardId) => this.loadCard(cardId)
     this.loadCardImpl = async (cardId) => this.cardAnswer(cardId)
   }
 
@@ -106,10 +104,6 @@ class FakeClient implements TinSnipsClient {
 
   loadCard(cardId: string): Promise<CardAnswer> {
     return this.loadCardImpl(cardId)
-  }
-
-  refreshEvidence(cardId: string, operationId: string): Promise<CardAnswer> {
-    return this.refreshImpl(cardId, operationId)
   }
 
   skip(input: SkipInput): Promise<CardReceipt> {
@@ -507,40 +501,6 @@ describe('TinSnips action honesty', () => {
     expect(screen.getByRole('status')).toHaveTextContent('Saved · DEMO-203 accepted.')
     expect(screen.queryByText(/moved to .* in Jira/)).toBeNull()
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
-  })
-
-  it('keeps checking a running review until it completes and stops on close', async () => {
-    const queue = liveQueue()
-    const details = detailsFromQueue(queue)
-    const client = new FakeClient(queue, details)
-    render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
-    fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
-    fireEvent.click(await screen.findByText('more'))
-    fireEvent.click(await screen.findByText(/Checks and evidence/))
-    const refresh = await screen.findByText('Refresh evidence')
-    let reads = 0
-    client.loadCardImpl = async id => {
-      reads++
-      const answer = client.cardAnswer(id)
-      answer.card = { ...answer.card, reviewRun: reads < 4
-        ? { state: 'running', message: null }
-        : { state: 'succeeded', message: 'Check finished' } }
-      return answer
-    }
-    vi.useFakeTimers()
-    try {
-      await act(async () => { fireEvent.click(refresh) })
-      await act(async () => { await vi.advanceTimersByTimeAsync(9000) })
-      expect(screen.getByText('Check finished')).toBeInTheDocument()
-      fireEvent.click(screen.getByRole('button', { name: 'Close' }))
-      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
-      const stopped = reads
-      await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
-      expect(reads).toBe(stopped)
-    } finally {
-      vi.useRealTimers()
-    }
   })
 })
 

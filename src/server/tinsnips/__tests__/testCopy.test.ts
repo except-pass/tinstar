@@ -8,7 +8,8 @@ import { tinsnipsOwnerGrant, tinsnipsTestGrant } from '../../reconciliation/jira
 import { loadTinsnipsConfig } from '../config'
 import { IsolatedSource } from '../isolated'
 import { startPilot } from '../pilot'
-import { TinsnipsStore } from '../store'
+import { TinsnipsStore, tinsnipsStorePath } from '../store'
+import { seedAutomaticResult } from './liveApi'
 import { openTestCopy, TEST_BANNER } from '../testCopy'
 import { DEVICE_UNKNOWN_MESSAGE } from '../writeGate'
 import { liveApi } from './liveApi'
@@ -103,7 +104,7 @@ it('does not start the test copy without its own Jira access', async () => {
 })
 
 it('shows the banner and reads only the listed cards', async () => {
-  const root = await configured({ source: 'jira', liveActions: true, live_action_cards: test.cards, test_identity: test })
+  const root = await configured({ source: 'jira', intake: true, liveActions: true, live_action_cards: test.cards, test_identity: test })
   const asked = new Set<string>()
   const at = '2026-01-06T12:00:00.000Z'
   const fetcher = (async (raw: string, init?: RequestInit) => {
@@ -119,6 +120,16 @@ it('shows the banner and reads only the listed cards', async () => {
       attachment: [], assignee: null, updated: at, duedate: null, customfield_1: { value: 'Demo' }, customfield_2: null, customfield_3: null,
       customfield_4: null, customfield_5: null } })
   }) as typeof fetch
+  const cfg = await loadTinsnipsConfig(root)
+  const copyOpen = openTestCopy(cfg, root, fetcher)!
+  const listed = await copyOpen.source.listReviewCards()
+  const pkt201 = await copyOpen.source.readPacket(listed.targets.find(t => t.key === 'DEMO-201')!)
+  const initStore = new TinsnipsStore(tinsnipsStorePath(root))
+  const v201 = { ...fixture.cards[0]!.verdict!, packet_version: pkt201.packet_version, review_cycle_id: pkt201.review_cycle_id,
+    plan: pkt201.plan, findings: pkt201.findings }
+  seedAutomaticResult(initStore, pkt201, v201)
+  initStore.close()
+  asked.clear()
   const server = await startPilot(root, 0, undefined, root, fetcher)
   onTestFinished(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())) })
   const url = 'http://127.0.0.1:' + (server.address() as { port: number }).port

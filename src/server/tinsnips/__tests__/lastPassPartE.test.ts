@@ -427,6 +427,7 @@ describe('Last pass Part E schemas and quote minting (E1-E2)', () => {
         cardKey: 'DEMO-812',
         snapshotId: 'snap-812',
         root: dir,
+        intakeEnabled: true,
       })
 
       expect(answer.media.map(m => m.media_id)).toEqual(['m-cur', 'm-old'])

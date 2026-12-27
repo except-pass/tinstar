@@ -65,12 +65,10 @@ it('D5: shows only top line, clip, caption, title/result once, and moves extras 
       busy={false}
       actionError={null}
       receiptMessage={null}
-      refreshing={false}
       onClose={noop}
       onSkip={noop}
       onApprove={noop}
       onStageApproval={noop}
-      onRefreshEvidence={noop}
       onOpenEvidence={noop}
       onLeaveForEvidence={noop}
       onRestoreUsed={noop}
@@ -124,12 +122,10 @@ it('D5: hides the Narrated clip / Original recording switch when original is a t
       busy={false}
       actionError={null}
       receiptMessage={null}
-      refreshing={false}
       onClose={noop}
       onSkip={noop}
       onApprove={noop}
       onStageApproval={noop}
-      onRefreshEvidence={noop}
       onOpenEvidence={noop}
       onLeaveForEvidence={noop}
       onRestoreUsed={noop}

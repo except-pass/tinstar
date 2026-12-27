@@ -69,10 +69,6 @@ class PartETestClient implements TinSnipsClient {
     return { card: structuredClone(this.details[cardId] ?? makeDetail(cardId, cardId)) }
   }
 
-  async refreshEvidence(cardId: string): Promise<CardAnswer> {
-    return this.loadCard(cardId)
-  }
-
   async skip(input: SkipInput): Promise<CardReceipt> {
     return { id: input.cardId, title: input.cardId, destination: null, result: 'skipped', reason: null, receipt: `skip-${input.operationId}` }
   }

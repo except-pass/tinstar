@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { expect, it, onTestFinished } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
-import { tinsnipsReviewOkSchema, tinsnipsCardOkSchema, tinsnipsOperationOkSchema, tinsnipsSelectionOkSchema, tinsnipsQueueOkSchema } from '../../../shared/tinsnipsApi'
+import { tinsnipsCardOkSchema, tinsnipsOperationOkSchema, tinsnipsSelectionOkSchema, tinsnipsQueueOkSchema } from '../../../shared/tinsnipsApi'
 import { QUESTION_INCOMPLETE } from '../../../shared/ownerDecision'
 import { assembleReviewPacket } from '../../inspector/assemblePacket'
 import type { Reviewer } from '../review'
@@ -129,25 +129,6 @@ it('counts a note of the test identity as an ordinary comment, never as the owne
   expect(marks('tinsnips-test:sample')).toHaveLength(1)
 })
 
-it('persists the requested revision with no automatic reviews or duplicate taps', async () => {
-  let checks = 0
-  const { call } = await setup(async (_source, _target, packet) => {
-    checks++
-    return { packet_version: packet.packet_version, review_cycle_id: packet.review_cycle_id,
-      logged_at: new Date().toISOString(), recommendation: packet.recommendation, short_reason: 'Fresh review' }
-  })
-  expect(checks).toBe(0)
-  const route = 'review/DEMO-202'
-  const result = tinsnipsReviewOkSchema.parse(await call(route, fixture.requests.review)).data
-  expect(result.review_run.state).toBe('succeeded')
-  expect(result.review_run.revision_id).toBeTruthy()
-  await call(route, fixture.requests.review)
-  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=isolated')).data
-  expect(card.review_run).toEqual(result.review_run)
-  expect(card.presentation?.context.takeaway_observed).toBe('Fresh review')
-  expect(checks).toBe(1)
-})
-
 it('records an evidence blocker, leaves review open and keeps the card out of a batch', async () => {
   const { call, source } = await setup()
   const request = displayed(fixture.requests.skip_more_evidence)
@@ -162,9 +143,9 @@ it('records an evidence blocker, leaves review open and keeps the card out of a 
 
 it('reports model allowance refusal without exposing internal error text', async () => {
   const { call } = await setup(async () => { throw new QuotaRefusalError('internal') })
-  const answer = tinsnipsReviewOkSchema.parse(await call('review/DEMO-202', fixture.requests.review)).data
-  expect(answer.review_run.state).toBe('quota_exhausted')
-  expect(answer.review_run.message).toMatch(/allowance/)
+  const answer = tinsnipsOperationOkSchema.parse(await call('skip', displayed(fixture.requests.skip_more_evidence))).data
+  expect(answer.review?.review_run.state).toBe('quota_exhausted')
+  expect(answer.review?.review_run.message).toMatch(/allowance/)
 })
 
 it('shows a pending evidence request and permits only one review at a time', async () => {
@@ -180,15 +161,17 @@ it('shows a pending evidence request and permits only one review at a time', asy
   })
   const first = call('skip', displayed(fixture.requests.skip_more_evidence))
   await reviewing
+  let second!: Promise<unknown>
   try {
     const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-204?scope=isolated')).data
     expect(card.review_run.state).toBe('running')
     expect(card.evidence_requests.at(-1)?.state).toBe('open')
-    const second = tinsnipsReviewOkSchema.parse(await call('review/DEMO-202', fixture.requests.review))
-    expect(second.data.review_run.message).toMatch(/already checking/)
+    second = call('skip', displayed({ ...fixture.requests.skip_more_evidence, operation_id: 'skip-second', card_key: 'DEMO-202', review_cycle_id: 'rc-demo-202', packet_version: 'pkt-demo-202-1' }))
+    await expect.poll(async () => tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=isolated')).data.review_run.message, { timeout: 3000 }).toMatch(/already checking|Waiting/)
   } finally {
     release()
     await first
+    if (second) tinsnipsOperationOkSchema.parse(await second)
   }
 })
 

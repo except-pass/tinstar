@@ -6,7 +6,6 @@ import { loadTinsnipsConfigSync } from './config'
 import { runClipJobForCard, type ClipPlannerInvoker, type ClipVerifierInvoker } from './chapters/clipJob'
 import { ChapterService } from './chapters/service'
 import type { Speak } from './chapters/voice'
-import { readReleases } from './openPoints'
 import { inspect, type InspectOptions } from './review'
 import { openSecondLookProof, runSecondLook, type RunSecondLookOptions, type SecondLookInvoker } from './secondLook'
 import { evaluateBulkRule } from './bulkRule'
@@ -245,8 +244,6 @@ export class IntakeWorker {
   /** Reconciles still-preparing Make Snip requests that already have a completed showable intake verdict without a clip job. */
   recoverPreparingSnips(nowIso = new Date(this.nowMs()).toISOString()): number {
     if (this.options.reviewsEnabled === false) return 0
-    const root = this.options.root ?? getConfigRoot()
-    const openReleases = this.source.kind === 'live' ? readReleases(root).open : undefined
     let recovered = 0
     for (const prep of this.store.listPreparingSnips()) {
       if (this.store.hasActiveIntakeJob(prep.card_key)) continue
@@ -265,7 +262,7 @@ export class IntakeWorker {
         this.store.dropPendingClipJobsInCycle(prep.card_key, prep.review_cycle_id)
         continue
       }
-      const targetRv = resultVersion(intakeV.verdict, openReleases?.[prep.card_key])
+      const targetRv = resultVersion(intakeV.verdict)
       const existingKey = this.store.clipJobKey(prep.card_key, prep.review_cycle_id, intakeV.packet_version, targetRv)
       const existingJob = this.store.clipJob(existingKey)
       const moved = this.store.carryForwardPreparingSnip({
@@ -388,9 +385,7 @@ export class IntakeWorker {
     const requeueForSameRoundChange = (freshPacket: ReviewPacket) => {
       const freshIntake = this.store.intakeVerdictForPacket(freshPacket)
       const freshVerdict = freshIntake?.verdict ?? this.store.latestVerdict(freshPacket.card_key, target.id)
-      const rootDir = this.options.root ?? getConfigRoot()
-      const freshOpen = this.source.kind === 'live' ? readReleases(rootDir).open[target.key] : undefined
-      const freshRv = resultVersion(freshVerdict, freshOpen)
+      const freshRv = resultVersion(freshVerdict)
       const activeSnip = this.store.snipRequest(freshPacket.card_key, freshPacket.review_cycle_id, freshRv)?.state === 'preparing'
         || (job.priority > 0 && Boolean(this.store.snipRequest(job.card_key, job.review_cycle_id, job.result_version)?.state === 'preparing') && freshRv === job.result_version)
       const autoClipKind = freshIntake?.card_kind ?? ((freshVerdict as (ReviewerVerdictRef & { card_kind?: 'visual' | 'hard' | 'simple' }) | null)?.card_kind ?? null)
@@ -427,8 +422,7 @@ export class IntakeWorker {
     const root = this.options.root ?? getConfigRoot()
     const intakeRec = this.store.intakeVerdictForPacket(packet)
     const initialVerdict = intakeRec?.verdict ?? this.store.latestVerdict(packet.card_key, target.id)
-    const initialOpen = this.source.kind === 'live' ? readReleases(root).open[target.key] : undefined
-    const initialRv = resultVersion(initialVerdict, initialOpen)
+    const initialRv = resultVersion(initialVerdict)
     const initialVersionKey = intakeVersionKey(packet)
     const initialIsIntake = Boolean(initialVerdict && this.store.isIntakeVerdict(job.card_key, initialVerdict.logged_at))
     const staleForIntake = this.options.reviewsEnabled !== false
@@ -456,8 +450,7 @@ export class IntakeWorker {
         }
         const curIntake = this.store.intakeVerdictForPacket(curPacket)
         const curVerdict = curIntake?.verdict ?? this.store.latestVerdict(curPacket.card_key, target.id)
-        const curOpen = this.source.kind === 'live' ? readReleases(root).open[target.key] : undefined
-        const curRv = resultVersion(curVerdict, curOpen)
+        const curRv = resultVersion(curVerdict)
         return enforceExactJobRv ? curRv === job.result_version : curRv === initialRv
       } catch {
         lastCheckReadFailed = true
@@ -788,9 +781,7 @@ export class IntakeWorker {
       })
       if (saved) {
         const nowIso = new Date(this.nowMs()).toISOString()
-        const root = this.options.root ?? getConfigRoot()
-        const openRelease = this.source.kind === 'live' ? readReleases(root).open[afterSecond.card_key] : undefined
-        const rv = resultVersion(rawVerdict, openRelease)
+        const rv = resultVersion(rawVerdict)
         const showable = classification.bucket !== 'follow_up' && classification.bucket !== 'in_work'
         const carriedSnip = showable
           ? this.store.carryForwardPreparingSnip({

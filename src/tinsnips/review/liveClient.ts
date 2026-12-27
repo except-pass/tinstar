@@ -5,7 +5,6 @@ import {
   tinsnipsCardOkSchema,
   tinsnipsOperationOkSchema,
   tinsnipsQueueOkSchema,
-  tinsnipsReviewOkSchema,
   tinsnipsSelectionOkSchema,
   tinsnipsSnipOkSchema,
   type TinsnipsOperationAnswer,
@@ -210,19 +209,6 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       if (parsed.data.record_kind !== this.scope) throw new Error('This card belongs to a different record set.')
       return mapCardAnswer(parsed.data)
     })
-  }
-
-  async refreshEvidence(cardId: string, operationId: string): Promise<CardAnswer> {
-    const post = async () => {
-      const response = await apiFetch(`${TINSNIPS_API_BASE}/review/${encodeURIComponent(cardId)}`, {
-        method: 'POST',
-        headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ scope: this.scope, operation_id: operationId, kind: 'refresh' }),
-      })
-      return readOk(response, (value) => tinsnipsReviewOkSchema.parse(value))
-    }
-    await writeWithReadBack(operationId, post, async () => null)
-    return this.loadCard(cardId, true)
   }
 
   async skip(input: SkipInput, onProgress?: (progress: ApproveProgress) => void): Promise<CardReceipt> {

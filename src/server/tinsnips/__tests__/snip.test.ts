@@ -30,6 +30,7 @@ async function setupLiveAndIsolated(withTopics = false) {
     ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
     tinsnips: {
       liveActions: true,
+      intake: withTopics,
       live_action_cards: ['DEMO-201', 'DEMO-202', 'DEMO-203'],
       no_write_hosts: ['demo-computer'],
     },

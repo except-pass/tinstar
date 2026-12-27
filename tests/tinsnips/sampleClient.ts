@@ -27,10 +27,6 @@ export class SampleTinSnipsClient implements TinSnipsClient {
     return mapCardAnswer(card)
   }
 
-  async refreshEvidence(cardId: string, _operationId: string): Promise<CardAnswer> {
-    return this.loadCard(cardId)
-  }
-
   async skip(input: SkipInput): Promise<CardReceipt> {
     this.queue.cards = this.queue.cards.map((card) =>
       card.card_key === input.cardId

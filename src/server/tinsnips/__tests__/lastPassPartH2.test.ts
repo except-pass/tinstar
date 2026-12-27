@@ -298,7 +298,7 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
 
       // Still waiting on quota (day 27 snipsPerDay=0), but request already moved to V2 (1 row, same op id & requested_at).
       const v2 = ctx.store.latestVerdict('DEMO-940')!
-      const rv2 = resultVersion(v2, undefined)
+      const rv2 = resultVersion(v2)
       expect(rv2).not.toBe(row1.result_version)
       const rowsInDb = ctx.store.db.prepare('SELECT * FROM snip_requests WHERE card_key = ?').all('DEMO-940') as Array<{
         result_version: string
@@ -461,7 +461,7 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
       sandbox: 'read-only',
     } as ReviewerVerdictRef
     const v2StartFull = Object.assign({}, v2Start, { topic: 'Checkout', line: 'Recovered summary.', card_kind: 'simple' })
-    const rv2Start = resultVersion(v2StartFull, undefined)
+    const rv2Start = resultVersion(v2StartFull)
     const vk2 = intakeVersionKey(pktStart)
     store1.enqueueIntakeJob({ version_key: vk2, card_key: 'DEMO-942', review_cycle_id: pktStart.review_cycle_id, packet_version: pktStart.packet_version, text_version: 'tv', comments_hash: 'ch', nowIso: '2026-12-27T02:04:00Z' })
     store1.completeIntakeResult({
@@ -541,7 +541,7 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
       sandbox: 'read-only',
     } as ReviewerVerdictRef
     const v2LookFull = Object.assign({}, v2Look, { topic: 'Checkout', line: 'Recovered summary.', card_kind: 'simple' })
-    const rv2Look = resultVersion(v2LookFull, undefined)
+    const rv2Look = resultVersion(v2LookFull)
     const vkLook = intakeVersionKey(pktLook)
     store2.saveIntakeSeen({ cardKey: 'DEMO-943', lastEdited: null, versionKey: vkLook, nowIso: '2026-12-27T02:05:00Z' })
     store2.enqueueIntakeJob({ version_key: vkLook, card_key: 'DEMO-943', review_cycle_id: pktLook.review_cycle_id, packet_version: pktLook.packet_version, text_version: 'tv', comments_hash: 'ch', nowIso: '2026-12-27T02:05:00Z' })

@@ -3,7 +3,6 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { z } from 'zod'
 import type { TinsnipsChapter } from '../../shared/tinsnipsApi'
-import { releasedResults } from './config'
 import type { OpenedMedia } from './source'
 import { getConfigRoot } from '../configRoot'
 
@@ -49,7 +48,7 @@ export function preparedClip(
   resultAt: string | null | undefined,
   root = getConfigRoot(),
 ): PreparedClip | null {
-  if (!resultAt || !safeMediaName(cardKey) || releasedResults(root)[cardKey] !== resultAt) return null
+  if (!resultAt || !safeMediaName(cardKey)) return null
   const folder = join(root, 'prepared-clips')
   const metaPath = join(folder, `${cardKey}.json`)
   if (!existsSync(metaPath)) return null

@@ -86,7 +86,6 @@ class FaultClient implements TinSnipsClient {
       card: this.details[cardId] ?? detailFor(cardId),
     }
   }
-  async refreshEvidence(cardId: string): Promise<CardAnswer> { return this.loadCard(cardId) }
   skip(input: SkipInput) {
     this.skipCalls.push(input)
     return this.skipImpl(input)

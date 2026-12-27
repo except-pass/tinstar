@@ -36,13 +36,11 @@ interface DetailViewProps {
   busy: boolean
   actionError: string | null
   receiptMessage: ReactNode
-  refreshing: boolean
   onClose: () => void
   onSkip: () => void
   onSendBack?: () => void
   onApprove: () => void
   onStageApproval: () => void
-  onRefreshEvidence: () => void
   onOpenEvidence?: () => void
   onLeaveForEvidence: (snapshot: PlaybackSnapshot) => void
   onRestoreUsed: () => void
@@ -65,8 +63,8 @@ function stamp(t: number): string {
   return `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`
 }
 
-function runLabel(card: CardDetail, busy: boolean): string | null {
-  if (busy || card.reviewRun.state === 'running') return 'Inspector is checking this card.'
+function runLabel(card: CardDetail): string | null {
+  if (card.reviewRun.state === 'running') return 'Inspector is checking this card.'
   if (card.reviewRun.state === 'failed') return card.reviewRun.message ?? 'The Inspector run failed.'
   if (card.reviewRun.state === 'quota_exhausted') {
     return card.reviewRun.message ?? 'The model allowance is used up. Try again later.'
@@ -90,13 +88,11 @@ export function DetailView({
   busy,
   actionError,
   receiptMessage,
-  refreshing,
   onClose,
   onSkip,
   onSendBack,
   onApprove,
   onStageApproval,
-  onRefreshEvidence,
   onOpenEvidence,
   onLeaveForEvidence,
   onRestoreUsed,
@@ -636,7 +632,7 @@ export function DetailView({
         )}
         <div className="demo">
           <aside className="finding">
-            {!fromTopic && runLabel(card, refreshing) && <p className="source-state">{runLabel(card, refreshing)}</p>}
+            {!fromTopic && runLabel(card) && <p className="source-state">{runLabel(card)}</p>}
             {fromTopic ? null : card.finding.form === 'recommend' ? (
               <>
                 <h3>
@@ -698,9 +694,6 @@ export function DetailView({
           <summary>
             Checks and evidence <small>{card.criteria.length} {card.criteria.length === 1 ? 'check' : 'checks'}</small>
           </summary>
-          {!gathering && !fromTopic && <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={!enabled || busy || refreshing || card.reviewRun.state === 'running'}>
-            Refresh evidence
-          </button>}
           {!hasVisual && !sourceNotice && formats}
           <p>{card.criteria.length ? card.criteriaIntro : 'The card states no checks.'}</p>
           {card.criteria.map((item) => (

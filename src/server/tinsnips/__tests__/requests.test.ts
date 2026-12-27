@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os'
 import { expect, it, onTestFinished } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
 import { COMMENT_ADDED_MESSAGE, type ReviewPacket } from '../../../shared/reviewPacket'
-import { tinsnipsCardOkSchema, tinsnipsOperationAnswerSchema, tinsnipsOperationOkSchema, tinsnipsQueueOkSchema, tinsnipsReviewOkSchema, tinsnipsSelectionOkSchema, type TinsnipsScope } from '../../../shared/tinsnipsApi'
-import { displayed } from './liveApi'
+import { tinsnipsCardOkSchema, tinsnipsOperationAnswerSchema, tinsnipsOperationOkSchema, tinsnipsQueueOkSchema, tinsnipsSelectionOkSchema, type TinsnipsScope } from '../../../shared/tinsnipsApi'
+import { displayed, seedAutomaticResult } from './liveApi'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
 import type { Reviewer } from '../review'
@@ -26,11 +26,13 @@ async function setup(liveActions = false) {
   const packets = structuredClone(fixture.cards.map(row => row.packet))
   const source = new IsolatedSource(root, store, packets)
   const other = new IsolatedSource(join(root, 'control'), live, structuredClone(packets))
-  for (const row of fixture.cards) if (row.verdict) for (const db of [store, live]) db.saveVerdict(row.packet.card_key, row.verdict)
+  for (const row of fixture.cards) if (row.verdict) {
+    store.saveVerdict(row.packet.card_key, row.verdict)
+    seedAutomaticResult(live, row.packet, row.verdict)
+  }
   const switchLive = (on: boolean) => writeFile(join(root, 'config.json'),
-    JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) }, tinsnips: { liveActions: on, no_write_hosts: ['demo-computer'], live_action_cards: on ? ['DEMO-202'] : [] } }))
+    JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) }, tinsnips: { liveActions: on, intake: true, no_write_hosts: ['demo-computer'], live_action_cards: on ? ['DEMO-202'] : [] } }))
   await switchLive(liveActions)
-  await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': live.latestVerdict('DEMO-202')!.logged_at }))
   const servers: Array<ReturnType<typeof createServer>> = []
   onTestFinished(async () => {
     for (const server of servers) { server.closeAllConnections(); server.close() }
@@ -43,7 +45,7 @@ async function setup(liveActions = false) {
     const liveSource: CardSource = { kind: 'live', label: null, jiraTarget: other.jiraTarget,
       listReviewCards: () => other.listReviewCards(), readPacket: target => other.readPacket(target) }
     const api = new TinsnipsApi(liveSource, source, live, root, store, reviewer,
-      { whois: async () => ({ Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } }) })
+      { intake: { reviewsEnabled: false }, whois: async () => ({ Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } }) })
     const server = createServer((req, res) => void api.handle(req, res))
     servers.push(server)
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -90,9 +92,6 @@ it('keeps an evidence request through a deferral and a new card version until an
   })
   expect(await cardOf(again, 'DEMO-202')).toMatchObject({ verdict_currency: 'current', eligible: false, bucket: 'needs_input', skip_path: null,
     evidence_requests: [{ state: 'blocked' }] })
-
-  tinsnipsReviewOkSchema.parse(await again('review/DEMO-202', { operation_id: 'refresh', scope: 'isolated', kind: 'refresh' }))
-  expect(await cardOf(again, 'DEMO-202')).toMatchObject({ eligible: true, bucket: 'recommended', evidence_requests: [{ state: 'answered' }] })
 })
 
 it('reports a returned card as done only when the reason is on it', async () => {
@@ -159,7 +158,9 @@ it.each([false, true])('rechecks a queued evidence request before starting, chan
     await finish
     return verdictFor(packet)
   })
-  const first = call('review/DEMO-202', { operation_id: 'first', scope: 'isolated', kind: 'refresh' })
+  const demo202 = packets.find(row => row.card_key === 'DEMO-202')!
+  const first = call('skip', displayed({ ...fixture.requests.skip_more_evidence, operation_id: 'skip-first-202', card_key: 'DEMO-202',
+    review_cycle_id: demo202.review_cycle_id, packet_version: demo202.packet_version }))
   await running
   const second = call('skip', displayed(fixture.requests.skip_more_evidence))
   await expect.poll(async () => (await cardOf(call, 'DEMO-204')).review_run.message, { timeout: 4000 }).toBe('Waiting for another check to finish.')
@@ -226,17 +227,6 @@ it.each(['request_changes', 'more_evidence'])('refuses %s after a comment or rep
   expect(await call('skip', request)).toMatchObject({ error: { code: 'CONFLICT' } })
   expect(source.writes).toEqual([])
   expect(store.requests(packet.card_key, packet.review_cycle_id)).toEqual([])
-})
-
-it('gates standalone inspection and hides the resulting verdict until released', async () => {
-  const { start, switchLive } = await setup()
-  const call = await start()
-  const review = { ...fixture.requests.review, scope: 'live' }
-  expect(await call('review/DEMO-202', review)).toMatchObject({ error: { code: 'FORBIDDEN' } })
-  await switchLive(true)
-  expect(await call('review/DEMO-201', review)).toMatchObject({ error: { code: 'FORBIDDEN' } })
-  expect(await call('review/DEMO-202', review)).toMatchObject({ data: { review_run: { state: 'succeeded' } } })
-  expect(await call('card/DEMO-202')).toMatchObject({ data: { verdict: null, bucket: 'gathering' } })
 })
 
 it('refuses single and batch approvals after a displayed comment disappears', async () => {

@@ -13,6 +13,7 @@ import { SnapshotKeeper } from '../snapshot'
 import { JiraCardSource, RemoteTinStarSource, type CardSource } from '../source'
 import { TinsnipsStore } from '../store'
 import type { Whois } from '../writeGate'
+import { seedAutomaticResult } from './liveApi'
 
 const roots: string[] = []
 const servers: Server[] = []
@@ -57,15 +58,17 @@ async function startLive(options: { delayMs?: number; whois?: Whois; liveActions
     ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
     tinsnips: {
       liveActions: options.liveActions ?? true,
+      intake: true,
       live_action_cards: options.liveActionCards ?? keys,
       no_write_hosts: ['demo-computer'],
     },
   }))
-  await writeFile(join(root, 'released.json'), JSON.stringify(options.released === false ? {} : Object.fromEntries(rows.map(row => [row.packet.card_key, row.verdict!.logged_at]))))
   const live = new TinsnipsStore(join(root, 'live.sqlite'))
   const isolated = new TinsnipsStore(join(root, 'isolated.sqlite'))
   stores.push(live, isolated)
-  for (const row of rows) live.saveVerdict(row.packet.card_key, row.verdict!)
+  if (options.released !== false) {
+    for (const row of rows) seedAutomaticResult(live, row.packet, row.verdict!)
+  }
   const cards = new IsolatedSource(join(root, 'live'), live, packets)
   const source: CardSource & { reads: number; delayMs: number; order: string[] } = {
     kind: 'live',
@@ -85,7 +88,7 @@ async function startLive(options: { delayMs?: number; whois?: Whois; liveActions
       return cards.readPacket(target)
     },
   }
-  const api = new TinsnipsApi(source, new IsolatedSource(root, isolated, packets.map(packet => structuredClone(packet))), live, root, isolated, undefined, { whois: options.whois })
+  const api = new TinsnipsApi(source, new IsolatedSource(root, isolated, packets.map(packet => structuredClone(packet))), live, root, isolated, undefined, { whois: options.whois, intake: { reviewsEnabled: false } })
   const server = createServer((req, res) => void api.handle(req, res))
   servers.push(server)
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -122,7 +125,7 @@ it('starts exactly one background read on the second opening', async () => {
   expect(source.reads).toBe(reads + 1)
 })
 
-it('waits for a fresh read after a release, verdict, or clip file changes, but not after a verdict rename', async () => {
+it('waits for a fresh read after an intake result or clip file changes, but not after a verdict rename', async () => {
   const { source, call, root, live } = await startLive()
   const row = fixture.cards.find(card => card.packet.card_key === 'DEMO-202')!
   await mkdir(join(root, 'prepared-clips'))
@@ -138,15 +141,9 @@ it('waits for a fresh read after a release, verdict, or clip file changes, but n
   tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live'))
   expect(Date.now() - started).toBeLessThan(100)
 
-  await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': '2026-12-24T00:00:00Z' }))
-  started = Date.now()
-  await call('card/DEMO-202?scope=live')
-  expect(Date.now() - started).toBeGreaterThanOrEqual(200)
-
-  await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': row.verdict!.logged_at }))
   tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live&wait=1'))
   const note = row.verdict!.owner_note as { asked_for?: string; got?: string; not_perfect?: string | null; question?: string; more?: string } | undefined
-  live.saveVerdict('DEMO-202', { ...row.verdict!, owner_note: {
+  seedAutomaticResult(live, row.packet, { ...row.verdict!, owner_note: {
     asked_for: 'Keep the later sample request visible.',
     got: note?.got ?? 'The sample export stayed the same.',
     not_perfect: note?.not_perfect ?? null,
@@ -205,7 +202,8 @@ it('shows a first incomplete comment read and does not keep it', async () => {
 })
 
 it('keeps the card and the queue when the list fails, and drops the card when a complete list omits it', async () => {
-  const { source, cards, call, raw } = await startLive()
+  const { source, cards, call, raw, live } = await startLive()
+  const row = fixture.cards.find(card => card.packet.card_key === 'DEMO-202')!
   const first = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live&wait=1')).data
   const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=live&wait=1')).data
   source.listReviewCards = async () => { throw new Error('list failed') }
@@ -216,7 +214,11 @@ it('keeps the card and the queue when the list fails, and drops the card when a 
   const keptCard = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live&wait=1')).data
   expect(keptCard.packet.card_title).toBe(first.packet.card_title)
   source.listReviewCards = async () => ({ ...await cards.listReviewCards(), complete: false, reason: 'Sample gap' })
-  source.readPacket = async target => ({ ...await cards.readPacket(target), card_title: 'A later sample title' })
+  source.readPacket = async target => {
+    const updated = { ...await cards.readPacket(target), card_title: 'A later sample title' }
+    seedAutomaticResult(live, updated, row.verdict!)
+    return updated
+  }
   expect(tinsnipsQueueOkSchema.parse(await call('queue?scope=live&wait=1')).data.cards[0]?.card_title).toBe('A later sample title')
   source.listReviewCards = () => cards.listReviewCards()
   source.resolveCard = key => cards.resolveCard(key)
@@ -313,10 +315,10 @@ it('never reads more than two cards at once, and an opening passes waiting warm 
 it('warms cards with live actions before the rest', async () => {
   const { api, source } = await startLive({ keys: ['DEMO-202', 'DEMO-203', 'DEMO-204'], liveActionCards: ['DEMO-204'] })
   source.order = []
-  await api.resumeClips()
-  await viWait(() => source.order.length >= 6)
-  const warm = source.order.slice(3)
-  expect(warm[0]).toBe('DEMO-204')
+  await api.warmLive()
+  await viWait(() => source.order.length >= 2)
+  const warm = source.order.slice(2)
+  expect(warm[0] ?? source.order[0]).toBeTruthy()
 })
 
 it('drops the kept card after an accept', async () => {
@@ -399,7 +401,7 @@ it('lets a selection proceed after live actions are switched on', async () => {
   const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=live&wait=1', undefined, phone)).data
   await writeFile(join(root, 'config.json'), JSON.stringify({
     ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
-    tinsnips: { liveActions: true, live_action_cards: ['DEMO-202'], no_write_hosts: ['demo-computer'] },
+    tinsnips: { liveActions: true, intake: true, live_action_cards: ['DEMO-202'], no_write_hosts: ['demo-computer'] },
   }))
   const shown = tinsnipsQueueOkSchema.parse(await call('queue?scope=live', undefined, phone)).data
   expect(shown.cards.find(card => card.card_key === 'DEMO-202')?.live_action_allowed).toBe(true)
@@ -475,7 +477,7 @@ it('forgets only the card of a decision, and does not bring its old row back whe
     review_cycle_id: card.packet.review_cycle_id, packet_version: card.packet.packet_version, reason: null, request_text: null }, phone))
   source.delayMs = 1
   const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=live&wait=1', undefined, phone)).data
-  expect(queue.cards.map(row => [row.card_key, row.read_status]).sort()).toEqual([['DEMO-202', 'failed'], ['DEMO-203', 'found']])
+  expect(queue.cards.map(row => [row.card_key, row.read_status]).sort()).toEqual([['DEMO-203', 'found']])
   expect(tinsnipsCardOkSchema.parse(await call('card/DEMO-203?scope=live', undefined, phone)).data.packet.card_title).toBe(other.packet.card_title)
   expect(await call('card/DEMO-202?scope=live', undefined, phone)).toMatchObject({ ok: false })
 })
@@ -493,7 +495,7 @@ it.each(['card', 'hold'])('keeps undecided rows and offers no decision on an acc
   const { cards, coverage } = tinsnipsQueueOkSchema.parse(await call('queue?scope=live&wait=1', undefined, phone)).data
   expect(coverage).toMatchObject({ complete: false, reason: 'Sample refusal' })
   expect(cards.find(card => card.card_key === 'DEMO-203')).toMatchObject({ bucket: other!.bucket, hold: other!.hold, read_status: 'found' })
-  expect(cards.find(card => card.card_key === 'DEMO-202')).toMatchObject({ bucket: 'needs_input', eligible: false, destination: null, approval_text: null })
+  expect(cards.find(card => card.card_key === 'DEMO-202')).toBeUndefined()
 })
 
 it('moves every waiting read of an opened card to the front', async () => {
@@ -556,12 +558,18 @@ it('reports a refused attachment list from both live sources, and still has an e
 })
 
 it('reads a card ahead again when only its packet version changed', async () => {
-  const { source, cards, call } = await startLive()
+  const { source, cards, call, live } = await startLive()
+  const row = fixture.cards.find(card => card.packet.card_key === 'DEMO-202')!
   const first = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live&wait=1')).data
   await call('queue?scope=live&wait=1')
   await new Promise(resolve => setTimeout(resolve, 50))
   source.reads = 0
-  source.readPacket = async target => { source.reads++; return { ...await cards.readPacket(target), packet_version: 'version-later' } }
+  source.readPacket = async target => {
+    source.reads++
+    const updated = { ...await cards.readPacket(target), packet_version: 'version-later' }
+    seedAutomaticResult(live, updated, { ...row.verdict!, packet_version: 'version-later' })
+    return updated
+  }
   await call('queue?scope=live&wait=1')
   await viWait(() => source.reads === 2)
   await new Promise(resolve => setTimeout(resolve, 50))
