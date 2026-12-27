@@ -11,7 +11,7 @@ import { TinsnipsApi } from '../api'
 import { evaluateBulkRule, secondLookPassed } from '../bulkRule'
 import { loadTinsnipsConfigSync, tinsnipsConfigSchema } from '../config'
 import { IntakeWorker, TOO_LONG_FOLLOW_UP_REASON, measureFirstCheckReviewMaterialChars } from '../intake'
-import type { SecondLookResult } from '../secondLook'
+import { runSecondLook, type SecondLookResult } from '../secondLook'
 import { MemoryCardSource, type CardSource } from '../source'
 import { TinsnipsStore, intakeVersionKey } from '../store'
 
@@ -544,6 +544,90 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     storeUnder.close()
   })
 
+  it('checks current proof without downloading an unreadable picture from another build', async () => {
+    const root = makeRoot()
+    const store = new TinsnipsStore(join(root, 'pictures.sqlite'))
+    const packet = makePacket()
+    packet.evidence.push({
+      ...packet.evidence[0]!, evidence_id: 'old', build_revision: 'rev-old',
+      source: { kind: 'jira_attachment', id: 'old-1', url: null },
+      media: [{ kind: 'image', url: null, caption: 'old.png' }],
+    })
+    const source = new MemoryCardSource('live', [packet], null, {}, {
+      'DEMO-951:ev-1-1': TINY_PNG,
+    }, { 'DEMO-951:ev-1-1': 'image/png' })
+    const opened: string[] = []
+    const open = source.openMedia.bind(source)
+    source.openMedia = async (target, id) => {
+      opened.push(id)
+      if (id === 'old-1') throw new Error('Old picture cannot be read')
+      return open(target, id)
+    }
+    let checks = 0
+    const worker = new IntakeWorker(source, store, {
+      root,
+      runInspector: async () => { checks++; return makeVerdict(packet) },
+      invokeSecondLook: async () => {
+        checks++
+        return { criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }
+      },
+    })
+    try {
+      worker.observeListed((await source.listReviewCards()).targets)
+      await worker.waitForIdle()
+      expect(opened).toEqual(['ev-1-1'])
+      expect(checks).toBe(2)
+      expect(store.intakeJob(intakeVersionKey(packet))?.state).toBe('completed')
+      expect(store.followUps()).toEqual([])
+    } finally {
+      worker.stop()
+      store.close()
+    }
+  })
+
+  it.each(['oversized', 'unavailable'])('stops before judgment for an %s linked pull request', async problem => {
+    const root = makeRoot()
+    const store = new TinsnipsStore(join(root, 'linked.sqlite'))
+    const packet = makePacket({ evidence: [], findings: [] })
+    const source: CardSource = new MemoryCardSource('live', [packet])
+    let reads = 0
+    let calls = 0
+    source.reviewerInput = async ({ id, key }) => ({
+      record: { card: { id, key, description: 'See https://github.com/example/project/pull/123' +
+          (problem === 'oversized' ? ' https://github.com/example/project/pull/456' : '') }, comments: [] },
+      deps: {
+        pullReader: async () => {
+          reads++
+          if (problem === 'unavailable') throw new Error('Read failed')
+          return { viewText: 'Change', checksText: 'Passed', changedFiles: ['a.ts'],
+            diffText: 'diff --git a/a.ts b/a.ts\n' + '+line\n'.repeat(9_000) }
+        },
+      },
+    })
+    const unexpected = async (): Promise<never> => { calls++; throw new Error('Unexpected model call') }
+    const worker = new IntakeWorker(source, store, {
+      root, invokeInspector: unexpected, invokeSecondLook: unexpected, invokePlanner: unexpected,
+    })
+    try {
+      worker.observeListed((await source.listReviewCards()).targets)
+      await worker.waitForIdle()
+      expect(reads).toBe(1)
+      expect(calls).toBe(0)
+      const key = intakeVersionKey(packet)
+      expect(store.intakeVerdict(key)).toBeNull()
+      expect(store.nextHourlySlotAt(1)).toBeNull()
+      expect(store.intakeJob(key)?.state).toBe(problem === 'oversized' ? 'follow_up' : 'retry_wait')
+      if (problem === 'oversized') {
+        expect(store.followUps()).toMatchObject([{ kind: 'too_long', reason: 'too long for the automatic check' }])
+      } else {
+        expect(store.followUps()).toEqual([])
+      }
+    } finally {
+      worker.stop()
+      store.close()
+    }
+  })
+
   it.each(['card', 'inventory', 'download'])('retries a failed %s read without starting either check', async failure => {
     const root = makeRoot()
     const store = new TinsnipsStore(join(root, 'retry.sqlite'))
@@ -598,7 +682,7 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     }
   })
 
-  it('corrects only unconfirmed non-pass criteria for new and stored follow-ups', () => {
+  it('corrects only unconfirmed non-pass criteria for new and stored follow-ups', async () => {
     const packet = makePacket({ card_key: 'DEMO-970', packet_version: 'pkt-970-1' })
     const makeSl = (overrides: Partial<SecondLookResult> = {}): SecondLookResult => ({
       card_key: packet.card_key,
@@ -652,6 +736,29 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
         followUp: { kind: 'disagreement', reason: savedReason },
       })
       expect(store.followUps()).toMatchObject([{ kind: 'missing_proof', reason: savedReason }])
+      for (const plan of [undefined, [], [null], [...packet.plan, ...packet.plan]]) {
+        store.completeIntakeResult({
+          versionKey: intakeVersionKey(packet), packet, verdict: { ...verdict, plan }, secondLook: makeSl(), inspectorTokens: null,
+          followUp: { kind: 'disagreement', reason: savedReason },
+        })
+        expect(store.followUps()).toMatchObject([{ kind: 'disagreement', reason: savedReason }])
+      }
+
+      const duplicate = await runSecondLook({
+        packet, verdict, unopenedProof: [{ evidenceId: 'ev-1', filename: 'spec.pdf', reason: 'Unsupported file.' }],
+      }, {
+        invokeModel: async () => ({
+          criteria: [...makeSl().criteria, ...makeSl().criteria],
+          line_supported: true, line_concern: null, concerns: [], summary: 'Duplicate criterion.',
+        }),
+      })
+      const pdfReason = 'spec.pdf: Unsupported file.'
+      expect(secondLookPassed(packet, verdict, duplicate)).toEqual({ ok: false, kind: 'disagreement', reason: pdfReason })
+      store.completeIntakeResult({
+        versionKey: intakeVersionKey(packet), packet, verdict, secondLook: duplicate, inspectorTokens: null,
+        followUp: { kind: 'disagreement', reason: pdfReason },
+      })
+      expect(store.followUps()).toMatchObject([{ kind: 'disagreement', reason: pdfReason }])
     } finally {
       store.close()
     }

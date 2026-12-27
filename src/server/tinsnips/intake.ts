@@ -784,8 +784,9 @@ export class IntakeWorker {
       let afterSecond!: ReviewPacket
       let rawVerdict!: IntakeVerdictShape
       let changedMidRun = false
+      const tooLong = new Error(TOO_LONG_FOLLOW_UP_REASON)
       try {
-        if (!this.source.openMedia && slProof.unopenedProof.length) throw new Error('Proof media reader is unavailable.')
+        if (slProof.readerUnavailable) throw new Error('Proof media reader is unavailable.')
         const firstStartedAt = new Date(this.nowMs()).toISOString()
         const reviewerInput = await this.source.reviewerInput?.(target)
         if (!reviewerInput?.record?.card && (this.source.reviewerInput || (this.source.kind === 'live' && !this.options.runInspector))) {
@@ -795,35 +796,32 @@ export class IntakeWorker {
         if (record?.more_comments) throw new Error('Comment history incomplete')
         const cardDescription = record?.card.description ?? (await this.source.readFacts?.(target))?.description ?? null
         const ceiling = loadTinsnipsConfigSync(this.options.root ?? getConfigRoot()).reviewSizeCeiling
-        const materialSize = measureFirstCheckReviewMaterialChars({
-          packet,
-          cardDescription,
-          contractText: record?.implementation_contract?.chunks?.map(c => c.text).join('') ?? null,
-          recentComments: record?.comments,
-          cardUrl: record?.card.url ?? null,
-          cardOwner: record?.card.owner,
-          textFiles: slProof.textFiles,
-          images: slProof.images,
-        })
-        if (materialSize > ceiling) {
-          this.store.failIntakeJobToFollowUp({
-            versionKey: job.version_key,
-            cardKey: packet.card_key,
-            reviewCycleId: packet.review_cycle_id,
-            packetVersion: packet.packet_version,
-            kind: 'too_long',
-            reason: TOO_LONG_FOLLOW_UP_REASON,
-            nowIso: new Date(this.nowMs()).toISOString(),
+        const checkMaterial = (current: ReviewPacket) => {
+          const size = measureFirstCheckReviewMaterialChars({
+            packet: current,
+            cardDescription,
+            contractText: record?.implementation_contract?.chunks?.map(c => c.text).join('') ?? null,
+            recentComments: record?.comments,
+            cardUrl: record?.card.url ?? null,
+            cardOwner: record?.card.owner,
+            textFiles: slProof.textFiles,
+            images: slProof.images,
           })
-          this.store.dropPendingClipJobsInCycle(packet.card_key, packet.review_cycle_id)
-          this.options.onResult?.(job.card_key)
-          return
+          if (size > ceiling) throw tooLong
+        }
+        checkMaterial(packet)
+        let started = false
+        const onReviewStart = () => {
+          if (!started) this.store.recordIntakeReviewStart(job)
+          started = true
         }
         const inspectOpts: InspectOptions = {
           existingTopics: this.existingTopicNames(),
           modelCommand: this.options.modelCommand,
           invokeModel: this.options.invokeInspector,
           invokePlanner: this.options.invokePlanner,
+          checkMaterial,
+          onReviewStart,
           prefetchedProof: slProof,
           prefetchedReviewerInput: reviewerInput,
           now: () => new Date(this.nowMs()).toISOString(),
@@ -852,7 +850,7 @@ export class IntakeWorker {
           }
           return raw
         }
-        this.store.recordIntakeReviewStart(job)
+        if (this.options.runInspector || this.source.kind === 'isolated') onReviewStart()
         rawVerdict = await runFirstLook()
         if (!hasRequiredModelFields(rawVerdict)) {
           rawVerdict = await runFirstLook()
@@ -920,6 +918,20 @@ export class IntakeWorker {
             changedMidRun = true
           }
         }
+      } catch (error) {
+        if (error !== tooLong) throw error
+        this.store.failIntakeJobToFollowUp({
+          versionKey: job.version_key,
+          cardKey: packet.card_key,
+          reviewCycleId: packet.review_cycle_id,
+          packetVersion: packet.packet_version,
+          kind: 'too_long',
+          reason: TOO_LONG_FOLLOW_UP_REASON,
+          nowIso: new Date(this.nowMs()).toISOString(),
+        })
+        this.store.dropPendingClipJobsInCycle(packet.card_key, packet.review_cycle_id)
+        this.options.onResult?.(job.card_key)
+        return
       } finally {
         slProof.cleanup()
       }

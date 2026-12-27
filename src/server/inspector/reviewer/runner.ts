@@ -552,6 +552,7 @@ export interface ReviewerRunnerOptions {
   invokeModel?: HeadlessModelInvoker
   invokePlanner?: (args: ModelRequest) => Promise<PlanDraft>
   onModelUsage?: (usage: TokenUsage & { call: string }) => void
+  beforeModel?: (packet: ReviewPacket) => void
   independentCheck?: IndependentCheckHandler
 }
 
@@ -1047,6 +1048,7 @@ export async function reviewSinglePacket(
         prompt: buildPlanPrompt(sources),
         schema: zodToJsonSchema(planDraftSchema, { $refStrategy: 'none' }) as Record<string, unknown>,
       }
+      options.beforeModel?.(packet)
       modelCalls++
       const draft = planDraftSchema.parse(await (options.invokePlanner ?? invokeStructuredModel)({
         ...planRequest,
@@ -1281,6 +1283,7 @@ export async function reviewSinglePacket(
     const invoker = options.invokeModel ?? spawnCodexHeadlessReviewer
     const schema = zodToJsonSchema(modelVerdictDraftSchema, { $refStrategy: 'none' }) as Record<string, unknown>
     const judge = async () => {
+      options.beforeModel?.(packet)
       const prompt = buildReviewerPrompt({
         ...context, packet, sourceAvailability, attachedImages, attachedTextFiles,
         recordingFramesSupplied: context.recordingFramesSupplied && attachedImages.some(image => image.timeS != null),

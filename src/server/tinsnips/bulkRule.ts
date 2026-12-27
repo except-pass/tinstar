@@ -8,7 +8,7 @@ import {
 } from '../../shared/reviewPacket'
 import type { TinsnipsFollowUpKind, TinsnipsHold, TinsnipsSkipRequest } from '../../shared/tinsnipsApi'
 import { approvalDestination } from './hold'
-import { DUPLICATE_CRITERION_NOTE, indexUniqueSecondLookCriteria, inspectorPlan, inspectorProofComplete, inspectorProvedAll } from './inspectorPlan'
+import { DUPLICATE_CRITERION_NOTE, indexUniqueSecondLookCriteria, inspectorPlan, inspectorPlanSchema, inspectorProofComplete, inspectorProvedAll } from './inspectorPlan'
 import type { SecondLookResult } from './secondLook'
 import { textChanged } from './savedInput'
 import { hasAllComments } from './topics'
@@ -101,7 +101,8 @@ export function secondLookPassed(
   }
   const plan = 'plan' in packet
     ? inspectorPlan(packet, verdict)?.plan ?? packet.plan
-    : Array.isArray(verdict.plan) ? verdict.plan : secondLook.criteria
+    : inspectorPlanSchema.safeParse(verdict.plan).data
+  if (!plan) return { ok: false, kind: 'disagreement', reason: 'The first check has no valid plan.' }
   const byId = indexUniqueSecondLookCriteria(secondLook.criteria)
   if (!byId) {
     return {
@@ -117,10 +118,11 @@ export function secondLookPassed(
         ? verdict.findings.find(item => item?.criterion_id === criterion.criterion_id)
         : undefined
       const state = findingStateSchema.safeParse(finding?.state)
+      const duplicate = secondLook.duplicate_criterion_ids?.includes(criterion.criterion_id)
+        ?? (entry?.note === DUPLICATE_CRITERION_NOTE)
       return {
         ok: false,
-        kind: state.success && state.data !== 'pass' && entry?.note !== DUPLICATE_CRITERION_NOTE
-          ? 'missing_proof' : 'disagreement',
+        kind: state.success && state.data !== 'pass' && !duplicate ? 'missing_proof' : 'disagreement',
         reason: oneSentence(entry?.note, 'The second look did not confirm every criterion against the proof.'),
       }
     }

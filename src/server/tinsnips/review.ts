@@ -18,6 +18,8 @@ export interface InspectOptions {
   modelCommand?: string
   invokeModel?: ReviewerRunnerOptions['invokeModel']
   invokePlanner?: ReviewerRunnerOptions['invokePlanner']
+  checkMaterial?: EvidenceOpenerDeps['checkMaterial']
+  onReviewStart?: () => void
   onModelUsage?: (usage: TokenUsage & { call: string }) => void
   prefetchedProof?: OpenedSecondLookProof
   prefetchedReviewerInput?: ReviewerInput
@@ -40,7 +42,10 @@ export const inspect: Reviewer = async (source, target, packet, options = {}) =>
   const { record, deps } = options.prefetchedReviewerInput ?? await source.reviewerInput!(target)
   const card = record?.card
   const contract = record?.implementation_contract
-  const open = createReadOnlyEvidenceOpener({ ...deps, prefetchedTextFiles: options.prefetchedProof?.textFiles, allowedProjects: cardProjects([target.key]) })
+  const open = createReadOnlyEvidenceOpener({
+    ...deps, prefetchedTextFiles: options.prefetchedProof?.textFiles,
+    allowedProjects: cardProjects([target.key]), checkMaterial: options.checkMaterial,
+  })
   const opened: ReviewPacket['evidence'] = []
   const proof = options.prefetchedProof
   const recordingFramesSupplied = Boolean(proof?.images.some(img => typeof img.timeS === 'number'))
@@ -66,6 +71,10 @@ export const inspect: Reviewer = async (source, target, packet, options = {}) =>
     modelCommand: options.modelCommand,
     invokeModel: options.invokeModel,
     invokePlanner: options.invokePlanner,
+    beforeModel: current => {
+      options.checkMaterial?.(current)
+      options.onReviewStart?.()
+    },
     onModelUsage: options.onModelUsage,
     now: options.now,
     independentCheck: async input => {
@@ -75,6 +84,14 @@ export const inspect: Reviewer = async (source, target, packet, options = {}) =>
         }
       }
       const result = await open(input)
+      if (options.checkMaterial && result) {
+        if (result.unavailableSources?.length) throw new Error(result.unavailableSources[0]!.reason)
+        if (result.newEvidence.some(item => item.opened_scope === 'pr_metadata_only'
+          || (Array.isArray(item.cut_diff_files) && item.cut_diff_files.length)
+          || (Array.isArray(item.omitted_diff_files) && item.omitted_diff_files.length))) {
+          throw new Error('Pull request proof could not be read completely.')
+        }
+      }
       if (result?.newEvidence.length) {
         for (const item of result.newEvidence) {
           if (!opened.some(existing => existing.evidence_id === item.evidence_id)) opened.push(item)

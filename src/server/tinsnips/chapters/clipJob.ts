@@ -897,6 +897,14 @@ export interface SampledFrameMeta {
   image: OpenedImageAttachment
 }
 
+export function selectPlannerVisuals(media: (TinsnipsMediaDescriptor & { priority: number })[]) {
+  const ordered = [...media].sort((a, b) => b.priority - a.priority)
+  const recordings = ordered.filter(isRecording)
+  const pictures = ordered.filter(isPicture).filter((pic, i) =>
+    i + 2 * recordings.filter(rec => rec.priority >= pic.priority).length < MAX_PLANNER_IMAGES)
+  return { pictures, recordings }
+}
+
 /** Samples pictures + reduced recording frames (first, last, evenly spaced; <= 12 total) for planner & verifier (Point 1). */
 export async function samplePlannerVisuals(input: {
   media: (TinsnipsMediaDescriptor & { priority: number })[]
@@ -907,16 +915,13 @@ export async function samplePlannerVisuals(input: {
   clipJobs?: ClipJobRunOptions
 }): Promise<SampledFrameMeta[]> {
   const { media, downloaded, probes, workDir, evidenceIdByMediaId, clipJobs } = input
-  const ordered = [...media].sort((a, b) => b.priority - a.priority)
-  const pictures = ordered.filter(m => m.access === 'available' && isPicture(m) && downloaded.has(m.media_id))
-  const recordings = ordered.filter(m => m.access === 'available' && isRecording(m) && downloaded.has(m.media_id) && (probes[m.media_id]?.duration_s ?? 0) > 0)
+  const { pictures, recordings } = selectPlannerVisuals(media.filter(m =>
+    m.access === 'available' && downloaded.has(m.media_id) && (!isRecording(m) || (probes[m.media_id]?.duration_s ?? 0) > 0)))
 
   const result: SampledFrameMeta[] = []
   let num = 0
 
   for (const [i, pic] of pictures.entries()) {
-    const reservedFrames = 2 * recordings.filter(rec => rec.priority >= pic.priority).length
-    if (i + reservedFrames >= MAX_PLANNER_IMAGES) break
     const evId = evidenceIdByMediaId?.get(pic.media_id) ?? pic.media_id
     const outPath = join(workDir, `plan-pic-${i + 1}.png`)
     const path = await scaleImageForModel(downloaded.get(pic.media_id)!, outPath, clipJobs)
