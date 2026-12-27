@@ -322,4 +322,129 @@ describe('Part G server refusal classification and retry-once read', () => {
       await ctx.close()
     }
   })
+
+  it('allows Send Back and single Accept for a topic card with a requested Snip, while topic selection and topic approval still leave it out', async () => {
+    const ctx = await setupServer()
+    try {
+      const warnSpy = vi.spyOn(log, 'warn')
+      const verdict703 = structuredClone(fixture.cards.find(c => c.packet.card_key === 'DEMO-202')!.verdict!)
+      verdict703.packet_version = ctx.packets[2]!.packet_version
+      verdict703.review_cycle_id = ctx.packets[2]!.review_cycle_id
+      verdict703.recommendation.destination = 'Done'
+      verdict703.recommendation.eligible = true
+      ctx.store.saveVerdict('DEMO-703', verdict703)
+      const qBefore = await ctx.queue()
+      const topicCards = qBefore.topics!.flatMap(g => g.cards)
+      const topicRow702 = topicCards.find(c => c.card_key === 'DEMO-702')!
+      const topicRow703 = topicCards.find(c => c.card_key === 'DEMO-703')!
+      const staleSelection = tinsnipsSelectionOkSchema.parse(
+        (await ctx.post('selection', selectTopicBody(qBefore, ['DEMO-703'], 'sel-topic-pre-snip'))).json,
+      ).data
+
+      // Request Make Snip on DEMO-702 (no verdict) and DEMO-703 (with verdict + ready clip).
+      for (const [opId, card] of [['snip-702', topicRow702], ['snip-703', topicRow703]] as const) {
+        const snipRes = await ctx.post('snip', {
+          scope: 'isolated',
+          operation_id: opId,
+          card_key: card.card_key,
+          review_cycle_id: card.review_cycle_id,
+          result_version: card.result_version,
+          packet_version: card.packet_version,
+        })
+        expect(snipRes.status).toBe(200)
+      }
+      const clipChapter = structuredClone(fixture.cards.find(c => c.packet.card_key === 'DEMO-202')!.chapters[0]!)
+      ctx.store.saveChapter('DEMO-703', clipChapter.chapter_id, ctx.packets[2]!.packet_version, {
+        ...clipChapter,
+        current: true,
+        media_url: '/api/tinsnips/media/DEMO-703/clip?scope=isolated',
+      })
+
+      // (c1) Old topic approval captured before the Snip request is still refused in checkApproval('topic').
+      const aprPreSnip = tinsnipsOperationOkSchema.parse(
+        (await ctx.post('approve', { operation_id: 'apr-topic-pre-snip', selection_id: staleSelection.selection_id, confirmed: true })).json,
+      ).data
+      expect(aprPreSnip.items[0]).toMatchObject({
+        card_key: 'DEMO-703',
+        result: 'skipped',
+        reason: 'DEMO-703: A Snip was requested for this card.',
+      })
+      expect(warnSpy.mock.calls.flat().join('\n')).toMatch(/Refused DEMO-703: snip_requested/)
+
+      // (c2) New queue moves DEMO-702 and DEMO-703 out of topics; topic selection also refuses them.
+      const qAfter = await ctx.queue()
+      expect(qAfter.topics!.flatMap(g => g.cards.map(c => c.card_key))).toEqual(['DEMO-701'])
+      const row702 = qAfter.cards.find(c => c.card_key === 'DEMO-702')!
+      const row703 = qAfter.cards.find(c => c.card_key === 'DEMO-703')!
+      expect(row703.snip_state).toBe('ready')
+      expect(row703.bucket).toBe('needs_input')
+      const selTopicAfter = tinsnipsSelectionOkSchema.parse(
+        (await ctx.post('selection', {
+          operation_id: 'sel-topic-post-snip',
+          scope: 'isolated',
+          snapshot_id: qAfter.snapshot_id,
+          purpose: 'topic',
+          items: [{
+            card_key: 'DEMO-703',
+            packet_version: topicRow703.packet_version,
+            text_version: topicRow703.text_version,
+            comment_marks: topicRow703.comment_marks,
+            result_version: topicRow703.result_version,
+            verdict_at: topicRow703.verdict_at,
+            question: null,
+          }],
+          filter: { purpose: 'topic' },
+        })).json,
+      ).data
+      expect(selTopicAfter.items).toEqual([])
+      expect(selTopicAfter.refused?.[0]?.reason).toBe('DEMO-703: A Snip was requested for this card.')
+
+      // (a) Send Back with a written reason works on DEMO-702 (topics.json, no verdict) despite the Snip request.
+      const skipRes = await ctx.post('skip', {
+        scope: 'isolated',
+        operation_id: 'sendback-702',
+        card_key: 'DEMO-702',
+        path: 'request_changes',
+        reason: 'Missing timer proof on screen.',
+        review_cycle_id: row702.review_cycle_id,
+        packet_version: row702.packet_version,
+        text_version: row702.text_version,
+        result_version: row702.result_version,
+        comment_marks: row702.comment_marks,
+        verdict_at: row702.verdict_at,
+      })
+      expect(skipRes.status).toBe(200)
+      const skipData = tinsnipsOperationOkSchema.parse(skipRes.json).data
+      expect(skipData.skip).toMatchObject({ result: 'skipped', reason: 'Missing timer proof on screen.' })
+      expect(ctx.source.writes).toEqual(['DEMO-702'])
+      expect(JSON.stringify(await ctx.source.jiraTarget.allNotes(String(row702.target_id)))).toContain('Missing timer proof on screen.')
+
+      // (b) Single Accept saves DEMO-703 once despite the Snip request.
+      const selSingle = await ctx.post('selection', {
+        operation_id: 'sel-single-snip-703',
+        scope: 'isolated',
+        snapshot_id: qAfter.snapshot_id,
+        purpose: 'single',
+        items: [{
+          card_key: row703.card_key,
+          packet_version: row703.packet_version,
+          result_version: row703.result_version,
+          text_version: row703.text_version,
+          comment_marks: row703.comment_marks,
+          verdict_at: row703.verdict_at,
+          question: row703.owner_question,
+        }],
+        filter: null,
+      })
+      expect(selSingle.status).toBe(200)
+      const selSingleData = tinsnipsSelectionOkSchema.parse(selSingle.json).data
+      const aprSingle = tinsnipsOperationOkSchema.parse(
+        (await ctx.post('approve', { operation_id: 'apr-single-snip-703', selection_id: selSingleData.selection_id, confirmed: true })).json,
+      ).data
+      expect(aprSingle.items[0]).toMatchObject({ card_key: 'DEMO-703', result: 'accepted' })
+      expect(ctx.source.writes).toEqual(['DEMO-702', 'DEMO-703'])
+    } finally {
+      await ctx.close()
+    }
+  })
 })

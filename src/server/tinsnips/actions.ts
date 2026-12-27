@@ -319,19 +319,20 @@ export class Actions {
   private packetReadDefect(
     raw: ReviewPacket,
     hold: ReturnType<typeof cardHold>,
-    fullCheck: boolean,
+    mode: 'single' | 'topic' | 'full',
   ): string | null {
     if (raw.read_failed) return 'read_failed'
     if (hold?.kind === 'unreadable') return 'hold_unreadable'
-    if (!fullCheck) return null
+    if (mode === 'single') return null
     if (!hasAllComments(raw)) return 'comments_incomplete'
+    if (!raw.packet_version || !raw.review_cycle_id) return 'packet_incomplete'
+    if (!raw.build?.revision) return 'build_revision_missing'
+    if (mode === 'topic') return null
     const notes = raw.coverage_notes as { attachments_status?: string } | undefined
     if (notes?.attachments_status && notes.attachments_status !== 'available') return 'attachments_unavailable'
     if (raw.evidence.some(item => item.source.kind === 'jira_attachment' && item.access.status === 'inaccessible')) {
       return 'attachment_inaccessible'
     }
-    if (!raw.packet_version || !raw.review_cycle_id) return 'packet_incomplete'
-    if (!raw.build?.revision) return 'build_revision_missing'
     return null
   }
 
@@ -344,7 +345,7 @@ export class Actions {
     cardKey: string,
     expectedTargetId: string | undefined,
     missingMessage: string,
-    fullCheck: boolean,
+    mode: 'single' | 'topic' | 'full',
   ): Promise<
     | { ok: true; target: InspectorCardTarget; raw: ReviewPacket; hold: ReturnType<typeof cardHold> }
     | { ok: false; unread: boolean; check: string; reason: string }
@@ -393,7 +394,7 @@ export class Actions {
         continue
       }
       const hold = cardHold(raw, ownHold)
-      const defect = this.packetReadDefect(raw, hold, fullCheck)
+      const defect = this.packetReadDefect(raw, hold, mode)
       if (!defect) return { ok: true, target, raw, hold }
       lastCheck = defect
       lastReason = unread
@@ -421,7 +422,7 @@ export class Actions {
     return 'not_in_topic'
   }
 
-  private async checkTopicApproval(scope: Scope, frozen: Selection['items'][number]) {
+  private async checkTopicApproval(scope: Scope, frozen: Selection['items'][number], checkAttachments = false) {
     const file = this.topicFile(scope)
     const fileEntry = file[frozen.card_key]
     if (fileEntry && !sameTopicEntry(fileEntry, frozen as { topic?: string; line?: string; destination?: string; text_version?: string; comment_marks?: typeof fileEntry.comment_marks })) {
@@ -429,7 +430,7 @@ export class Actions {
       throw new Conflict(topicLineChanged)
     }
     const expectedTargetId = frozen.target_id == null ? undefined : String(frozen.target_id)
-    const read = await this.readTargetAndPacketOnce(scope, frozen.card_key, expectedTargetId, fileEntry ? topicChanged : topicMissing, true)
+    const read = await this.readTargetAndPacketOnce(scope, frozen.card_key, expectedTargetId, fileEntry ? topicChanged : topicMissing, checkAttachments ? 'full' : 'topic')
     if (!read.ok) {
       throw read.unread ? new Refused(read.reason) : new Conflict(read.reason)
     }
@@ -439,10 +440,6 @@ export class Actions {
     const skip = scope.store.skip(target.key, raw.review_cycle_id, raw.packet_version)
     const verdict = scope.store.latestVerdict(target.key, target.id, released)
     const release = live ? readReleases(this.root).open[target.key] : undefined
-    if (this.snipActive(scope, frozen.card_key, raw.review_cycle_id, resultVersion(verdict, release))) {
-      this.logRefusal('snip_requested', frozen.card_key)
-      throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
-    }
     const resolved = await this.resolveLiveTopicEntry(scope, target, raw, hold, verdict, skip)
     if (!resolved) {
       this.logRefusal('topic_entry_missing', frozen.card_key)
@@ -496,11 +493,19 @@ export class Actions {
 
   private async checkApproval(scope: Scope, frozen: Selection['items'][number], purpose: Selection['purpose']) {
     if (purpose === 'topic') {
-      await this.checkTopicApproval(scope, frozen)
+      const raw = await this.checkTopicApproval(scope, frozen, true)
+      const live = scope.source.kind === 'live'
+      const released = live ? releasedResults(this.root) : undefined
+      const verdict = scope.store.latestVerdict(frozen.card_key, frozen.target_id ? String(frozen.target_id) : undefined, released)
+      const release = live ? readReleases(this.root).open[frozen.card_key] : undefined
+      if (this.snipActive(scope, frozen.card_key, raw.review_cycle_id, resultVersion(verdict, release))) {
+        this.logRefusal('snip_requested', frozen.card_key)
+        throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
+      }
       return
     }
     const expectedTargetId = frozen.target_id == null ? undefined : String(frozen.target_id)
-    const read = await this.readTargetAndPacketOnce(scope, frozen.card_key, expectedTargetId, changed, purpose === 'batch')
+    const read = await this.readTargetAndPacketOnce(scope, frozen.card_key, expectedTargetId, changed, purpose === 'batch' ? 'full' : 'single')
     if (!read.ok) {
       throw read.unread ? new Refused(read.reason) : new Conflict(changed)
     }
