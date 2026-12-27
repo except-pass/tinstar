@@ -712,6 +712,7 @@ export class IntakeWorker {
       let rawVerdict!: IntakeVerdictShape
       let changedMidRun = false
       try {
+        const firstStartedAt = new Date(this.nowMs()).toISOString()
         const reviewerInput = this.source.reviewerInput
           ? await this.source.reviewerInput(target).catch(() => undefined)
           : undefined
@@ -772,7 +773,6 @@ export class IntakeWorker {
             now: () => new Date(this.nowMs()).toISOString(),
             topic: verdictWithTokens.topic ?? null,
             line: verdictWithTokens.line ?? null,
-            recentComments: reviewerInput?.record?.comments,
             onUsage: usage => {
               slUsageRecorded = true
               const recAt = new Date(this.nowMs()).toISOString()
@@ -790,7 +790,9 @@ export class IntakeWorker {
             packet: afterFirst,
             verdict: rawVerdict,
             cardDescription: reviewerInput?.record?.card?.description ?? facts?.description ?? null,
-            recentComments: reviewerInput?.record?.comments,
+            firstStartedAt,
+            omittedPictures: slProof.omittedPictures,
+            recentComments: (await this.source.reviewerInput?.(target).catch(() => undefined))?.record?.comments ?? reviewerInput?.record?.comments,
             topic: verdictWithTokens.topic ?? null,
             line: verdictWithTokens.line ?? null,
             textFiles: slProof.textFiles,

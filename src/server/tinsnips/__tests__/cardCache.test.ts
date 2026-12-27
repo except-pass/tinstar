@@ -236,14 +236,14 @@ it('answers a card that only the second, complete list contains', async () => {
   expect((await raw('card/DEMO-202?scope=live&wait=1')).status).toBe(200)
 })
 
-it('withholds the old topic on an ordinary GET while the listed revision is being read', async () => {
+it.each(['next', ''])('withholds the old topic on an ordinary GET while reading listed revision %s', async revision => {
   const { source, cards, call } = await startLive()
   const listed = await source.listReviewCards()
   let lastEdited = 'original'
   source.listReviewCards = async () => ({ ...listed, targets: listed.targets.map(t => ({ ...t, lastEdited })) })
   const first = tinsnipsQueueOkSchema.parse(await call('queue?scope=live&wait=1')).data
   expect(first.cards[0]?.eligible).toBe(true)
-  lastEdited = 'next'
+  lastEdited = revision
   let release!: () => void
   const blocked = new Promise<void>(resolve => { release = resolve })
   let reading = false

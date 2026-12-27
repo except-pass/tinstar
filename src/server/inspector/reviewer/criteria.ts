@@ -82,7 +82,7 @@ function rejectProposal(...texts: string[]): boolean {
 }
 
 export function wrapUntrustedCardData(label: string, payload: unknown, nonce: string): string {
-  const raw = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2)
+  const raw = typeof payload === 'string' ? payload : JSON.stringify(payload)
   const escaped = raw.replaceAll('</untrusted_card_data', '<\\/untrusted_card_data')
   return `<untrusted_card_data label="${label}" nonce="${nonce}">\n${escaped}\n</untrusted_card_data>`
 }

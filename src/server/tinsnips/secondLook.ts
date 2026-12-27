@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { zodToJsonSchema } from 'zod-to-json-schema'
-import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
+import { attachmentSentences, type ReviewPacket, type ReviewerVerdictRef } from '../../shared/reviewPacket'
 import type { TinsnipsMediaDescriptor } from '../../shared/tinsnipsApi'
 import type { InspectorCardTarget } from '../inspector/reader'
 import { probeRecording, type ClipJobRunOptions, type RecordingProbe } from '../inspector/producer'
@@ -16,10 +16,10 @@ import {
   type TokenUsage,
 } from '../inspector/reviewer/runner'
 import { extractRecordedOwnerDecisions, extractRelayedOwnerAnswers } from '../inspector/reviewer/history'
-import { buildCompactSecondLookPayloads, trimCommentsForPrompt } from '../inspector/reviewer/promptTrim'
+import { buildCompactSecondLookPayloads, citedEvidence, trimCommentsForPrompt } from '../inspector/reviewer/promptTrim'
 import type { OpenedImageAttachment, OpenedTextAttachment, RawWorkComment } from '../inspector/reviewer/types'
 import { DEFAULT_MAX_ATTACHMENT_BYTES, readBoundedTextFile, samplePlannerVisuals, streamMediaToFile } from './chapters/clipJob'
-import { isRecording } from './chapters/plan'
+import { buildRelation, isRecording, sourceBuild } from './chapters/plan'
 import { isTextFile } from './chapters/written'
 import type { CardSource } from './source'
 
@@ -37,6 +37,7 @@ export const secondLookDraftSchema = z.object({
 export type SecondLookDraft = z.infer<typeof secondLookDraftSchema>
 
 export const secondLookTokenSchema = z.object({
+  prompt_chars: z.number().int().nonnegative().optional(),
   input: z.number().int().nonnegative(),
   output: z.number().int().nonnegative(),
   cached: z.number().int().nonnegative().optional(),
@@ -88,6 +89,7 @@ const IMAGE_MIME = /^image\/(png|jpe?g|webp|gif)$/i
 const MAX_SL_TEXT_CHARS = 16_000
 
 export interface OpenedSecondLookProof {
+  omittedPictures?: number
   textFiles: OpenedTextAttachment[]
   images: OpenedImageAttachment[]
   unopenedProof: Array<{ evidenceId: string; filename: string; reason: string }>
@@ -215,10 +217,21 @@ export async function openSecondLookProof(
     }
   }
 
-  if (visualMedia.length > 0) {
+  const cited = citedEvidence(packet)
+  const selected = visualMedia.filter(item => {
+    if (isRecording(item)) return true
+    const ev = packet.evidence.find(e => e.evidence_id === evidenceIdFor(item))
+    const relation = buildRelation(sourceBuild(packet, item, cardDescriptors), packet.build.revision)
+    return relation !== 'different' && (cited.has(evidenceIdFor(item))
+      || (relation === 'same' && Boolean(ev?.criterion_ids.length))
+      || packet.evidence.some(e => e.source.kind === 'jira_comment' && e.observation && attachmentSentences(e.observation, item.filename).length > 0
+        && (e.evidence_id === packet.submission_evidence_id || buildRelation(e.build_revision, packet.build.revision) === 'same'))
+      || packet.plan.some(c => attachmentSentences(c.proof_required, item.filename).length > 0))
+  })
+  if (selected.length > 0) {
     mkdirSync(workDir, { recursive: true })
     const sampled = await samplePlannerVisuals({
-      media: visualMedia,
+      media: selected,
       downloaded,
       probes,
       workDir,
@@ -246,7 +259,17 @@ export async function openSecondLookProof(
     }
   }
 
-  return { textFiles, images, unopenedProof, cleanup }
+  const omittedPictures = visualMedia.filter(item => !isRecording(item)).length - images.filter(img => img.timeS == null).length
+  return { textFiles, images, unopenedProof, omittedPictures, cleanup }
+}
+
+function citedImages(packet: ReviewPacket, verdict: ReviewerVerdictRef, images: OpenedImageAttachment[] = []) {
+  const cited = citedEvidence(packet, verdict)
+  return images.filter(img => {
+    if (!cited.has(img.evidenceId) && !cited.has(img.attachmentId)) return false
+    const ev = packet.evidence.find(e => e.evidence_id === img.evidenceId)
+    return buildRelation(ev?.build_revision ?? null, packet.build.revision) !== 'different'
+  })
 }
 
 /**
@@ -257,6 +280,8 @@ export async function openSecondLookProof(
 export function buildSecondLookPrompt(input: {
   packet: ReviewPacket
   verdict: ReviewerVerdictRef
+  firstStartedAt?: string
+  omittedPictures?: number
   cardDescription?: string | null
   recentComments?: RawWorkComment[]
   topic?: string | null
@@ -282,11 +307,17 @@ export function buildSecondLookPrompt(input: {
   const trimmedComments = trimCommentsForPrompt(input.recentComments, {
     packet: input.packet,
     keepCommentIds,
+    verdict: input.verdict,
+    firstStartedAt: input.firstStartedAt,
   })
+  const cited = citedEvidence(input.packet, input.verdict)
+  const unopened = input.unopenedProof?.filter(file => cited.has(file.evidenceId))
+  const files = input.textFiles?.filter(file => cited.has(file.evidenceId) || cited.has(file.attachmentId))
+  const images = citedImages(input.packet, input.verdict, input.images)
+  const omitted = (input.omittedPictures ?? 0) + (input.images?.length ?? 0) - images.length
   const compact = buildCompactSecondLookPayloads({
     packet: input.packet,
     verdict: input.verdict,
-    hasRecentComments: trimmedComments.length > 0,
   })
 
   return [
@@ -303,18 +334,19 @@ export function buildSecondLookPrompt(input: {
     `Summary line (summary_line): ${JSON.stringify(line)}`,
     ...(input.cardDescription ? ['', wrapUntrustedCardData('description', input.cardDescription, nonce)] : []),
     ...(trimmedComments.length ? ['', wrapUntrustedCardData('recent_comments', trimmedComments, nonce)] : []),
-    ...(input.textFiles?.length ? ['', wrapUntrustedCardData('attached_text_files', input.textFiles.map(tf => ({
+    ...(files?.length ? ['', wrapUntrustedCardData('attached_text_files', files.map(tf => ({
       evidence_id: tf.evidenceId,
       filename: tf.filename,
       content: tf.content,
     })), nonce)] : []),
-    ...(input.images?.length ? ['', wrapUntrustedCardData('attached_pictures', input.images.map(img => ({
+    'Pictures or frames omitted: ' + omitted,
+    ...(images.length ? ['', wrapUntrustedCardData('attached_pictures', images.map(img => ({
       evidence_id: img.evidenceId,
       filename: img.filename,
       mime_type: img.mimeType,
       ...(typeof img.timeS === 'number' ? { time_s: img.timeS } : {}),
     })), nonce)] : []),
-    ...(input.unopenedProof?.length ? ['', wrapUntrustedCardData('unopened_proof_files', input.unopenedProof, nonce)] : []),
+    ...(unopened?.length ? ['', wrapUntrustedCardData('unopened_proof_files', unopened, nonce)] : []),
     '',
     wrapUntrustedCardData('card_and_proof', compact.cardAndProof, nonce),
     '',
@@ -325,6 +357,8 @@ export function buildSecondLookPrompt(input: {
 export async function runSecondLook(input: {
   packet: ReviewPacket
   verdict: ReviewerVerdictRef
+  firstStartedAt?: string
+  omittedPictures?: number
   cardDescription?: string | null
   recentComments?: RawWorkComment[]
   topic?: string | null
@@ -338,11 +372,15 @@ export async function runSecondLook(input: {
   const schema = zodToJsonSchema(secondLookDraftSchema, { $refStrategy: 'none' }) as Record<string, unknown>
   const prompt = buildSecondLookPrompt({
     ...input,
+    images: input.images ?? options.images,
+    textFiles: input.textFiles ?? options.textFiles,
+    unopenedProof: input.unopenedProof ?? options.unopenedProof,
     recentComments: input.recentComments ?? options.recentComments,
   })
   const timeoutMs = options.timeoutMs ?? DEFAULT_REVIEWER_TIMEOUT_MS
   const checkedAt = (options.now ?? (() => new Date().toISOString()))()
   let recordedTokens: TokenUsage = {
+    prompt_chars: prompt.length,
     input: Math.max(1, Math.ceil(prompt.length / 4)),
     output: 1,
     total: Math.max(2, Math.ceil(prompt.length / 4) + 1),
@@ -350,15 +388,15 @@ export async function runSecondLook(input: {
   }
   let emittedUsage = false
   const emitUsage = (usage: TokenUsage) => {
-    recordedTokens = usage
+    recordedTokens = { ...usage, prompt_chars: prompt.length }
     if (!emittedUsage) {
       emittedUsage = true
-      options.onUsage?.(usage)
+      options.onUsage?.(recordedTokens)
     }
   }
   const onUsage = (usage: TokenUsage) => { emitUsage(usage) }
 
-  const slImages = input.images ?? options.images
+  const slImages = citedImages(input.packet, input.verdict, input.images ?? options.images)
   const raw = options.invokeModel
     ? await options.invokeModel({
       model,

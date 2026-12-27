@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { zodToJsonSchema } from 'zod-to-json-schema'
 import {
   NO_CRITERIA_ID,
+  attachmentSentences,
   isCriterionProven,
   isEvidenceStaleForBuild,
   type EvidenceItem,
@@ -286,9 +287,7 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
     submittedAt: context.submittedAt,
     keepCommentIds,
   })
-  const trimmedPacket = trimPacketForPrompt(context.packet, {
-    hasRecentComments: trimmedComments.length > 0,
-  })
+  const trimmedPacket = trimPacketForPrompt(context.packet)
   const freeTextOverflow = (context.packet.plan[0] as (ReviewPacket['plan'][number] & {
     free_text_overflow?: { total: number; cap: number }
   }) | undefined)?.free_text_overflow
@@ -401,7 +400,6 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
               evidence_id: tf.evidenceId,
               filename: tf.filename,
               date: tf.createdAt ?? 'unknown',
-              author: tf.author ?? 'unknown',
               supplied_by: 'worker',
               ...(tf.truncatedNotice ? { truncated_notice: tf.truncatedNotice } : {}),
               content: tf.content,
@@ -508,6 +506,7 @@ export interface IndependentCheckAttemptResult {
 }
 
 export interface TokenUsage {
+  prompt_chars?: number
   input: number
   output: number
   cached?: number
@@ -781,28 +780,16 @@ function resolveAttachmentBuildRevision(input: {
     const textBuild = extractCommitOrBuildFromText(input.textContent)
     if (textBuild) return textBuild
   }
-  if (input.orig?.observation) {
-    const obsBuild = extractCommitOrBuildFromText(input.orig.observation)
-    if (obsBuild) return obsBuild
-  }
-  const needle = baseName.toLowerCase()
   const candidateNotes = [
-    ...(input.context.cardDescription ? [input.context.cardDescription] : []),
-    ...(input.context.recentComments ?? []).flatMap(c => c.body ? [c.body] : []),
+    input.context.cardDescription ?? '',
+    ...(input.context.recentComments ?? []).map(c => c.body ?? ''),
+    ...input.packet.evidence.map(item => item.observation ?? ''),
   ]
-  for (const noteText of candidateNotes) {
-    if (!needle || !noteText.toLowerCase().includes(needle)) continue
-    for (const line of noteText.split(/\r?\n+/)) {
-      if (!line.toLowerCase().includes(needle)) continue
-      const found = extractCommitOrBuildFromText(line)
+  for (const note of candidateNotes) {
+    for (const sentence of attachmentSentences(note, baseName)) {
+      const found = extractCommitOrBuildFromText(sentence)
       if (found) return found
     }
-    const found = extractCommitOrBuildFromText(noteText)
-    if (found) return found
-  }
-  for (const item of input.packet.evidence) {
-    if (isUnstatedBuild(item.build_revision) || !item.observation || !needle) continue
-    if (item.observation.toLowerCase().includes(needle)) return item.build_revision.trim()
   }
   return 'unreported'
 }
@@ -1069,7 +1056,7 @@ export async function reviewSinglePacket(
       const draft = planDraftSchema.parse(await (options.invokePlanner ?? invokeStructuredModel)({
         ...planRequest,
         kind: 'planner',
-        onUsage: usage => recordTokens('planner', usage),
+        onUsage: usage => recordTokens('planner', { ...usage, prompt_chars: planRequest.prompt.length }),
       }))
       promptInjectionDetected = draft.prompt_injection_detected
       const plan = foundCriteria(draft.criteria, sources)
@@ -1287,11 +1274,21 @@ export async function reviewSinglePacket(
     ]
     promptInjectionDetected ||= detectPromptInjection(injectionTexts)
 
+    if (attachedImages.length) {
+      const before = attachedImages.length
+      attachedImages = attachedImages.filter(image => {
+        const ev = packet.evidence.find(item => item.evidence_id === image.evidenceId)
+        return buildRelation(ev?.build_revision ?? null, packet.build.revision) !== 'different'
+      }).map((image, index) => ({ ...image, number: index + 1 }))
+      if (before > attachedImages.length) pictureSelectionSummary = [pictureSelectionSummary,
+        'Other builds omitted: ' + (before - attachedImages.length)].filter(Boolean).join('. ')
+    }
     const invoker = options.invokeModel ?? spawnCodexHeadlessReviewer
     const schema = zodToJsonSchema(modelVerdictDraftSchema, { $refStrategy: 'none' }) as Record<string, unknown>
     const judge = async () => {
       const prompt = buildReviewerPrompt({
         ...context, packet, sourceAvailability, attachedImages, attachedTextFiles,
+        recordingFramesSupplied: context.recordingFramesSupplied && attachedImages.some(image => image.timeS != null),
         videoRecordingCount, pictureSelectionSummary, unopenedLinkedCards,
       })
       modelCalls++
@@ -1302,7 +1299,7 @@ export async function reviewSinglePacket(
         schema,
         images: attachedImages,
         kind: 'inspector',
-        onUsage: usage => recordTokens(`inspector:${judgingPasses}`, usage),
+        onUsage: usage => recordTokens(`inspector:${judgingPasses}`, { ...usage, prompt_chars: prompt.length }),
       })
       const result = filterReviewerOmissions(judgment, sources, packet.plan)
       promptInjectionDetected ||= result.prompt_injection_detected

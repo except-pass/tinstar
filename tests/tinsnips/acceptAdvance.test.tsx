@@ -189,7 +189,10 @@ describe('accept and immediate advance', () => {
   it('uses the restored snapshot and current detail before accepting a revised skipped card', async () => {
     const { a, b, details } = threeCards()
     const client = new ControlledClient(makeQueue([b.row, { ...a.row, group: 'skipped', skipId: 'skip-a' }]), details)
+    let release!: () => void
+    const restoring = new Promise<void>(resolve => { release = resolve })
     client.restoreSkip = async () => {
+      await restoring
       client.queue = makeQueue([{ ...a.row, resultVersion: 'rechecked' }, b.row], { snapshotId: 'restored' })
       client.details[a.row.id] = { ...a.detail, resultVersion: 'rechecked' }
     }
@@ -197,6 +200,10 @@ describe('accept and immediate advance', () => {
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     fireEvent.click(screen.getByRole('button', { name: /Sample card A/ }))
+    const skip = await screen.findByRole('button', { name: 'Skip' })
+    expect(skip).toBeDisabled()
+    fireEvent.click(skip)
+    await act(async () => release())
     const button = await screen.findByRole('button', { name: 'Accept card' })
     await waitFor(() => expect(button).toBeEnabled())
     expect(loads).toHaveBeenCalledWith(a.row.id, true)

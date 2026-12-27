@@ -652,12 +652,12 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     let timer: ReturnType<typeof setTimeout> | null = null
     const schedule = () => {
       if (timer) clearTimeout(timer)
-      if (!currentView || (!reading && document.visibilityState !== 'visible')) return
+      if (!currentView || document.visibilityState !== 'visible') return
       timer = setTimeout(look, delay)
     }
     const look = () => {
       if (!currentView) return
-      if (!reading && document.visibilityState !== 'visible') return
+      if (document.visibilityState !== 'visible') return
       if (queueLoadInFlight.current) {
         void queueLoadInFlight.current.finally(() => {
           if (currentView) schedule()
@@ -691,7 +691,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         timer = null
         return
       }
-      if (!reading) look()
+      look()
     }
     schedule()
     document.addEventListener('visibilitychange', onVisibility)
@@ -2243,7 +2243,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
                 Skip
               </button>
             ) : (
-              <button type="button" className="btn" onClick={() => advance(false)}>
+              <button type="button" className="btn" disabled={!cardError} onClick={() => advance(false)}>
                 {cardError && pos + 1 < flow.length ? 'Continue' : !cardError ? 'Skip' : 'Back to queue'}
               </button>
             )}

@@ -260,7 +260,7 @@ describe('Part G4 background polling, visibility, and stale-clip single-card vie
     },
   )
 
-  it('makes zero reads while page is hidden, does one on visible, avoids overlapping slow reads, and stays quiet on background failure', async () => {
+  it.each([true, false])('pauses hidden reads and resumes without overlap (partial=%s)', async partial => {
     vi.useFakeTimers()
     let visible = 'hidden'
     vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visible as DocumentVisibilityState)
@@ -283,7 +283,7 @@ describe('Part G4 background polling, visibility, and stale-clip single-card vie
     const client = new UnreadRetryClient('')
     const loadSpy = vi.spyOn(client, 'loadQueue').mockImplementation(async () => {
       callNum++
-      if (callNum === 1) return { ...baseQueue, snapshotId: 'snap-1' }
+      if (callNum === 1) return { ...baseQueue, snapshotId: 'snap-1', complete: !partial, topicsReading: partial ? { done: 0, total: 2 } : undefined }
       if (callNum === 2) return await new Promise<QueueAnswer>(resolve => { releaseSlowRead = resolve })
       if (callNum === 3) throw new Error('Transient background failure')
       return {

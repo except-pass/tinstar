@@ -536,6 +536,9 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
         },
       ],
     })
+    const original = pkt.evidence[1]!
+    pkt.evidence.push({ ...original, evidence_id: 'ev-old-img', build_revision: 'rev-300',
+      source: { ...original.source, id: 'att-old' }, media: [{ kind: 'image', url: null, caption: 'old.png' }] })
     const source = new MemoryCardSource('live', [pkt])
     const tinyPng = Buffer.from(
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -543,6 +546,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     )
     source.listMedia = async () => [
       { media_id: 'att-txt', card_key: 'DEMO-101', kind: 'attachment', filename: 'check.log', mime_type: 'text/plain', access: 'available', access_reason: null, poster_url: null, media_url: '/m/att-txt', duration_s: null, size_bytes: 48, captured_at: '2026-12-26T10:05:00Z', current: true },
+      { media_id: 'att-old', card_key: 'DEMO-101', kind: 'attachment', filename: 'old.png', mime_type: 'image/png', access: 'available', access_reason: null, poster_url: null, media_url: '/m/att-old', duration_s: null, size_bytes: tinyPng.length, captured_at: '2026-12-26T09:05:00Z', current: false },
       { media_id: 'att-img', card_key: 'DEMO-101', kind: 'attachment', filename: 'screen.png', mime_type: 'image/png', access: 'available', access_reason: null, poster_url: null, media_url: '/m/att-img', duration_s: null, size_bytes: tinyPng.length, captured_at: '2026-12-26T10:05:00Z', current: true },
     ]
     source.openMedia = async (_t, id) => {
@@ -555,7 +559,9 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     let seenImageCount = 0
     const worker = new IntakeWorker(source, store, {
       root: dir,
-      runInspector: async (_s, _t, p) => makeVerdict(p),
+      runInspector: async (_s, _t, p) => makeVerdict(p, {
+        findings: [{ ...p.findings[0]!, evidence_ids: ['ev-txt', 'ev-img'] }],
+      }),
       invokeSecondLook: async ({ prompt, images }) => {
         seenPrompt = prompt
         seenImageCount = images?.length ?? 0
@@ -575,6 +581,8 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     await worker.waitForIdle()
     expect(seenPrompt).toContain('FAIL: reload dropped sort order back to default')
     expect(seenImageCount).toBe(1)
+    expect(seenPrompt).toContain('Pictures or frames omitted: 1')
+    expect(seenPrompt).not.toContain('old.png')
     expect(store.followUps().filter(f => !f.resolved_at).map(f => `${f.card_key}:${f.kind}`)).toEqual(['DEMO-101:disagreement'])
     worker.stop()
     store.close()
@@ -1159,7 +1167,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
           },
         },
       )
-      expect(promptSeen).toContain('"time_s": 0')
+      expect(promptSeen).toContain('"time_s":0')
       expect(sl.criteria.find(c => c.criterion_id === 'AC-01')?.confirmed).toBe(true)
       expect(sl.criteria.find(c => c.criterion_id === 'AC-02')?.note).toContain('spec.pdf')
       expect(sl.criteria.find(c => c.criterion_id === 'AC-03')?.note).toContain('trace.zip')

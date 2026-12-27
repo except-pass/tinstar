@@ -69,6 +69,7 @@ export interface AiUsageRow {
   day: string
   card_key: string
   kind: AiUsageKind
+  prompt_chars: number | null
   tokens_input: number
   tokens_output: number
   cached_tokens: number
@@ -301,6 +302,8 @@ export class TinsnipsStore {
         CREATE UNIQUE INDEX IF NOT EXISTS snip_requests_op ON snip_requests (operation_id);
       `)
     }
+    const usageCols = this.db.prepare('PRAGMA table_info(ai_usage)').all() as Array<{ name: string }>
+    if (!usageCols.some(c => c.name === 'prompt_chars')) this.db.exec('ALTER TABLE ai_usage ADD COLUMN prompt_chars INTEGER')
     const snipCols = (this.db.prepare(`PRAGMA table_info(snip_requests)`).all() as Array<{ name: string }>).map(c => c.name)
     if (!snipCols.includes('packet_version')) this.db.exec(`ALTER TABLE snip_requests ADD COLUMN packet_version TEXT;`)
     const jobCols = (this.db.prepare(`PRAGMA table_info(intake_jobs)`).all() as Array<{ name: string }>).map(c => c.name)
@@ -1208,18 +1211,19 @@ export class TinsnipsStore {
     day?: string
     cardKey: string
     kind: AiUsageKind
-    tokens: { input: number; output: number; cached?: number; total: number; measured?: boolean }
+    tokens: { input: number; output: number; cached?: number; total: number; measured?: boolean; prompt_chars?: number }
     recordedAt?: string
   }) {
     const recordedAt = input.recordedAt ?? new Date().toISOString()
     const day = input.day ?? recordedAt.slice(0, 10)
     this.db.prepare(`
-      INSERT INTO ai_usage (day, card_key, kind, tokens_input, tokens_output, cached_tokens, tokens_total, measured, recorded_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO ai_usage (day, card_key, kind, prompt_chars, tokens_input, tokens_output, cached_tokens, tokens_total, measured, recorded_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       day,
       input.cardKey,
       input.kind,
+      input.tokens.prompt_chars ?? null,
       input.tokens.input,
       input.tokens.output,
       input.tokens.cached ?? 0,
@@ -1231,7 +1235,7 @@ export class TinsnipsStore {
 
   aiUsageRows(dayKey = new Date().toISOString().slice(0, 10)): AiUsageRow[] {
     return this.db.prepare(`
-      SELECT id, day, card_key, kind, tokens_input, tokens_output, cached_tokens, tokens_total, measured, recorded_at
+      SELECT id, day, card_key, kind, prompt_chars, tokens_input, tokens_output, cached_tokens, tokens_total, measured, recorded_at
       FROM ai_usage WHERE day = ? ORDER BY id ASC
     `).all(dayKey) as unknown as AiUsageRow[]
   }

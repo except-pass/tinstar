@@ -640,7 +640,7 @@ describe('Part I server invariants', () => {
         packet: pkt,
         allowUnstatedBuildProof: true,
         cardDescription: `proof-note.txt: ${phrase}`,
-        recentComments: [{ id: 'c-1', created_at: '2026-12-27T01:56:00Z', body: `proof-note.txt — ${phrase}` }],
+        recentComments: [{ id: 'c-1', created_at: '2026-12-27T01:56:00Z', body: `Previous build abc1234 failed. Current file: proof-note.txt — ${phrase}\nBuild def5678 shipped.` }],
         attachedTextFiles: [{
           attachmentId: 'att-phrase',
           number: 1,

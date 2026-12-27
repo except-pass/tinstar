@@ -10,6 +10,7 @@ import type { ReviewPacket, ReviewerVerdictRef } from '../../../shared/reviewPac
 import type { TinsnipsQueueAnswer } from '../../../shared/tinsnipsApi'
 import type { JiraWork } from '../../reconciliation/jiraWork'
 import type { OpenedImageAttachment } from '../../inspector/reviewer/types'
+import { buildReviewerPrompt } from '../../inspector/reviewer/runner'
 import { evaluateBulkRule } from '../bulkRule'
 import { TinsnipsApi } from '../api'
 import { IntakeWorker } from '../intake'
@@ -211,6 +212,23 @@ function invokeApi(api: TinsnipsApi, method: string, path: string, body?: unknow
 }
 
 describe('Last pass Part A: good cards reach Bulk and proof is shared cleanly', () => {
+  it('preserves an old owner question and distinguishes a failure on the previous build', () => {
+    const packet = makePacket()
+    packet.evidence[0]!.build_revision = 'rev-700'
+    const question = 'Owner question: May we ship without the lamp?'
+    const comments = Array.from({ length: 10 }, (_, i) => ({
+      id: 'n' + i, body: i ? 'Routine progress' : question, created_at: '2026-12-01T00:00:00Z',
+    }))
+    const prompt = buildReviewerPrompt({ packet, recentComments: comments })
+    expect(prompt).toContain(question)
+    expect(prompt).toContain('rev-700')
+    const verdict = makePassVerdict(packet)
+    const input = { packet, readStatus: 'found' as const, readComplete: true, hold: null, verdict,
+      secondLook: makeConfirmedSecondLook(packet, verdict), skip: null, snipState: null }
+    expect(evaluateBulkRule(input).eligible).toBe(true)
+    expect(evaluateBulkRule({ ...input, verdict: { ...verdict, open_question: question } }).eligible).toBe(false)
+  })
+
   it('Point 1: overrides prior reported FAIL when both looks pass/confirm, accepts tap, and keeps independent/un-cleared/newer fails blocked', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
@@ -463,6 +481,7 @@ describe('Last pass Part A: good cards reach Bulk and proof is shared cleanly', 
       const slConfirmedOther = await runSecondLook({
         packet: pkt,
         verdict: makePassVerdict(pkt),
+        firstStartedAt: '2026-12-26T09:55:00Z',
         textFiles: directProof.textFiles,
         images: directProof.images,
         unopenedProof: directProof.unopenedProof,
@@ -503,7 +522,8 @@ describe('Last pass Part A: good cards reach Bulk and proof is shared cleanly', 
       clipJobs: { lockFilePath: join(dir, 'intake.lock') },
       runInspector: (src, tgt, p, opts) => inspect(src, tgt, p, {
         ...opts,
-        invokeModel: async ({ prompt, images }) => {
+        invokeModel: async ({ prompt, images, onUsage }) => {
+          onUsage?.({ input: 702, output: 24, total: 726, measured: true })
           firstLookPrompt = prompt
           firstLookImages = images ?? []
           return {
@@ -537,7 +557,8 @@ describe('Last pass Part A: good cards reach Bulk and proof is shared cleanly', 
           }
         },
       }),
-      invokeSecondLook: async ({ prompt }) => {
+      invokeSecondLook: async ({ prompt, onUsage }) => {
+        onUsage?.({ input: 201, output: 31, total: 232, measured: true })
         secondLookPrompt = prompt
         return {
           criteria: [
@@ -559,11 +580,16 @@ describe('Last pass Part A: good cards reach Bulk and proof is shared cleanly', 
     expect(openCalls.get('att-mjs')).toBe(1)
     expect(openCalls.get('att-rec')).toBe(1)
     expect(firstLookImages.length).toBeGreaterThanOrEqual(2)
-    expect(firstLookPrompt).toContain('"time_s": 0')
+    expect(firstLookPrompt).toContain('"time_s":0')
     expect(firstLookPrompt).toContain('doorOpenCount = 1')
     expect(firstLookPrompt).not.toContain('cannot watch recordings')
     expect(firstLookPrompt).not.toContain('no browser allowed')
-    expect(secondLookPrompt).toContain('Updated door-lamp.mp4 and count.mjs cleanly.')
+    expect(secondLookPrompt).not.toContain('Updated door-lamp.mp4 and count.mjs cleanly.')
+    expect(secondLookPrompt).toContain('doorOpenCount = 1')
+    expect(store.aiUsageRows()).toMatchObject([
+      { kind: 'inspector', prompt_chars: firstLookPrompt.length, tokens_input: 702, tokens_total: 726 },
+      { kind: 'second_look', prompt_chars: secondLookPrompt.length, tokens_input: 201, tokens_total: 232 },
+    ])
 
     const saved = store.intakeVerdictForPacket(pkt)
     expect(saved?.verdict.recommendation.action).toBe('accept')

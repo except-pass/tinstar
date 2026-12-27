@@ -1236,6 +1236,7 @@ function decodeValidUtf8Text(bytes: Uint8Array): string | null {
 }
 
 export interface EvidenceOpenerDeps {
+  picturesPrefetched?: boolean
   allowedProjects?: ReadonlySet<string>
   recentComments?: RawWorkComment[]
   pullReader?: PullReader
@@ -2257,7 +2258,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
 
     // 4. Open up to MAX_PICTURES_PER_CARD (24) PNG/JPEG/WebP attachments up to MAX_TOTAL_PICTURE_BYTES (40 MB)
     // Prioritizing pictures named in newest submission or a criterion, then newest first; note videos cleanly.
-    const shouldFetchPictures = Boolean(sortedAttachments && cardId)
+    const shouldFetchPictures = !deps.picturesPrefetched && Boolean(sortedAttachments && cardId)
       && (!openEvidenceRequest || wantsPicture || linkedEvidence)
     if (shouldFetchPictures && sortedAttachments && attachmentReader && cardId) {
       const videoAttachments = sortedAttachments.filter(isCandidateVideoAttachment)

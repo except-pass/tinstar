@@ -1,4 +1,4 @@
-import { commentAddedSince, type EvidenceItem, type ReviewPacket, type ReviewerVerdictRef } from '../../../shared/reviewPacket'
+import { attachmentSentences, commentAddedSince, type EvidenceItem, type ReviewPacket, type ReviewerVerdictRef } from '../../../shared/reviewPacket'
 import type { SecondLookResult } from '../secondLook'
 import type { TinsnipsMediaDescriptor } from '../../../shared/tinsnipsApi'
 import { ownerDecision, QUESTION_INCOMPLETE } from '../../../shared/ownerDecision'
@@ -58,7 +58,10 @@ export function sourceBuild(packet: ReviewPacket, media: TinsnipsMediaDescriptor
   const own = knownBuild(evidenceFor(packet, media)?.build_revision)
   if (own) return own
   const naming = packet.evidence
-    .filter(item => knownBuild(item.build_revision) && item.observation && mentionsMedia(item.observation, media, files))
+    .filter(item => knownBuild(item.build_revision) && item.observation
+      && attachmentSentences(item.observation, media.filename).some(sentence =>
+        (sentence === item.observation || sentence.toLowerCase().includes(item.build_revision.toLowerCase()))
+        && mentionsMedia(sentence, media, files)))
     .sort((a, b) => b.captured_at.localeCompare(a.captured_at))
   return naming[0]?.build_revision ?? null
 }

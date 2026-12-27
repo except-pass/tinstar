@@ -259,13 +259,15 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
     // 1. Default setting check
     expect(loadTinsnipsConfigSync(makeRoot()).reviewsPerHour).toBe(6)
 
-    // 2. Measure prompt size savings on 50-old-note history + current submission notes
-    const oldNotes: RawWorkComment[] = Array.from({ length: 50 }, (_, i) => ({
-      id: `c-old-${i + 1}`,
+    const oldNotes: RawWorkComment[] = Array.from({ length: 500 }, (_, i) => ({
+      id: 'c-old-' + (i + 1),
       author_id: 'worker-1',
-      created_at: `2026-12-20T${String(Math.floor(i / 4)).padStart(2, '0')}:${String((i % 4) * 15).padStart(2, '0')}:00Z`,
-      body: `Older check round ${i + 1}: verified batch flush step ${i + 1} with long diagnostic trace ` + 'detail '.repeat(60),
+      created_at: new Date(Date.parse('2026-12-20T00:00:00Z') + i * 60000).toISOString(),
+      body: 'Older check round ' + i + ': verified batch flush step with long diagnostic trace ' + 'detail '.repeat(60),
     }))
+    oldNotes[0]!.body = 'Owner question: Which release should receive the change?'
+    oldNotes[1]!.body = 'FAIL on revision rev-801-old: the lamp was dark.'
+    oldNotes[2]!.body = 'Hold deployment for the next maintenance window.'
     const currentNotes: RawWorkComment[] = [
       {
         id: 'c-cur-1',
@@ -275,7 +277,7 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
       },
     ]
     const allComments = [...oldNotes, ...currentNotes]
-    const duplicatedOldEvidence = oldNotes.slice(0, 20).map((note, idx) => ({
+    const duplicatedOldEvidence = oldNotes.map((note, idx) => ({
       evidence_id: `ev-old-cmt-${idx + 1}`,
       criterion_ids: ['AC-01'],
       role: 'worker' as const,
@@ -290,6 +292,7 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
     }))
     const longPkt = makePacket({
       card_key: 'DEMO-802',
+      comment_marks: oldNotes.map(n => ({ id: n.id, at: n.created_at, hash: 'mark-' + n.id })),
       build: { kind: 'app', revision: 'rev-802', url: null },
       evidence: [
         ...duplicatedOldEvidence,
@@ -308,14 +311,23 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
       ],
     })
     const firstPrompt = buildReviewerPrompt({ packet: longPkt, cardDescription: 'Door lamp config check.', recentComments: allComments })
-    const secondPrompt = buildSecondLookPrompt({ packet: longPkt, verdict: makeVerdict(longPkt), cardDescription: 'Door lamp config check.', recentComments: allComments })
+    const secondPrompt = buildSecondLookPrompt({ packet: longPkt, verdict: makeVerdict(longPkt, {
+      findings: [{ criterion_id: 'AC-01', state: 'pass', basis: 'reported', evidence_ids: ['ev-old-cmt-5'], note: 'Checked.' }],
+    }), cardDescription: 'Door lamp config check.', recentComments: allComments, firstStartedAt: '2026-12-26T10:01:00Z' })
 
-    // Keeps full description & current note; older note keeps number #c-old-1 cleanly shortened and without 420-char tail repeat
-    expect(firstPrompt).toContain('Current submission proof log uploaded and door lamp check passed on revision rev-802.')
-    expect(secondPrompt).toContain('Current submission proof log uploaded and door lamp check passed on revision rev-802.')
-    expect(firstPrompt).toContain('c-old-1')
-    expect(firstPrompt).not.toContain('detail '.repeat(30))
-    expect(secondPrompt).not.toContain('detail '.repeat(30))
+    for (const prompt of [firstPrompt, secondPrompt]) {
+      expect(prompt).toContain(currentNotes[0]!.body!)
+      expect(prompt).toContain(oldNotes[0]!.body!)
+      expect(prompt).toContain(oldNotes[2]!.body!)
+      expect(prompt).not.toContain('Older check round 9:')
+      expect(prompt).not.toContain('mark-c-old-')
+      expect(prompt).not.toContain('worker-1')
+    }
+    expect(firstPrompt).toContain('494 older notes omitted')
+    expect(firstPrompt).toContain(oldNotes[1]!.body!)
+    expect(secondPrompt).toContain('Older check round 4:')
+    expect(secondPrompt).not.toContain('Older check round 499:')
+    expect(secondPrompt).not.toContain(oldNotes[1]!.body!)
     // Plan appears once in card_and_proof and is not duplicated inside first_result
     const firstResSection = secondPrompt.split('label="first_result"')[1]!
     expect(firstResSection).not.toContain('"proof_required"')
