@@ -284,16 +284,7 @@ function chooseFallbackLine(kind: 'before_after' | 'walkthrough', media: Tinsnip
   if (kind === 'before_after' && !hasRecordingOrPic) {
     return 'There is no recording of this change.'
   }
-  if (droppedReasons.some(r => r.includes('quote'))) {
-    return 'The attached proof text does not match the proposed quote.'
-  }
-  if (droppedReasons.some(r => r.includes('time'))) {
-    return 'The cited recording time lies outside the available recording.'
-  }
-  if (!hasRecordingOrPic) {
-    return 'There is no recording or picture showing this change.'
-  }
-  return 'There is not enough verifiable proof to make a clip.'
+  return 'A clip could not be made for this change.'
 }
 
 function trimSentenceWordsFromEnd(text: string, maxWords: number): string {

@@ -361,14 +361,9 @@ export class TinsnipsStore {
     `).run(nowIso, versionKey)
   }
 
+  /** Only actions that wrote a transition/comment trace on the card itself (Send Back) count as an own trace; Make Snip and Skip leave none. */
   hasOwnActionOnPacket(cardKey: string, reviewCycleId: string, packetVersion: string): boolean {
-    if (this.skip(cardKey, reviewCycleId, packetVersion)) return true
-    const row = this.db.prepare(`
-      SELECT 1 AS found FROM snip_requests
-      WHERE card_key = ? AND review_cycle_id = ? AND packet_version = ?
-      LIMIT 1
-    `).get(cardKey, reviewCycleId, packetVersion) as { found: number } | undefined
-    return Boolean(row?.found)
+    return this.skip(cardKey, reviewCycleId, packetVersion)?.path === 'request_changes'
   }
 
   intakeJob(versionKey: string): IntakeJobRecord | null {

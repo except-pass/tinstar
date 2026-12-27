@@ -995,10 +995,14 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     expect(modelRuns).toBe(0)
     expect(qAfterSkip.cards.at(-1)).toMatchObject({ card_key: 'DEMO-902', bucket: 'skipped' })
 
-    // Also on a fresh unseen card with Skip, Make Snip, and Send Back: 0 model runs
-    const pktOwn = makePacket({ card_key: 'DEMO-903', card_title: 'Unreviewed skipped card', review_cycle_id: 'rc-903', packet_version: 'pkt-903-1' })
-    const pktSnip = makePacket({ card_key: 'DEMO-904', card_title: 'Unreviewed snip card', review_cycle_id: 'rc-904', packet_version: 'pkt-904-1' })
+    // Part H: Skip and Make Snip on reviewed cards cause 0 new model runs while only own state changes; foreign change triggers 1 new run
+    const pktOwn = makePacket({ card_key: 'DEMO-903', card_title: 'Reviewed skipped card', review_cycle_id: 'rc-903', packet_version: 'pkt-903-1' })
+    const pktSnip = makePacket({ card_key: 'DEMO-904', card_title: 'Reviewed snip card', review_cycle_id: 'rc-904', packet_version: 'pkt-904-1' })
     source.replace([pktOwn, pktSnip])
+    await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')
+    await api.intake!.waitForIdle()
+    expect(modelRuns).toBe(2)
+    modelRuns = 0
     await invokeApi(api, 'POST', '/api/tinsnips/skip', {
       scope: 'live',
       operation_id: 'skip-903',
@@ -1018,6 +1022,10 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')
     await api.intake!.waitForIdle()
     expect(modelRuns).toBe(0)
+    pktSnip.comment_marks = [{ id: 'c-foreign-904', at: '2026-12-27T02:00:00Z', hash: 'h-904-2' }]
+    await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')
+    await api.intake!.waitForIdle()
+    expect(modelRuns).toBe(1)
 
     // Send Back with its note on reviewed card causes 0 model runs even if board still lists packet
     const sbRow = q.cards.find(c => c.card_key === 'DEMO-901')!
@@ -1171,7 +1179,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     expect(closedProof.unopenedProof).toHaveLength(3)
     closedProof.cleanup()
 
-    // Point 14: Make Snip silences only its own packet_version; editing card triggers fresh review
+    // Point 14: Make Snip and Skip leave no card trace, so foreign changes on the same packet_version are never hidden
     const store14 = new TinsnipsStore(join(dir, 'pt14.sqlite'))
     store14.saveSnipRequest({
       card_key: 'DEMO-391',
@@ -1182,7 +1190,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
       requested_at: '2026-12-26T10:00:00Z',
       state: 'preparing',
     })
-    expect(store14.hasOwnActionOnPacket('DEMO-391', 'rc-391-1', 'pkt-391-1')).toBe(true)
+    expect(store14.hasOwnActionOnPacket('DEMO-391', 'rc-391-1', 'pkt-391-1')).toBe(false)
     expect(store14.hasOwnActionOnPacket('DEMO-391', 'rc-391-1', 'pkt-391-2')).toBe(false)
     store14.close()
   }, 60_000)

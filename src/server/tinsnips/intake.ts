@@ -16,6 +16,7 @@ import type { CardFacts, CardListResult, CardSource } from './source'
 import { commentsMarksHash, intakeVersionKey, type ClipJobRecord, type IntakeJobRecord, type TinsnipsStore } from './store'
 import { textVersion } from './savedInput'
 import { getConfigRoot } from '../configRoot'
+import { log } from '../logger'
 
 export const DEFAULT_INTAKE_RETRY_DELAYS_MS = [10_000, 30_000, 90_000] as const
 export const DEFAULT_INTAKE_QUOTA_DELAYS_MS = [300_000, 1_800_000, 7_200_000] as const
@@ -194,7 +195,8 @@ export class IntakeWorker {
       const cached = this.cachedPackets.get(cardKey)
       this.cachedPackets.delete(cardKey)
       const seen = this.store.getIntakeSeen(cardKey)
-      if (!cached && seen && target.lastEdited && seen.last_edited === target.lastEdited) {
+      const seenTracked = Boolean(seen?.version_key && (this.store.intakeJob(seen.version_key) || this.store.intakeVerdict(seen.version_key)))
+      if (!cached && seen && seenTracked && target.lastEdited && seen.last_edited === target.lastEdited) {
         continue
       }
       const freshPacket = cached
@@ -202,13 +204,14 @@ export class IntakeWorker {
       if (!freshPacket) continue
       const versionKey = intakeVersionKey(freshPacket)
       const sameVersionAsSeen = seen?.version_key === versionKey
+      const versionTracked = Boolean(this.store.intakeJob(versionKey) || this.store.intakeVerdict(versionKey))
       this.store.saveIntakeSeen({
         cardKey,
         lastEdited: target.lastEdited ?? null,
         versionKey,
         nowIso,
       })
-      if (sameVersionAsSeen) {
+      if (sameVersionAsSeen && versionTracked) {
         continue
       }
       if (this.store.hasOwnActionOnPacket(freshPacket.card_key, freshPacket.review_cycle_id, freshPacket.packet_version)) {
@@ -472,6 +475,7 @@ export class IntakeWorker {
     }
 
     const fallbackLine = outcome.fallbackLine ?? 'A clip could not be made for this change.'
+    log.warn('tinsnips', `Clip fallback for ${job.card_key}: ${outcome.error ?? 'no_verified_proof'}`)
     this.store.failClipJobFallback({
       jobKey: job.job_key,
       kind: outcome.kind,
