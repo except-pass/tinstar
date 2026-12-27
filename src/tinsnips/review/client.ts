@@ -67,8 +67,10 @@ export class UnknownOutcome extends Error {}
 
 export class SelectionChanged extends Error {
   readonly detail?: string
-  constructor(detail?: string) {
+  readonly recordedAt?: string
+  constructor(detail?: string, recordedAt?: string) {
     super(detail ?? 'The selection changed. Check the cards and destinations again before approving.')
     this.detail = detail
+    this.recordedAt = recordedAt
   }
 }

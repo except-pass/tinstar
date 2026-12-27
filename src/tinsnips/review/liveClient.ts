@@ -112,11 +112,15 @@ async function readJson(response: Response): Promise<unknown> {
 async function readOk<T>(response: Response, parse: (value: unknown) => T): Promise<T> {
   const body = await readJson(response)
   if (!response.ok) {
-    const message =
-      body && typeof body === 'object' && 'error' in body
-        ? String((body as { error?: { message?: string } }).error?.message ?? response.statusText)
-        : response.statusText
-    throw Object.assign(new Error(message || 'TinSnips request failed'), { status: response.status })
+    const errObj = body && typeof body === 'object' && 'error' in body
+      ? (body as { error?: { message?: string; code?: string } }).error
+      : undefined
+    const message = errObj?.message ? String(errObj.message) : response.statusText
+    const code = typeof errObj?.code === 'string' ? errObj.code : undefined
+    throw Object.assign(new Error(message || 'TinSnips request failed'), {
+      status: response.status,
+      ...(code ? { code } : {}),
+    })
   }
   try {
     return parse(body)
@@ -125,12 +129,17 @@ async function readOk<T>(response: Response, parse: (value: unknown) => T): Prom
   }
 }
 
+function isAuthRejected(status: number, code?: string): boolean {
+  return status === 401 || (status === 403 && code === 'OWNER_AUTH_REQUIRED')
+}
+
 function asResult(value: string): ActionResult {
   if (value === 'accepted' || value === 'skipped' || value === 'failed' || value === 'uncertain') return value
   return 'uncertain'
 }
 
 function receiptsFrom(operation: TinsnipsOperationAnswer): CardReceipt[] {
+  const recordedAt = operation.recorded_at
   if (operation.kind === 'skip' && operation.skip) {
     return [skipReceiptFrom(operation, operation.skip.card_key)]
   }
@@ -141,6 +150,7 @@ function receiptsFrom(operation: TinsnipsOperationAnswer): CardReceipt[] {
     result: asResult(item.result),
     reason: item.reason,
     receipt: item.receipt,
+    recordedAt,
   }))
 }
 
@@ -232,8 +242,8 @@ export class LiveTinSnipsClient implements TinSnipsClient {
           }),
         })
         if (response.status === 409) {
-          const body = await response.json().catch(() => null) as { error?: { message?: string } } | null
-          throw new SelectionChanged(body?.error?.message)
+          const body = await response.json().catch(() => null) as { error?: { message?: string; details?: { recorded_at?: string } } } | null
+          throw new SelectionChanged(body?.error?.message, body?.error?.details?.recorded_at)
         }
         const operation = await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))
         return skipReceiptFrom(operation.data, input.cardId)
@@ -323,8 +333,8 @@ export class LiveTinSnipsClient implements TinSnipsClient {
           }),
         })
         if (selectionResponse.status === 409) {
-          const body = await selectionResponse.json().catch(() => null) as { error?: { message?: string } } | null
-          throw new SelectionChanged(body?.error?.message)
+          const body = await selectionResponse.json().catch(() => null) as { error?: { message?: string; details?: { recorded_at?: string } } } | null
+          throw new SelectionChanged(body?.error?.message, body?.error?.details?.recorded_at)
         }
         return readOk(selectionResponse, (value) => tinsnipsSelectionOkSchema.parse(value))
       }
@@ -419,9 +429,14 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       return 'lost'
     }
     if (response.status === 404) return null
-    // A refusal stays one, however often the page asks.
-    if (response.status === 400 || response.status === 403) {
-      const body = await response.json().catch(() => null) as { error?: { message?: string } } | null
+    if (response.status === 401 || response.status === 400 || response.status === 403) {
+      const body = await response.json().catch(() => null) as { error?: { message?: string; code?: string } } | null
+      const message = body?.error?.message ?? 'Owner access changed.'
+      const code = typeof body?.error?.code === 'string' ? body.error.code : undefined
+      if (isAuthRejected(response.status, code)) {
+        throw Object.assign(new Error(message), { status: response.status, ...(code ? { code } : {}) })
+      }
+      // Other non-auth refusals end the wait as UnknownOutcome.
       throw new UnknownOutcome(refusedAnswer(body?.error?.message ?? 'The server refused to answer.'))
     }
     try {

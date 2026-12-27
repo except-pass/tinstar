@@ -60,6 +60,12 @@ export function individualCards(answer: QueueAnswer): QueueCard[] {
   const bulkIds = new Set(bulkGroups(answer).flatMap(group => group.cards.map(card => card.id)))
   const taken = answer.takenOut ?? []
   const takenIds = new Set(taken.map(card => card.id))
+  const nonSkippedTaken: QueueCard[] = []
+  const skippedTaken: QueueCard[] = []
+  for (const card of taken) {
+    if (card.group === 'skipped') skippedTaken.push(card)
+    else nonSkippedTaken.push(card)
+  }
   const active: QueueCard[] = []
   const skipped: QueueCard[] = []
 
@@ -74,7 +80,7 @@ export function individualCards(answer: QueueAnswer): QueueCard[] {
     active.push(card)
   }
 
-  return [...taken, ...active, ...skipped]
+  return [...nonSkippedTaken, ...active, ...skippedTaken, ...skipped]
 }
 
 export function preparingCards(answer: QueueAnswer): QueueCard[] {

@@ -28,8 +28,13 @@ import type { CardSource } from './source'
 import type { TinsnipsStore } from './store'
 import { TinsnipsNotFoundError } from './errors'
 
-export class Conflict extends Error {}
+export class Conflict extends Error {
+  constructor(message?: string, readonly recordedAt?: string) {
+    super(message)
+  }
+}
 export class Refused extends Error {}
+export class AuthRefused extends Error {}
 export interface Scope {
   source: CardSource
   store: TinsnipsStore
@@ -39,6 +44,8 @@ export interface Scope {
   /** Set only in the test copy. Changes are then written as this identity. */
   test?: TestIdentity
   invalidate(keys: string[]): void
+  /** Starts a fresh board reading after a card change/gone refusal. */
+  onChangedRefusal?(keys: string[]): void
   /** Starts new clips in the background. Never awaited by a review. */
   verdictSaved?(cardKey: string): void
   /** Enqueues/wakes Pass 4 clip generation when a Make Snip request is saved. */
@@ -108,7 +115,9 @@ export class Actions {
   }
 
   private async authorizeOwner(req: IncomingMessage, login: string) {
-    if (!originAllowed(req) || !hasUiHandshake(req) || (await authorizeTinsnipsOwner(req, this.root))?.login !== login)
+    if ((await authorizeTinsnipsOwner(req, this.root))?.login !== login)
+      throw new AuthRefused('Owner access changed.')
+    if (!originAllowed(req) || !hasUiHandshake(req))
       throw new Refused('Owner access changed.')
   }
 
@@ -309,7 +318,9 @@ export class Actions {
       }
       if (kind === 'selection' && error instanceof Conflict) {
         const request = tinsnipsSelectionRequestSchema.parse(input)
-        this.scopes[request.scope].invalidate(request.items.map(item => item.card_key))
+        const refusedAt = now()
+        this.scopes[request.scope].onChangedRefusal?.(request.items.map(item => item.card_key))
+        throw new Conflict(error.message, error.recordedAt ?? refusedAt)
       }
       throw error
     } finally {
@@ -800,6 +811,9 @@ export class Actions {
       answer.selection_id = selection.selection_id
       scope.store.saveSelection(selection.selection_id, selection)
       this.save(scope, entry)
+      if (refused.length > 0 && refused.some(item => !isUnreadReason(item.reason))) {
+        scope.onChangedRefusal?.(refused.map(item => item.card_key))
+      }
       if (scope.source instanceof IsolatedSource) scope.source.afterSelection?.(items.map(item => item.card_key))
       return selection
     }
@@ -828,6 +842,7 @@ export class Actions {
     for (const card of selection.refused ?? []) answer.items.push({ ...card, question: null, approval_text: null,
       result: 'skipped', receipt: null, destination: null, read_back_at: null })
     this.save(scope, entry, selection.refused?.map(card => card.card_key) ?? [])
+    const refusedAt = new Set<string>(selection.refused?.filter(card => !isUnreadReason(card.reason)).map(card => card.card_key) ?? [])
     for (const [index, frozen] of selection.items.entries()) {
       const item = answer.items[index]!
       const check = async () => {
@@ -848,10 +863,20 @@ export class Actions {
             ...(frozen.open_text ? [`Still open, and accepted with it: ${frozen.open_text}`] : []),
           ]) }, check, req)
       } catch (error) {
+        if (error instanceof AuthRefused) throw error
         item.result = 'skipped'
         item.reason = refusal(error)
+        if (!isUnreadReason(item.reason)) refusedAt.add(frozen.card_key)
+      }
+      if (item.result === 'skipped' && !isUnreadReason(item.reason)) {
+        answer.recorded_at = now()
       }
       this.save(scope, entry, [frozen.card_key])
+    }
+    if (refusedAt.size > 0) {
+      answer.recorded_at = now()
+      this.save(scope, entry)
+      scope.onChangedRefusal?.([...refusedAt])
     }
     return tinsnipsOperationAnswerSchema.parse(answer)
   }

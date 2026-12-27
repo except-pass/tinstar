@@ -61,6 +61,8 @@ export interface TopicGroup {
 
 export interface QueueAnswer {
   snapshotId: string
+  takenAt?: string
+  complete?: boolean
   sample: boolean
   liveActionsEnabled: boolean
   liveActionsNotice: string | null
@@ -231,4 +233,5 @@ export interface CardReceipt {
   result: ActionResult
   reason: string | null
   receipt: string | null
+  recordedAt?: string
 }

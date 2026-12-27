@@ -19,7 +19,7 @@ import { join } from 'node:path'
 import { getConfigRoot } from '../configRoot'
 import { readBody } from '../api/readBody'
 import type { Reviewer } from './review'
-import { Actions, Conflict, Refused } from './actions'
+import { Actions, AuthRefused, Conflict, Refused } from './actions'
 import { mediaResponseHeaders } from './mediaHeaders'
 import { Posters } from './poster'
 import { LiveClips } from './chapters/live'
@@ -89,10 +89,12 @@ export class TinsnipsApi {
     const rootDir = root ?? getConfigRoot()
     this.actions = new Actions({
       live: { source: liveSource, store, test: options.test, refuseWrite: this.refuseWrite, target: liveSource.jiraTarget, invalidate: keys => this.forget('live', keys),
+        onChangedRefusal: keys => { this.cards.live.drop(keys); this.snapshots.live.startFresh(liveSource, keys) },
         onSnipQueued: () => this.intake?.wake(),
         hasClipPlanner: reviewsEnabled && hasClipPlanner,
         hasClip: (target, packet, verdict) => cardHasReadyClip({ source: liveSource, target, packet, verdict, store, clips: this.clips.service, root: rootDir }) },
       isolated: { source: isolatedSource, store: isolatedStore, refuseWrite: async () => null, target: isolatedSource instanceof IsolatedSource ? isolatedSource.jiraTarget : undefined, invalidate: keys => this.forget('isolated', keys),
+        onChangedRefusal: keys => { this.cards.isolated.drop(keys); this.snapshots.isolated.startFresh(isolatedSource, keys) },
         hasClip: (target, packet, verdict) => cardHasReadyClip({ source: isolatedSource, target, packet, verdict, store: isolatedStore, root: rootDir }) },
     }, root, reviewer)
   }
@@ -180,7 +182,7 @@ export class TinsnipsApi {
     if (!originAllowed(req)) return fail(res, 'FORBIDDEN', 'Origin not allowed', { headers })
     if (req.method === 'OPTIONS') { res.writeHead(204, headers); res.end(); return true }
     const owner = await authorizeTinsnipsOwner(req, this.root)
-    if (!owner) return fail(res, 'FORBIDDEN', 'Authorized tailnet owner required for TinSnips', { headers })
+    if (!owner) return fail(res, 'OWNER_AUTH_REQUIRED', 'Authorized tailnet owner required for TinSnips', { headers })
     const mediaMatch = url.pathname.match(/^\/api\/tinsnips\/media\/([^/]+)\/([^/]+)$/)
     const mediaRead = Boolean(mediaMatch) && (req.method === 'GET' || req.method === 'HEAD')
     if (!mediaRead && !hasUiHandshake(req)) return fail(res, 'FORBIDDEN', 'UI handshake required', { headers })
@@ -379,7 +381,13 @@ export class TinsnipsApi {
 
       return fail(res, 'NOT_FOUND', 'Unknown TinSnips route', { headers })
     } catch (error) {
-      if (error instanceof Conflict) return fail(res, 'CONFLICT', error.message, { headers })
+      if (error instanceof AuthRefused) return fail(res, 'OWNER_AUTH_REQUIRED', error.message, { headers })
+      if (error instanceof Conflict) {
+        return fail(res, 'CONFLICT', error.message, {
+          headers,
+          ...(error.recordedAt ? { details: { recorded_at: error.recordedAt } } : {}),
+        })
+      }
       if (error instanceof Refused) return fail(res, 'FORBIDDEN', error.message, { headers })
       if (responseKey && error instanceof ZodError) {
         for (const issue of error.issues) console.error(responseKey, issue.path.join('.'))

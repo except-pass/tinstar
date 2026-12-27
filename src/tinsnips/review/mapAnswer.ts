@@ -116,6 +116,8 @@ export function mapQueueAnswer(answer: TinsnipsQueueAnswer): QueueAnswer {
   }
   return {
     snapshotId: answer.snapshot_id,
+    takenAt: answer.taken_at,
+    complete: answer.coverage.complete,
     sample: answer.scope === 'isolated',
     liveActionsEnabled: answer.live_actions_enabled,
     liveActionsNotice: answer.live_actions_notice,

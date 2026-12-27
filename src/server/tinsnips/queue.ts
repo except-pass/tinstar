@@ -460,12 +460,32 @@ export async function buildQueueAnswer(input: {
       readStatus = 'failed'
       readReason = 'This card could not be read.'
     }
+    const restorePreviousTopic = (row: TinsnipsQueueCard): TopicEntry | undefined => {
+      if (!row.topic) return undefined
+      const prevGroup = input.previousAnswer?.topics?.find(g => g.name === row.topic || g.cards.some(c => c.card_key === target.key))
+      const prevCard = prevGroup?.cards.find(c => c.card_key === target.key)
+      if (!prevCard) return undefined
+      const entry: TopicEntry = {
+        topic: prevGroup!.name,
+        line: prevCard.line,
+        destination: prevCard.destination,
+        text_version: prevCard.text_version ?? row.text_version ?? '',
+        comment_marks: prevCard.comment_marks ?? row.comment_marks ?? [],
+      }
+      intakeTopics.set(target.key, entry)
+      return entry
+    }
     const shownRow = () => input.previousInputs?.get(target.key) === inputs
       ? input.previousAnswer?.cards.find(card => card.card_key === target.key && card.read_status === 'found') : undefined
     const previousRow = failed ? shownRow() : undefined
     if (!failed || previousRow) input.inputs?.set(target.key, inputs)
     // Opening the card may have renamed its result since.
-    if (previousRow) return { ...previousRow, result_version: resultVersion(saved) }
+    if (previousRow) {
+      const reused = { ...previousRow, result_version: resultVersion(saved) }
+      const restoredTopic = restorePreviousTopic(reused)
+      input.onTargetRow?.(target, reused, restoredTopic, false)
+      return reused
+    }
     const latest = input.store.latestVerdict(target.key, target.id, live)
     const match = () => matchSavedInput(input.source, input.store, target, packet!, latest)
     // Only a result with another version can need the source here.
@@ -483,7 +503,12 @@ export async function buildQueueAnswer(input: {
       ? await withSourceRead(target.key, () => input.source.listMedia!(target, packet!)).catch(() => null) : []
     if (!clipMedia) {
       const row = shownRow()
-      if (row) return { ...row, result_version: resultVersion(verdict) }
+      if (row) {
+        const reused = { ...row, result_version: resultVersion(verdict) }
+        const restoredTopic = restorePreviousTopic(reused)
+        input.onTargetRow?.(target, reused, restoredTopic, false)
+        return reused
+      }
       input.inputs?.delete(target.key)
     }
     if (packet) input.packets?.set(target.key, packet)

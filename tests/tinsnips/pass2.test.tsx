@@ -587,7 +587,8 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
         client.approveCalls.at(-1)!.reject(new Error('Network error'))
       } else {
         // Server refuses because DEMO-802 packetVersion changed on server (pkt-DEMO-802-1 !== pkt-DEMO-802-2)
-        client.approveCalls.at(-1)!.reject(new SelectionChanged('DEMO-802 changed since your review.'))
+        client.queue = { ...client.queue, takenAt: '2026-12-22T15:02:00Z' }
+        client.approveCalls.at(-1)!.reject(new SelectionChanged('DEMO-802 changed since your review.', '2026-12-22T15:01:30Z'))
       }
       return promise
     }
@@ -598,7 +599,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
 
     // Card text changes on the server while DEMO-802 is in failed state.
     failFirst = false
-    client.queue = { ...updatedQueue, snapshotId: 'snap-pass2-updated' }
+    client.queue = { ...updatedQueue, snapshotId: 'snap-pass2-updated', takenAt: '2026-12-22T15:01:00Z' }
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     await waitFor(() => expect(sentVersions).toHaveLength(2))
@@ -610,7 +611,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     // Refused by name; nothing accepted; updated card goes back onto the list to be looked at again!
     expect(await screen.findByText('DEMO-802 changed')).toBeInTheDocument()
     expect(screen.getByText('0 of 1 accepted · 0 saving')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /Batch A/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Batch A/ }))
     expect(await screen.findByText('Changed line v2')).toBeInTheDocument()
 
     // Same version preservation for Skip / Send Back Retry when card changes
@@ -736,7 +737,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Accept 3 cards' }))
     expect(client.approveCalls).toHaveLength(1)
 
-    client.queue = makeQueue([{ name: 'Fleet portal', cards: [c3Updated] }], [])
+    client.queue = { ...makeQueue([{ name: 'Fleet portal', cards: [c3Updated] }], []), takenAt: '2026-12-22T15:01:00Z' }
     await act(async () => {
       client.approveCalls[0]!.resolve([
         receipt('DEMO-651', 'accepted'),

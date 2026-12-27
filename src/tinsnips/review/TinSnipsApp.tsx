@@ -94,15 +94,6 @@ function cardMissing(err: unknown): boolean {
 
 const acceptedKey = acceptedVersionKey
 
-function changedRefusalKey(card: {
-  reviewCycleId?: string | null
-  packetVersion?: string | null
-  textVersion?: string | null
-  resultVersion?: string | null
-}): string {
-  return `${card.reviewCycleId ?? ''}:${card.packetVersion ?? ''}:${card.textVersion ?? ''}:${card.resultVersion ?? ''}`
-}
-
 type SendBackDrafts = Record<string, { packetVersion: string; note: string }>
 const draftKey = (sample: boolean) => sample ? 'tinsnips.sendBackDraft.sample' : 'tinsnips.sendBackDraft'
 const tabStoreKey = (sample: boolean) => sample ? 'tinsnips.tab.sample' : 'tinsnips.tab'
@@ -332,16 +323,20 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     return hiddenDecisionIds(pendingRef.current, reviewRef.current.skipping, activeRunCards)
   }
 
-  const [changedRefused, setChangedRefused] = useState<Record<string, string>>({})
-  const changedRefusedRef = useRef<Record<string, string>>({})
-  const markChangedRefused = useCallback((entries: Array<{ cardId: string; sig: string }>) => {
-    if (!entries.length) return
-    setChangedRefused(prev => {
-      const next = { ...prev }
-      for (const { cardId, sig } of entries) next[cardId] = sig
-      changedRefusedRef.current = next
-      return next
-    })
+  const [changedRefused, setChangedRefused] = useState<Record<string, number>>({})
+  const changedRefusedRef = useRef<Record<string, number>>({})
+  const queueRef = useRef<QueueAnswer | null>(null)
+  queueRef.current = queue
+  const authGen = useRef(0)
+  const markChangedRefused = useCallback((cardIds: string[], recordedAt?: string | null) => {
+    if (!cardIds.length) return
+    const recordedMs = recordedAt ? Date.parse(recordedAt) : Number.NaN
+    const queueMs = queueRef.current?.takenAt ? Date.parse(queueRef.current.takenAt) : Number.NaN
+    const afterMs = Number.isFinite(recordedMs) ? recordedMs : (Number.isFinite(queueMs) ? queueMs : Date.now())
+    const next = { ...changedRefusedRef.current }
+    for (const cardId of cardIds) next[cardId] = Math.max(next[cardId] ?? 0, afterMs)
+    changedRefusedRef.current = next
+    setChangedRefused(next)
   }, [])
 
   const startDecision = (ids: string[], decision?: PendingDecision) => {
@@ -382,23 +377,26 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const liveQueue = useMemo(() => {
     if (!queue) return null
     const rawMerged = withPending(withTakenOut(withSnipRequests(queue, snipRequests), taken), hiddenIds, pending)
-    const changedKeys = Object.keys(changedRefused)
-    const merged = changedKeys.length === 0 ? rawMerged : {
-      ...rawMerged,
-      cards: rawMerged.cards.map(card => {
-        const refusedSig = changedRefused[card.id]
-        if (!refusedSig || refusedSig !== changedRefusalKey(card)) return card
-        return {
-          ...card,
-          topic: null,
-          eligible: false,
-          group: card.group === 'recommended' ? 'gathering' as const : card.group,
-        }
-      }),
-      topics: rawMerged.topics.map(group => ({
+    const changedSet = new Set(Object.keys(changedRefused))
+    const mergedCards = changedSet.size === 0
+      ? rawMerged.cards
+      : rawMerged.cards.filter(card => !changedSet.has(card.id))
+    const mergedTopics = changedSet.size === 0
+      ? rawMerged.topics
+      : rawMerged.topics.map(group => ({
         ...group,
-        cards: group.cards.filter(card => changedRefused[card.id] !== changedRefusalKey(card)),
-      })).filter(group => group.cards.length > 0 || Boolean(group.reading)),
+        cards: group.cards.filter(card => !changedSet.has(card.id)),
+      })).filter(group => group.cards.length > 0 || Boolean(group.reading))
+    const merged = changedSet.size === 0 ? rawMerged : {
+      ...rawMerged,
+      cards: mergedCards,
+      topics: mergedTopics,
+      counts: {
+        ...rawMerged.counts,
+        needs: needsInput(mergedCards).length,
+        recommended: recommended(mergedCards).length,
+        gathering: mergedCards.filter(card => !card.topic && card.group === 'gathering').length,
+      },
     }
     if (!merged.topics.length && !frozenOpenTopic) return merged
     const seen = topicOrderRef.current
@@ -486,13 +484,14 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const putBack = (id: string) => updateTaken(({ [id]: _gone, ...others }) => others)
 
   const listIsFresh = useRef(false)
+  const waitRefreshPending = useRef(false)
   const endRestoring = (done: string[], cardIds: string[] = []) => {
     for (const id of done) awaitingList.current.delete(id)
     for (const id of cardIds) restoringCardIds.current.delete(id)
     setRestoring(ids => ids.filter(id => !done.includes(id)))
   }
   const applyQueue = (next: QueueAnswer, fresh = false) => {
-    listIsFresh.current = fresh && !next.refreshing
+    listIsFresh.current = fresh && (!next.refreshing || waitRefreshPending.current)
     const complete = completeList(next, fresh)
     const pendingList = reconcileSaved(pendingRef.current, next, fresh)
     if (pendingList !== pendingRef.current && (pendingList.length !== pendingRef.current.length || pendingList.some((item, i) => item !== pendingRef.current[i]))) {
@@ -502,25 +501,24 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     endRestoring(shown)
     const open = reviewRef.current.card
     if (Object.keys(changedRefusedRef.current).length > 0) {
-      let modified = false
-      const nextChanged = { ...changedRefusedRef.current }
-      for (const [cardId, refusedSig] of Object.entries(nextChanged)) {
-        const tCard = topicCard(next, cardId)
-        const qCard = next.cards.find(c => c.id === cardId)
-        if (tCard && changedRefusalKey(tCard) !== refusedSig) {
-          delete nextChanged[cardId]
-          modified = true
-        } else if (qCard && !tCard && changedRefusalKey(qCard) !== refusedSig) {
-          delete nextChanged[cardId]
-          modified = true
-        } else if (complete && !tCard && !qCard) {
-          delete nextChanged[cardId]
-          modified = true
+      const completeSnapshot = !next.refreshing && next.complete !== false
+        && !next.coverageReason && !next.topicsReading
+        && !next.topicUnread?.length && !next.topics.some(g => g.reading)
+        && (complete || !next.ageMs)
+      const takenMs = next.takenAt ? Date.parse(next.takenAt) : Number.NaN
+      if (completeSnapshot && Number.isFinite(takenMs)) {
+        let modified = false
+        const nextChanged = { ...changedRefusedRef.current }
+        for (const [cardId, afterMs] of Object.entries(nextChanged)) {
+          if (takenMs > afterMs) {
+            delete nextChanged[cardId]
+            modified = true
+          }
         }
-      }
-      if (modified) {
-        changedRefusedRef.current = nextChanged
-        setChangedRefused(nextChanged)
+        if (modified) {
+          changedRefusedRef.current = nextChanged
+          setChangedRefused(nextChanged)
+        }
       }
     }
     if (complete) {
@@ -531,38 +529,70 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     for (const group of next.topics) {
       if (!topicOrderRef.current.includes(group.name)) topicOrderRef.current.push(group.name)
     }
+    queueRef.current = next
     setQueue(next)
-    const visible = withPending(withTakenOut(withSnipRequests(next, snipRef.current), takenRef.current), currentHiddenIds(), pendingRef.current)
+    const visibleRaw = withPending(withTakenOut(withSnipRequests(next, snipRef.current), takenRef.current), currentHiddenIds(), pendingRef.current)
+    const hiddenChanged = new Set(Object.keys(changedRefusedRef.current))
+    const visible = hiddenChanged.size === 0 ? visibleRaw : {
+      ...visibleRaw,
+      cards: visibleRaw.cards.filter(card => !hiddenChanged.has(card.id)),
+      topics: visibleRaw.topics.map(group => ({
+        ...group,
+        cards: group.cards.filter(card => !hiddenChanged.has(card.id)),
+      })).filter(group => group.cards.length > 0 || Boolean(group.reading)),
+    }
     if (open) setFlow(items => refreshFlow(items, open, visible, complete))
   }
 
   const queueRead = useRef(0)
   const queueLoadInFlight = useRef<Promise<QueueAnswer> | null>(null)
   const reloadQueue = async (onCount?: (count: number) => void) => {
+    const gen = authGen.current
     const read = ++queueRead.current
     while (queueLoadInFlight.current) {
       await queueLoadInFlight.current.catch(() => null)
+      if (gen !== authGen.current) return null as unknown as QueueAnswer
     }
     const active = client.loadQueue(onCount, true)
     queueLoadInFlight.current = active
     let next: QueueAnswer
     try { next = await active } catch (err) {
-      if (read === queueRead.current) endRestoring([...awaitingList.current], [...restoringCardIds.current])
+      if (gen === authGen.current && read === queueRead.current) endRestoring([...awaitingList.current], [...restoringCardIds.current])
       throw err
     } finally {
       if (queueLoadInFlight.current === active) queueLoadInFlight.current = null
     }
-    if (read !== queueRead.current) return next
+    if (gen !== authGen.current || read !== queueRead.current) return next
     setQueueError(null)
     applyQueue(next, true)
     return next
   }
 
   const isAuthError = (err: unknown) => {
-    const status = err && typeof err === 'object' && 'status' in err ? (err as { status?: number }).status : undefined
-    return status === 401 || status === 403
+    if (!err || typeof err !== 'object') return false
+    const status = 'status' in err ? (err as { status?: number }).status : undefined
+    const code = 'code' in err ? (err as { code?: string }).code : undefined
+    if (status === 401) return true
+    if (status === 403) return code ? code === 'OWNER_AUTH_REQUIRED' : true
+    return false
   }
   const clearDeviceReviewState = () => {
+    authGen.current += 1
+    queueRead.current += 1
+    navigation.current += 1
+    queueLoadInFlight.current = null
+    waitRefreshPending.current = false
+    restoringCardIds.current.clear()
+    awaitingList.current.clear()
+    runsUnderWay.current.clear()
+    snipsInFlight.current.clear()
+    inFlightApprovals.current.clear()
+    topicOrderRef.current = []
+    touchedTopicsRef.current.clear()
+    if (lockTimerRef.current) {
+      clearTimeout(lockTimerRef.current)
+      lockTimerRef.current = null
+    }
     clearCachedQueue(client.sample)
     clearTakenOut(client.sample)
     clearSnipRequests(client.sample)
@@ -574,7 +604,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       sessionStorage.removeItem(tabStoreKey(client.sample))
       sessionStorage.removeItem(sentBackShownKey(client.sample))
       sessionStorage.removeItem(bulkVisitKey(client.sample))
+      localStorage.removeItem('tinsnips.soundMuted')
     } catch { /* Ignore storage failures on clear. */ }
+    setSoundMuted(false)
     takenRef.current = {}
     setTaken({})
     snipRef.current = {}
@@ -593,6 +625,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     setOpenTopic(undefined)
     changedRefusedRef.current = {}
     setChangedRefused({})
+    queueRef.current = null
     setQueue(null)
     setFlow([])
     setPos(0)
@@ -625,7 +658,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     if (!queue) return
     const reading = Boolean(queue.topicsReading)
     if (!reading && !listIsFresh.current && (queue.refreshing || (queue.ageMs ?? 0) > 0)) {
+      waitRefreshPending.current = true
       void refreshQueue().then(next => {
+        waitRefreshPending.current = false
         if (next) return
         listIsFresh.current = true
         setLookAgain(count => count + 1)
@@ -650,15 +685,16 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         })
         return
       }
+      const gen = authGen.current
       const read = ++queueRead.current
       const active = reading ? client.loadQueue() : client.loadQueue(undefined, true)
       queueLoadInFlight.current = active
       void active.then(next => {
-        if (!currentView || read !== queueRead.current) return
+        if (!currentView || gen !== authGen.current || read !== queueRead.current) return
         setQueueError(null)
         applyQueue(next, !reading)
       }).catch((err: unknown) => {
-        if (!currentView) return
+        if (!currentView || gen !== authGen.current) return
         if (isAuthError(err)) {
           applyAuthClearIfNeeded(err, LIST_NOT_REFRESHED)
           return
@@ -741,14 +777,16 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       setQueue(cached)
       return
     }
+    const gen = authGen.current
     const read = ++queueRead.current
     const active = client.loadQueue(setReadingCount)
     queueLoadInFlight.current = active
     void active.then(next => {
-      if (read !== queueRead.current) return
+      if (gen !== authGen.current || read !== queueRead.current) return
       applyQueue(next)
       setQueueError(null)
     }).catch((err: unknown) => {
+      if (gen !== authGen.current) return
       applyAuthClearIfNeeded(err, 'The review queue could not be read.')
     }).finally(() => {
       if (queueLoadInFlight.current === active) queueLoadInFlight.current = null
@@ -824,7 +862,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     })
     const changedItems = unresolved.filter(entry => entry.failureKind === 'changed')
     if (changedItems.length) {
-      markChangedRefused(changedItems.map(entry => ({ cardId: entry.cardId, sig: changedRefusalKey(entry.item) })))
+      const recordedAt = receipts.find(item => item.recordedAt)?.recordedAt
+      markChangedRefused(changedItems.map(entry => entry.cardId), recordedAt)
     }
     const settled = [...savedEntries, ...unresolved]
     if (settled.length) {
@@ -851,7 +890,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       : err instanceof UnknownOutcome ? 'uncertain' : 'retryable'
     const entries = toFailedPending(run.cards, purpose, snapshotId, intent, kind, errorMessage(err, 'Did not save.'))
     if (kind === 'changed') {
-      markChangedRefused(entries.map(entry => ({ cardId: entry.cardId, sig: changedRefusalKey(entry.item) })))
+      markChangedRefused(entries.map(entry => entry.cardId), err instanceof SelectionChanged ? err.recordedAt : undefined)
     }
     updatePending(list => [...list.filter(entry => !entries.some(u => u.cardId === entry.cardId)), ...entries])
     if (!(err instanceof UnknownOutcome)) void refreshQueue()
@@ -869,16 +908,20 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       const startedAt = stored.createdAt ?? Date.now()
       let remainingCards = [...stored.cards]
       let checkedAfterGrace = false
+      const gen = authGen.current
       try {
-        while (mounted && remainingCards.length > 0) {
+        while (mounted && gen === authGen.current && remainingCards.length > 0) {
           const receipts = await client.followOperation!(id, showProgress(id))
-          if (!mounted) return
+          if (!mounted || gen !== authGen.current) return
           if (receipts) {
             settleTopicRun({ ...stored, cards: remainingCards }, runPurpose, runSnapshotId, intent, receipts)
             return
           }
-          const fresh = await reloadQueue().catch(() => null)
-          if (!mounted) return
+          const fresh = await reloadQueue().catch((err: unknown) => {
+            if (isAuthError(err)) throw err
+            return null
+          })
+          if (!mounted || gen !== authGen.current) return
           if (fresh && completeList(fresh, true) && Date.now() - startedAt >= MISSING_OPERATION_GRACE_MS) {
             if (!checkedAfterGrace) {
               checkedAfterGrace = true
@@ -971,15 +1014,19 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       storeRun(client.sample, run)
       setTopicRuns(runs => [...runs.filter(item => item.id !== id),
         { ...run, progress: { done: 0, total: items.length, lost: false }, receipts: null, error: null }])
+      const gen = authGen.current
       void client.approve(items, snapshotId, intent, purpose, showProgress(id))
-        .then(receipts => settleTopicRun(run, purpose, snapshotId, intent, receipts))
-        .catch((err: unknown) => failTopicRun(run, purpose, snapshotId, intent, err))
+        .then(receipts => { if (gen === authGen.current) settleTopicRun(run, purpose, snapshotId, intent, receipts) })
+        .catch((err: unknown) => {
+          if (gen === authGen.current) failTopicRun(run, purpose, snapshotId, intent, err)
+        })
         .finally(() => runsUnderWay.current.delete(id))
     }
   }
 
   const sendMakeSnip = (entry: SnipRequestEntry) => {
     if (!client.makeSnip || snipsInFlight.current.has(entry.operationId)) return
+    const gen = authGen.current
     snipsInFlight.current.add(entry.operationId)
     void client.makeSnip({
       cardId: entry.cardId,
@@ -988,11 +1035,13 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       packetVersion: entry.packetVersion || undefined,
       operationId: entry.operationId,
     }).then(result => {
+      if (gen !== authGen.current) return
       updateSnips(saved => saved[entry.cardId]
         ? { ...saved, [entry.cardId]: { ...saved[entry.cardId]!, state: result.state, confirmed: true } }
         : saved)
       void refreshQueue()
     }).catch((err: unknown) => {
+      if (gen !== authGen.current) return
       if (isAuthError(err)) {
         applyAuthClearIfNeeded(err, 'Could not request Snip.')
         return
@@ -1060,7 +1109,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }, [client])
 
   const prefetchCards = useCallback(async (cards: QueueCard[], serial = true) => {
+    const gen = authGen.current
     const loadOne = async (card: QueueCard) => {
+      if (gen !== authGen.current) return
       const version = card.id + selectionVersion(card)
       const cached = detailCache.current.get(card.id)
       if (prefetched.current.has(version) && cached) return
@@ -1068,13 +1119,20 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       if (card.poster) new Image().src = card.poster
       try {
         const answer = await fetchCard(card.id)
+        if (gen !== authGen.current) return
         rememberCard(answer.card)
-      } catch {
-        // Ignore speculative prefetch failures
+      } catch (err: unknown) {
+        if (gen !== authGen.current) return
+        if (isAuthError(err)) {
+          applyAuthClearIfNeeded(err, 'The review queue could not be read.')
+        }
       }
     }
     if (serial) {
-      for (const card of cards) await loadOne(card)
+      for (const card of cards) {
+        if (gen !== authGen.current) break
+        await loadOne(card)
+      }
       return
     }
     await Promise.all(cards.map(loadOne))
@@ -1296,6 +1354,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       return
     }
     const cardId = current.id
+    const gen = authGen.current
     let cancelled = false
     const cached = detailCache.current.get(cardId)
     if (cached) {
@@ -1307,7 +1366,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       setDetail(cached)
     }
     void fetchCard(cardId).then(async (answer) => {
-      if (cancelled) return
+      if (cancelled || gen !== authGen.current) return
       const card = answer.card
       rememberCard(card)
       const saved = returning.current
@@ -1323,7 +1382,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         if (versionReloadFor.current !== cardId) {
           versionReloadFor.current = cardId
           const again = await reloadBoth(cardId)
-          if (cancelled) return
+          if (cancelled || gen !== authGen.current) return
           const restoreChanged = Boolean(saved?.cardId === cardId && saved.revision !== revision(again.card))
           const cachedChanged = Boolean(cached && revision(cached) !== revision(again.card))
           setChangedMeanwhile(restoreChanged || cachedChanged || again.differ)
@@ -1333,7 +1392,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       const replaced = setDetail(card)
       setChangedMeanwhile(changed || replaced || versionsDiffer(queued, card))
     }).catch((err: unknown) => {
-      if (cancelled) return
+      if (cancelled || gen !== authGen.current) return
       if (isAuthError(err)) {
         applyAuthClearIfNeeded(err, 'Could not load this card.')
         return
@@ -1497,6 +1556,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       operationId: intent.approveOperationId,
     }, onProgress).then(receipt => [receipt])
 
+    const gen = authGen.current
     let nextOpId = opId
     const startedAt = decision.createdAt ?? Date.now()
     try {
@@ -1507,6 +1567,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           throw new UnknownOutcome('The result is not known yet.')
         }
         nextReceipts = await client.followOperation(opId, onProgress)
+        if (gen !== authGen.current) return
         if (!nextReceipts && mode === 'restore') {
           if (isSkip || decision.purpose === 'single') {
             replacePendingEntry(decision, { ...decision, state: 'failed', failureKind: 'missing', error: 'Not saved yet.' })
@@ -1514,7 +1575,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           }
           let checkedAfterGrace = false
           while (true) {
-            const fresh = await reloadQueue().catch(() => null)
+            const fresh = await reloadQueue().catch((err: unknown) => {
+              if (isAuthError(err)) throw err
+              return null
+            })
+            if (gen !== authGen.current) return
             if (fresh && completeList(fresh, true) && Date.now() - startedAt >= MISSING_OPERATION_GRACE_MS) {
               if (!checkedAfterGrace) checkedAfterGrace = true
               else {
@@ -1529,7 +1594,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               }
             }
             await new Promise(resolve => setTimeout(resolve, RETRY_MISSING_POLL_MS))
+            if (gen !== authGen.current) return
             const polled = await client.followOperation(opId, onProgress)
+            if (gen !== authGen.current) return
             if (polled) {
               nextReceipts = polled
               break
@@ -1557,6 +1624,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             }
             const sibChanged = !isSkip && sibReceipt.result === 'skipped' && !isUnreadFailureReason(sibReceipt.reason)
             const sibUncertain = sibReceipt.result === 'uncertain'
+            if (sibChanged) markChangedRefused([sib.cardId], sibReceipt.recordedAt)
             replacePendingEntry(sib, {
               ...sib,
               state: 'failed',
@@ -1570,7 +1638,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           if (matched && matched.result !== doneResult && mode === 'check') {
             if (!isSkip && matched.result === 'skipped' && !isUnreadFailureReason(matched.reason)) {
               forgetCard(decision.cardId)
-              markChangedRefused([{ cardId: decision.cardId, sig: changedRefusalKey(decision.item) }])
+              markChangedRefused([decision.cardId], matched.recordedAt)
               replacePendingEntry(decision, {
                 ...decision,
                 state: 'failed',
@@ -1602,6 +1670,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               nextReceipts = isSkip
                 ? await callSkip(freshIntent)
                 : await client.approve([decision.item], decision.snapshotId, freshIntent, decision.purpose, onProgress)
+              if (gen !== authGen.current) return
             } else {
               nextReceipts = null
             }
@@ -1625,7 +1694,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       if (!nextReceipts) {
         const hadSiblings = pendingRef.current.some(item => item !== decision && item.intent.approveOperationId === opId)
         if (mode === 'check' && retryKind !== 'uncertain' && (hadSiblings || retryKind === 'missing' || retryKind === 'retryable')) {
-          const freshQ = await reloadQueue().catch(() => null)
+          const freshQ = await reloadQueue().catch((err: unknown) => {
+            if (isAuthError(err)) throw err
+            return null
+          })
+          if (gen !== authGen.current) return
           if (!isSkip && freshQ && completeList(freshQ, true) && !cardOpenInAnswer(freshQ, decision.cardId)) {
             replacePendingEntry(decision, {
               ...decision,
@@ -1671,6 +1744,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           nextReceipts = isSkip
             ? await callSkip(freshIntent)
             : await client.approve([decision.item], freshSnapshotId, freshIntent, freshPurpose, onProgress)
+          if (gen !== authGen.current) return
         } else {
           const useIntent = decision.intent
           nextReceipts = isSkip
@@ -1682,8 +1756,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               decision.purpose,
               onProgress,
             )
+          if (gen !== authGen.current) return
         }
       }
+      if (gen !== authGen.current) return
       const item = nextReceipts.find(receipt => receipt.id === decision.cardId)
       if (!isSkip && item?.result === 'accepted') {
         if (takenRef.current[item.id]) putBack(item.id)
@@ -1716,7 +1792,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       const uncertain = !item || item.result === 'uncertain'
       const reason = item?.reason ?? (isSkip ? 'Skip was refused.' : `Approval result: ${item?.result ?? 'uncertain'}.`)
       if (!uncertain && !isSkip) forgetCard(decision.cardId)
-      if (changed) markChangedRefused([{ cardId: decision.cardId, sig: changedRefusalKey(decision.item) }])
+      if (changed) markChangedRefused([decision.cardId], item?.recordedAt)
       replacePendingEntry(decision, {
         ...decision,
         state: 'failed',
@@ -1726,13 +1802,14 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       })
       void refreshQueue()
     } catch (err: unknown) {
+      if (gen !== authGen.current) return
       if (isAuthError(err)) {
         applyAuthClearIfNeeded(err, isSkip ? 'Skip was refused.' : 'Approval was refused.')
         return
       }
       if (err instanceof SelectionChanged) {
         forgetCard(decision.cardId)
-        markChangedRefused([{ cardId: decision.cardId, sig: changedRefusalKey(decision.item) }])
+        markChangedRefused([decision.cardId], err.recordedAt)
         replacePendingEntry(decision, {
           ...decision,
           state: 'failed',
@@ -1821,10 +1898,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       if (reviewRef.current.card) setCardError(message)
       else setQueueError(message)
     }
+    const gen = authGen.current
     const request = reloadQueue()
     const read = queueRead.current
     void request.then(next => {
-      if (navigation.current !== opened || queueRead.current !== read || !pendingRef.current.includes(entry)) return
+      if (gen !== authGen.current || navigation.current !== opened || queueRead.current !== read || !pendingRef.current.includes(entry)) return
       const { cardId, cardTitle } = entry
       const topic = topicCard(next, cardId)
       if (topic && !next.refreshing) takeOut([topic])
@@ -1844,10 +1922,13 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       openFlow(items, index)
       if (reviewRef.current.card?.id === cardId) {
         void reloadCard(cardId).catch((err: unknown) => {
-          if (reviewRef.current.card?.id === cardId) setCardError(errorMessage(err, 'Could not load this card.'))
+          if (gen !== authGen.current) return
+          if (isAuthError(err)) applyAuthClearIfNeeded(err, 'Could not load this card.')
+          else if (reviewRef.current.card?.id === cardId) setCardError(errorMessage(err, 'Could not load this card.'))
         })
       }
     }).catch((err: unknown) => {
+      if (gen !== authGen.current) return
       if (navigation.current === opened) {
         if (isAuthError(err)) applyAuthClearIfNeeded(err, 'Could not refresh the list.')
         else report(`Could not open ${entry.cardTitle}. ${errorMessage(err, 'Could not refresh the list.')}`)
@@ -1913,20 +1994,24 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }
 
   const restoreSkip = (cardId: string, skipId: string) => {
+    const gen = authGen.current
     navigation.current++
     restoringCardIds.current.add(cardId)
     setRestoring(ids => [...ids, skipId])
     void client.restoreSkip(cardId, skipId).then(async () => {
+      if (gen !== authGen.current) return
       awaitingList.current.add(skipId)
       restoringCardIds.current.delete(cardId)
       await refreshQueue()
     }).catch(async (err: unknown) => {
+      if (gen !== authGen.current) return
       endRestoring([skipId], [cardId])
       if (isAuthError(err)) {
         applyAuthClearIfNeeded(err, 'The card could not be shown again.')
         return
       }
       await refreshQueue()
+      if (gen !== authGen.current) return
       if (reviewRef.current.card?.id === cardId) {
         setCardError(errorMessage(err, 'The card could not be shown again.'))
       } else {

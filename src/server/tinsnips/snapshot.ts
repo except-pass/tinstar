@@ -80,6 +80,7 @@ export class SnapshotKeeper {
   private readonly early = new Map<TinsnipsScope, Promise<CachedSnapshot>>()
   private readonly latestListed = new Map<TinsnipsScope, { keys: Set<string>; complete: boolean }>()
   private readonly readyRows = new Map<TinsnipsScope, Map<string, { row: TinsnipsQueueCard; topicEntry?: TopicEntry }>>()
+  private minStartMs = 0
 
   constructor(
     private readonly store: TinsnipsStore,
@@ -314,6 +315,14 @@ export class SnapshotKeeper {
     this.early.delete(scope)
   }
 
+  startFresh(source: CardSource, keys: string[] = []) {
+    const prevTaken = this.memory.get(source.kind)?.answer.taken_at
+    const prevMs = prevTaken ? Date.parse(prevTaken) : 0
+    this.minStartMs = Math.max(Date.now(), this.minStartMs, Number.isFinite(prevMs) ? prevMs : 0) + 1
+    this.invalidate(source.kind, keys)
+    void this.queue(source, { wait: true }).catch(() => {})
+  }
+
   latestId(scope: TinsnipsScope): string | null {
     return this.memory.get(scope)?.answer.snapshot_id ?? this.store.latestSnapshot(scope)?.snapshot_id ?? null
   }
@@ -399,6 +408,9 @@ export class SnapshotKeeper {
 
   private async read(source: CardSource,
     onListed: (count: number) => void, onEarly?: (snapshot: CachedSnapshot) => void): Promise<CachedSnapshot> {
+    const startedMs = Math.max(Date.now(), this.minStartMs)
+    this.minStartMs = startedMs
+    const startedAt = new Date(startedMs).toISOString()
     const liveActions = await this.liveActions()
     const config = await loadTinsnipsConfig(this.root ?? getConfigRoot())
     const liveActionCards = source.kind === 'isolated' ? null : config.liveActionCards
@@ -407,6 +419,7 @@ export class SnapshotKeeper {
       onListed(0)
       const answer = await buildQueueAnswer({
         source, store: this.store, liveActions, liveActionCards, root: this.root ?? getConfigRoot(), intakeEnabled: false,
+        now: () => startedAt,
       })
       return { valid: true, answer, packets: new Map(), copies: new Map(), inputs: new Map() }
     }
@@ -459,6 +472,7 @@ export class SnapshotKeeper {
       const earlyMeta = new Map<string, { topicEntry?: TopicEntry; hidden: boolean }>()
       const partialPromise = this.build(source, inputBase, {
         previous,
+        startedAt,
         deferTarget: target => readableTargets.some(r => r.key === target.key) && !phase1Targets.has(target.key),
         priorityTarget: target => phase1Targets.has(target.key),
         onTargetRow: (target, row, topicEntry, hidden) => {
@@ -483,14 +497,13 @@ export class SnapshotKeeper {
           .map(target => fastRows.get(target.key)!)
           .filter(card => !earlyHidden.has(card.card_key) && (source.kind !== 'live' || !hiddenTestCard(card.card_title, card.card_key, liveActionCards)))
         const single = fastCards.filter(card => !card.topic)
-        const nowIso = new Date().toISOString()
         const earlyLiveAllowed = source.kind === 'isolated' ? liveActions : liveActions && Boolean(liveActionCards?.length)
         const dropped = listed.targets.length - fastCards.length
         const expected = listed.expected === null ? null : Math.max(0, listed.expected - dropped)
         const earlyAnswer = tinsnipsQueueAnswerSchema.parse({
           schema: TINSNIPS_API_SCHEMA,
-          snapshot_id: `snap-${source.kind}-${nowIso.replace(/[:.]/g, '-')}-${Math.random().toString(36).slice(2, 8)}`,
-          taken_at: nowIso,
+          snapshot_id: `snap-${source.kind}-${startedAt.replace(/[:.]/g, '-')}-${Math.random().toString(36).slice(2, 8)}`,
+          taken_at: startedAt,
           scope: source.kind,
           refreshing: true,
           coverage: { complete: false, expected, read: builtPartial.size, reason: 'Building remaining cards' },
@@ -540,10 +553,10 @@ export class SnapshotKeeper {
           },
         },
       })
-      return this.build(source, { ...inputBase, rows: keptRows, keptMeta }, { held: phase1Snap, previous })
+      return this.build(source, { ...inputBase, rows: keptRows, keptMeta }, { held: phase1Snap, previous, startedAt })
     }
 
-    return this.build(source, inputBase, { previous })
+    return this.build(source, inputBase, { previous, startedAt })
   }
 
   private async build(
@@ -552,12 +565,13 @@ export class SnapshotKeeper {
     from: {
       previous?: CachedSnapshot
       held?: CachedSnapshot
+      startedAt?: string
       deferTarget?: (target: CardListResult['targets'][number]) => boolean
       priorityTarget?: (target: CardListResult['targets'][number]) => boolean
       onTargetRow?: (target: CardListResult['targets'][number], row: TinsnipsQueueCard, topicEntry?: TopicEntry, hidden?: boolean) => void
     },
   ): Promise<CachedSnapshot> {
-    const { held, previous } = from
+    const { held, previous, startedAt } = from
     const packets = new Map(held?.packets)
     const copies = held?.copies ?? new Map<string, QueueCopy>()
     const inputs = held?.inputs ?? new Map<string, string>()
@@ -581,8 +595,8 @@ export class SnapshotKeeper {
         readyMap.set(target.key, { row, topicEntry })
         from.onTargetRow?.(target, row, topicEntry, hidden)
       },
-      // The board was not listed again, so the list keeps its age.
-      now: held && (() => held.answer.taken_at),
+      // Record when the reading started (or keep held start time on phase 2).
+      now: held ? () => held.answer.taken_at : startedAt ? () => startedAt : undefined,
     })
     if (source.kind === 'live' && !from.deferTarget) {
       this.onTargetsListed?.(input.listed.targets, packets, input.listed.complete)

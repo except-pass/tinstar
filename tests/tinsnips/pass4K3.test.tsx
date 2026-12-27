@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
+import { tinsnipsQueueOkSchema } from '../../src/shared/tinsnipsApi'
 import { UnknownOutcome, type ApproveIntent, type ApproveItem, type ApproveProgress, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
 import { DetailView } from '../../src/tinsnips/review/DetailView'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
@@ -406,44 +407,199 @@ describe('Part K3 & K4 client fixes', () => {
     expect(screen.queryByText('Consistent version key card')).toBeNull()
   })
 
-  it('K4: keeps changed-refused topic cards out of Bulk topics and unoffered until a refreshed row with a new version arrives', async () => {
-    const k1 = makeTopicCard('DEMO-K401', 'Topic card 1', 'pkt-v1')
-    const k2 = makeTopicCard('DEMO-K402', 'Topic card 2', 'pkt-v1')
-    const k3 = makeTopicCard('DEMO-K403', 'Topic card 3 changed', 'pkt-v1')
-    const k4 = makeTopicCard('DEMO-K404', 'Topic card 4 changed', 'pkt-v1')
-    const initialQ = makeQueue([{ name: 'Checkout', cards: [k1, k2, k3, k4] }], [])
-    const client = new K3Client(initialQ)
-    render(<TinSnipsApp client={client} />)
+  it('K4: hides changed-refused cards from Bulk, Individual, and counts until a complete post-refusal server list arrives', async () => {
+    const t0 = '2026-12-27T10:00:00.000Z'
+    const tRefuse = '2026-12-27T10:00:05.000Z'
+    const tFresh = '2026-12-27T10:00:06.000Z'
+    const makeApiTopicQueue = (
+      takenAt: string,
+      opts: {
+        refreshing?: boolean
+        complete?: boolean
+        cards: Array<{ key: string; title: string; topic: string | null; bucket: 'recommended' | 'needs_input'; pv?: string }>
+      },
+    ) => {
+      const base = structuredClone(TINSNIPS_API_FIXTURE_V1.queue)
+      const template = base.cards.find(c => c.card_key === 'DEMO-202')!
+      const rows = opts.cards.map(c => ({
+        ...structuredClone(template),
+        card_key: c.key,
+        card_title: c.title,
+        line: c.title,
+        topic: c.topic,
+        topic_label: c.topic ?? undefined,
+        bucket: c.bucket,
+        eligible: c.bucket === 'recommended',
+        destination: 'Done' as const,
+        packet_version: c.pv ?? `pkt-${c.key}-1`,
+        review_cycle_id: `rc-${c.key}`,
+        text_version: `txt-${c.key}-1`,
+        result_version: `res-${c.key}-1`,
+        build_revision: 'rev-1',
+        record_kind: 'live' as const,
+        record_label: null,
+        live_action_allowed: true,
+        hold: null,
+        owner_question: null,
+        comment_marks: [],
+      }))
+      const byTopic = new Map<string, typeof rows>()
+      for (const r of rows) {
+        if (!r.topic || r.bucket !== 'recommended') continue
+        const list = byTopic.get(r.topic) ?? []
+        list.push(r)
+        byTopic.set(r.topic, list)
+      }
+      const single = rows.filter(r => !r.topic)
+      return {
+        ...base,
+        scope: 'live' as const,
+        snapshot_id: `snap-${takenAt}`,
+        taken_at: takenAt,
+        refreshing: opts.refreshing ?? false,
+        coverage: { complete: opts.complete ?? true, expected: rows.length, read: rows.length, reason: (opts.complete ?? true) ? null : 'Reading' },
+        live_actions_enabled: true,
+        live_actions_notice: null,
+        counts: {
+          needs_input: single.filter(r => r.bucket === 'needs_input').length,
+          recommended: single.filter(r => r.bucket === 'recommended').length,
+          gathering: 0,
+        },
+        topics: [...byTopic.entries()].map(([name, group]) => ({
+          name,
+          cards: group.map(r => ({
+            card_key: r.card_key,
+            title: r.card_title,
+            line: r.line,
+            destination: 'Done' as const,
+            live_action_allowed: true,
+            card_url: r.card_url,
+            packet_version: r.packet_version,
+            text_version: r.text_version,
+            result_version: r.result_version,
+            comment_marks: r.comment_marks,
+            verdict_at: r.verdict_at,
+            owner_question: null,
+            review_cycle_id: r.review_cycle_id,
+            contract_version: null,
+            build_revision: r.build_revision,
+            target_id: r.target_id,
+          })),
+        })),
+        cards: rows,
+      }
+    }
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Accept 4 cards' }))
-    await act(async () => {
-      client.approveCalls[0]!.resolve([
-        receipt('DEMO-K401', 'accepted'),
-        receipt('DEMO-K402', 'accepted'),
-        receipt('DEMO-K403', 'skipped', 'Card changed after selection'),
-        receipt('DEMO-K404', 'skipped', 'Card changed after selection'),
-      ])
+    const qInitial = makeApiTopicQueue(t0, {
+      cards: [
+        { key: 'DEMO-K401', title: 'Topic card 1', topic: 'Checkout', bucket: 'recommended' },
+        { key: 'DEMO-K402', title: 'Topic card 2', topic: 'Checkout', bucket: 'recommended' },
+        { key: 'DEMO-K403', title: 'Topic card 3 changed', topic: 'Checkout', bucket: 'recommended' },
+        { key: 'DEMO-K404', title: 'Topic card 4 gone', topic: 'Checkout', bucket: 'recommended' },
+      ],
     })
-
-    // Refused by name on the page:
-    expect(await screen.findByText('DEMO-K403 changed')).toBeInTheDocument()
-    expect(screen.getByText('DEMO-K404 changed')).toBeInTheDocument()
-    // Even though server hasn't produced a new queue version yet (client.queue still has k3, k4 pkt-v1),
-    // neither K403 nor K404 may be offered in the Checkout topic:
-    expect(screen.queryByText('Topic card 3 changed')).toBeNull()
-    expect(screen.queryByText('Topic card 4 changed')).toBeNull()
-    expect(screen.getByRole('button', { name: /^Bulk 0$/ })).toBeInTheDocument()
-
-    // Once server delivers a fresh row with an updated packetVersion for K403 only, K403 becomes offered again while K404 stays hidden:
-    const k3Updated = makeTopicCard('DEMO-K403', 'Topic card 3 updated line', 'pkt-v2')
-    client.queue = makeQueue([{ name: 'Checkout', cards: [k3Updated, k4] }], [])
-    await act(async () => {
-      document.dispatchEvent(new Event('visibilitychange'))
+    const qStaleRefreshing = makeApiTopicQueue(tRefuse, {
+      refreshing: true,
+      complete: false,
+      cards: [
+        { key: 'DEMO-K403', title: 'Topic card 3 changed', topic: 'Checkout', bucket: 'recommended' },
+        { key: 'DEMO-K404', title: 'Topic card 4 gone', topic: 'Checkout', bucket: 'recommended' },
+      ],
     })
-    expect(screen.getByRole('button', { name: /^Bulk 1$/ })).toBeInTheDocument()
-    const checkoutHeader = screen.getByRole('button', { name: /Checkout/ })
-    if (checkoutHeader.getAttribute('aria-expanded') === 'false') fireEvent.click(checkoutHeader)
-    expect(await screen.findByText('Topic card 3 updated line')).toBeInTheDocument()
-    expect(screen.queryByText('Topic card 4 changed')).toBeNull()
+    const qFreshComplete = makeApiTopicQueue(tFresh, {
+      refreshing: false,
+      complete: true,
+      cards: [
+        { key: 'DEMO-K403', title: 'Topic card 3 individual', topic: null, bucket: 'needs_input', pv: 'pkt-DEMO-K403-2' },
+      ],
+    })
+    tinsnipsQueueOkSchema.parse({ ok: true, data: qInitial })
+    tinsnipsQueueOkSchema.parse({ ok: true, data: qStaleRefreshing })
+    tinsnipsQueueOkSchema.parse({ ok: true, data: qFreshComplete })
+
+    let currentQueue = qInitial
+    const { LiveTinSnipsClient } = await import('../../src/tinsnips/review/liveClient')
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/tinsnips/queue')) {
+        return Response.json({ ok: true, data: currentQueue })
+      }
+      if (url.includes('/api/tinsnips/selection')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          operation_id: string
+          snapshot_id: string
+          items: Array<{ card_key: string; packet_version: string; result_version?: string; text_version?: string; verdict_at?: string | null; question?: string | null }>
+        }
+        return Response.json({
+          ok: true,
+          data: {
+            selection_id: 'sel-k4',
+            snapshot_id: body.snapshot_id,
+            scope: 'live',
+            filter: { purpose: 'topic' },
+            items: body.items.map(item => ({
+              card_key: item.card_key,
+              review_cycle_id: `rc-${item.card_key}`,
+              contract_version: null,
+              packet_version: item.packet_version,
+              result_version: item.result_version,
+              text_version: item.text_version,
+              verdict_at: item.verdict_at ?? null,
+              question: item.question ?? null,
+              build_revision: 'rev-1',
+              verb: 'Accept Final',
+              destination: 'Done',
+            })),
+            destinations: body.items.map(item => ({ card_key: item.card_key, verb: 'Accept Final', destination: 'Done' })),
+          },
+        })
+      }
+      if (url.includes('/api/tinsnips/approve')) {
+        return Response.json({
+          ok: true,
+          data: {
+            ...TINSNIPS_API_FIXTURE_V1.operation,
+            operation_id: 'op-approve-k4',
+            recorded_at: tRefuse,
+            reconciled: true,
+            items: [
+              { card_key: 'DEMO-K401', card_title: 'Topic card 1', result: 'accepted', reason: null, receipt: 'ok', destination: 'Done', read_back_at: tRefuse },
+              { card_key: 'DEMO-K402', card_title: 'Topic card 2', result: 'accepted', reason: null, receipt: 'ok', destination: 'Done', read_back_at: tRefuse },
+              { card_key: 'DEMO-K403', card_title: 'Topic card 3 changed', result: 'skipped', reason: 'DEMO-K403 changed', receipt: null, destination: 'Done', read_back_at: null },
+              { card_key: 'DEMO-K404', card_title: 'Topic card 4 gone', result: 'skipped', reason: 'DEMO-K404 changed', receipt: null, destination: 'Done', read_back_at: null },
+            ],
+          },
+        })
+      }
+      return Response.json({ ok: false, error: { code: 'NOT_FOUND', message: 'missing' } }, { status: 404 })
+    }))
+    try {
+      const client = new LiveTinSnipsClient('live')
+      render(<TinSnipsApp client={client} />)
+
+      fireEvent.click(await screen.findByRole('button', { name: 'Accept 4 cards' }))
+      currentQueue = qStaleRefreshing
+      expect(await screen.findByText('DEMO-K403 changed')).toBeInTheDocument()
+      expect(screen.getByText('DEMO-K404 changed')).toBeInTheDocument()
+      // Even though server temporarily returned pre-refusal refreshing snapshot containing K403 & K404,
+      // both stay excluded from Bulk, Individual, and all counts:
+      expect(screen.queryByText('Topic card 3 changed')).toBeNull()
+      expect(screen.queryByText('Topic card 4 gone')).toBeNull()
+      expect(screen.getByRole('button', { name: /^Bulk 0$/ })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /^Individual 0$/ })).toBeInTheDocument()
+
+      // Once a complete non-refreshing list with taken_at > refusal arrives, that list alone decides:
+      currentQueue = qFreshComplete
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+      expect(await screen.findByRole('button', { name: /^Individual 1$/ })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /^Bulk 0$/ })).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: /^Individual 1$/ }))
+      expect(await screen.findByText('Topic card 3 individual')).toBeInTheDocument()
+      expect(screen.queryByText('Topic card 4 gone')).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
