@@ -29,7 +29,8 @@ import {
 } from '../../inspector/reviewer/runner'
 import type { OpenedImageAttachment } from '../../inspector/reviewer/types'
 import type { CardFacts, CardSource } from '../source'
-import { isRecording } from './plan'
+import type { SecondLookResult } from '../secondLook'
+import { buildRelation, evidenceFor, isRecording, isUnstatedBuild, sourceBuild } from './plan'
 import type { ChapterService } from './service'
 import type { CardChapter } from './types'
 import { isTextFile } from './written'
@@ -190,7 +191,67 @@ export interface VerifiedSentence {
   quoteMintIndices?: ReadonlySet<number>
   quoteSourceKind: 'proof' | 'card' | null
   quoteSourceLabel: string | null
+  provenanceBuildRevision: string | null
   diagram: ExplanationDiagram | null
+}
+
+export interface ProofBuildProvenance {
+  buildRevision: string | null
+  relation: 'same' | 'different' | 'unknown'
+  confirmedCurrent: boolean
+}
+
+export function proofBuildProvenance(input: {
+  packet: ReviewPacket
+  verdict?: ReviewerVerdictRef | null
+  secondLook?: SecondLookResult | null
+  media: TinsnipsMediaDescriptor[]
+  item: TinsnipsMediaDescriptor
+}): ProofBuildProvenance {
+  const { packet, verdict, secondLook, media, item } = input
+  const maybeOpened = (verdict as { opened_evidence?: ReviewPacket['evidence'] } | null)?.opened_evidence
+  const openedEvidence = Array.isArray(maybeOpened) ? maybeOpened : []
+  const evPacket = openedEvidence.length > 0 ? { ...packet, evidence: [...packet.evidence, ...openedEvidence] } : packet
+  const ev = evidenceFor(evPacket, item)
+  const rawBuild = ev?.build_revision ?? sourceBuild(evPacket, item, media)
+  const known = rawBuild && !isUnstatedBuild(rawBuild) ? rawBuild.trim() : null
+  const relation = buildRelation(rawBuild ?? null, packet.build.revision)
+  if (relation === 'same') {
+    return { buildRevision: known ?? packet.build.revision, relation: 'same', confirmedCurrent: true }
+  }
+  if (relation === 'different') {
+    return { buildRevision: known, relation: 'different', confirmedCurrent: false }
+  }
+  const secondLookMatches = Boolean(
+    secondLook
+    && secondLook.review_cycle_id === packet.review_cycle_id
+    && secondLook.packet_version === packet.packet_version
+    && (!verdict || secondLook.verdict_logged_at === verdict.logged_at),
+  )
+  const criteriaConfirmed = new Map<string, boolean>()
+  if (secondLookMatches && secondLook) {
+    for (const c of secondLook.criteria) criteriaConfirmed.set(c.criterion_id, c.confirmed)
+  }
+  const findings = [
+    ...(Array.isArray(verdict?.findings) ? verdict.findings as ReviewPacket['findings'] : []),
+    ...packet.findings,
+  ]
+  let confirmedCurrent = false
+  if (ev) {
+    const citingFindings = findings.filter(f => f.evidence_ids.includes(ev.evidence_id))
+    if (secondLookMatches && criteriaConfirmed.size > 0) {
+      confirmedCurrent = citingFindings.length > 0
+        ? citingFindings.some(f => criteriaConfirmed.get(f.criterion_id) === true)
+        : ev.criterion_ids.length > 0
+          ? ev.criterion_ids.some(cid => criteriaConfirmed.get(cid) === true)
+          : [...criteriaConfirmed.values()].every(Boolean)
+    }
+  } else {
+    confirmedCurrent = item.current && !isUnstatedBuild(packet.build.revision)
+      ? true
+      : (secondLookMatches && criteriaConfirmed.size > 0 && [...criteriaConfirmed.values()].every(Boolean))
+  }
+  return { buildRevision: null, relation: 'unknown', confirmedCurrent }
 }
 
 export interface VerifyClipPlanResult {
@@ -306,13 +367,24 @@ export function verifyClipPlan(input: {
   probes: Record<string, RecordingProbe>
   textByMediaId: Record<string, string>
   cardCorpus: string
+  cardKind?: 'visual' | 'hard' | 'simple' | null
+  packet?: ReviewPacket
+  verdict?: ReviewerVerdictRef | null
+  secondLook?: SecondLookResult | null
 }): VerifyClipPlanResult {
   const parsedPlan = modelClipPlanSchema.parse(input.plan)
   const { media, probes, textByMediaId, cardCorpus } = input
-  const plan = parsedPlan
+  const enforcedKind = input.cardKind === 'visual' ? 'before_after'
+    : input.cardKind === 'hard' ? 'walkthrough'
+    : parsedPlan.kind
+  const plan = enforcedKind === parsedPlan.kind ? parsedPlan : { ...parsedPlan, kind: enforcedKind }
   const byId = new Map(media.filter(m => m.access === 'available').map(m => [m.media_id, m]))
   const candidates: VerifiedSentence[] = []
   const droppedReasons: string[] = []
+  const provenanceOf = (item: TinsnipsMediaDescriptor): ProofBuildProvenance =>
+    input.packet
+      ? proofBuildProvenance({ packet: input.packet, verdict: input.verdict, secondLook: input.secondLook, media, item })
+      : { buildRevision: null, relation: item.current ? 'same' : 'unknown', confirmedCurrent: item.current }
 
   for (const raw of plan.sentences) {
     const text = cleanSentence(raw.text)
@@ -332,6 +404,15 @@ export function verifyClipPlan(input: {
     }
 
     if (item && isRecording(item)) {
+      const prov = provenanceOf(item)
+      if (input.packet && prov.relation === 'different' && side !== 'before') {
+        droppedReasons.push(`File ${item.filename} is from an older build and may only be used for Before.`)
+        continue
+      }
+      if (input.packet && prov.relation === 'unknown' && side !== 'before' && !prov.confirmedCurrent) {
+        droppedReasons.push(`File ${item.filename} lacks current-build confirmation.`)
+        continue
+      }
       const probe = probes[item.media_id]
       if (!probe || !(probe.duration_s > 0)) {
         droppedReasons.push(`Recording ${item.filename} could not be probed.`)
@@ -357,12 +438,22 @@ export function verifyClipPlan(input: {
         quote: null,
         quoteSourceKind: null,
         quoteSourceLabel: item.filename,
+        provenanceBuildRevision: prov.buildRevision,
         diagram: validatedDiagram,
       })
       continue
     }
 
     if (item && isPicture(item)) {
+      const prov = provenanceOf(item)
+      if (input.packet && prov.relation === 'different' && side !== 'before') {
+        droppedReasons.push(`File ${item.filename} is from an older build and may only be used for Before.`)
+        continue
+      }
+      if (input.packet && prov.relation === 'unknown' && side !== 'before' && !prov.confirmedCurrent) {
+        droppedReasons.push(`File ${item.filename} lacks current-build confirmation.`)
+        continue
+      }
       candidates.push({
         text,
         side,
@@ -374,6 +465,7 @@ export function verifyClipPlan(input: {
         quote: null,
         quoteSourceKind: null,
         quoteSourceLabel: item.filename,
+        provenanceBuildRevision: prov.buildRevision,
         diagram: validatedDiagram,
       })
       continue
@@ -382,12 +474,22 @@ export function verifyClipPlan(input: {
     if (plan.kind === 'walkthrough' && raw.quote && raw.quote.trim().length >= 4) {
       const needle = normalizeSpace(raw.quote)
       const isFileProof = Boolean(item && textByMediaId[item.media_id] !== undefined)
+      if (isFileProof && item && input.packet) {
+        const prov = provenanceOf(item)
+        if (prov.relation === 'different' || (prov.relation === 'unknown' && !prov.confirmedCurrent)) {
+          droppedReasons.push(`File ${item.filename} is not confirmed for the current build.`)
+          continue
+        }
+      }
       const haystack = isFileProof ? textByMediaId[item!.media_id]! : cardCorpus
       if (!normalizeSpace(haystack).includes(needle)) {
         droppedReasons.push(`Cited quote was not found verbatim in ${item?.filename ?? 'card text'}.`)
         continue
       }
       const snapped = extractWholeQuoteLines(haystack, raw.quote)
+      const provenanceRev = isFileProof && item
+        ? provenanceOf(item).buildRevision
+        : (input.packet?.build.revision && !isUnstatedBuild(input.packet.build.revision) ? input.packet.build.revision : null)
       candidates.push({
         text,
         side,
@@ -401,6 +503,7 @@ export function verifyClipPlan(input: {
         quoteMintIndices: snapped.mintIndices,
         quoteSourceKind: isFileProof ? 'proof' : 'card',
         quoteSourceLabel: isFileProof ? item!.filename : 'From the card',
+        provenanceBuildRevision: provenanceRev,
         diagram: validatedDiagram,
       })
       continue
@@ -954,13 +1057,16 @@ function buildClipPlannerPrompt(input: {
   extraWordNote?: string
 }): string {
   const { packet, verdict, cardKind, media, probes, textByMediaId, facts, sampledVisuals, extraWordNote } = input
-  const kindHint = cardKind === 'hard' ? 'walkthrough' : 'before_after'
+  const requiredKind = cardKind === 'hard' ? 'walkthrough' : cardKind === 'visual' ? 'before_after' : null
   const mediaLines = media.map(m => {
     const kind = isRecording(m) ? 'recording' : isPicture(m) ? 'picture' : isTextFile(m) ? 'text' : 'other'
     const probe = probes[m.media_id]
     const dur = probe?.duration_s ? ` duration_s=${probe.duration_s.toFixed(1)}` : ''
+    const build = sourceBuild(packet, m, media)
+    const relation = build ? buildRelation(build, packet.build.revision) : 'unknown'
+    const buildNote = relation === 'different' ? ' build=older_before_only' : relation === 'same' ? ' build=current' : ' build=unknown'
     const textPreview = textByMediaId[m.media_id] ? `\nText content:\n${textByMediaId[m.media_id]!.slice(0, 1800)}` : ''
-    return `- media_id=${m.media_id} kind=${kind} access=${m.access} filename="${m.filename}"${dur}${textPreview}`
+    return `- media_id=${m.media_id} kind=${kind} access=${m.access}${buildNote} filename="${m.filename}"${dur}${textPreview}`
   }).join('\n')
   const frameLines = sampledVisuals.map((f, idx) =>
     `  image #${idx + 1}: media_id=${f.mediaId} time_s=${f.timeS === null ? 'still' : f.timeS.toFixed(2)} filename="${f.filename}"`,
@@ -968,7 +1074,9 @@ function buildClipPlannerPrompt(input: {
 
   return [
     `Write a JSON clip plan for TinSnips card ${packet.card_key} (${packet.card_title}).`,
-    `Preferred kind: ${kindHint} ("before_after" for visual changes with real before AND after proof; "walkthrough" for explanation with pictures, quotes, recordings, and optional explanation diagrams).`,
+    requiredKind
+      ? `Required kind: ${requiredKind} (${requiredKind === 'before_after' ? 'MUST set kind="before_after" for this visual change, cite confirmed After proof, and Before proof if available' : 'MUST set kind="walkthrough" for explanation with pictures, quotes, recordings, and optional explanation diagrams'}).`
+      : `Preferred kind: before_after ("before_after" for visual changes with real before AND after proof; "walkthrough" for explanation with pictures, quotes, recordings, and optional explanation diagrams).`,
     'Rules:',
     '1. Total spoken words across ALL sentences MUST be at most 40 words. Plain everyday English, no ticket IDs or URLs.',
     '2. Set side per sentence ("before", "after", or "none") ONLY when the image or card notes genuinely identify that file/time as before vs after. Never guess a before state.',
@@ -1039,6 +1147,7 @@ export async function runClipJobForCard(input: {
   target: InspectorCardTarget
   packet: ReviewPacket
   verdict: ReviewerVerdictRef | null
+  secondLook?: SecondLookResult | null
   cardKind: 'visual' | 'hard' | 'simple' | null
   chapters: ChapterService
   dir: string
@@ -1158,14 +1267,34 @@ export async function runClipJobForCard(input: {
     }
 
     let parsedPlan = await callPlanner()
-    let verified = verifyClipPlan({ plan: parsedPlan, media, probes, textByMediaId, cardCorpus })
+    let verified = verifyClipPlan({
+      plan: parsedPlan,
+      media,
+      probes,
+      textByMediaId,
+      cardCorpus,
+      cardKind,
+      packet,
+      verdict,
+      secondLook: input.secondLook,
+    })
 
     // Point 10: if spoken words exceeded 40, ask planner once more with exact count before truncating from end.
     if (verified.overWordLimit) {
       parsedPlan = await callPlanner(
         `Your previous plan had ${verified.totalCandidateWords} spoken words across its sentences. Shorten it to at most ${MAX_SPOKEN_WORDS} spoken words total.`,
       )
-      verified = verifyClipPlan({ plan: parsedPlan, media, probes, textByMediaId, cardCorpus })
+      verified = verifyClipPlan({
+        plan: parsedPlan,
+        media,
+        probes,
+        textByMediaId,
+        cardCorpus,
+        cardKind,
+        packet,
+        verdict,
+        secondLook: input.secondLook,
+      })
     }
 
     if (verified.fallbackLine || verified.kept.length === 0) {
@@ -1322,12 +1451,15 @@ export async function runClipJobForCard(input: {
     const onlyBeforeConfirmed = beforeProofs.length > 0 && afterProofs.length === 0
     const sameSideOnly = verified.kind === 'before_after' && beforeProofs.length > 0 && afterProofs.length > 0 && !hasDistinctBeforeAfter
 
-    if (finalKept.length === 0 || onlyBeforeConfirmed || sameSideOnly) {
-      const reason = onlyBeforeConfirmed
-        ? 'Before proof was present without a confirmed After recording or picture.'
-        : sameSideOnly
-          ? 'Before and after require separate confirmed recording moments or pictures.'
-          : (dropReasons[0] ?? 'no_verified_proof')
+    const visualMissingAfter = cardKind === 'visual' && afterProofs.length === 0
+    if (finalKept.length === 0 || onlyBeforeConfirmed || sameSideOnly || visualMissingAfter) {
+      const reason = visualMissingAfter
+        ? 'Visual change requires a confirmed After recording or picture.'
+        : onlyBeforeConfirmed
+          ? 'Before proof was present without a confirmed After recording or picture.'
+          : sameSideOnly
+            ? 'Before and after require separate confirmed recording moments or pictures.'
+            : (dropReasons[0] ?? 'no_verified_proof')
       return {
         ok: false,
         noProof: true,
@@ -1336,13 +1468,36 @@ export async function runClipJobForCard(input: {
         fallbackLine: chooseFallbackLine(verified.kind, media, [...dropReasons, reason]),
         model: plannerModel,
         tokens: totalTokens,
-        error: dropReasons[0] ?? (onlyBeforeConfirmed ? 'no_verified_proof' : 'no_verified_proof'),
+        error: dropReasons[0] ?? 'no_verified_proof',
       }
     }
 
     const effectiveKind: 'before_after' | 'walkthrough' = verified.kind === 'before_after' && hasDistinctBeforeAfter
       ? 'before_after'
       : 'walkthrough'
+
+    if (cardKind === 'visual' && beforeProofs.length === 0 && afterProofs.length > 0 && finalKept.length > 0) {
+      const noBefore = 'There is no picture from before.'
+      const first = finalKept[0]!
+      if (!/\bno\b.{0,24}\b(?:before|earlier|prior|previous)\b/i.test(first.text)) {
+        const combined = `${noBefore} ${first.text}`.trim()
+        const combinedWords = wordCount(combined)
+        if (combinedWords <= MAX_SPOKEN_WORDS) {
+          finalKept[0] = { ...first, text: combined }
+          let total = combinedWords
+          let keepCount = 1
+          while (keepCount < finalKept.length && total + wordCount(finalKept[keepCount]!.text) <= MAX_SPOKEN_WORDS) {
+            total += wordCount(finalKept[keepCount]!.text)
+            keepCount++
+          }
+          finalKept.length = keepCount
+        } else {
+          const rest = trimSentenceWordsFromEnd(first.text, MAX_SPOKEN_WORDS - wordCount(noBefore))
+          finalKept[0] = { ...first, text: rest ? `${noBefore} ${rest}` : noBefore }
+          finalKept.length = 1
+        }
+      }
+    }
 
     // Point 8: generate ALL voice tracks; missing or failed voice refuses silent clip and falls back via normal retry.
     const voiceDir = join(dir, 'voice')
@@ -1558,6 +1713,11 @@ export async function runClipJobForCard(input: {
     const recordings = finalKept.filter(s => s.proofKind === 'recording' && s.media)
     const proofMedia = [...new Map(finalKept.flatMap(s => s.media ? [[s.media.media_id, s.media]] : [])).values()]
     const firstProof = proofMedia[0] ?? null
+    const provenanceSentences = finalKept.some(s => s.side !== 'before')
+      ? finalKept.filter(s => s.side !== 'before')
+      : finalKept
+    const provenanceRevs = [...new Set(provenanceSentences.map(s => s.provenanceBuildRevision))]
+    const sourceBuildRevision = provenanceRevs.length === 1 ? provenanceRevs[0]! : null
     const singleRec = recordings.length === 1 && finalKept.length === 1
     const cues = captions.map((c, i) => ({
       cue_id: `cue-${i + 1}`,
@@ -1600,7 +1760,7 @@ export async function runClipJobForCard(input: {
       source_media_ids: proofMedia.map(m => m.media_id),
       source_card_key: firstProof?.card_key ?? packet.card_key,
       source_label: firstProof?.filename ?? null,
-      source_build_revision: packet.build.revision,
+      source_build_revision: sourceBuildRevision,
       build_revision: packet.build.revision,
       review_cycle_id: packet.review_cycle_id,
       packet_version: packet.packet_version,

@@ -81,6 +81,18 @@ export async function importedCard() {
     const copy = { ...jiraWorkReadback(await work.get(id, true)), attachments: await work.listAttachments(id),
       implementation_contract: { outcome: 'unavailable', reason: 'No completed contract with that version', versions: [] } }
     const packet = packetFromCopy(JSON.parse(JSON.stringify(copy)))
+    const opened_evidence = [{
+      evidence_id: 'opened-comment-1',
+      criterion_ids: ['P-01', 'P-02'],
+      role: 'inspector',
+      environment: 'isolated',
+      reported_by: 'inspector:sample',
+      captured_at: checkedAt,
+      build_revision: packet.build.revision,
+      source: { kind: 'jira_comment', id: '1', url: null },
+      access: { status: 'available', reason: null },
+      media: [],
+    }]
     const verdict = { schema: INSPECTOR_VERDICT_SCHEMA, card_key: 'DEMO-51', review_cycle_id: packet.review_cycle_id, logged_at: checkedAt,
       recommendation: { action: 'accept', eligible: true, intent: 'Accept', destination: 'Done', blockers: [], remaining_question: null, unmet_criterion_ids: [] },
       plan: [point('P-01'), point('P-02')], findings: [pass('P-01'), pass('P-02')], proposed_verb: 'Accept Final', proposed_next_status: 'Done',
@@ -88,7 +100,7 @@ export async function importedCard() {
       owner_note: { asked_for: 'A timer.', got: 'The timer shows.', not_perfect: null, question: 'Accept this?', more: 'Seen on the phone.' },
       exception_record: { needed: false, key_question: null, proposed_next_action: null }, model: 'sample', sandbox: 'read-only',
       topic: 'Timer', line: 'The timer shows.', ...patch }
-    await writeFile(join(folder, 'cards', 'DEMO-51.json'), JSON.stringify(copy))
+    await writeFile(join(folder, 'cards', 'DEMO-51.json'), JSON.stringify({ ...copy, opened_evidence }))
     await writeFile(join(folder, 'results.jsonl'), JSON.stringify({ card_key: 'DEMO-51', review_cycle_id: packet.review_cycle_id,
       build_revision: packet.build.revision, logged_at: checkedAt, verdict }))
     if (!load) return null

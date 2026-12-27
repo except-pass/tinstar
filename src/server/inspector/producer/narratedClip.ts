@@ -173,8 +173,8 @@ export interface SegmentedRecordingPiece {
   hasVideo: boolean
   hasAudio: boolean
   monoAudio: boolean
-  voicePath?: string | null
-  voiceDurS?: number
+  voicePath: string
+  voiceDurS: number
   label?: string | null
 }
 
@@ -218,7 +218,7 @@ export async function makeSegmentedClip(params: {
     const segStart = at
     if (seg.kind === 'recording') {
       const clipDur = Math.max(0.4, seg.endS - seg.startS)
-      const speechNeeded = seg.voicePath ? (seg.voiceDurS ?? 0) + 0.4 : 0
+      const speechNeeded = seg.voiceDurS + 0.4
       const segDur = Number(Math.max(clipDur, speechNeeded).toFixed(3))
       const extraHold = Math.max(0, Number((segDur - clipDur).toFixed(3)))
       const durStr = segDur.toFixed(3)
@@ -239,21 +239,14 @@ export async function makeSegmentedClip(params: {
         )
       }
 
-      if (seg.hasAudio && seg.voicePath === undefined) {
-        // Silent narration case with original audio
-        const aIdx = audioInputCount++
-        audioInputs.push('-ss', seg.startS.toFixed(3), '-t', clipDur.toFixed(3), '-i', seg.path)
-        const delayMs = Math.round(segStart * 1000)
-        audioGraph.push(`[${aIdx}:a:0]aresample=48000:async=1:first_pts=0,${plain},${seg.monoAudio ? `${fullLevel},` : ''}atrim=0:${clipDur.toFixed(3)},adelay=${delayMs}:all=1[oa${idx}]`)
-        audioMixLabels.push(`[oa${idx}]`)
-      } else if (seg.hasAudio && seg.voicePath) {
+      if (seg.hasAudio) {
         const aIdx = audioInputCount++
         audioInputs.push('-ss', seg.startS.toFixed(3), '-t', clipDur.toFixed(3), '-i', seg.path)
         const delayMs = Math.round(segStart * 1000)
         audioGraph.push(`[${aIdx}:a:0]aresample=48000:async=1:first_pts=0,${plain},volume=0.18,atrim=0:${clipDur.toFixed(3)},adelay=${delayMs}:all=1[oa${idx}]`)
         audioMixLabels.push(`[oa${idx}]`)
       }
-      if (seg.voicePath) {
+      {
         const vIdx = audioInputCount++
         audioInputs.push('-i', seg.voicePath)
         const delayMs = Math.round((segStart + 0.15) * 1000)

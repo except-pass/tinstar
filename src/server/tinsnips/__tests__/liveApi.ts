@@ -104,12 +104,12 @@ export async function liveApi(options: { tinsnips?: object; whois?: Whois; test?
       items: [{ card_key: key, packet_version: row.packet_version, verdict_at: row.verdict_at, question: null }] })
   }
   const approve = (from: string | null, selection_id: string) => call(from, 'approve', { operation_id: 'approve-' + selection_id, selection_id, confirmed: true })
-  const skip = (from: string | null, key: string, path: 'request_changes' | 'more_evidence' = 'request_changes') => {
+  const skip = (from: string | null, key: string, path: 'request_changes' | 'later' = 'request_changes') => {
     const packet = packets.find(item => item.card_key === key)!
     const saved = live.latestVerdict(key)
     return call(from, 'skip', { operation_id: ['skip', path, key].join('-'), scope: 'live', card_key: key, review_cycle_id: packet.review_cycle_id,
       text_version: packet.card_title, verdict_at: saved?.logged_at ?? null, result_version: resultVersion(saved),
-      packet_version: packet.packet_version, path, ...(path === 'request_changes' ? { reason: 'The third row is cut off.' } : { request_text: 'Show the third row.' }) })
+      packet_version: packet.packet_version, path, ...(path === 'request_changes' ? { reason: 'The third row is cut off.' } : {}) })
   }
   /** The Jira notes of one card, as plain JSON. */
   const notes = (key: string) => JSON.stringify((cards as unknown as { notes: Map<string, unknown[]> }).notes.get(key) ?? [])

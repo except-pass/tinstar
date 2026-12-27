@@ -63,8 +63,8 @@ async function select(call: Call, scope: TinsnipsScope, key: string) {
     items: [{ card_key: key, packet_version: queue.cards.find(row => row.card_key === key)!.packet_version,
       verdict_at: queue.cards.find(row => row.card_key === key)!.verdict_at, question: null }] })).data
 }
-const evidenceFor = (packet: ReviewPacket) => displayed({ operation_id: 'request', scope: 'isolated', card_key: packet.card_key,
-  review_cycle_id: packet.review_cycle_id, packet_version: packet.packet_version, path: 'more_evidence', request_text: 'Show the receipt after a retry' })
+const laterFor = (packet: ReviewPacket) => displayed({ operation_id: 'request', scope: 'isolated', card_key: packet.card_key,
+  review_cycle_id: packet.review_cycle_id, packet_version: packet.packet_version, path: 'later' })
 
 it('does not approve when a comment arrives after the owner chose the card', async () => {
   const { start, source, packets } = await setup()
@@ -76,22 +76,54 @@ it('does not approve when a comment arrives after the owner chose the card', asy
   expect(source.writes).toEqual([])
 })
 
-it('keeps an evidence request through a deferral and a new card version until an answer resolves it', async () => {
+it('keeps a historical saved more_evidence operation readable across restarts', async () => {
   const { start, store, packets } = await setup()
   const packet = packets.find(row => row.card_key === 'DEMO-202')!
+  const legacyOp: Record<string, unknown> = {
+    operation_id: 'legacy-more-1',
+    kind: 'skip',
+    selection_id: null,
+    approved_by: 'demo',
+    recommended_by: 'Inspector',
+    recorded_at: '2026-12-20T00:00:00Z',
+    reconciled: true,
+    live_write: false,
+    approval: null,
+    review: null,
+    items: [{
+      card_key: 'DEMO-202',
+      card_title: packet.card_title,
+      result: 'skipped',
+      reason: 'Need clearer capture',
+      receipt: 'Evidence check finished.',
+      destination: null,
+      read_back_at: '2026-12-20T00:00:00Z',
+    }],
+    skip: {
+      card_key: 'DEMO-202',
+      path: 'more_evidence',
+      result: 'skipped',
+      reason: 'Need clearer capture',
+      receipt: 'Evidence check finished.',
+      evidence_request: {
+        request_id: 'legacy-more-1',
+        card_key: 'DEMO-202',
+        review_cycle_id: packet.review_cycle_id,
+        text: 'Show the receipt after a retry',
+        requested_at: '2026-12-20T00:00:00Z',
+        state: 'answered',
+        result: { evidence_ids: [packet.evidence[0]!.evidence_id], blocker: null },
+      },
+      read_back_at: '2026-12-20T00:00:00Z',
+    },
+  }
+  store.saveOperation('legacy-more-1', { answer: tinsnipsOperationAnswerSchema.parse(legacyOp), login: 'demo', writes: {} })
   const call = await start()
-  await call('skip', evidenceFor(packet))
-  await call('skip', { ...evidenceFor(packet), operation_id: 'later', path: 'later', request_text: null })
-  expect((await cardOf(call, 'DEMO-202')).evidence_requests).toMatchObject([{ text: 'Show the receipt after a retry', state: 'blocked' }])
-
-  packet.packet_version += '-new'
-  store.saveVerdict('DEMO-202', verdictFor(packet))
-  const again = await start(async (_source, _target, input) => {
-    const request = input.evidence_requests.find(item => item.state === 'open')!
-    return { ...verdictFor(packet), evidence_request_resolution: { request_id: request.request_id, state: 'answered', evidence_ids: [input.evidence[0]!.evidence_id], blocker: null } }
-  })
-  expect(await cardOf(again, 'DEMO-202')).toMatchObject({ verdict_currency: 'current', eligible: false, bucket: 'needs_input', skip_path: null,
-    evidence_requests: [{ state: 'blocked' }] })
+  const readBack = tinsnipsOperationOkSchema.parse(await call('operation/legacy-more-1')).data
+  expect(readBack.skip?.path).toBe('more_evidence')
+  await call('skip', laterFor(packet))
+  expect(await call('skip', { ...displayed(fixture.requests.skip_request_changes), card_key: 'DEMO-202', review_cycle_id: packet.review_cycle_id, packet_version: packet.packet_version, path: 'more_evidence', request_text: 'More' }))
+    .toMatchObject({ error: { code: 'BAD_REQUEST' } })
 })
 
 it('reports a returned card as done only when the reason is on it', async () => {
@@ -128,50 +160,13 @@ it('reports a refused return as failed when the card changes during the request'
   expect(store.skip(request.card_key, request.review_cycle_id, request.packet_version)).toBeNull()
 })
 
-it('ends a check that was running when the server stopped', async () => {
-  const { start } = await setup()
-  let started!: () => void
-  const running = new Promise<void>(resolve => { started = resolve })
-  const call = await start(() => { started(); return new Promise(() => {}) })
-  void call('skip', displayed(fixture.requests.skip_more_evidence)).catch(() => {})
-  await running
-  const again = await start()
-  const card = await cardOf(again, 'DEMO-204')
-  expect(card.review_run).toMatchObject({ state: 'failed', message: expect.stringContaining('interrupted') })
-  expect(card.evidence_requests.at(-1)).toMatchObject({ state: 'blocked', result: { blocker: expect.stringContaining('interrupted') } })
-  const replay = tinsnipsOperationOkSchema.parse(await again('skip', displayed(fixture.requests.skip_more_evidence))).data
-  expect(replay.review?.review_run.state).toBe('failed')
-  expect(replay).toMatchObject({ reconciled: true, skip: { result: 'skipped', reason: expect.stringContaining('interrupted') },
-    items: [{ result: 'skipped', reason: expect.stringContaining('interrupted') }] })
-})
-
-it.each([false, true])('rechecks a queued evidence request before starting, changed %s', async changed => {
+it('read-only operation route exposes reconciled historical skip without running new reviews', async () => {
   const { start, packets } = await setup()
-  let started!: () => void
-  let release!: () => void
-  const running = new Promise<void>(resolve => { started = resolve })
-  const finish = new Promise<void>(resolve => { release = resolve })
-  const checked: string[] = []
-  const call = await start(async (_source, _target, packet) => {
-    checked.push(packet.card_key)
-    started()
-    await finish
-    return verdictFor(packet)
-  })
-  const demo202 = packets.find(row => row.card_key === 'DEMO-202')!
-  const first = call('skip', displayed({ ...fixture.requests.skip_more_evidence, operation_id: 'skip-first-202', card_key: 'DEMO-202',
-    review_cycle_id: demo202.review_cycle_id, packet_version: demo202.packet_version }))
-  await running
-  const second = call('skip', displayed(fixture.requests.skip_more_evidence))
-  await expect.poll(async () => (await cardOf(call, 'DEMO-204')).review_run.message, { timeout: 4000 }).toBe('Waiting for another check to finish.')
-  expect(checked).toEqual(['DEMO-202'])
-  if (changed) packets.find(item => item.card_key === 'DEMO-204')!.packet_version += '-changed'
-  release()
-  await first
-  const answer = tinsnipsOperationOkSchema.parse(await second).data
-  expect(answer.review?.review_run.state).toBe(changed ? 'failed' : 'succeeded')
-  expect(checked).toEqual(changed ? ['DEMO-202'] : ['DEMO-202', 'DEMO-204'])
-  if (changed) expect(answer.skip?.receipt).toContain('changed while waiting')
+  const call = await start()
+  const packet = packets.find(row => row.card_key === 'DEMO-202')!
+  const res = tinsnipsOperationOkSchema.parse(await call('skip', { ...laterFor(packet), operation_id: 'op-later-replay' })).data
+  expect(res.skip?.result).toBe('skipped')
+  expect(tinsnipsOperationOkSchema.parse(await call('operation/op-later-replay')).data.skip?.result).toBe('skipped')
 })
 
 it('confirms an unclear approval after live actions were switched off, without another write', async () => {
@@ -186,18 +181,14 @@ it('confirms an unclear approval after live actions were switched off, without a
   expect(other.writes).toEqual(['DEMO-202'])
 })
 
-it('closes an answered request with its finding and clears the requested label', async () => {
+it('records a skip later receipt and refuses more_evidence actions', async () => {
   const { start, packets } = await setup()
   const packet = packets.find(item => item.card_key === 'DEMO-202')!
-  const call = await start(async (_source, _target, input) => ({
-    ...verdictFor(input), short_reason: 'The lamp is blue.',
-    evidence_request_resolution: { request_id: input.evidence_requests[0]!.request_id, state: 'answered',
-      evidence_ids: [input.evidence[0]!.evidence_id], blocker: null },
-  }))
-  const answer = tinsnipsOperationOkSchema.parse(await call('skip', evidenceFor(packet))).data
-  expect(answer.skip?.reason).toBe('The lamp is blue.')
-  expect(answer.skip?.receipt).toBe('Evidence check finished. The lamp is blue.')
-  expect(await cardOf(call, packet.card_key)).toMatchObject({ skip_path: null, evidence_requests: [{ state: 'answered' }] })
+  const call = await start()
+  const answer = tinsnipsOperationOkSchema.parse(await call('skip', laterFor(packet))).data
+  expect(answer.skip?.result).toBe('skipped')
+  expect(await call('skip', { ...laterFor(packet), operation_id: 'bad-more', path: 'more_evidence', request_text: 'More' }))
+    .toMatchObject({ error: { code: 'BAD_REQUEST' } })
 })
 
 it('finalizes only unsent batch items on restart', async () => {
@@ -215,10 +206,10 @@ it('finalizes only unsent batch items on restart', async () => {
   expect(saved.answer.approval?.items[1]?.reason).toContain('never sent')
 })
 
-it.each(['request_changes', 'more_evidence'])('refuses %s after a comment or replacement result', async path => {
+it('refuses request_changes after a comment or replacement result', async () => {
   const { start, source, packets, store } = await setup()
   const call = await start()
-  const request = displayed(path === 'request_changes' ? fixture.requests.skip_request_changes : fixture.requests.skip_more_evidence)
+  const request = displayed(fixture.requests.skip_request_changes)
   const packet = packets.find(item => item.card_key === request.card_key)!
   packet.comment_marks = [{ id: 'new', hash: 'changed', at: '2026-12-23T00:00:00Z' }]
   expect(await call('skip', request)).toMatchObject({ error: { code: 'CONFLICT' } })

@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { IncomingMessage } from 'node:http'
 import {
-  tinsnipsReviewAnswerSchema, LIVE_ACTIONS_OFF_MESSAGE, tinsnipsApproveRequestSchema, tinsnipsOperationAnswerSchema,
+  LIVE_ACTIONS_OFF_MESSAGE, tinsnipsApproveRequestSchema, tinsnipsOperationAnswerSchema,
   tinsnipsQueueAnswerSchema, tinsnipsSelectionAnswerSchema, tinsnipsSelectionRequestSchema,
-  tinsnipsSkipRequestSchema, tinsnipsSnipAnswerSchema, tinsnipsSnipRequestSchema, type TinsnipsOperationAnswer, type TinsnipsScope,
+  tinsnipsSkipRequestSchema, tinsnipsSnipAnswerSchema, tinsnipsSnipRequestSchema, type TinsnipsHold, type TinsnipsOperationAnswer, type TinsnipsScope,
   type TinsnipsSelectionAnswer, type TinsnipsSkipRequest, type TinsnipsSnipAnswer,
 } from '../../shared/tinsnipsApi'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
@@ -19,7 +19,7 @@ import { log } from '../logger'
 import { approvalDestination } from './hold'
 import { cardHold, clipResult, isCardReadComplete, rankCard, resultVersion, resolveCardTarget, reviewedPacket, staleReason } from './queue'
 import { textVersion } from './savedInput'
-import { Reviews, type Reviewer } from './review'
+import { type Reviewer } from './review'
 import { hasAllComments, sameComments, sameTopicEntry, type TopicEntry } from './topics'
 import { evaluateBulkRule } from './bulkRule'
 import { IsolatedSource } from './isolated'
@@ -79,9 +79,7 @@ export class Actions {
     live: new Map(),
     isolated: new Map(),
   }
-  private readonly reviews: Reviews
-  constructor(readonly scopes: Record<TinsnipsScope, Scope>, private root?: string, reviewer?: Reviewer) {
-    this.reviews = new Reviews(reviewer, root)
+  constructor(readonly scopes: Record<TinsnipsScope, Scope>, private root?: string, _reviewer?: Reviewer) {
     for (const scope of Object.values(scopes)) scope.store.interruptChecks()
   }
 
@@ -594,13 +592,23 @@ export class Actions {
       })
       if (purpose === 'batch' && rule.bucket !== 'bulk') {
         this.logRefusal(`bucket_${rule.bucket}`, frozen.card_key)
-        throw new Conflict(changed)
+        throw new Conflict(`${frozen.card_key}: ${changed}`)
       }
       if (purpose === 'single' && (rule.bucket === 'follow_up' || rule.bucket === 'in_work' || rule.bucket === 'preparing')) {
         this.logRefusal(`bucket_${rule.bucket}`, frozen.card_key)
-        throw new Conflict(changed)
+        throw new Conflict(`${frozen.card_key}: ${changed}`)
       }
       if (rule.bucket === 'bulk' || rule.bucket === 'individual') {
+        const clipJob = raw.review_cycle_id ? scope.store.clipJobForVersion(target.key, raw.review_cycle_id, rv) : null
+        const snipFallback = snipRec?.state === 'fallback' ? (snipRec.fallback_line ?? null) : null
+        const clipFallback = clipJob?.state === 'written_fallback' ? clipJob.fallback_line : null
+        const fallbackLine = snipOutdated ? null : (snipFallback ?? clipFallback)
+        const effectiveQuestion = rule.bucket === 'individual' ? (rule.ownerQuestion ?? null) : null
+        const effectiveOpenText = fallbackLine ?? (rule.bucket === 'individual' ? rule.openText : rank.openText)
+        const frozenHold = (frozen as { hold?: TinsnipsHold | null }).hold
+        const holdMismatch = frozenHold !== undefined
+          ? (hold?.kind ?? null) !== (frozenHold?.kind ?? null) || (hold?.text ?? null) !== (frozenHold?.text ?? null)
+          : Boolean(hold && hold.kind !== 'decision')
         const diff = rv !== frozen.result_version ? 'result_version_changed'
           : packet.card_key !== frozen.card_key ? 'card_key_changed'
           : packet.review_cycle_id !== frozen.review_cycle_id ? 'review_cycle_id_changed'
@@ -608,11 +616,16 @@ export class Actions {
           : packet.packet_version !== frozen.packet_version ? 'packet_version_changed'
           : packet.build.revision !== frozen.build_revision ? 'build_revision_changed'
           : (verdict?.logged_at ?? null) !== frozen.verdict_at ? 'verdict_at_changed'
+          : effectiveQuestion !== (frozen.question ?? null) ? 'question_changed'
+          : (rank.approvalText ?? null) !== (frozen.approval_text ?? null) ? 'approval_text_changed'
+          : (effectiveOpenText ?? null) !== (frozen.open_text ?? null) ? 'open_text_changed'
+          : holdMismatch ? 'hold_changed'
+          : (skip?.path ?? null) !== frozen.skip_path ? 'skip_path_changed'
           : rule.destination !== frozen.destination ? 'destination_changed'
           : null
         if (diff) {
           this.logRefusal(diff, frozen.card_key)
-          throw new Conflict(changed)
+          throw new Conflict(`${frozen.card_key}: ${changed}`)
         }
         return
       }
@@ -755,7 +768,7 @@ export class Actions {
             throw new Conflict(changed)
           }
           const candidate = { comment_marks: row.comment_marks!, text_version: row.text_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at,
-            approval_text: row.approval_text, open_text: row.open_text ?? null, question: row.owner_question ?? null, review_cycle_id: row.review_cycle_id!, packet_version: row.packet_version!,
+            approval_text: row.approval_text, open_text: row.open_text ?? null, question: row.owner_question ?? null, hold: row.hold ?? null, review_cycle_id: row.review_cycle_id!, packet_version: row.packet_version!,
             contract_version: row.contract_version === null || typeof row.contract_version === 'string' ? row.contract_version : null,
             build_revision: row.build_revision!, verdict_currency: row.verdict_currency, destination: destination!, skip_path: row.skip_path,
             verb: (destination === 'Done' ? 'Accept Final' : 'Accept Review') as 'Accept Final' | 'Accept Review' }
@@ -843,12 +856,6 @@ export class Actions {
     return tinsnipsOperationAnswerSchema.parse(answer)
   }
 
-  private reviewAnswer(operation_id: string, card_key: string, kind: 'start' | 'refresh', packet_version: string) {
-    return tinsnipsReviewAnswerSchema.parse({ operation_id, packet_version, review_run: {
-      card_key, kind, packet_version, state: 'running', started_at: now(), finished_at: null, message: 'Inspector is checking this card.',
-    } })
-  }
-
   private async skip(scope: Scope, request: TinsnipsSkipRequest, entry: RecordEntry, req: IncomingMessage) {
     const { answer } = entry
     const target = await resolveCardTarget(scope.source, request.card_key)
@@ -875,14 +882,10 @@ export class Actions {
     }
     const packet = await check()
     const laterReceipt = `${target.key} stays in Ready for Review. Show it again to put it back on your list.`
-    const item: Item = { card_key: target.key, card_title: packet.card_title, result: request.path === 'more_evidence' ? 'uncertain' : 'skipped',
+    const item: Item = { card_key: target.key, card_title: packet.card_title, result: 'skipped',
       reason: request.reason ?? request.path, receipt: request.path === 'later' ? laterReceipt : request.operation_id, destination: null, read_back_at: now() }
     answer.items = [item]
-    answer.skip = { ...item, path: request.path, evidence_request: request.path !== 'more_evidence' ? null : {
-      request_id: request.operation_id, card_key: target.key, review_cycle_id: packet.review_cycle_id,
-      text: request.request_text!,
-      requested_at: now(), state: 'open', result: null,
-    } }
+    answer.skip = { ...item, path: request.path, evidence_request: null }
     if (request.path === 'request_changes') {
       item.destination = 'Queued'
       await this.move(scope, entry, item, { card_id: target.id, operation_id: randomUUID(),
@@ -890,15 +893,6 @@ export class Actions {
         evidence: reviewPageNote(writeAs(scope.test, entry.login).actor, packet.packet_version, 'Reject Review', [request.reason!]) }, async () => { await check() }, req)
     }
     if (item.result !== 'failed') scope.store.saveSkip(target.key, request)
-    if (answer.skip.evidence_request) {
-      answer.review = this.reviewAnswer(request.operation_id, target.key, 'refresh', packet.packet_version)
-      await this.reviews.run(scope, target, packet, answer.review, answer.skip.evidence_request, () => this.save(scope, entry), async () => { await check() }, true)
-      item.result = 'skipped'
-      item.reason = answer.skip.evidence_request.result?.blocker ?? answer.review.review_run.message
-      item.receipt = answer.skip.evidence_request.state === 'blocked'
-        ? 'Evidence check blocked. ' + item.reason : 'Evidence check finished. ' + item.reason
-      answer.skip = { ...answer.skip, ...item, path: request.path, evidence_request: answer.skip.evidence_request }
-    }
     if (request.path === 'request_changes' && item.result === 'skipped') {
       item.receipt = `${target.key} moved to Queued in Jira with your reason. If this was a mistake, move it back to Ready for Review in Jira.`
       answer.skip = { ...answer.skip!, ...item, path: request.path, evidence_request: null }

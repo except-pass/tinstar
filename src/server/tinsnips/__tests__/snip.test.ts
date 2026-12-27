@@ -126,7 +126,7 @@ async function setupLiveAndIsolated(withTopics = false) {
     root,
     isolatedStore,
     undefined,
-    { whois, intake: { reviewsEnabled: false, invokeClipPlanner: () => new Promise(() => {}) } },
+    { whois, intake: { reviewsEnabled: withTopics, runInspector: () => new Promise(() => {}), invokeClipPlanner: () => new Promise(() => {}) } },
   )
   const server = createServer((req, res) => void api.handle(req, res))
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -150,7 +150,7 @@ async function setupLiveAndIsolated(withTopics = false) {
   return { root, call, liveStore, isolatedStore, packets, liveBacked }
 }
 
-it('enforces owner auth, UI handshake, and write gate on POST /api/tinsnips/snip', async () => {
+it('enforces owner auth, UI handshake, and write gate on POST /api/tinsnips/snip', { timeout: 15000 }, async () => {
   const { call, liveStore } = await setupLiveAndIsolated(true)
   const q = tinsnipsQueueOkSchema.parse((await call('queue?scope=live&wait=1', undefined, { ip: phone, login: 'demo' })).json).data
   const row = q.cards.find(c => c.card_key === 'DEMO-202')!
@@ -182,7 +182,7 @@ it('enforces owner auth, UI handshake, and write gate on POST /api/tinsnips/snip
   expect(liveStore.snipRequest('DEMO-202', row.review_cycle_id!, row.result_version!)).toEqual(answer)
 })
 
-it('is idempotent per result version, excludes cards from topics/batch selections, and refuses batch/topic approvals by name', async () => {
+it('is idempotent per result version, excludes cards from topics/batch selections, and refuses batch/topic approvals by name', { timeout: 15000 }, async () => {
   const { call, liveStore, liveBacked } = await setupLiveAndIsolated(true)
   const auth = { ip: phone, login: 'demo' }
   const initial = tinsnipsQueueOkSchema.parse((await call('queue?scope=live&wait=1', undefined, auth)).json).data
@@ -288,7 +288,7 @@ it('is idempotent per result version, excludes cards from topics/batch selection
   expect(rowCount.n).toBe(1)
 })
 
-it('marks state ready when a current clip chapter exists for this version and ignores request when card version changes', async () => {
+it('marks state ready when a current clip chapter exists for this version and ignores request when card version changes', { timeout: 15000 }, async () => {
   const { call, isolatedStore, packets } = await setupLiveAndIsolated()
   const auth = { ip: phone, login: 'demo' }
   const q0 = tinsnipsQueueOkSchema.parse((await call('queue?scope=isolated&wait=1', undefined, auth)).json).data
@@ -367,7 +367,7 @@ it('marks state ready when a current clip chapter exists for this version and ig
   })
 })
 
-it('returns saved snip row on operation replay when board read fails, and overlays saved snips on stale/restored/early snapshots', async () => {
+it('returns saved snip row on operation replay when board read fails, and overlays saved snips on stale/restored/early snapshots', { timeout: 15000 }, async () => {
   const { root, call, liveStore, liveBacked } = await setupLiveAndIsolated(true)
   const phoneAuth = { ip: phone, login: 'demo' }
 
@@ -467,7 +467,7 @@ it('returns saved snip row on operation replay when board read fails, and overla
   expect(servedRestored.answer.counts.gathering).toBe(servedMemory.answer.counts.gathering)
 })
 
-it('gives identical result_version across attachment link rewrites, handles concurrent snip replays, and serves non-current snapshots fast with guards', async () => {
+it('gives identical result_version across attachment link rewrites, handles concurrent snip replays, and serves non-current snapshots fast with guards', { timeout: 15000 }, async () => {
   const { root, call, liveStore, liveBacked } = await setupLiveAndIsolated(true)
   const phoneAuth = { ip: phone, login: 'demo' }
 

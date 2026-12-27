@@ -363,6 +363,7 @@ describe('Part H foreign changes after Make Snip or Skip and plain clip fallback
   it('uses plain fallback lines while keeping the exact failure reason in job.error and logs', async () => {
     const dir = makeRoot(['DEMO-923'])
     const pkt = makeIntakePacket('DEMO-923', 'Fallback copy check')
+    pkt.findings[0]!.evidence_ids = ['ev-quote']
     pkt.evidence = [{
       evidence_id: 'ev-quote',
       criterion_ids: ['AC-01'],

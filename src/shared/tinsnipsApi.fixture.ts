@@ -767,7 +767,6 @@ export const TINSNIPS_API_FIXTURE_V1: TinsnipsApiFixture = tinsnipsApiFixtureSch
     },
     approve: { operation_id: 'op-demo-approve-1', selection_id: 'sel-demo-1', confirmed: true },
     skip_later: { operation_id: 'op-demo-skip-later', scope: 'isolated', card_key: 'DEMO-201', review_cycle_id: 'rc-demo-201', packet_version: 'pkt-demo-201-1', path: 'later' },
-    skip_more_evidence: { operation_id: 'op-demo-skip-more', scope: 'isolated', card_key: 'DEMO-204', review_cycle_id: 'rc-demo-204', packet_version: 'pkt-demo-204-1', path: 'more_evidence', request_text: 'Capture the missing sample recording.' },
     skip_request_changes: { operation_id: 'op-demo-skip-changes', scope: 'isolated', card_key: 'DEMO-201', review_cycle_id: 'rc-demo-201', packet_version: 'pkt-demo-201-1', path: 'request_changes', reason: 'Spacing still clips the third sample row.' },
     media: { card_key: 'DEMO-202', media_id: 'original', range: 'bytes=0-1023' },
   },

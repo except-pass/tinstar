@@ -365,7 +365,7 @@ it('keeps a later skip on a topic card and refuses more evidence for that card',
     operation_id: 'skip-more-topic', scope: 'isolated', card_key: 'DEMO-242', review_cycle_id: other.packet.review_cycle_id,
     packet_version: other.packet.packet_version, path: 'more_evidence', request_text: 'Show the pay button.',
     text_version: other.text_version,
-  })).toMatchObject({ error: { message: expect.stringMatching(/changed|eligible/) } })
+  })).toMatchObject({ error: { code: 'BAD_REQUEST' } })
 })
 
 it('still needs the confirmed verdict to send back a live card', async () => {

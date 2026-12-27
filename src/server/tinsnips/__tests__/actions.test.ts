@@ -8,7 +8,6 @@ import { tinsnipsCardOkSchema, tinsnipsOperationOkSchema, tinsnipsSelectionOkSch
 import { QUESTION_INCOMPLETE } from '../../../shared/ownerDecision'
 import { assembleReviewPacket } from '../../inspector/assemblePacket'
 import type { Reviewer } from '../review'
-import { QuotaRefusalError } from '../../inspector/reviewer/runner'
 import { rankCard } from '../queue'
 import { displayed } from './liveApi'
 import { TinsnipsApi } from '../api'
@@ -129,50 +128,32 @@ it('counts a note of the test identity as an ordinary comment, never as the owne
   expect(marks('tinsnips-test:sample')).toHaveLength(1)
 })
 
-it('records an evidence blocker, leaves review open and keeps the card out of a batch', async () => {
-  const { call, source } = await setup()
-  const request = displayed(fixture.requests.skip_more_evidence)
-  const result = tinsnipsOperationOkSchema.parse(await call('skip', request)).data
-  expect(result.skip?.evidence_request?.state).toBe('blocked')
-  expect(result.skip?.receipt).toBe('Evidence check blocked. ' + result.skip?.evidence_request?.result?.blocker)
-  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-204?scope=isolated')).data
-  expect(card.evidence_requests.at(-1)).toEqual(result.skip?.evidence_request)
-  expect(card.bucket).toBe('needs_input')
-  expect(source.writes).toEqual([])
-})
-
-it('reports model allowance refusal without exposing internal error text', async () => {
-  const { call } = await setup(async () => { throw new QuotaRefusalError('internal') })
-  const answer = tinsnipsOperationOkSchema.parse(await call('skip', displayed(fixture.requests.skip_more_evidence))).data
-  expect(answer.review?.review_run.state).toBe('quota_exhausted')
-  expect(answer.review?.review_run.message).toMatch(/allowance/)
-})
-
-it('shows a pending evidence request and permits only one review at a time', async () => {
-  let release!: () => void
-  let started!: () => void
-  const reviewing = new Promise<void>(resolve => { started = resolve })
-  const finish = new Promise<void>(resolve => { release = resolve })
-  const { call } = await setup(async (_source, _target, packet) => {
-    started()
-    await finish
-    return { packet_version: packet.packet_version, review_cycle_id: packet.review_cycle_id,
-      logged_at: new Date().toISOString(), recommendation: packet.recommendation }
-  })
-  const first = call('skip', displayed(fixture.requests.skip_more_evidence))
-  await reviewing
-  let second!: Promise<unknown>
-  try {
-    const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-204?scope=isolated')).data
-    expect(card.review_run.state).toBe('running')
-    expect(card.evidence_requests.at(-1)?.state).toBe('open')
-    second = call('skip', displayed({ ...fixture.requests.skip_more_evidence, operation_id: 'skip-second', card_key: 'DEMO-202', review_cycle_id: 'rc-demo-202', packet_version: 'pkt-demo-202-1' }))
-    await expect.poll(async () => tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=isolated')).data.review_run.message, { timeout: 3000 }).toMatch(/already checking|Waiting/)
-  } finally {
-    release()
-    await first
-    if (second) tinsnipsOperationOkSchema.parse(await second)
+it('rejects new more_evidence skip actions while keeping historical records readable', async () => {
+  const { call, source, store } = await setup()
+  const request = {
+    operation_id: 'op-demo-skip-more',
+    scope: 'isolated' as const,
+    card_key: 'DEMO-204',
+    review_cycle_id: 'rc-demo-204',
+    packet_version: 'pkt-demo-204-1',
+    path: 'more_evidence',
+    request_text: 'Capture the missing sample recording.',
+    text_version: 'DEMO-204',
   }
+  expect(await call('skip', request)).toMatchObject({ error: { code: 'BAD_REQUEST' } })
+  expect(source.writes).toEqual([])
+  store.saveRequest({
+    request_id: 'op-hist-more',
+    card_key: 'DEMO-204',
+    review_cycle_id: 'rc-demo-204',
+    text: 'Capture the missing sample recording.',
+    requested_at: '2026-12-20T00:00:00Z',
+    state: 'answered',
+    result: { evidence_ids: ['ev-204'], blocker: null },
+  })
+  expect(store.requests('DEMO-204', 'rc-demo-204')).toHaveLength(1)
+  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-204?scope=isolated')).data
+  expect(card.evidence_requests).toHaveLength(1)
 })
 
 it('uses the last worker result within the submission, excluding plans and later comments', () => {

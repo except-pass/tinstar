@@ -51,7 +51,6 @@ it('reads remote contract and media, handles ignored Range, and keeps an edited 
     const copy = { ...record, attachments }
     expect(packetFromCopy(copy).packet_version).toBe(packet.packet_version)
     await mkdir(join(root, 'cards'))
-    await writeFile(join(root, 'cards', key + '.json'), JSON.stringify(copy))
     const verdict = { schema: INSPECTOR_VERDICT_SCHEMA, card_key: key, review_cycle_id: packet.review_cycle_id,
       recommendation: { action: 'accept' as const, destination: 'Done' as const, eligible: true, blockers: [], remaining_question: null, unmet_criterion_ids: [], intent: 'Accept timer.' },
       proposed_verb: 'Accept Final', proposed_next_status: 'Done',
@@ -65,6 +64,7 @@ it('reads remote contract and media, handles ignored Range, and keeps an edited 
       exception_record: { needed: false, key_question: null, proposed_next_action: null },
       logged_at: at, model: 'sample', sandbox: 'read-only',
       owner_note: { asked_for: 'Keep the timer visible.', got: 'All rows visible.', not_perfect: null, question: 'Accept this?', more: 'More proof needed.' } }
+    await writeFile(join(root, 'cards', key + '.json'), JSON.stringify({ ...copy, opened_evidence: verdict.opened_evidence }))
     await writeFile(join(root, 'results.jsonl'), JSON.stringify({ ...verdict, verdict, build_revision: packet.build.revision }))
     const reads = vi.spyOn(source, 'readPacket')
     const lists = vi.spyOn(source, 'listReviewCards')

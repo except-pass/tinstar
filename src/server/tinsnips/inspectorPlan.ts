@@ -149,7 +149,7 @@ export function inspectorProvedAll(
   const uniqueSecondLook = secondLook ? indexUniqueSecondLookCriteria(secondLook.criteria) : null
   if (secondLook && !uniqueSecondLook) return false
   const evidenceSupportsCriterion = (finding: ReviewFinding): boolean => {
-    let hasUsable = finding.evidence_ids.length > 0 && !finding.evidence_ids.some(id => evById.has(id))
+    let hasUsable = false
     for (const id of finding.evidence_ids) {
       const ev = evById.get(id)
       if (!ev) continue

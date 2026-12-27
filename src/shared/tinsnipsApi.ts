@@ -522,18 +522,14 @@ export const tinsnipsSkipRequestSchema = z.object({
   card_key: shortLabel,
   review_cycle_id: shortLabel,
   packet_version: shortLabel,
-  path: skipPathSchema,
+  path: z.enum(['later', 'request_changes']),
   text_version: nonEmptyText.optional(),
   /** Null for a finished card, which has no Inspector result. */
   verdict_at: shortLabel.nullable().optional(),
   result_version: shortLabel.optional(),
   comment_marks: z.array(commentMarkSchema).optional(),
   reason: z.string().min(1).max(12000).nullable().optional().default(null),
-  request_text: nullableText.optional().default(null),
 }).passthrough().superRefine((skip, ctx) => {
-  if (skip.path === 'more_evidence' && !skip.request_text) {
-    ctx.addIssue({ code: 'custom', path: ['request_text'], message: 'Get more evidence needs a note' })
-  }
   if (skip.path === 'request_changes' && !skip.reason?.trim()) {
     ctx.addIssue({ code: 'custom', path: ['reason'], message: 'Request changes needs a reason' })
   }
@@ -674,7 +670,6 @@ export const tinsnipsApiFixtureSchema = z.object({
     selection: tinsnipsSelectionRequestSchema,
     approve: tinsnipsApproveRequestSchema,
     skip_later: tinsnipsSkipRequestSchema,
-    skip_more_evidence: tinsnipsSkipRequestSchema,
     skip_request_changes: tinsnipsSkipRequestSchema,
     media: tinsnipsMediaRequestSchema,
   }).passthrough(),

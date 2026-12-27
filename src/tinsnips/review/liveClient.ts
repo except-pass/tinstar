@@ -229,7 +229,6 @@ export class LiveTinSnipsClient implements TinSnipsClient {
               result_version: input.resultVersion, verdict_at: input.verdictAt, comment_marks: input.commentMarks,
             }),
             reason: input.path === 'request_changes' ? input.note : null,
-            request_text: input.path === 'more_evidence' ? input.note : null,
           }),
         })
         if (response.status === 409) {

@@ -8,7 +8,7 @@ export interface SkipInput {
   verdictAt?: string | null
   commentMarks?: CardAnswer['card']['commentMarks']
   packetVersion: string
-  path: 'later' | 'more_evidence' | 'request_changes'
+  path: 'later' | 'request_changes'
   note: string | null
   operationId: string
 }

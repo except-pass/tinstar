@@ -320,6 +320,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
       card_key: 'DEMO-402',
       card_title: 'Walkthrough backend queue',
       review_cycle_id: 'rc-402-1',
+      build: { kind: 'app', revision: 'rev-402', url: null },
       packet_version: 'pkt-402-1',
       evidence: [
         {
@@ -347,18 +348,39 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
           media: [{ kind: 'image', url: 'https://example.invalid/screen.png', caption: 'screen.png' }],
         },
       ],
+      findings: [{
+        criterion_id: 'AC-01',
+        state: 'pass',
+        basis: 'independent',
+        verifier: 'inspector:gpt-6.3-astra',
+        checked_at: '2026-12-26T10:06:00Z',
+        evidence_ids: ['ev-txt', 'ev-pic'],
+        note: 'Verified from proof text and screenshot.',
+      }],
     })
     const p3NoProof = makePacket({
       card_key: 'DEMO-403',
       card_title: 'Fix missing recording item',
       review_cycle_id: 'rc-403-1',
       packet_version: 'pkt-403-1',
-      evidence: [],
+      evidence: [{
+        evidence_id: 'ev-1',
+        criterion_ids: ['AC-01'],
+        role: 'inspector',
+        environment: 'isolated',
+        reported_by: 'inspector:gpt-6.3-astra',
+        captured_at: '2026-12-26T10:05:00Z',
+        build_revision: 'rev-401',
+        source: { kind: 'other', id: 'note-1', url: null },
+        access: { status: 'available', reason: null },
+        media: [],
+      }],
     })
     const p4Visual = makePacket({
       card_key: 'DEMO-404',
       card_title: 'Auto visual spacing tweak',
       review_cycle_id: 'rc-404-1',
+      build: { kind: 'app', revision: 'rev-404', url: null },
       packet_version: 'pkt-404-1',
       evidence: [{
         evidence_id: 'ev-vpic',
@@ -371,6 +393,15 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
         source: { kind: 'jira_attachment', id: 'att-vpic', url: null },
         access: { status: 'available', reason: null },
         media: [{ kind: 'image', url: 'https://example.invalid/v.png', caption: 'v.png' }],
+      }],
+      findings: [{
+        criterion_id: 'AC-01',
+        state: 'pass',
+        basis: 'independent',
+        verifier: 'inspector:gpt-6.3-astra',
+        checked_at: '2026-12-26T10:06:00Z',
+        evidence_ids: ['ev-vpic'],
+        note: 'Visual spacing confirmed.',
       }],
     })
     const p5Quota = makePacket({
@@ -472,7 +503,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
               output: {
                 kind: 'before_after',
                 title: 'Visual spacing',
-                sentences: [{ text: 'Updated margin matches card.', media_id: 'm-vpic' }],
+                sentences: [{ text: 'Updated margin matches card.', side: 'after', media_id: 'm-vpic' }],
                 missing_proof: null,
               },
             }
@@ -730,7 +761,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
       speak: async () => null,
       invokePlanner: async () => ({
         tokens: { input: 5, output: 5, total: 10 },
-        output: { kind: 'walkthrough', title: 'No voice', sentences: [{ text: 'After shot shown.', side: 'none', media_id: 'm-pic' }], missing_proof: null },
+        output: { kind: 'before_after', title: 'No voice', sentences: [{ text: 'After shot shown.', side: 'after', media_id: 'm-pic' }], missing_proof: null },
       }),
     })
     expect(resNoVoice.ok).toBe(false)
@@ -888,7 +919,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     expect((snipNoPlan.json.data as { state: string; fallback_line?: string }).state).toBe('fallback')
     storeNoPlan.close()
 
-    // Point 15b: intake: false WITH planner config/invoker starts worker for clips (no review intake runs)
+    // R19: intake: false WITH planner config/invoker starts NO worker (checks and clips use one setting `intake`)
     const dirWithPlan = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
       tinsnips: { intake: false, liveActions: true, no_write_hosts: ['demo-computer'], live_action_cards: ['DEMO-441'] },
@@ -902,21 +933,20 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     src441.openMedia = async () => ({ status: 200, headers: { 'Content-Type': 'image/png' }, body: pngBytes, closedReason: null })
     const store441 = new TinsnipsStore(join(dirWithPlan, 'live.sqlite'))
     store441.saveVerdict('DEMO-441', v441)
-    let reviewCalls = 0
     const apiWithPlan = new TinsnipsApi(src441, new MemoryCardSource('isolated', []), store441, dirWithPlan, new TinsnipsStore(join(dirWithPlan, 'iso.sqlite')), undefined, {
       whois: async () => ({ Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } }),
       intake: {
-        reviewsEnabled: false,
         clipJobs: { lockFilePath: join(dirWithPlan, 'clip441.lock') },
         speak: async (_t, w) => makeTestWav(w, 0.7),
-        runInspector: async () => { reviewCalls++; throw new Error('Should not run intake reviews') },
         invokeClipPlanner: async () => ({
           tokens: { input: 5, output: 5, total: 10 },
           output: { kind: 'walkthrough', title: 'OK', sentences: [{ text: 'Updated shot.', side: 'none', media_id: 'm-pic' }], missing_proof: null },
         }),
       },
     })
-    expect(apiWithPlan.intake).not.toBeNull()
+    expect(apiWithPlan.intake).toBeNull()
+    const q441 = await invokeApi(apiWithPlan, 'GET', '/api/tinsnips/queue?scope=live&wait=1')
+    expect((q441.json.data as TinsnipsQueueAnswer).cards).toEqual([])
     const snip441 = await invokeApi(apiWithPlan, 'POST', '/api/tinsnips/snip', {
       scope: 'live',
       operation_id: 'op-snip-441',
@@ -925,10 +955,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
       packet_version: p441.packet_version,
     })
     expect(snip441.status).toBe(200)
-    await apiWithPlan.intake!.waitForIdle()
-    expect(reviewCalls).toBe(0)
-    expect(store441.latestSnipRequest('DEMO-441')?.state).toBe('ready')
-    apiWithPlan.intake!.stop()
+    expect((snip441.json.data as { state: string }).state).toBe('fallback')
     store441.close()
 
     // Point 16: card leaving queue drops clip quietly; transient read retries once; round change closes Preparing

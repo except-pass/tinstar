@@ -523,6 +523,7 @@ export class IntakeWorker {
       target,
       packet,
       verdict,
+      secondLook: intakeRec?.second_look ?? null,
       cardKind,
       chapters: this.chapters,
       dir: `${root}/tinsnips/chapters`,

@@ -59,7 +59,7 @@ export class TinsnipsApi {
     const clipModelCommand = options.intake?.modelCommand ?? cfg.modelCommand ?? undefined
     const hasClipPlanner = Boolean(options.intake?.invokeClipPlanner || clipModelCommand)
     const reviewsEnabled = options.intake?.reviewsEnabled ?? Boolean(cfg.intake)
-    this.intake = reviewsEnabled || hasClipPlanner
+    this.intake = reviewsEnabled
       ? new IntakeWorker(liveSource, store, {
         root: root ?? getConfigRoot(),
         chapters: this.clips.service,
@@ -90,7 +90,7 @@ export class TinsnipsApi {
     this.actions = new Actions({
       live: { source: liveSource, store, test: options.test, refuseWrite: this.refuseWrite, target: liveSource.jiraTarget, invalidate: keys => this.forget('live', keys),
         onSnipQueued: () => this.intake?.wake(),
-        hasClipPlanner,
+        hasClipPlanner: reviewsEnabled && hasClipPlanner,
         hasClip: (target, packet, verdict) => cardHasReadyClip({ source: liveSource, target, packet, verdict, store, clips: this.clips.service, root: rootDir }) },
       isolated: { source: isolatedSource, store: isolatedStore, refuseWrite: async () => null, target: isolatedSource instanceof IsolatedSource ? isolatedSource.jiraTarget : undefined, invalidate: keys => this.forget('isolated', keys),
         hasClip: (target, packet, verdict) => cardHasReadyClip({ source: isolatedSource, target, packet, verdict, store: isolatedStore, root: rootDir }) },
