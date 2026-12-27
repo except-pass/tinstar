@@ -108,7 +108,6 @@ export const tinsnipsQueueCardSchema = z.object({
   approval_text: nullableText.optional(),
   /** What stays open when the owner accepts this card. */
   open_text: nullableText.optional(),
-  second_look_remark: nullableText.optional(),
   hold: tinsnipsHoldSchema.nullable(),
   skip_path: skipPathSchema.nullable(),
   skip_id: shortLabel.optional(),
@@ -407,7 +406,7 @@ export const tinsnipsCardAnswerSchema = z.object({
   approval_blocker: nullableText.optional(),
   approval_text: nullableText.optional(),
   open_text: nullableText.optional(),
-  second_look_remark: nullableText.optional(),
+  second_look_remark: z.string().trim().min(1).nullish(),
   worker_findings: z.array(reviewFindingSchema).optional(),
   /** The findings of the current result. */
   checks: z.array(tinsnipsCheckSchema).optional(),

@@ -33,7 +33,6 @@ export interface QueueCard {
   topicName?: string | null
   hasClip?: boolean
   snipState?: SnipState | null
-  secondLookRemark?: string | null
 }
 
 export interface TopicCard {

@@ -7,7 +7,7 @@ import { runClipJobForCard, type ClipPlannerInvoker, type ClipVerifierInvoker } 
 import { ChapterService } from './chapters/service'
 import type { Speak } from './chapters/voice'
 import { inspect, type InspectOptions } from './review'
-import { openSecondLookProof, runSecondLook, type RunSecondLookOptions, type SecondLookInvoker } from './secondLook'
+import { openSecondLookProof, runSecondLook, type RunSecondLookOptions, type SecondLookInvoker, type SecondLookResult } from './secondLook'
 import { evaluateBulkRule } from './bulkRule'
 import { cardHold, hiddenTestCard, isCardReadComplete, resultVersion, reviewedPacket, withSourceRead } from './queue'
 import type { CardFacts, CardListResult, CardSource } from './source'
@@ -234,6 +234,7 @@ export class IntakeWorker {
   async syncObservedTargets(): Promise<number> {
     let enqueued = 0
     const nowIso = new Date(this.nowMs()).toISOString()
+    const pendingRemarks = this.store.pendingRemarkVersions()
     const hadBaseline = this.store.seenCardCount() > 0
     for (const [cardKey, target] of [...this.latestTargets.entries()]) {
       if (this.stopped) break
@@ -245,7 +246,8 @@ export class IntakeWorker {
         seen?.version_key
         && ((seenJob && seenJob.state !== 'superseded') || this.store.intakeVerdict(seen.version_key)),
       )
-      if (!cached && seen && seenTracked && target.lastEdited && seen.last_edited === target.lastEdited) {
+      if (!cached && seen && seenTracked && target.lastEdited && seen.last_edited === target.lastEdited
+        && !pendingRemarks.has(seen.version_key)) {
         continue
       }
       const pendingFail = this.initialReadFailures.get(cardKey)
@@ -280,6 +282,14 @@ export class IntakeWorker {
         nowIso,
       })
       if ((sameVersionAsSeen || !seen) && versionTracked) {
+        if (pendingRemarks.has(versionKey)) {
+          const record = this.store.intakeVerdict(versionKey)
+          if (record?.second_look) {
+            const rule = await this.classifyReview(target, freshPacket, record.verdict, record.second_look,
+              this.store.hasSnipInCycle(cardKey, freshPacket.review_cycle_id))
+            this.store.reconcileRemark(record, rule)
+          }
+        }
         continue
       }
       if (this.store.hasOwnActionOnPacket(freshPacket.card_key, freshPacket.review_cycle_id, freshPacket.packet_version)) {
@@ -653,6 +663,36 @@ export class IntakeWorker {
     })
   }
 
+  private async classifyReview(
+    target: InspectorCardTarget,
+    packet: ReviewPacket,
+    verdict: ReviewerVerdictRef,
+    secondLook: SecondLookResult,
+    priorSnipRequested = false,
+  ) {
+    const ownHold = await this.source.readHold?.(target).catch(() => ({ kind: 'unreadable' as const, text: 'Card hold could not be read' })) ?? null
+    const hold = cardHold(packet, ownHold)
+    const readComplete = isCardReadComplete(packet, hold)
+    const skip = this.store.skip(packet.card_key, packet.review_cycle_id, packet.packet_version)
+    const rulePacket = reviewedPacket(
+      packet,
+      verdict,
+      this.store.requests(packet.card_key, packet.review_cycle_id),
+      secondLook,
+    )
+    return evaluateBulkRule({
+      packet: rulePacket,
+      readStatus: 'found',
+      readComplete,
+      hold,
+      verdict,
+      secondLook,
+      skip,
+      snipState: null,
+      priorSnipRequested,
+    })
+  }
+
   private async processJob(job: IntakeJobRecord): Promise<void> {
     const listedTarget = this.latestTargets.get(job.card_key)
     if (!listedTarget) {
@@ -822,27 +862,7 @@ export class IntakeWorker {
       }
       if (changedMidRun) return
 
-      const ownHold = await this.source.readHold?.(target).catch(() => ({ kind: 'unreadable' as const, text: 'Card hold could not be read' })) ?? null
-      const hold = cardHold(afterSecond, ownHold)
-      const readComplete = isCardReadComplete(afterSecond, hold)
-      const skip = this.store.skip(job.card_key, afterSecond.review_cycle_id, afterSecond.packet_version)
-      const rulePacket = reviewedPacket(
-        afterSecond,
-        rawVerdict,
-        this.store.requests(afterSecond.card_key, afterSecond.review_cycle_id),
-        secondLook,
-      )
-      const classification = evaluateBulkRule({
-        packet: rulePacket,
-        readStatus: 'found',
-        readComplete,
-        hold,
-        verdict: rawVerdict,
-        secondLook,
-        skip,
-        snipState: null,
-      })
-
+      const classification = await this.classifyReview(target, afterSecond, rawVerdict, secondLook)
       const saved = this.store.completeIntakeResult({
         versionKey: job.version_key,
         packet: afterSecond,

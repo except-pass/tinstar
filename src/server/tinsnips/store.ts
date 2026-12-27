@@ -6,6 +6,7 @@ import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
 import { getConfigRoot } from '../configRoot'
 import type { EvidenceRequest, ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import type { TinsnipsFollowUpItem, TinsnipsFollowUpKind, TinsnipsReviewRun, TinsnipsChapter, TinsnipsOperationAnswer, TinsnipsSkipRequest, TinsnipsSnipAnswer, TinsnipsSnipState } from '../../shared/tinsnipsApi'
+import type { BulkRuleClassification } from './bulkRule'
 import type { SecondLookResult } from './secondLook'
 import { rewriteVerdictAttachmentLinksJson } from './verdictMedia'
 import { textVersion } from './savedInput'
@@ -691,6 +692,24 @@ export class TinsnipsStore {
       SELECT * FROM intake_verdicts WHERE card_key = ? ORDER BY logged_at DESC, rowid DESC LIMIT 1
     `).get(cardKey) as Parameters<TinsnipsStore['parseIntakeVerdictRow']>[0] | undefined
     return row ? this.parseIntakeVerdictRow(row) : null
+  }
+
+  pendingRemarkVersions(): Set<string> {
+    const rows = this.db.prepare(`
+      SELECT f.version_key FROM follow_ups f JOIN intake_verdicts v USING (card_key, version_key)
+      WHERE f.resolved_at IS NULL AND f.kind = 'concern'
+        AND json_extract(v.second_look_json, '$.line_supported') = 1
+        AND json_array_length(v.second_look_json, '$.concerns') > 0
+    `).all() as Array<{ version_key: string }>
+    return new Set(rows.map(row => row.version_key))
+  }
+
+  reconcileRemark(record: IntakeVerdictRecord, rule: BulkRuleClassification) {
+    if (rule.bucket !== 'individual' || !rule.secondLookRemark) return
+    this.db.prepare(`
+      UPDATE follow_ups SET resolved_at = ?
+      WHERE card_key = ? AND version_key = ? AND kind = 'concern' AND resolved_at IS NULL
+    `).run(new Date().toISOString(), record.card_key, record.version_key)
   }
 
   hasOpenFollowUpForVersion(cardKey: string, versionKey: string): boolean {

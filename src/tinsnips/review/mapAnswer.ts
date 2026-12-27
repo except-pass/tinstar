@@ -70,7 +70,6 @@ function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
       ? false
       : (card as { has_clip?: boolean }).has_clip ?? (card.media_status === 'available' || Boolean(card.prepared_title) || (card as { snip_state?: string }).snip_state === 'ready'),
     snipState: ((card as { snip_state?: 'preparing' | 'ready' | 'fallback' | null }).snip_state ?? null),
-    secondLookRemark: supplied(card.second_look_remark),
   }
 }
 
@@ -440,7 +439,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     approvalBlocker: answer.approval_blocker,
     reviewCycleId: packet.review_cycle_id,
     snipState: ((answer as { snip_state?: 'preparing' | 'ready' | 'fallback' | null }).snip_state ?? null),
-    secondLookRemark: answer.verdict_currency === 'current' ? supplied(answer.second_look_remark) : null,
+    secondLookRemark: answer.verdict_currency === 'current' ? answer.second_look_remark ?? null : null,
   }
 
   return {

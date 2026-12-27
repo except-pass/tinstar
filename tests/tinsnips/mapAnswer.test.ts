@@ -155,8 +155,8 @@ it('keeps a picture visible when a recording is missing or denied', () => {
 
 it('carries a current second_look_remark to the mapped card and drops it when stale', () => {
   const answer = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[1]!)
-  answer.second_look_remark = 'Could not verify the older attachment note.'
-  expect(mapCardAnswer(answer).card.secondLookRemark).toBe('Could not verify the older attachment note.')
+  answer.second_look_remark = 'See https://example.org/no-criteria/log.'
+  expect(mapCardAnswer(answer).card.secondLookRemark).toBe('See https://example.org/no-criteria/log.')
   answer.verdict_currency = 'stale'
   expect(mapCardAnswer(answer).card.secondLookRemark).toBeNull()
 })

@@ -159,11 +159,12 @@ describe('TinSnips detail screen', () => {
       onLeaveForEvidence: vi.fn(), onRestoreUsed: vi.fn(),
     }
     const { rerender } = render(
-      <DetailView {...props} card={{ ...base, secondLookRemark: 'Could not verify the older attachment note.' }} />,
+      <DetailView {...props} card={{ ...base, secondLookRemark: 'See https://example.org/log and https://example.org/note.' }} />,
     )
     const remarkLine = screen.getByText(/Second check remark:/)
     expect(remarkLine).toBeVisible()
-    expect(remarkLine).toHaveTextContent('Second check remark: Could not verify the older attachment note.')
+    expect(remarkLine).toHaveTextContent('Second check remark: See https://example.org/log and https://example.org/note.')
+    expect(remarkLine.querySelector('a')).toBeNull()
     expect(remarkLine.closest('details')).toBeNull()
 
     rerender(<DetailView {...props} card={{ ...base, secondLookRemark: null }} />)

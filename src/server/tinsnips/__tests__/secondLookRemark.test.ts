@@ -195,16 +195,18 @@ function invokeApi(api: TinsnipsApi, method: string, path: string, body?: unknow
 }
 
 describe('Second look side remarks stay in Individual and never hide or enter Bulk', () => {
-  it('separates side remarks in secondLookPassed and classify them as individual in evaluateBulkRule', () => {
+  it('separates side remarks in secondLookPassed and classifies them as individual in evaluateBulkRule', () => {
     const packet = makePacket()
     const verdict = makeVerdict(packet)
 
+    const detail = 'Older attachment details. '.repeat(12).trim()
+    const remark = `The current log is readable. I could not verify the older attachment. ${detail}`
     const remarkSecondLook = makeSecondLook(packet, verdict, {
-      concerns: ['Could not verify the older attachment note. Second sentence is ignored.'],
+      concerns: ['The current log is readable.\nI could not verify the older attachment.', detail],
     })
     expect(secondLookPassed(packet, verdict, remarkSecondLook)).toEqual({
       ok: true,
-      remark: 'Could not verify the older attachment note.',
+      remark,
     })
     expect(evaluateBulkRule({
       packet,
@@ -219,17 +221,8 @@ describe('Second look side remarks stay in Individual and never hide or enter Bu
       bucket: 'individual',
       eligible: false,
       destination: 'Done',
-      secondLookRemark: 'Could not verify the older attachment note.',
+      secondLookRemark: remark,
       followUp: null,
-    })
-
-    // Blank concern falls back to a plain sentence.
-    const blankConcernSecondLook = makeSecondLook(packet, verdict, {
-      concerns: ['   '],
-    })
-    expect(secondLookPassed(packet, verdict, blankConcernSecondLook)).toEqual({
-      ok: true,
-      remark: 'The second check added a side remark.',
     })
 
     // Unsupported summary line still goes to follow_up (concern).
@@ -284,7 +277,7 @@ describe('Second look side remarks stay in Individual and never hide or enter Bu
     })
   })
 
-  it('opens no follow-up, shows remark in Individual card and queue, refuses bulk accept, and allows single accept', async () => {
+  it('opens no follow-up, shows the remark only in Individual detail, refuses bulk accept, and allows single accept', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
       tinsnips: {
@@ -317,7 +310,7 @@ describe('Second look side remarks stay in Individual and never hide or enter Bu
           criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'Confirmed in cal.log.' }],
           line_supported: cardKey === 'DEMO-850',
           line_concern: cardKey === 'DEMO-851' ? 'Summary claims behavior not shown in cal.log.' : null,
-          concerns: cardKey === 'DEMO-850' ? ['Could not verify the older attachment note. Extra detail here.'] : [],
+          concerns: cardKey === 'DEMO-850' ? ['Could not verify the older attachment note. Extra detail here.', 'Another\nconcern.'] : [],
           summary: 'Checked.',
         }),
       },
@@ -326,6 +319,21 @@ describe('Second look side remarks stay in Individual and never hide or enter Bu
 
     await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')
     await api.intake!.waitForIdle()
+
+    const tracked = store.latestIntakeVerdictForCard(pktRemark.card_key)!
+    expect(store.hasOpenFollowUpForVersion(tracked.card_key, tracked.version_key)).toBe(false)
+    store.saveFollowUp({
+      card_key: tracked.card_key,
+      version_key: tracked.version_key,
+      review_cycle_id: tracked.review_cycle_id,
+      packet_version: tracked.packet_version,
+      kind: 'concern',
+      reason: 'Could not verify the older attachment note.',
+      recorded_at: tracked.logged_at,
+    })
+    expect(store.hasOpenFollowUpForVersion(tracked.card_key, tracked.version_key)).toBe(true)
+    expect(await api.intake!.syncObservedTargets()).toBe(0)
+    expect(store.hasOpenFollowUpForVersion(tracked.card_key, tracked.version_key)).toBe(false)
 
     // Only DEMO-851 (unsupported line) opens a concern follow-up; DEMO-850 does not.
     const followUpsRes = await invokeApi(api, 'GET', '/api/tinsnips/follow-ups?scope=live')
@@ -343,13 +351,12 @@ describe('Second look side remarks stay in Individual and never hide or enter Bu
     expect(row.bucket).toBe('needs_input')
     expect(row.eligible).toBe(false)
     expect(row.topic).toBeNull()
-    expect(row.second_look_remark).toBe('Could not verify the older attachment note.')
 
     // Card detail carries second_look_remark.
     const cardRes = await invokeApi(api, 'GET', '/api/tinsnips/card/DEMO-850?scope=live')
     expect(cardRes.status).toBe(200)
     const cardAnswer = cardRes.json.data as TinsnipsCardAnswer
-    expect(cardAnswer.second_look_remark).toBe('Could not verify the older attachment note.')
+    expect(cardAnswer.second_look_remark).toBe('Could not verify the older attachment note. Extra detail here. Another concern.')
     expect(cardAnswer.bucket).toBe('needs_input')
     expect(cardAnswer.eligible).toBe(false)
 

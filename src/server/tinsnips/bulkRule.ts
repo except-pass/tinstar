@@ -127,7 +127,7 @@ export function secondLookPassed(
   if (secondLook.concerns.length > 0) {
     return {
       ok: true,
-      remark: oneSentence(secondLook.concerns[0], 'The second check added a side remark.'),
+      remark: secondLook.concerns.join(' ').replace(/\s+/g, ' ').trim(),
     }
   }
   return { ok: true, remark: null }
