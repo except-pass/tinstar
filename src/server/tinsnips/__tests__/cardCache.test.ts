@@ -236,6 +236,34 @@ it('answers a card that only the second, complete list contains', async () => {
   expect((await raw('card/DEMO-202?scope=live&wait=1')).status).toBe(200)
 })
 
+it('withholds the old topic on an ordinary GET while the listed revision is being read', async () => {
+  const { source, cards, call } = await startLive()
+  const listed = await source.listReviewCards()
+  let lastEdited = 'original'
+  source.listReviewCards = async () => ({ ...listed, targets: listed.targets.map(t => ({ ...t, lastEdited })) })
+  const first = tinsnipsQueueOkSchema.parse(await call('queue?scope=live&wait=1')).data
+  expect(first.cards[0]?.eligible).toBe(true)
+  lastEdited = 'next'
+  let release!: () => void
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  let reading = false
+  source.readPacket = async target => {
+    reading = true
+    await blocked
+    return cards.readPacket(target)
+  }
+  const fresh = call('queue?scope=live&wait=1')
+  try {
+    await viWait(() => reading)
+    const interim = tinsnipsQueueOkSchema.parse(await call('queue?scope=live')).data
+    expect(interim.cards[0]).toMatchObject({ card_key: first.cards[0]!.card_key, eligible: false, destination: null, topic: null })
+    expect(interim.topics).toEqual([])
+  } finally {
+    release()
+    expect(tinsnipsQueueOkSchema.parse(await fresh).data.cards[0]?.eligible).toBe(true)
+  }
+})
+
 it.each([null, 'edited'])('withholds the previous topic when packet read fails at board revision %s', async revision => {
   const { source, cards, call } = await startLive()
   const listed = await source.listReviewCards()

@@ -48,6 +48,7 @@ export function bulkGroups(answer: QueueAnswer): TopicGroup[] {
   for (const group of answer.topics ?? []) {
     const cards: TopicCard[] = group.cards
       .filter(card => !answer.cards.some(row => row.id === card.id && row.snipState))
+      .sort((a, b) => a.id.localeCompare(b.id, 'en', { numeric: true }))
       .map(card => ({ ...card, purpose: card.purpose ?? 'topic' }))
     if (!cards.length) continue
     groups.push({ name: group.name, cards, ...(group.reading ? { reading: group.reading } : {}) })
@@ -99,8 +100,10 @@ export function reviewFlow(answer: QueueAnswer, id: string): QueueCard[] {
   const displayed = individualCards(answer)
   const row = displayed.find(card => card.id === id)
   if (!row) return []
-  if (row.group === 'skipped') return [row]
-  return displayed.filter(card => card.group !== 'skipped')
+  const active = displayed.filter(card => card.group !== 'skipped')
+  if (row.group === 'skipped') return [{ ...row, group: 'needs_input' }, ...active]
+  const start = active.indexOf(row)
+  return [...active.slice(start), ...active.slice(0, start)]
 }
 
 export function refreshFlow(items: QueueCard[], current: QueueCard, answer: QueueAnswer, complete: boolean) {
@@ -110,9 +113,10 @@ export function refreshFlow(items: QueueCard[], current: QueueCard, answer: Queu
   const currentRow = byId.get(current.id)
     ?? answer.takenOut?.find(card => card.id === current.id)
     ?? answer.cards.find(card => card.id === current.id)
+  const known = new Set(items.map(item => item.id))
   return items.flatMap((item, index) => {
     if (index < pos) return item
     if (index === pos) return currentRow ?? item
     return byId.get(item.id) ?? (complete ? [] : item)
-  })
+  }).concat(active.filter(card => !known.has(card.id)))
 }

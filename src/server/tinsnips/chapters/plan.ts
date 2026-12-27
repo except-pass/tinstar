@@ -79,17 +79,13 @@ export function proofBuildProvenance(input: {
   const { packet, verdict, secondLook, media, item } = input
   const maybeOpened = (verdict as { opened_evidence?: ReviewPacket['evidence'] } | null)?.opened_evidence
   const openedEvidence = Array.isArray(maybeOpened) ? maybeOpened : []
-  const evPacket = openedEvidence.length > 0 ? { ...packet, evidence: [...packet.evidence, ...openedEvidence] } : packet
-  const ev = evidenceFor(evPacket, item)
-  const rawBuild = sourceBuild(evPacket, item, media)
-  const known = rawBuild && !isUnstatedBuild(rawBuild) ? rawBuild.trim() : null
-  const relation = buildRelation(rawBuild ?? null, packet.build.revision)
-  if (relation === 'same') {
-    return { buildRevision: known ?? packet.build.revision, relation: 'same', confirmedCurrent: item.current }
-  }
-  if (relation === 'different') {
-    return { buildRevision: known, relation: 'different', confirmedCurrent: false }
-  }
+  const opened = { ...packet, evidence: openedEvidence }
+  const evidence = [evidenceFor(packet, item), evidenceFor(opened, item)]
+  const builds = [sourceBuild(packet, item, media), sourceBuild(opened, item, media)]
+  const different = builds.find(build => buildRelation(build, packet.build.revision) === 'different')
+  if (different) return { buildRevision: different, relation: 'different', confirmedCurrent: false }
+  const same = builds.find(build => buildRelation(build, packet.build.revision) === 'same')
+  if (same) return { buildRevision: same, relation: 'same', confirmedCurrent: true }
   const secondLookMatches = Boolean(
     secondLook
     && secondLook.review_cycle_id === packet.review_cycle_id
@@ -104,21 +100,13 @@ export function proofBuildProvenance(input: {
     ...(Array.isArray(verdict?.findings) ? verdict.findings as ReviewPacket['findings'] : []),
     ...packet.findings,
   ]
-  let confirmedCurrent = false
-  if (ev) {
-    const citingFindings = findings.filter(f => f.evidence_ids.includes(ev.evidence_id))
-    if (secondLookMatches && criteriaConfirmed.size > 0) {
-      confirmedCurrent = citingFindings.length > 0
-        ? citingFindings.some(f => criteriaConfirmed.get(f.criterion_id) === true)
-        : ev.criterion_ids.length > 0
-          ? ev.criterion_ids.some(cid => criteriaConfirmed.get(cid) === true)
-          : [...criteriaConfirmed.values()].every(Boolean)
-    }
-  } else {
-    confirmedCurrent = item.current && !isUnstatedBuild(packet.build.revision)
-      ? true
-      : (secondLookMatches && criteriaConfirmed.size > 0 && [...criteriaConfirmed.values()].every(Boolean))
-  }
+  const confirmedCurrent = evidence.some(ev => {
+    if (!ev || !criteriaConfirmed.size) return false
+    const citations = findings.filter(f => f.evidence_ids.includes(ev.evidence_id))
+    return citations.length
+      ? citations.some(f => criteriaConfirmed.get(f.criterion_id))
+      : ev.criterion_ids.some(id => criteriaConfirmed.get(id))
+  }) || (!evidence.some(Boolean) && item.current && !isUnstatedBuild(packet.build.revision))
   return { buildRevision: null, relation: 'unknown', confirmedCurrent }
 }
 

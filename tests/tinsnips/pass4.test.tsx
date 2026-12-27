@@ -137,7 +137,7 @@ class Pass4Client implements TinSnipsClient {
 }
 
 describe('Pass 4 playback autoplay, sound memory, and AC-05 flow', () => {
-  it('autoplays subsequent clips only after session playback begins, and remembers device sound choice', async () => {
+  it.each(['Accept card', 'Skip'])('autoplays subsequent clips after %s with the remembered sound choice', async action => {
     const c1 = makeClipCard('DEMO-901', 'First clip card')
     const c2 = makeClipCard('DEMO-902', 'Second clip card')
     const c3 = makeClipCard('DEMO-903', 'Third clip card')
@@ -176,11 +176,20 @@ describe('Pass 4 playback autoplay, sound memory, and AC-05 flow', () => {
     expect(localStorage.getItem('tinsnips.soundMuted')).toBe('1')
 
     // Advancing to Card 2 autoplays automatically with remembered muted=true
-    fireEvent.click(screen.getByRole('button', { name: 'Skip' }))
-    await screen.findByRole('dialog', { name: 'Second clip card' })
+    fireEvent.click(screen.getByRole('button', { name: action }))
+    expect(screen.getByRole('dialog', { name: 'Second clip card' })).toBeVisible()
+    if (action === 'Accept card') expect(client.approvals).toHaveLength(1)
     await waitFor(() => expect(playSpy).toHaveBeenCalledTimes(2))
     const video2 = document.querySelector('video')!
     expect(video2.muted).toBe(true)
+    const caption = document.querySelector('.caption-room')!.textContent
+    expect(caption).toBeTruthy()
+    video2.currentTime = 1000
+    fireEvent.timeUpdate(video2)
+    fireEvent.ended(video2)
+    expect(document.querySelector('.caption-room')!.textContent).toBe(caption)
+    fireEvent.click(screen.getByRole('button', { name: 'Play clip with sound' }))
+    expect(playSpy).toHaveBeenCalledTimes(3)
 
     // Closing back to Queue resets session autoplay, while keeping persisted muted choice across reload
     fireEvent.click(screen.getByRole('button', { name: 'Close' }))

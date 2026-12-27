@@ -293,6 +293,9 @@ it('keeps picture bytes out of the queue, sizes a private poster once and checks
   expect((await get()).status).toBe(200)
   expect(open).toHaveBeenCalledTimes(2)
   descriptor.current = false
+  expect((await get()).status).toBe(200)
+  readPacketObj.evidence[0]!.build_revision = 'different-build'
+  source.replace([readPacketObj])
   expect((await get()).status).toBe(403)
 })
 

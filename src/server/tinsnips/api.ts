@@ -69,7 +69,8 @@ export class TinsnipsApi {
         modelCommand: clipModelCommand,
         ...options.intake,
         onResult: key => {
-          this.forget('live', [key])
+          this.cards.live.drop([key])
+          this.snapshots.live.startFresh(liveSource, [key])
           options.intake?.onResult?.(key)
         },
       })
@@ -116,6 +117,7 @@ export class TinsnipsApi {
     }
     this.boardRefreshInFlight = this.liveSource.listReviewCards()
       .then(listed => {
+        this.snapshots.live.observeListing('live', listed)
         this.intake?.observeListed(listed.targets, undefined, listed.complete)
       })
       .catch(() => {})

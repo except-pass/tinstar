@@ -128,7 +128,7 @@ class ControlledClient implements TinSnipsClient {
     return this.loadQueueImpl(onCount, wait)
   }
 
-  loadCard(cardId: string): Promise<CardAnswer> {
+  loadCard(cardId: string, _fresh?: boolean): Promise<CardAnswer> {
     return this.loadCardImpl(cardId)
   }
 
@@ -172,6 +172,39 @@ function threeCards() {
 }
 
 describe('accept and immediate advance', () => {
+  it('advances synchronously to a card loaded while the first card was open', async () => {
+    const { a, b, details } = threeCards()
+    const client = new ControlledClient(makeQueue([a.row]), details)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Sample card A/ }))
+    await screen.findByRole('dialog', { name: a.row.title })
+    client.queue = makeQueue([a.row, b.row])
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+    fireEvent.click(screen.getByRole('button', { name: 'Accept card' }))
+    expect(screen.getByRole('dialog', { name: b.row.title })).toBeVisible()
+    expect(client.approveCalls).toHaveLength(1)
+  })
+
+  it('uses the restored snapshot and current detail before accepting a revised skipped card', async () => {
+    const { a, b, details } = threeCards()
+    const client = new ControlledClient(makeQueue([b.row, { ...a.row, group: 'skipped', skipId: 'skip-a' }]), details)
+    client.restoreSkip = async () => {
+      client.queue = makeQueue([{ ...a.row, resultVersion: 'rechecked' }, b.row], { snapshotId: 'restored' })
+      client.details[a.row.id] = { ...a.detail, resultVersion: 'rechecked' }
+    }
+    const loads = vi.spyOn(client, 'loadCard')
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Sample card A/ }))
+    const button = await screen.findByRole('button', { name: 'Accept card' })
+    await waitFor(() => expect(button).toBeEnabled())
+    expect(loads).toHaveBeenCalledWith(a.row.id, true)
+    fireEvent.click(button)
+    expect(client.approveCalls[0]).toMatchObject({ snapshotId: 'restored', items: [{ id: a.row.id, resultVersion: 'rechecked' }] })
+    expect(screen.getByRole('dialog', { name: b.row.title })).toBeVisible()
+  })
+
   it('advances at once to preloaded cards while approvals stay pending and distinguishes saving from saved on the last card', async () => {
     const { a, b, details } = threeCards()
     const client = new ControlledClient(makeQueue([a.row, b.row]), details)

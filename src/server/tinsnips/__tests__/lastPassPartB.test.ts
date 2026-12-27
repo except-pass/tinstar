@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import ffmpegStatic from 'ffmpeg-static'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../../shared/reviewPacket'
 import type { JiraWork } from '../../reconciliation/jiraWork'
 import { buildReviewerPrompt } from '../../inspector/reviewer/runner'
@@ -169,6 +169,9 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
     await api.refreshIntakeFromBoard()
     await api.intake!.waitForIdle()
     expect(reviewedVersions).toEqual(['pkt-801-1'])
+    await vi.waitFor(() => expect(store.latestSnapshot('live')?.payload).toMatchObject({
+      cards: [expect.objectContaining({ packet_version: pktV1.packet_version })],
+    }))
 
     // Card changes while still no page open -> edited version gets one new job; repeat stays 1
     src.replace([pktV2])
@@ -178,6 +181,9 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
     await api.refreshIntakeFromBoard()
     await api.intake!.waitForIdle()
     expect(reviewedVersions).toEqual(['pkt-801-1', 'pkt-801-2'])
+    await vi.waitFor(() => expect(store.latestSnapshot('live')?.payload).toMatchObject({
+      cards: [expect.objectContaining({ packet_version: pktV2.packet_version })],
+    }))
     expect(store.allIntakeJobs().map(j => j.packet_version)).toEqual(['pkt-801-1', 'pkt-801-2'])
 
     api.intake!.stop()

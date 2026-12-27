@@ -115,7 +115,8 @@ export function QueueView({
   const emptyMessage = tab === 'prep'
     ? 'No Snips in progress'
     : tab === 'bulk'
-      ? (acceptedThisVisit ? 'Bulk review complete' : 'Nothing to accept right now')
+      ? (answer.refreshing || answer.topicsReading ? 'Reading the review queue'
+        : acceptedThisVisit ? 'Bulk review complete' : 'Nothing to accept right now')
       : 'No individual reviews waiting'
   const emptyTarget: QueueTab = tab !== 'single' && individualList.length > 0 ? 'single' : 'bulk'
   const emptyActionLabel = tab !== 'single' && individualList.length > 0 ? 'Review individual cards' : 'Back to bulk'
@@ -194,7 +195,10 @@ export function QueueView({
                     type="button"
                     className="top"
                     aria-expanded={isOpen}
-                    onClick={() => onToggleTopic(group.name)}
+                    onClick={event => {
+                      if (event.detail) event.currentTarget.blur()
+                      onToggleTopic(group.name)
+                    }}
                   >
                     <span className="tile" style={{ color }}><ProtoIcon id={icon} /></span>
                     <span className="grow">{group.name}</span>

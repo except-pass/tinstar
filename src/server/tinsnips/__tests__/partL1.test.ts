@@ -343,7 +343,13 @@ describe('Part L1 server, result and proof fixes', () => {
     memSource.listMedia = async (_t, p) => jiraSource.listMedia({ id: '12', key: p.card_key, title: p.card_title }, p)
     memSource.openMedia = async (_target, id) => ({ status: 200, headers: { 'Content-Type': id === 'att-old' ? 'video/mp4' : 'image/png' }, body: id === 'att-old' ? oldVideo : pngBytes, closedReason: null } satisfies OpenedMedia)
 
-    const verdict = makeVerdict(packet, { card_kind: 'visual' })
+    const opened = structuredClone(packet.evidence[2]!)
+    packet.evidence[2]!.build_revision = 'unreported'
+    packet.evidence.push({ ...packet.evidence[1]!, evidence_id: 'ev-unscoped', criterion_ids: [],
+      source: { kind: 'jira_attachment', id: 'att-unscoped', url: null } })
+    const verdict = makeVerdict(packet, { card_kind: 'visual', opened_evidence: [
+      opened, { ...opened, evidence_id: 'ev-video', source: { kind: 'jira_attachment', id: 'att-video', url: null } },
+    ] })
     const lockOpts = { lockFilePath: join(dir, 'l12.lock') }
     const chaptersOld = new ChapterService({ dir: `${dir}/ch-old` })
     const olderAsAfter = await runClipJobForCard({
@@ -436,9 +442,11 @@ describe('Part L1 server, result and proof fixes', () => {
     const clip = chaptersCur.chapters(packet.card_key, packet.packet_version, descriptors, verdict.logged_at)[0]!
     expect(clip).toMatchObject({ current: true, source_build_revision: 'rev-cur', source_media_id: 'att-cur', before_media_ids: ['att-old'] })
     const video = readFileSync(chaptersCur.clipPath(packet.card_key, clip.media_id!)!)
-    packet.evidence.push({ ...packet.evidence[2]!, evidence_id: 'ev-video', source: { kind: 'jira_attachment', id: 'att-video', url: null } })
     const attachments = await fakeJira.listAttachments(target.id)
-    fakeJira.listAttachments = async () => [...attachments, { ...attachments[0]!, id: 'att-video', filename: 'current.mp4', mime_type: 'video/mp4', size: video.length }]
+    fakeJira.listAttachments = async () => [...attachments,
+      { ...attachments[1]!, id: 'att-unscoped', filename: 'other.png' },
+      { ...attachments[0]!, id: 'att-uncited', filename: 'other.mp4' },
+      { ...attachments[0]!, id: 'att-video', filename: 'current.mp4', mime_type: 'video/mp4', size: video.length }]
     jiraSource.openMedia = async (_target, id) => ({ status: 200, headers: {}, body: id === 'att-video' ? video : id === 'att-old' ? oldVideo : pngBytes, closedReason: null })
     const server = createServer((req, res) => void api.handle(req, res))
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -450,7 +458,9 @@ describe('Part L1 server, result and proof fixes', () => {
         expect(response.status, id).toBe(200)
         expect((await response.arrayBuffer()).byteLength).toBeGreaterThan(0)
       }
-      expect((await open('att-old')).status).toBe(403)
+      for (const id of ['att-old', 'att-unscoped', 'att-uncited', 'att-uncited?poster=1']) {
+        expect((await open(id)).status, id).toBe(403)
+      }
       const unstatedConfirmed = await runClipJobForCard({
         source: memSource,
         target: { id: '12', key: 'DEMO-L12', title: packet.card_title },

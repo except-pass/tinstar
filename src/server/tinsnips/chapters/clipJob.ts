@@ -30,7 +30,7 @@ import {
 import type { OpenedImageAttachment } from '../../inspector/reviewer/types'
 import type { CardFacts, CardSource } from '../source'
 import type { SecondLookResult } from '../secondLook'
-import { buildRelation, isRecording, isUnstatedBuild, proofBuildProvenance, sourceBuild, type ProofBuildProvenance } from './plan'
+import { isRecording, isUnstatedBuild, proofBuildProvenance, type ProofBuildProvenance } from './plan'
 import type { ChapterService } from './service'
 import type { CardChapter } from './types'
 import { isTextFile } from './written'
@@ -1005,8 +1005,7 @@ function buildClipPlannerPrompt(input: {
     const kind = isRecording(m) ? 'recording' : isPicture(m) ? 'picture' : isTextFile(m) ? 'text' : 'other'
     const probe = probes[m.media_id]
     const dur = probe?.duration_s ? ` duration_s=${probe.duration_s.toFixed(1)}` : ''
-    const build = sourceBuild(packet, m, media)
-    const relation = build ? buildRelation(build, packet.build.revision) : 'unknown'
+    const { relation } = proofBuildProvenance({ packet, verdict, media, item: m })
     const buildNote = relation === 'different' ? ' build=older_before_only' : relation === 'same' ? ' build=current' : ' build=unknown'
     const textPreview = textByMediaId[m.media_id] ? `\nText content:\n${textByMediaId[m.media_id]!.slice(0, 1800)}` : ''
     return `- media_id=${m.media_id} kind=${kind} access=${m.access}${buildNote} filename="${m.filename}"${dur}${textPreview}`

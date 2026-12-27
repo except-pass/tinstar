@@ -115,13 +115,13 @@ export function DetailView({
   const videoRef = useRef<HTMLVideoElement>(null)
   const swipeStart = useRef<{ x: number; y: number } | null>(null)
   const first = card.chapters.find(chapter => chapter.clipSrc) ?? card.chapters.find(chapter => chapter.originalSrc) ?? card.chapters[0]
-  const defaultFile = first?.clipSrc ? 'clip' : 'original'
+  const defaultFile = (first ? first.clipSrc : card.media.clipSrc) ? 'clip' : 'original'
   const [chapterId, setChapterId] = useState(restore?.chapterId ?? first?.id ?? null)
   const [playback, setPlayback] = useState<'original' | 'clip'>(restore?.playback ?? defaultFile)
   const initialTime = restore?.timeS ?? (first?.clipSrc ? first.startS : first?.originalStartS ?? 0)
   const [timeS, setTimeS] = useState(initialTime)
   const [seek, setSeek] = useState<{ time: number; play: boolean; scroll?: boolean } | null>(
-    restore ? null : { time: initialTime, play: Boolean(sessionAutoplay && defaultFile === 'clip' && first?.clipSrc) },
+    restore ? null : { time: initialTime, play: Boolean(sessionAutoplay && defaultFile === 'clip') },
   )
   const [player, setPlayer] = useState<'initial' | 'native' | 'blocked'>('initial')
   const [zoomed, setZoomed] = useState(false)
@@ -500,6 +500,15 @@ export function DetailView({
                         onSoundChange?.(event.currentTarget.muted)
                       }}
                       onPause={() => setPaused(true)}
+                      onEnded={event => {
+                        const start = card.chapters.find(chapter =>
+                          sameOriginMediaUrl(playback === 'clip' ? chapter.clipSrc : chapter.originalSrc) === mediaSrc)
+                        const replayAt = start ? chapterTime(start) : 0
+                        event.currentTarget.currentTime = replayAt
+                        sync(replayAt)
+                        setPaused(true)
+                        setPlayer('initial')
+                      }}
                     />
                   </div>
                   {card.media.kind === 'video' && mediaSrc

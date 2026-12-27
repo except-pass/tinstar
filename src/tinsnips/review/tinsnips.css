@@ -31,7 +31,8 @@ main nav button{padding:0 0 10px;border-radius:0;border-bottom:3px solid transpa
 main nav .on{border-color:var(--m);color:var(--m)}
 main .count{font-size:13px;padding:2px 6px;border-radius:6px;background:#ffffff10}
 main article{background:#1a1e25;border:1px solid var(--l);border-radius:17px;margin:12px 0;overflow:hidden}
-main .top{width:100%;text-align:left;justify-content:start;padding:17px;gap:12px;font-size:18px;letter-spacing:-.4px}
+@media (hover:none){main button.top:hover{background:none}}
+main .top{-webkit-tap-highlight-color:transparent;width:100%;text-align:left;justify-content:start;padding:17px;gap:12px;font-size:18px;letter-spacing:-.4px}
 main .tile{display:grid;place-items:center;width:39px;height:39px;background:color-mix(in srgb,currentColor 12%,transparent);border-radius:11px;flex:none}
 main .tile svg{width:23px;height:23px}
 main .grow{flex:1;min-width:0;overflow-wrap:anywhere}
