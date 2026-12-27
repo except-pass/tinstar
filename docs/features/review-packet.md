@@ -129,38 +129,54 @@ proxy strips Tailscale identity headers.
 
 Keep settings, results, clips and pictures under the [private configuration
 root](../../README.md#access-and-configuration), outside the checkout.
-Set `tinsnips.results` to the absolute path of the folder containing
-`results.jsonl` and the corresponding `cards/<card-key>.json` exports.
-TinSnips treats a comment labelled `[independent check]` as reported evidence
-when assembling a card. The label alone cannot establish independent proof.
+Automatic review is off by default and the live queue stays empty while it
+is off. To enable it, set `tinsnips.intake` to `true` in `config.json` before
+starting the server. The main server checks the board at startup and uses
+board notifications for subsequent changes. Set `tinsnips.reviews_per_hour`
+and `tinsnips.snips_per_day` to limit production. Excess work waits in the
+queue. See the [settings schema](../../src/server/tinsnips/config.ts) for defaults.
 
-After checking the [owner note](../../src/shared/ownerNote.ts), map the card
-key in `released.json` at the configuration root to the verdict's exact
-`logged_at` string. Without a valid note and matching release, the live result
-stays under **Being prepared**. A refreshed result needs its own release.
-For an individual decision with a known gap, use the [open-point release
-format](../../src/server/tinsnips/openPoints.ts) instead of the timestamp alone.
-Name every unproven criterion and check the gap text that approval will record.
+Inspector recommends a decision for each card version. A second reviewer
+checks the evidence independently. A comment labelled `[independent check]`
+counts only as reported evidence. Only verified recommendations without an
+open question, hold, missing proof or concern qualify for Bulk. TinSnips
+groups them automatically. Neither check accepts a card.
 
-To list finished cards by topic without an Inspector result, add `topics.json`
-beside `released.json`. Map each card key to its [topic
-entry](../../src/server/tinsnips/topics.ts): the topic, one sentence, the
-destination, and the approved text version and comment marks. Invalid entries
-are ignored, and a card in `released.json` stays out of the topics. A card whose
-text or comments no longer match is not listed, and is refused by name if it
-changes before acceptance. Accepting a topic needs the same live action
-settings as any other decision.
+For optional Inspector imports, set `tinsnips.results` to the absolute path
+of the folder containing `results.jsonl` and the corresponding
+`cards/<card-key>.json` exports. Imported results alone cannot put a card
+in the live queue.
+
+Set `tinsnips.model_command` for both checks and the clip planner. Use
+`codex` for the built-in invocation or a trusted shell command. Custom
+commands run in a temporary directory without the built-in read-only
+sandbox. Read the prompt from stdin and write JSON matching
+`TINSNIPS_SCHEMA_PATH` to `TINSNIPS_OUTPUT_PATH` or stdout. The
+[command runner](../../src/server/inspector/reviewer/runner.ts) also supplies
+the step name and any image paths. Configure
+[`TINSNIPS_VOICE_COMMAND`](../../README.md#access-and-configuration) for narration.
+
+Visual reviews use real screenshots or recordings for before-and-after clips.
+The result needs confirmed evidence. If the earlier view is missing, the
+narration says so. Complex topics get explanations with sources. Routine
+cards get a short summary unless the owner requests a clip.
 
 For prepared media, put the [clip metadata](../../src/server/tinsnips/prepared.ts)
 in `prepared-clips/<card-key>.json` alongside the video, captions and optional
-JPEG poster. Its result timestamp must match the release. An optional `title`
-of up to 80 characters replaces the card title in the list, on the open card and
-in the group approval. The original title moves under **more**, and search finds
-both. A longer title is ignored.
+JPEG poster. Set `result_at` to the current verdict's `logged_at`. An optional
+`title` of up to 80 characters supplies a fallback heading when there is no
+summary line. The original title remains under **more**. Longer titles are ignored.
 
-The server may show a card from its last complete read while it reads the card
-again. **more** ends with the time of the last read. Every decision reads the
-card fresh and is refused if it changed.
+Maintainers can read held cards and evidence gaps at
+`GET /api/tinsnips/follow-ups`. Use `GET /api/tinsnips/clips/usage` for the
+daily clip allowance and measured and estimated token totals. The optional
+`day=YYYY-MM-DD` defaults to today in UTC. Both routes require owner
+authentication and the `X-Tinstar-UI: 1` header.
+
+Use a private device. The page can show its last saved queue before the
+server answers and clears local review data if the server refuses the login.
+Expand **more** to see when the card was last read. The server checks the
+card again before saving a decision and refuses it if the card changed.
 
 Live actions default to off. To enable owner decisions, set `tinsnips.liveActions`
 to `true`, list permitted Jira keys in `tinsnips.live_action_cards` and list
@@ -171,7 +187,9 @@ key is in `tinsnips.live_action_cards`.
 
 For a separate test copy, run `npm run tinsnips` with a built client and a
 separate `TINSTAR_CONFIG_HOME`. The pilot listens on loopback port 8454 by
-default. Only the pilot uses [`tinsnips.test_identity`](../../src/server/tinsnips/config.ts).
+default. With intake enabled it lists the board at startup and every two
+minutes. Sample cards use a separate scope that the main server leaves empty.
+Only the pilot uses [`tinsnips.test_identity`](../../src/server/tinsnips/config.ts).
 It makes real Jira transitions under the test name without the owner device
 check. Restrict both card lists to test keys and start each title with
 `TEST CARD`.

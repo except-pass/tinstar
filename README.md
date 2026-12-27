@@ -37,11 +37,13 @@ For Jira decision review from a conversational client, use the [Jira decision-re
 
 Use the [Inspector reviewer CLI](docs/features/review-packet.md#inspector-reviewer-cli) to preview recommendations for a review queue or replay past decisions. Only the owner acts on the recommendations.
 
-Open [TinSnips](docs/features/review-packet.md#private-tinsnips-review) at `/tinsnips` on your phone or desktop to review finished work. Watch the clip, compare what you asked for with what you got, and expand **more** for evidence. Choose **Approve** or open **Skip** to review later or send the card back, either for missing proof or for changes, with your written reason.
+Open [TinSnips](docs/features/review-packet.md#private-tinsnips-review) at `/tinsnips` on your phone or desktop. The **Review queue** has three tabs.
 
-When you tap **Approve** on an individual card, including one you took out of a topic, TinSnips moves on while it saves that decision. **Saving** means the decision is still pending, even after the last card. If TinSnips asks you to keep the page open, wait for confirmation before closing it. If an approval fails or its outcome is unclear, use **Try again** beside the named card. If the card changed, choose **Look again** and review it before deciding.
+- **Bulk** opens the first verified topic with its cards checked. Untick any you want to review separately. One tap on **Accept N cards** confirms just the checked cards and opens the next topic while the decision saves. Unchecked cards move to Individual when you accept.
+- **Individual** lets you watch the clip and expand **more** for evidence. **Accept card** moves on immediately. **Skip** puts the card at the end of Individual. **Send Back** requires a written reason.
+- **Preparing** tracks clip requests. Tap **Make Snip** to take a card out of Bulk and request a narrated clip. The request survives a reload. When the clip is ready, the card moves to Individual.
 
-For a group approval, expand the list and check the selected recommendations before confirming. Finished cards [listed by topic](docs/features/review-packet.md#private-tinsnips-review) can be accepted together: choose **Look**, untick any card you want to decide on its own, then confirm.
+**Saving** means a decision is still pending, even after the last card. If asked, keep the page open until it saves. For a failed save, use **Retry** beside the card in the queue or **Try again** in the single-card view. If a card changed, review the refreshed version before deciding.
 
 Use the speech-bubble **Ask** icon on a task, worker, PR, deployment target or receipt to open a blank question, or right-click a supported field or relationship for an editable draft. Review the question, then send. Questions and answers appear in **Discuss**, under **Needs you**, **Waiting** or **History**; opening an item returns to its originating context. The [Ask reference](docs/features/ask.md) covers gestures, semantic targeting, answer return, and the required owner-authenticated setup and outbound puller.
 
@@ -110,7 +112,8 @@ The server binds to loopback by default. For a separately authorized address, us
 | `TINSTAR_CONFIG_HOME` | Use a separate config root instead of `~/.config/tinstar`. |
 | `TINSTAR_HOST` | Additional bind addresses, equivalent to `--host`. |
 | `TINSTAR_TELEMETRY=0` | Disable the embedded observability stack. |
-| `TINSNIPS_VOICE_COMMAND` | Program that speaks TinSnips narration. It gets the text on stdin and the WAV path as its last argument. Not set: clips have captions only. |
+| `TINSNIPS_MODEL_COMMAND` | Fallback when [TinSnips model settings](docs/features/review-packet.md#private-tinsnips-review) omit `tinsnips.model_command`. |
+| `TINSNIPS_VOICE_COMMAND` | Program that speaks TinSnips narration. It gets the text on stdin and the WAV path as its last argument. Automatic clip production requires a working voice command. |
 
 The server and API use port 5273 by default. Worker view ttyd processes use loopback ports from `firstmate.ports` (default 8781–8830), proxied through the server.
 

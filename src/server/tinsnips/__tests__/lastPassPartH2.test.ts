@@ -500,7 +500,7 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
         }
       },
     })
-    worker.wake()
+    worker.observeListed((await src1.listReviewCards()).targets)
     await worker.waitForIdle()
     expect(clipCallsStart).toBe(1)
     expect(store1.snipRequest('DEMO-942', pktStart.review_cycle_id, rv2Start)).toMatchObject({

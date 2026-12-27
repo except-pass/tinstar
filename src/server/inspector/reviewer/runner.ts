@@ -613,9 +613,8 @@ function parseTokenUsage(stdout: string, stderr: string, promptChars: number, ou
 }
 
 /**
- * One small function that runs any structured model step through a command
- * (`codex` by default, or a configured stand-in command for test copies),
- * enforces read-only temp isolation, and returns parsed output plus token usage.
+ * Only the built-in Codex invocation requests a read-only sandbox. A custom
+ * shell command must be trusted even though it runs in a temporary directory.
  */
 export async function runStructuredModelCommand({
   command,
@@ -706,10 +705,6 @@ export async function runStructuredModelCommand({
   }
 }
 
-/**
- * Invoke `codex exec --model gpt-6.3-astra` in an ephemeral read-only sandbox
- * with sanitized credentials and JSON schema enforcement.
- */
 async function invokeStructuredModel(request: ModelRequest): Promise<unknown> {
   return (await runStructuredModelCommand(request)).output
 }
