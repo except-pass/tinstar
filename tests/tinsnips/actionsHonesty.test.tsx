@@ -490,7 +490,7 @@ describe('TinSnips action honesty', () => {
   })
 
   it('leaves the accepted card and shows the receipt even if queue refresh fails', async () => {
-    const queue = liveQueue()
+    const queue = liveQueue({ cards: SAMPLE_QUEUE.cards.filter(card => !['DEMO-207', 'DEMO-208'].includes(card.id)).map(card => ({ ...card })) })
     const client = new FakeClient(queue, detailsFromQueue(queue))
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))

@@ -38,3 +38,6 @@ function write(sample: boolean, runs: StoredRun[]) {
 
 export const forgetRun = (sample: boolean, id: string) => write(sample, storedRuns(sample).filter(run => run.id !== id))
 export const storeRun = (sample: boolean, run: StoredRun) => write(sample, [...storedRuns(sample).filter(item => item.id !== run.id), run])
+export const clearTopicRuns = (sample: boolean) => {
+  try { sessionStorage.removeItem(storeKey(sample)) } catch { /* Ignore storage failures on clear. */ }
+}

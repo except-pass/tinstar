@@ -35,6 +35,10 @@ export function writeSnipRequests(sample: boolean, requests: Record<string, Snip
   } catch { /* Keeps requests in memory for this session if storage is blocked. */ }
 }
 
+export function clearSnipRequests(sample: boolean) {
+  try { localStorage.removeItem(storeKey(sample)) } catch { /* Ignore storage failures on clear. */ }
+}
+
 function sameVersion(entry: SnipRequestEntry, card: { reviewCycleId?: string | null; resultVersion?: string; packetVersion: string | null }): boolean {
   if (entry.reviewCycleId && card.reviewCycleId && entry.reviewCycleId !== card.reviewCycleId) return false
   if (entry.resultVersion && card.resultVersion && entry.resultVersion !== card.resultVersion) return false

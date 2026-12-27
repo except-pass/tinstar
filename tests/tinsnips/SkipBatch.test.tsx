@@ -27,7 +27,7 @@ describe('TinSnips send back sheet and one-tap skip', () => {
     // One-tap Skip advances immediately without opening any sheet.
     fireEvent.click(screen.getByRole('button', { name: 'Skip' }))
     expect(screen.queryByText('What should the team change?')).toBeNull()
-    expect(screen.getByRole('dialog', { name: 'Wait for a blocked sample lab capture' })).toBeInTheDocument()
+    expect(screen.getByRole('dialog', { name: 'Keep sample export jobs idempotent' })).toBeInTheDocument()
   })
 
   it('keeps a typed Send Back reason on save failure and across reload', async () => {

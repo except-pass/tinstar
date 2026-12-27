@@ -16,6 +16,10 @@ export function writeTakenOut(sample: boolean, taken: TakenOut) {
   try { localStorage.setItem(storeKey(sample), JSON.stringify(taken)) } catch { /* Then it holds until the page is closed. */ }
 }
 
+export function clearTakenOut(sample: boolean) {
+  try { localStorage.removeItem(storeKey(sample)) } catch { /* Ignore storage failures on clear. */ }
+}
+
 export const takenOutRecord = (card: TopicCard, topic?: string): TakenOut[string] =>
   ({ textVersion: card.textVersion ?? '', line: card.line, destination: card.destination, ...(topic ? { topic } : {}) })
 

@@ -1,5 +1,6 @@
 import { useEffect } from 'react'
 import { ProtoIcon } from './icons'
+import { acceptedVersionKey } from './pendingDecisions'
 import { bulkGroups, cardDisplayTitle, individualCards, preparingCards, topicVisual } from './queue'
 import type { QueueAnswer, QueueCard, TopicCard, TopicGroup } from './types'
 
@@ -73,7 +74,7 @@ export function QueueView({
   const acceptedIdSet = acceptedCardIds ?? new Set<string>()
   const acceptedVerSet = acceptedVersionKeys ?? new Set<string>()
   const isAlreadyAccepted = (id: string, cycle?: string | null, pv?: string | null) =>
-    (Boolean(cycle || pv) && acceptedVerSet.has(`${id}:${cycle ?? ''}:${pv ?? ''}`)) || (!cycle && !pv && acceptedIdSet.has(id))
+    (Boolean(cycle || pv) && acceptedVerSet.has(acceptedVersionKey(id, cycle, pv))) || (!cycle && !pv && acceptedIdSet.has(id))
   const visibleIds = new Set<string>()
   for (const group of bulkList) {
     for (const card of group.cards) {

@@ -160,7 +160,10 @@ export function DetailView({
     setPlayer('initial')
     setPaused(true)
     if (videoRef.current) videoRef.current.muted = Boolean(soundMuted)
-  }, [mediaSrc, soundMuted])
+  }, [mediaSrc])
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.muted = Boolean(soundMuted)
+  }, [soundMuted])
   const play = (video: HTMLVideoElement) => {
     video.muted = Boolean(soundMuted)
     setPlayer('native')

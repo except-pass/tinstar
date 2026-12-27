@@ -78,6 +78,8 @@ describe('TinSnips inline topic lists', () => {
   it('keeps a taken-out card after reload, accepts it alone, and sends it back with a reason', async () => {
     const client = new SampleTinSnipsClient()
     const queue = await client.loadQueue()
+    queue.cards = []
+    queue.counts = { needs: 0, recommended: 0, gathering: 0 }
     withTopics(client, queue)
     const purposes: string[] = []
     const approve = client.approve.bind(client)

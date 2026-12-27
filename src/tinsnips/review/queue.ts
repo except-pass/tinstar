@@ -90,25 +90,23 @@ export function preparingCards(answer: QueueAnswer): QueueCard[] {
 }
 
 export function reviewFlow(answer: QueueAnswer, id: string): QueueCard[] {
-  if (answer.takenOut?.some(card => card.id === id)) return answer.takenOut
-  const bulkIds = new Set(bulkGroups(answer).flatMap(group => group.cards.map(card => card.id)))
-  const row = answer.cards.find(card => card.id === id && (!bulkIds.has(card.id) || card.snipState === 'ready' || card.snipState === 'fallback'))
+  const displayed = individualCards(answer)
+  const row = displayed.find(card => card.id === id)
   if (!row) return []
   if (row.group === 'skipped') return [row]
-  if (row.group === 'gathering') return [row]
-  const singles = answer.cards.filter(card => !bulkIds.has(card.id) && card.snipState !== 'preparing')
-  if (row.group === 'needs_input') return needsInput(singles)
-  return row.batchEligible ? recommended(singles) : [row]
+  return displayed.filter(card => card.group !== 'skipped')
 }
 
 export function refreshFlow(items: QueueCard[], current: QueueCard, answer: QueueAnswer, complete: boolean) {
   const pos = items.findIndex(item => item.id === current.id)
-  const singles = answer.cards.filter(card => !card.topic && card.snipState !== 'preparing')
-  const eligible = [...(answer.takenOut ?? []), ...needsInput(singles), ...recommended(singles),
-    ...singles.filter(card => card.snipState === 'ready' || card.snipState === 'fallback')]
+  const active = individualCards(answer).filter(card => card.group !== 'skipped')
+  const byId = new Map(active.map(card => [card.id, card]))
+  const currentRow = byId.get(current.id)
+    ?? answer.takenOut?.find(card => card.id === current.id)
+    ?? answer.cards.find(card => card.id === current.id)
   return items.flatMap((item, index) => {
     if (index < pos) return item
-    if (index === pos) return answer.takenOut?.find(card => card.id === item.id) ?? answer.cards.find(card => card.id === item.id) ?? item
-    return eligible.find(card => card.id === item.id) ?? (complete ? [] : item)
+    if (index === pos) return currentRow ?? item
+    return byId.get(item.id) ?? (complete ? [] : item)
   })
 }

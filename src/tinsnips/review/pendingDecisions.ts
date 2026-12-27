@@ -27,6 +27,23 @@ export interface PendingDecision {
 const storeKey = (sample: boolean) => sample ? 'tinsnips.pendingDecisions.sample' : 'tinsnips.pendingDecisions'
 const acceptedKey = (sample: boolean) => sample ? 'tinsnips.acceptedToday.sample' : 'tinsnips.acceptedToday'
 
+export function acceptedVersionKey(
+  cardId: string,
+  reviewCycleId: string | null | undefined,
+  packetVersion: string | null | undefined,
+  fallbackOpId = '',
+): string {
+  if (reviewCycleId || packetVersion) return `${cardId}:${reviewCycleId ?? ''}:${packetVersion ?? ''}`
+  return `${cardId}:::${fallbackOpId}`
+}
+
+export function clearPendingAndAccepted(sample: boolean) {
+  try {
+    sessionStorage.removeItem(storeKey(sample))
+    sessionStorage.removeItem(acceptedKey(sample))
+  } catch { /* Ignore storage failures on clear. */ }
+}
+
 function localDayKey(now = new Date()): string {
   const y = now.getFullYear()
   const m = String(now.getMonth() + 1).padStart(2, '0')

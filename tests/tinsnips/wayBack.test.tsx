@@ -11,7 +11,13 @@ afterEach(() => {
 })
 
 it('shows a Jira receipt after accept and an empty state after the last card', async () => {
-  render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
+  const client = new SampleTinSnipsClient()
+  const load = client.loadQueue.bind(client)
+  client.loadQueue = async (onCount, fresh) => {
+    const q = await load(onCount, fresh)
+    return { ...q, cards: q.cards.filter(card => !['DEMO-207', 'DEMO-208'].includes(card.id)) }
+  }
+  render(<TinSnipsApp client={client} />)
   fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
   fireEvent.click(await screen.findByRole('button', { name: /Hold sample checkout until production verification/ }))
   fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
@@ -26,6 +32,8 @@ it('moves one-tap skipped cards to the end of Individual immediately', async () 
   fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
   const cards = [
     { id: 'DEMO-201', title: 'Confirm sample cart footer spacing' },
+    { id: 'DEMO-202', title: 'Keep sample export jobs idempotent' },
+    { id: 'DEMO-203', title: 'Hold sample checkout until production verification' },
     { id: 'DEMO-207', title: 'Wait for a blocked sample lab capture' },
     { id: 'DEMO-208', title: 'Review a waived sample accessibility check' },
   ]
