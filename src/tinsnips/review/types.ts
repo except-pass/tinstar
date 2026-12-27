@@ -33,6 +33,7 @@ export interface QueueCard {
   topicName?: string | null
   hasClip?: boolean
   snipState?: SnipState | null
+  secondLookRemark?: string | null
 }
 
 export interface TopicCard {
@@ -217,6 +218,7 @@ export interface CardDetail {
   commentMarks?: import('../../shared/reviewPacket').CommentMark[]
   reviewCycleId: string
   snipState?: SnipState | null
+  secondLookRemark?: string | null
 }
 
 export interface CardAnswer {

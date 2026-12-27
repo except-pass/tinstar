@@ -211,7 +211,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
       snipState: null,
     })).toMatchObject({ bucket: 'follow_up', eligible: false, followUp: { kind: 'disagreement' } })
 
-    // Second look concern or unsupported summary line -> follow_up
+    // Second look side remark (all confirmed + line_supported) -> individual, not eligible; unsupported summary line -> follow_up
     expect(evaluateBulkRule({
       packet,
       readStatus: 'found',
@@ -219,6 +219,16 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
       hold: null,
       verdict,
       secondLook: makeSecondLook(packet, verdict, { concerns: ['Edge case for empty sort was not checked.'] }),
+      skip: null,
+      snipState: null,
+    })).toMatchObject({ bucket: 'individual', eligible: false, secondLookRemark: 'Edge case for empty sort was not checked.' })
+    expect(evaluateBulkRule({
+      packet,
+      readStatus: 'found',
+      readComplete: true,
+      hold: null,
+      verdict,
+      secondLook: makeSecondLook(packet, verdict, { line_supported: false, line_concern: 'Summary claims more than proof shows.' }),
       skip: null,
       snipState: null,
     })).toMatchObject({ bucket: 'follow_up', eligible: false, followUp: { kind: 'concern' } })
@@ -382,8 +392,8 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
         },
         invokeSecondLook: async ({ cardKey }) => ({
           criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'Confirmed' }],
-          line_supported: true,
-          line_concern: null,
+          line_supported: cardKey !== 'DEMO-304',
+          line_concern: cardKey === 'DEMO-304' ? 'Summary claims more than proof shows.' : null,
           concerns: cardKey === 'DEMO-304' ? ['Missing error path check.'] : [],
           summary: cardKey === 'DEMO-304' ? 'Concern raised.' : 'Confirmed.',
         }),

@@ -47,6 +47,7 @@ export type BulkRuleClassification =
     ownerQuestion: string | null
     openText: string | null
     reason: string | null
+    secondLookRemark: string | null
     followUp: null
   }
   | {
@@ -86,7 +87,7 @@ export function secondLookPassed(
   packet: ReviewPacket,
   verdict: ReviewerVerdictRef,
   secondLook: SecondLookResult | null,
-): { ok: true } | { ok: false; kind: 'disagreement' | 'concern'; reason: string } {
+): { ok: true; remark: string | null } | { ok: false; kind: 'disagreement' | 'concern'; reason: string } {
   if (!secondLook) {
     return { ok: false, kind: 'disagreement', reason: 'The independent second look has not verified this result yet.' }
   }
@@ -125,12 +126,11 @@ export function secondLookPassed(
   }
   if (secondLook.concerns.length > 0) {
     return {
-      ok: false,
-      kind: 'concern',
-      reason: oneSentence(secondLook.concerns[0], 'The second look raised a concern that needs a fix.'),
+      ok: true,
+      remark: oneSentence(secondLook.concerns[0], 'The second check added a side remark.'),
     }
   }
-  return { ok: true }
+  return { ok: true, remark: null }
 }
 
 /**
@@ -191,6 +191,7 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
   }
 
   // Team reasons (second look not confirmed, fault, missing proof, hold) take priority over preparing and skipped.
+  let secondLookRemark: string | null = null
   if (packetCurrent && packet && verdict && secondLook) {
     const slCheck = secondLookPassed(packet, verdict, secondLook)
     if (!slCheck.ok) {
@@ -201,6 +202,7 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
         followUp: { kind: slCheck.kind, reason: withQuestionSuffix(slCheck.reason) },
       }
     }
+    secondLookRemark = slCheck.remark
     if (verdict.recommendation.action === 'return') {
       return {
         bucket: 'follow_up',
@@ -315,6 +317,7 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
       ownerQuestion: verdict.recommendation.remaining_question ?? null,
       openText: null,
       reason: null,
+      secondLookRemark,
       followUp: null,
     }
   }
@@ -329,6 +332,7 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
       ownerQuestion: ownerQuestionText,
       openText: null,
       reason: oneSentence(verdict.recommendation.intent, packet.card_title),
+      secondLookRemark,
       followUp: null,
     }
   }
@@ -358,6 +362,19 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
         kind: 'missing_proof',
         reason: withQuestionSuffix(oneSentence(verdict.recommendation.blockers[0] ?? verdict.recommendation.intent, 'The proof does not establish every criterion for bulk acceptance.')),
       },
+    }
+  }
+
+  if (secondLookRemark) {
+    return {
+      bucket: 'individual',
+      eligible: false,
+      destination,
+      ownerQuestion: null,
+      openText: null,
+      reason: oneSentence(verdict.recommendation.intent, packet.card_title),
+      secondLookRemark,
+      followUp: null,
     }
   }
 
