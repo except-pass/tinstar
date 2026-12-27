@@ -138,7 +138,6 @@ export function startServer(opts: ServerOptions) {
   sweepMainWaits()
   const checkIns = new CheckInWatchdog(reconciliation, configDir)
   const workUpdates = new FirstmateUpdates(reconciliation)
-  reconciliation.onWorkRefresh = async cards => { for (const card of cards) await workUpdates.refreshComments(card) }
   reconciliation.workflow.onChange = change => workUpdates.confirmed(change)
   reconciliation.workflow.deliveryStatus = (id, operationId) => workUpdates.deliveryStatus(id, operationId)
   reconciliation.checkInIndicators = () => checkIns.indicators()
@@ -161,6 +160,13 @@ export function startServer(opts: ServerOptions) {
     ? () => new JiraCardSource(reconciliation.jiraWork!, () => listLiveReviewCards(reconciliation), reconciliation.workflow)
     : undefined)
   const tinsnips = new TinsnipsApi(liveTinsnipsSource, new MemoryCardSource('isolated', []), tinsnipsStore, configDir)
+  reconciliation.onWorkRefresh = async cards => {
+    for (const card of cards) await workUpdates.refreshComments(card)
+    void tinsnips.refreshIntakeFromBoard()
+  }
+  reconciliation.onWorkChanged = () => {
+    void tinsnips.refreshIntakeFromBoard()
+  }
   const prepTimer = setInterval(() => { void reconciliation.preparation.replenish() }, 5_000)
   prepTimer.unref()
   void reconciliation.preparation.replenish()

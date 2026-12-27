@@ -981,7 +981,8 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
 
     worker16.wake()
     await worker16.waitForIdle()
-    await new Promise(resolve => setTimeout(resolve, 40))
+    nowMs16 += 50
+    worker16.wake()
     await worker16.waitForIdle()
 
     expect(store16.clipJob(job442.job_key)).toBeNull()

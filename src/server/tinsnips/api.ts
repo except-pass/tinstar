@@ -63,6 +63,7 @@ export class TinsnipsApi {
       ? new IntakeWorker(liveSource, store, {
         root: root ?? getConfigRoot(),
         chapters: this.clips.service,
+        reviewsPerHour: cfg.reviewsPerHour,
         snipsPerDay: cfg.snipsPerDay,
         reviewsEnabled,
         modelCommand: clipModelCommand,
@@ -97,6 +98,23 @@ export class TinsnipsApi {
   private forget(scope: 'live' | 'isolated', keys: string[]) {
     this.snapshots[scope].invalidate(scope, keys)
     this.cards[scope].drop(keys)
+  }
+
+  private boardRefreshInFlight: Promise<void> | null = null
+
+  /** Feeds background intake from an already-triggered board refresh without polling separately. */
+  async refreshIntakeFromBoard(): Promise<void> {
+    if (!this.intake) return
+    if (this.boardRefreshInFlight) return this.boardRefreshInFlight
+    this.boardRefreshInFlight = this.liveSource.listReviewCards()
+      .then(listed => {
+        this.intake?.observeListed(listed.targets)
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.boardRefreshInFlight = null
+      })
+    return this.boardRefreshInFlight
   }
 
   /** Builds the cards after each refresh of the live list, first those with live actions. One run at a time. */

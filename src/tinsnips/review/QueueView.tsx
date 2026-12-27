@@ -242,6 +242,7 @@ export function QueueView({
             const title = card.preparedTitle ?? card.title
             const hasClip = Boolean(card.hasClip || card.snipState === 'ready')
             const busy = Boolean(card.skipId && restoring.includes(card.skipId))
+            const fallbackRetryBar = Boolean(card.snipState === 'fallback' && card.fallbackLine && onMakeSnip)
             return (
               <article key={card.id}>
                 <button type="button" className="top" disabled={busy} onClick={() => onOpenCard(card)}>
@@ -250,7 +251,7 @@ export function QueueView({
                   </span>
                   <span className="grow">
                     {title}
-                    {card.fallbackLine ? (
+                    {card.fallbackLine && !fallbackRetryBar ? (
                       <>
                         <br />
                         <small>{card.fallbackLine}</small>
@@ -260,6 +261,14 @@ export function QueueView({
                     <small>{card.id} · {hasClip ? 'Narrated Snip' : 'Written review'}</small>
                   </span>
                 </button>
+                {fallbackRetryBar ? (
+                  <div className="base">
+                    <small>{card.fallbackLine}</small>
+                    <button type="button" className="snip" onClick={() => onMakeSnip!(card)}>
+                      Retry
+                    </button>
+                  </div>
+                ) : null}
               </article>
             )
           })

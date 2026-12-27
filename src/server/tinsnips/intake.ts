@@ -33,6 +33,7 @@ export interface IntakeWorkerOptions {
   chapters?: ChapterService
   speak?: Speak
   clipJobs?: ClipJobRunOptions
+  reviewsPerHour?: number
   snipsPerDay?: number
   retryDelaysMs?: readonly number[]
   quotaDelaysMs?: readonly number[]
@@ -168,6 +169,11 @@ export class IntakeWorker {
       const ms = Date.parse(clipRetry)
       if (Number.isFinite(ms)) candidates.push(ms)
     }
+    const hourlyRetry = this.store.nextHourlySlotAt(this.reviewsPerHourLimit(), new Date(this.nowMs()).toISOString())
+    if (hourlyRetry) {
+      const ms = Date.parse(hourlyRetry)
+      if (Number.isFinite(ms)) candidates.push(ms)
+    }
     if (candidates.length === 0) return
     const earliest = Math.min(...candidates)
     const delayMs = Math.max(10, earliest - this.nowMs())
@@ -182,6 +188,7 @@ export class IntakeWorker {
   async syncObservedTargets(): Promise<number> {
     let enqueued = 0
     const nowIso = new Date(this.nowMs()).toISOString()
+    const hadBaseline = this.store.seenCardCount() > 0
     for (const [cardKey, target] of [...this.latestTargets.entries()]) {
       if (this.stopped) break
       const cached = this.cachedPackets.get(cardKey)
@@ -211,11 +218,17 @@ export class IntakeWorker {
         text_version: textVersion(freshPacket),
         comments_hash: commentsMarksHash(freshPacket),
         last_edited: target.lastEdited ?? null,
+        ...(seen || hadBaseline ? { priority: seen ? 2 : 1 } : {}),
         nowIso,
       })
       if (inserted) enqueued++
     }
     return enqueued
+  }
+
+  private reviewsPerHourLimit(): number {
+    if (typeof this.options.reviewsPerHour === 'number') return this.options.reviewsPerHour
+    return loadTinsnipsConfigSync(this.options.root ?? getConfigRoot()).reviewsPerHour
   }
 
   private existingTopicNames(): string[] {
@@ -245,8 +258,9 @@ export class IntakeWorker {
         }
         const nextClip = this.store.nextRunnableClipJob(dayKey, this.snipsPerDayLimit(), nowIso)
         let nextReview = null as IntakeJobRecord | null
+        const hourlyLimit = this.reviewsPerHourLimit()
         if (reviewsEnabled && (!nextClip || this.lastJobKind !== 'review')) {
-          nextReview = this.store.claimNextIntakeJob(nowIso)
+          nextReview = this.store.claimNextIntakeJob(nowIso, hourlyLimit)
         }
         if (nextReview && (!nextClip || this.lastJobKind !== 'review')) {
           this.lastJobKind = 'review'
@@ -259,7 +273,7 @@ export class IntakeWorker {
           await this.processClipJob(nextClip)
           continue
         }
-        const fallbackReview = reviewsEnabled ? (nextReview ?? this.store.claimNextIntakeJob(nowIso)) : null
+        const fallbackReview = reviewsEnabled ? (nextReview ?? this.store.claimNextIntakeJob(nowIso, hourlyLimit)) : null
         if (!fallbackReview) break
         this.lastJobKind = 'review'
         await this.processJob(fallbackReview)
@@ -286,13 +300,40 @@ export class IntakeWorker {
       return
     }
 
+    const retryAtIso = (attempt: number) => {
+      const idx = Math.min(Math.max(0, attempt - 1), this.retryDelaysMs.length - 1)
+      return new Date(this.nowMs() + this.retryDelaysMs[idx]!).toISOString()
+    }
+    const requeueForSameRoundChange = (freshPacket: ReviewPacket) => {
+      const freshIntake = this.store.intakeVerdictForPacket(freshPacket)
+      const freshVerdict = freshIntake?.verdict ?? this.store.latestVerdict(freshPacket.card_key, target.id)
+      const rootDir = this.options.root ?? getConfigRoot()
+      const freshOpen = this.source.kind === 'live' ? readReleases(rootDir).open[target.key] : undefined
+      const freshRv = resultVersion(freshVerdict, freshOpen)
+      const activeSnip = this.store.snipRequest(freshPacket.card_key, freshPacket.review_cycle_id, freshRv)?.state === 'preparing'
+        || (job.priority > 0 && Boolean(this.store.snipRequest(job.card_key, job.review_cycle_id, job.result_version)?.state === 'preparing') && freshRv === job.result_version)
+      const autoClipKind = freshIntake?.card_kind ?? ((freshVerdict as (ReviewerVerdictRef & { card_kind?: 'visual' | 'hard' | 'simple' }) | null)?.card_kind ?? null)
+      const shouldAuto = Boolean(freshIntake && (autoClipKind === 'visual' || autoClipKind === 'hard'))
+      if (activeSnip || shouldAuto) {
+        this.store.enqueueClipJob({
+          card_key: freshPacket.card_key,
+          review_cycle_id: freshPacket.review_cycle_id,
+          packet_version: freshPacket.packet_version,
+          result_version: freshRv,
+          priority: activeSnip ? Math.max(1, job.priority) : job.priority,
+          nowIso: nowIso(),
+        })
+      }
+    }
+
     let packet: ReviewPacket
     try {
       packet = await this.source.readPacket(target)
     } catch {
       const latest = this.store.clipJob(job.job_key)
-      if ((latest?.attempts ?? job.attempts) < 2) {
-        this.store.requeueClipJob(job.job_key, 'Packet unreadable', undefined, nowIso())
+      const attempt = latest?.attempts ?? job.attempts
+      if (attempt < 2) {
+        this.store.requeueClipJob(job.job_key, 'Packet unreadable', undefined, nowIso(), retryAtIso(attempt))
         return
       }
       const line = 'The card files could not be read to make a clip.'
@@ -308,23 +349,34 @@ export class IntakeWorker {
     const initialOpen = this.source.kind === 'live' ? readReleases(root).open[target.key] : undefined
     const initialRv = resultVersion(initialVerdict, initialOpen)
     const enforceExactJobRv = job.result_version === initialRv
+    let lastCheckReadFailed = false
+    let latestObservedPacket: ReviewPacket | null = null
 
     const isStillCurrent = async () => {
-      const curPacket = await this.source.readPacket(target).catch(() => null)
-      if (!curPacket || curPacket.review_cycle_id !== job.review_cycle_id || curPacket.packet_version !== job.packet_version) {
+      try {
+        const curPacket = await this.source.readPacket(target)
+        lastCheckReadFailed = false
+        latestObservedPacket = curPacket
+        if (curPacket.review_cycle_id !== job.review_cycle_id || curPacket.packet_version !== job.packet_version) {
+          return false
+        }
+        const curIntake = this.store.intakeVerdictForPacket(curPacket)
+        const curVerdict = curIntake?.verdict ?? this.store.latestVerdict(curPacket.card_key, target.id)
+        const curOpen = this.source.kind === 'live' ? readReleases(root).open[target.key] : undefined
+        const curRv = resultVersion(curVerdict, curOpen)
+        return enforceExactJobRv ? curRv === job.result_version : curRv === initialRv
+      } catch {
+        lastCheckReadFailed = true
         return false
       }
-      const curIntake = this.store.intakeVerdictForPacket(curPacket)
-      const curVerdict = curIntake?.verdict ?? this.store.latestVerdict(curPacket.card_key, target.id)
-      const curOpen = this.source.kind === 'live' ? readReleases(root).open[target.key] : undefined
-      const curRv = resultVersion(curVerdict, curOpen)
-      return enforceExactJobRv ? curRv === job.result_version : curRv === initialRv
     }
 
     if (packet.review_cycle_id !== job.review_cycle_id || packet.packet_version !== job.packet_version) {
       this.store.dropClipJob(job.job_key)
       if (packet.review_cycle_id !== job.review_cycle_id) {
         this.store.closeSnipRequest(job.card_key, job.review_cycle_id)
+      } else {
+        requeueForSameRoundChange(packet)
       }
       this.options.onResult?.(job.card_key)
       return
@@ -350,11 +402,35 @@ export class IntakeWorker {
       now: nowIso,
     })
 
-    if (outcome.superseded || !(await isStillCurrent())) {
+    const stillCurrent = !outcome.superseded && await isStillCurrent()
+    if (!stillCurrent) {
+      if (lastCheckReadFailed) {
+        const latest = this.store.clipJob(job.job_key)
+        const attempt = latest?.attempts ?? job.attempts
+        if (attempt < 2) {
+          this.store.requeueClipJob(job.job_key, 'Card read failed during clip creation', outcome.tokens, nowIso(), retryAtIso(attempt))
+          return
+        }
+        const line = 'The card files could not be read to make a clip.'
+        this.store.failClipJobFallback({
+          jobKey: job.job_key,
+          kind: outcome.kind,
+          fallbackLine: line,
+          model: outcome.model,
+          error: 'Card read failed during clip creation',
+          tokens: outcome.tokens,
+          nowIso: nowIso(),
+        })
+        this.store.markSnipFallback(job.card_key, job.review_cycle_id, job.result_version, line)
+        this.options.onResult?.(job.card_key)
+        return
+      }
       this.store.dropClipJob(job.job_key)
-      const cur = await this.source.readPacket(target).catch(() => null)
+      const cur = latestObservedPacket ?? await this.source.readPacket(target).catch(() => null)
       if (cur && cur.review_cycle_id !== job.review_cycle_id) {
         this.store.closeSnipRequest(job.card_key, job.review_cycle_id)
+      } else if (cur && cur.review_cycle_id === job.review_cycle_id && cur.packet_version !== job.packet_version) {
+        requeueForSameRoundChange(cur)
       }
       this.options.onResult?.(job.card_key)
       return

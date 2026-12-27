@@ -37,6 +37,7 @@ import {
   sanitizeRecorderName,
 } from './history'
 import { maskLogSecrets } from './opener'
+import { trimCommentsForPrompt, trimPacketForPrompt } from './promptTrim'
 import {
   countQuestionWords,
   formatPlainQuestion,
@@ -275,6 +276,18 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
     ownerName: context.cardOwner,
     cardKey: context.packet.card_key,
   })
+  const keepCommentIds = new Set<string>([
+    ...recordedOwnerDecisions.map(d => d.comment_id),
+    ...relayedOwnerAnswers.map(r => r.comment_id),
+  ])
+  const trimmedComments = trimCommentsForPrompt(context.recentComments, {
+    packet: context.packet,
+    submittedAt: context.submittedAt,
+    keepCommentIds,
+  })
+  const trimmedPacket = trimPacketForPrompt(context.packet, {
+    hasRecentComments: trimmedComments.length > 0,
+  })
   const freeTextOverflow = (context.packet.plan[0] as (ReviewPacket['plan'][number] & {
     free_text_overflow?: { total: number; cap: number }
   }) | undefined)?.free_text_overflow
@@ -307,10 +320,10 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
     ...(context.existingTopics?.length ? ['', `Existing topic names (prefer an existing name if it fits): ${JSON.stringify(context.existingTopics)}`] : []),
     '',
     'Playbook lessons (trusted, owner-confirmed):',
-    JSON.stringify(lessons, null, 2),
+    JSON.stringify(lessons),
     '',
     'Related past examples:',
-    JSON.stringify(context.relatedExamples ?? [], null, 2),
+    JSON.stringify(context.relatedExamples ?? []),
     '',
     'Source availability:',
     JSON.stringify(context.sourceAvailability ?? { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false }),
@@ -410,8 +423,8 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
       : []),
     '',
     ...(context.cardDescription ? [wrapUntrustedCardData('description', context.cardDescription, nonce)] : []),
-    wrapUntrustedCardData('review_packet', context.packet, nonce),
-    ...(context.recentComments?.length ? ['', wrapUntrustedCardData('recent_comments', context.recentComments, nonce)] : []),
+    wrapUntrustedCardData('review_packet', trimmedPacket, nonce),
+    ...(trimmedComments.length ? ['', wrapUntrustedCardData('recent_comments', trimmedComments, nonce)] : []),
   ].join('\n')
 }
 

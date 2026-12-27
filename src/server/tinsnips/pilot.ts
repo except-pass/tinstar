@@ -61,17 +61,32 @@ export async function startPilot(page: string, port: number, results?: string, r
       resolve()
     })
   })
+  const pollMs = 120_000
+  let pilotTimer: ReturnType<typeof setInterval> | null = null
+  let apiRef: TinsnipsApi | null = null
   // Serve the page immediately. Only API requests need the local records to be ready.
   ready = (async () => {
     if (results && savedReviews) console.info('Saved reviews', await importVerdicts(results, live))
     else await refreshSavedResults(live, root).catch(() => {})
     const sample = createSamples(root, isolated)
     const api = new TinsnipsApi(source, sample, live, root, isolated, undefined, { test: copy?.identity })
+    apiRef = api
     if (savedReviews && live.db.prepare('SELECT 1 FROM verdicts LIMIT 1').get()) {
       void api.resumeClips().catch(() => console.error('Could not resume saved review clips.'))
     }
+    if (api.intake) {
+      void api.refreshIntakeFromBoard()
+      pilotTimer = setInterval(() => {
+        void api.refreshIntakeFromBoard()
+      }, pollMs)
+      pilotTimer.unref?.()
+    }
     return api
   })()
+  server.once('close', () => {
+    if (pilotTimer) clearInterval(pilotTimer)
+    apiRef?.intake?.stop()
+  })
   try {
     await ready
     return server

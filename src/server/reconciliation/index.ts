@@ -79,6 +79,7 @@ export class ReconciliationSources {
   readPullReadiness?: (...args: Parameters<QueuePullReader['get']>) => Promise<Map<string, PullReadiness>>
   readOwnerInventory?: (repositories: ReadonlySet<string>, force: boolean, scene: FloorScene) => Promise<ReconciliationPullsRead>
   onWorkRefresh?: (cards: WorkCard[]) => Promise<void>
+  onWorkChanged?: (cardId: string) => void
   checkInIndicators?: () => Promise<Map<string, NonNullable<SceneCard['checkInRequest']>>>
   isCardWaitClaimedByEventer?: (cardId: string, generation: string) => boolean
   private associations: AssociationStore
@@ -384,6 +385,7 @@ export class ReconciliationSources {
   onWorkChange(id: string) {
     this.context.invalidate(id)
     this.invalidateQueueDisplays()
+    this.onWorkChanged?.(id)
   }
 
   /** The same queue, progressively displayed from known sources. Operational

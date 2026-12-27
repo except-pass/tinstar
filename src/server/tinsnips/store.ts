@@ -204,6 +204,7 @@ export class TinsnipsStore {
         state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'retry_wait', 'completed', 'follow_up', 'superseded')),
         attempts INTEGER NOT NULL DEFAULT 0,
         quota_pauses INTEGER NOT NULL DEFAULT 0,
+        priority INTEGER NOT NULL DEFAULT 0,
         follow_up_day TEXT,
         next_retry_at TEXT,
         last_error TEXT,
@@ -213,6 +214,13 @@ export class TinsnipsStore {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS intake_jobs_card ON intake_jobs (card_key, updated_at);
+      CREATE TABLE IF NOT EXISTS intake_hourly_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        card_key TEXT NOT NULL,
+        version_key TEXT NOT NULL,
+        started_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS intake_hourly_log_at ON intake_hourly_log (started_at);
       CREATE TABLE IF NOT EXISTS intake_verdicts (
         version_key TEXT PRIMARY KEY,
         card_key TEXT NOT NULL,
@@ -281,6 +289,7 @@ export class TinsnipsStore {
     const jobCols = (this.db.prepare(`PRAGMA table_info(intake_jobs)`).all() as Array<{ name: string }>).map(c => c.name)
     if (!jobCols.includes('quota_pauses')) this.db.exec(`ALTER TABLE intake_jobs ADD COLUMN quota_pauses INTEGER NOT NULL DEFAULT 0;`)
     if (!jobCols.includes('follow_up_day')) this.db.exec(`ALTER TABLE intake_jobs ADD COLUMN follow_up_day TEXT;`)
+    if (!jobCols.includes('priority')) this.db.exec(`ALTER TABLE intake_jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;`)
     const clipCols = (this.db.prepare(`PRAGMA table_info(clip_jobs)`).all() as Array<{ name: string }>).map(c => c.name)
     if (!clipCols.includes('quota_pauses')) this.db.exec(`ALTER TABLE clip_jobs ADD COLUMN quota_pauses INTEGER NOT NULL DEFAULT 0;`)
     if (!clipCols.includes('next_retry_at')) this.db.exec(`ALTER TABLE clip_jobs ADD COLUMN next_retry_at TEXT;`)
@@ -391,6 +400,28 @@ export class TinsnipsStore {
     return Number(res.changes)
   }
 
+  seenCardCount(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS n FROM intake_seen').get() as { n: number }
+    return row.n
+  }
+
+  nextHourlySlotAt(reviewsPerHour: number, nowIso = new Date().toISOString()): string | null {
+    if (reviewsPerHour <= 0) return null
+    const nowMs = Date.parse(nowIso)
+    if (!Number.isFinite(nowMs)) return null
+    const windowStart = new Date(nowMs - 3_600_000).toISOString()
+    const count = (this.db.prepare(
+      'SELECT COUNT(DISTINCT version_key) AS n FROM intake_hourly_log WHERE started_at >= ?',
+    ).get(windowStart) as { n: number }).n
+    if (count < reviewsPerHour) return null
+    const oldest = this.db.prepare(
+      'SELECT MIN(started_at) AS first_at FROM (SELECT version_key, MIN(started_at) AS started_at FROM intake_hourly_log WHERE started_at >= ? GROUP BY version_key)',
+    ).get(windowStart) as { first_at: string | null } | undefined
+    if (!oldest?.first_at) return null
+    const oldestMs = Date.parse(oldest.first_at)
+    return Number.isFinite(oldestMs) ? new Date(oldestMs + 3_600_000).toISOString() : null
+  }
+
   enqueueIntakeJob(input: {
     version_key: string
     card_key: string
@@ -399,49 +430,62 @@ export class TinsnipsStore {
     text_version: string
     comments_hash: string
     last_edited?: string | null
+    priority?: number
     nowIso?: string
   }): { inserted: boolean; job: IntakeJobRecord } {
     const nowIso = input.nowIso ?? new Date().toISOString()
     this.supersedeOtherIntakeJobs(input.card_key, input.version_key, nowIso)
     const existing = this.intakeJob(input.version_key)
+    const hasPrior = Boolean(
+      this.db.prepare('SELECT 1 FROM intake_jobs WHERE card_key = ? AND version_key != ? LIMIT 1').get(input.card_key, input.version_key)
+      || this.db.prepare('SELECT 1 FROM intake_verdicts WHERE card_key = ? LIMIT 1').get(input.card_key),
+    )
+    const priority = typeof input.priority === 'number' ? input.priority : hasPrior ? 2 : 0
     if (existing?.state === 'superseded' && !this.intakeVerdict(input.version_key)) {
       this.db.prepare(`
         UPDATE intake_jobs SET state = 'queued', attempts = 0, next_retry_at = NULL, last_error = NULL,
-          last_edited = COALESCE(?, last_edited), updated_at = ?
+          priority = MAX(priority, ?), last_edited = COALESCE(?, last_edited), updated_at = ?
         WHERE version_key = ?
-      `).run(input.last_edited ?? null, nowIso, input.version_key)
+      `).run(priority, input.last_edited ?? null, nowIso, input.version_key)
       return { inserted: true, job: this.intakeJob(input.version_key)! }
     }
     const inserted = this.db.prepare(`
       INSERT INTO intake_jobs (
         version_key, card_key, review_cycle_id, packet_version, text_version, comments_hash,
-        last_edited, state, attempts, quota_pauses, follow_up_day, next_retry_at, last_error, inspector_tokens, second_look_tokens, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, NULL, NULL, NULL, 0, 0, ?, ?)
+        last_edited, state, attempts, quota_pauses, priority, follow_up_day, next_retry_at, last_error, inspector_tokens, second_look_tokens, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, ?, NULL, NULL, NULL, 0, 0, ?, ?)
       ON CONFLICT(version_key) DO NOTHING
     `).run(
       input.version_key, input.card_key, input.review_cycle_id, input.packet_version, input.text_version,
-      input.comments_hash, input.last_edited ?? null, nowIso, nowIso,
+      input.comments_hash, input.last_edited ?? null, priority, nowIso, nowIso,
     ).changes === 1
     return { inserted, job: this.intakeJob(input.version_key)! }
   }
 
-  claimNextIntakeJob(nowIso = new Date().toISOString()): IntakeJobRecord | null {
+  claimNextIntakeJob(nowIso = new Date().toISOString(), reviewsPerHour?: number): IntakeJobRecord | null {
     const pausedUntil = this.getQuotaPausedUntil()
     if (pausedUntil && pausedUntil > nowIso) return null
     if (pausedUntil && pausedUntil <= nowIso) this.setQuotaPausedUntil(null)
+    if (typeof reviewsPerHour === 'number') {
+      if (reviewsPerHour <= 0) return null
+      if (this.nextHourlySlotAt(reviewsPerHour, nowIso) !== null) return null
+    }
     const running = this.db.prepare("SELECT version_key FROM intake_jobs WHERE state = 'running' LIMIT 1").get()
     if (running) return null
     const candidate = this.db.prepare(`
       SELECT * FROM intake_jobs
       WHERE state = 'queued' OR (state = 'retry_wait' AND (next_retry_at IS NULL OR next_retry_at <= ?))
-      ORDER BY created_at ASC, rowid ASC LIMIT 1
+      ORDER BY priority DESC, created_at ASC, rowid ASC LIMIT 1
     `).get(nowIso) as IntakeJobRecord | undefined
     if (!candidate) return null
     const updated = this.db.prepare(`
       UPDATE intake_jobs SET state = 'running', attempts = attempts + 1, next_retry_at = NULL, updated_at = ?
       WHERE version_key = ? AND state IN ('queued', 'retry_wait')
     `).run(nowIso, candidate.version_key)
-    return updated.changes === 1 ? this.intakeJob(candidate.version_key) : null
+    if (updated.changes !== 1) return null
+    this.db.prepare('INSERT INTO intake_hourly_log (card_key, version_key, started_at) VALUES (?, ?, ?)')
+      .run(candidate.card_key, candidate.version_key, nowIso)
+    return this.intakeJob(candidate.version_key)
   }
 
   markIntakeJobRunning(versionKey: string, nowIso = new Date().toISOString()): IntakeJobRecord | null {
@@ -684,7 +728,7 @@ export class TinsnipsStore {
     return row ?? null
   }
 
-  /** Saves one Snip request per card result version; sending it twice keeps one request. */
+  /** Saves one Snip request per card result version; retrying a fallback resets it to preparing cleanly. */
   saveSnipRequest(record: TinsnipsSnipAnswer & { packet_version?: string | null }): TinsnipsSnipAnswer {
     const existing = this.snipRequest(record.card_key, record.review_cycle_id, record.result_version)
     if (existing) {
@@ -693,6 +737,14 @@ export class TinsnipsStore {
           UPDATE snip_requests SET packet_version = COALESCE(packet_version, ?)
           WHERE card_key = ? AND review_cycle_id = ? AND result_version = ?
         `).run(record.packet_version, record.card_key, record.review_cycle_id, record.result_version)
+      }
+      if (existing.state === 'fallback' && record.state === 'preparing') {
+        this.db.prepare(`
+          UPDATE snip_requests SET state = 'preparing', fallback_line = NULL, requested_at = ?,
+            packet_version = COALESCE(?, packet_version)
+          WHERE card_key = ? AND review_cycle_id = ? AND result_version = ?
+        `).run(record.requested_at, record.packet_version ?? null, record.card_key, record.review_cycle_id, record.result_version)
+        return this.snipRequest(record.card_key, record.review_cycle_id, record.result_version)!
       }
       if (record.state === 'ready' && existing.state !== 'ready') {
         this.markSnipReady(record.card_key, record.review_cycle_id, record.result_version)
@@ -728,8 +780,8 @@ export class TinsnipsStore {
     `).run(fallbackLine, cardKey, reviewCycleId, resultVersion)
   }
 
-  clipJobKey(cardKey: string, reviewCycleId: string, resultVersion: string): string {
-    return createHash('sha256').update(JSON.stringify([cardKey, reviewCycleId, resultVersion])).digest('hex')
+  clipJobKey(cardKey: string, reviewCycleId: string, packetVersion: string, resultVersion: string): string {
+    return createHash('sha256').update(JSON.stringify([cardKey, reviewCycleId, packetVersion, resultVersion])).digest('hex')
   }
 
   resetRunningClipJobs(nowIso = new Date().toISOString()): number {
@@ -749,9 +801,17 @@ export class TinsnipsStore {
   }): ClipJobRecord {
     const nowIso = input.nowIso ?? new Date().toISOString()
     const dayKey = nowIso.slice(0, 10)
-    const jobKey = this.clipJobKey(input.card_key, input.review_cycle_id, input.result_version)
+    const jobKey = this.clipJobKey(input.card_key, input.review_cycle_id, input.packet_version, input.result_version)
     const existing = this.clipJob(jobKey)
     if (existing) {
+      if (existing.state === 'written_fallback') {
+        this.db.prepare(`
+          UPDATE clip_jobs SET state = 'queued', attempts = 0, next_retry_at = NULL, error = NULL, fallback_line = NULL,
+            priority = MAX(priority, ?), updated_at = ?
+          WHERE job_key = ?
+        `).run(input.priority ?? 0, nowIso, jobKey)
+        return this.clipJob(jobKey)!
+      }
       if ((input.priority ?? 0) > existing.priority) {
         this.db.prepare(`UPDATE clip_jobs SET priority = ?, updated_at = ? WHERE job_key = ?`).run(input.priority ?? 0, nowIso, jobKey)
         return this.clipJob(jobKey)!
@@ -774,7 +834,11 @@ export class TinsnipsStore {
   }
 
   clipJobForVersion(cardKey: string, reviewCycleId: string, resultVersion: string): ClipJobRecord | null {
-    return this.clipJob(this.clipJobKey(cardKey, reviewCycleId, resultVersion))
+    const row = this.db.prepare(`
+      SELECT * FROM clip_jobs WHERE card_key = ? AND review_cycle_id = ? AND result_version = ?
+      ORDER BY updated_at DESC, rowid DESC LIMIT 1
+    `).get(cardKey, reviewCycleId, resultVersion) as ClipJobRecord | undefined
+    return row ?? null
   }
 
   nextRunnableClipJob(todayKey: string, limit: number, nowIso = new Date().toISOString()): ClipJobRecord | null {
@@ -835,13 +899,19 @@ export class TinsnipsStore {
     this.db.prepare(`DELETE FROM clip_jobs WHERE job_key = ?`).run(jobKey)
   }
 
-  requeueClipJob(jobKey: string, error: string, tokens?: { input: number; output: number; cached?: number; total: number }, nowIso = new Date().toISOString()) {
+  requeueClipJob(
+    jobKey: string,
+    error: string,
+    tokens?: { input: number; output: number; cached?: number; total: number },
+    nowIso = new Date().toISOString(),
+    nextRetryAt: string | null = null,
+  ) {
     this.db.prepare(`
-      UPDATE clip_jobs SET state = 'queued', error = ?,
+      UPDATE clip_jobs SET state = 'queued', next_retry_at = ?, error = ?,
         tokens_input = tokens_input + ?, tokens_output = tokens_output + ?, tokens_cached = tokens_cached + ?, tokens_total = tokens_total + ?,
         updated_at = ?
       WHERE job_key = ?
-    `).run(error, tokens?.input ?? 0, tokens?.output ?? 0, tokens?.cached ?? 0, tokens?.total ?? 0, nowIso, jobKey)
+    `).run(nextRetryAt, error, tokens?.input ?? 0, tokens?.output ?? 0, tokens?.cached ?? 0, tokens?.total ?? 0, nowIso, jobKey)
   }
 
   completeClipJob(input: {

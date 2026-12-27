@@ -639,6 +639,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     let ranJobs = 0
     const worker = new IntakeWorker(source, store, {
       root: dir,
+      reviewsPerHour: 500,
       runInspector: async (_s, _t, p) => {
         ranJobs++
         return makeVerdict(p)
