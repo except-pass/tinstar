@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SequenceView } from '../../src/tinsnips/player/formats/SequenceView'
 import type { SequenceBlock } from '../../src/tinsnips/presentation'
+import { topicVisual } from '../../src/tinsnips/review/queue'
 import { readCachedQueue, writeCachedQueue } from '../../src/tinsnips/review/queueCache'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 import { readSnipRequests, writeSnipRequests } from '../../src/tinsnips/review/snipRequests'
@@ -81,17 +82,35 @@ function makeRow(id: string, title: string, overrides: Partial<QueueCard> = {}):
   }
 }
 
+function makeQueue(topics: QueueAnswer['topics'], cards: QueueCard[]): QueueAnswer {
+  return {
+    snapshotId: 'snap-j',
+    sample: false,
+    liveActionsEnabled: true,
+    liveActionsNotice: null,
+    counts: {
+      needs: cards.filter(card => card.group === 'needs_input').length,
+      recommended: cards.filter(card => card.group === 'recommended').length,
+      gathering: cards.filter(card => card.group === 'gathering').length,
+    },
+    cards,
+    topics,
+  }
+}
+
 class PartIClient implements TinSnipsClient {
   readonly sample = false
   queueAnswer: QueueAnswer
+  details: Record<string, CardDetail>
   approveCalls: Array<{ items: ApproveItem[]; purpose: 'single' | 'batch' | 'topic'; opId: string }> = []
   makeSnipCalls: MakeSnipInput[] = []
   onLoadQueue?: () => Promise<QueueAnswer>
   onMakeSnip?: (input: MakeSnipInput) => Promise<{ state: 'preparing' | 'ready' | 'fallback' }>
   onApprove?: (items: ApproveItem[], purpose: 'single' | 'batch' | 'topic', intent: ApproveIntent, onProgress?: (progress: ApproveProgress) => void) => Promise<CardReceipt[]>
 
-  constructor(queueAnswer: QueueAnswer) {
+  constructor(queueAnswer: QueueAnswer, details: Record<string, CardDetail> = {}) {
     this.queueAnswer = queueAnswer
+    this.details = details
   }
 
   async loadQueue(): Promise<QueueAnswer> {
@@ -100,6 +119,8 @@ class PartIClient implements TinSnipsClient {
   }
 
   async loadCard(cardId: string): Promise<CardAnswer> {
+    const custom = this.details[cardId]
+    if (custom) return { card: structuredClone(custom) }
     return { card: makeDetail(cardId, `Detail for ${cardId}`) }
   }
 
@@ -394,5 +415,180 @@ describe('Part I UI repairs', () => {
     expect(screen.getByText('Proof')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '0:04' }))
     expect(onSeek).toHaveBeenCalledWith(4.5)
+  })
+
+  it('J1: keeps the plain result sentence in lead and puts fallbackLine in subtitle below it', async () => {
+    const plainTitle = 'Export downloads keep the header row intact.'
+    const row = makeRow('DEMO-941', 'Raw Jira title J1', {
+      topic: null,
+      topicName: 'Checkout',
+      group: 'needs_input',
+      line: plainTitle,
+      hasClip: false,
+      snipState: 'fallback',
+      fallbackLine: 'A clip could not be made for this change.',
+    })
+    const detail = makeDetail('DEMO-941', 'Raw Jira title J1')
+    detail.topicName = 'Checkout'
+    detail.line = plainTitle
+    detail.snipState = 'fallback'
+    detail.fallbackLine = 'A clip could not be made for this change.'
+    detail.ownerNote = null
+    detail.finding = {
+      ...detail.finding,
+      form: 'recommend',
+      observation: 'All downloaded CSV headers stay unchanged across locales.',
+    }
+
+    const client = new PartIClient(makeQueue([], [row]), { 'DEMO-941': detail })
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(plainTitle) }))
+
+    const dialog = await screen.findByRole('dialog', { name: plainTitle })
+    expect(dialog.querySelector('.lead')?.textContent).toBe('All downloaded CSV headers stay unchanged across locales.')
+    expect(dialog.querySelector('.subtitle.fallback-line')?.textContent).toBe('A clip could not be made for this change.')
+  })
+
+  it('J2: keeps the card plain sentence consistently across Bulk, Make Snip, clip ready, unticking, open detail, and reload', async () => {
+    const snipLine = 'Saved filter resets only when Clear is tapped.'
+    const untickedLine = 'Search box keeps focus after submitting a query.'
+    const bulkSnip = makeTopicCard('DEMO-942', 'Jira summary for snip card', 'Checkout')
+    bulkSnip.line = snipLine
+    const bulkTicked = makeTopicCard('DEMO-943', 'Jira summary for ticked card', 'Checkout')
+    bulkTicked.line = 'Pagination keeps page size after filter change.'
+    const bulkUnticked = makeTopicCard('DEMO-944', 'Jira summary for unticked card', 'Checkout')
+    bulkUnticked.line = untickedLine
+
+    const snipDetail = makeDetail('DEMO-942', 'Jira summary for snip card')
+    snipDetail.line = snipLine
+    snipDetail.preparedTitle = 'Jira summary clip name'
+    snipDetail.topicName = 'Checkout'
+    snipDetail.ownerNote = { askedFor: 'Filter reset', got: snipLine, notPerfect: null, question: '', more: '' }
+    snipDetail.finding = { ...snipDetail.finding, form: 'recommend', observation: snipLine }
+
+    const untickedDetail = makeDetail('DEMO-944', 'Jira summary for unticked card')
+    untickedDetail.line = untickedLine
+    untickedDetail.topicName = 'Checkout'
+
+    let currentQueue = makeQueue([{ name: 'Checkout', cards: [bulkSnip, bulkTicked, bulkUnticked] }], [])
+    const client1 = new PartIClient(currentQueue, { 'DEMO-942': snipDetail, 'DEMO-944': untickedDetail })
+    client1.onLoadQueue = async () => structuredClone(currentQueue)
+
+    const first = render(<TinSnipsApp client={client1} />)
+    const rowSnip = await screen.findByText(snipLine)
+    expect(screen.queryByText('Jira summary for snip card')).toBeNull()
+
+    // Make Snip -> Preparing uses the same plain sentence
+    fireEvent.click(within(rowSnip.closest('.row')! as HTMLElement).getByRole('button', { name: 'Make Snip' }))
+    fireEvent.click(screen.getByRole('button', { name: /^Preparing/ }))
+    expect(screen.getByText(snipLine)).toBeInTheDocument()
+    expect(screen.queryByText('Jira summary for snip card')).toBeNull()
+
+    // Untick DEMO-944 and accept DEMO-943 -> DEMO-944 moves to Individual with the plain sentence
+    fireEvent.click(screen.getByRole('button', { name: /^Bulk/ }))
+    const untickedCheckbox = screen.getByRole('checkbox', { name: new RegExp(untickedLine) })
+    fireEvent.click(untickedCheckbox)
+    fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
+
+    // Server later delivers ready clip for DEMO-942 + DEMO-944 remaining; reload tab
+    const readyRow = makeRow('DEMO-942', 'Jira summary for snip card', {
+      topic: null,
+      group: 'needs_input',
+      line: snipLine,
+      preparedTitle: 'Jira summary clip name',
+      hasClip: true,
+      snipState: 'ready',
+      topicName: 'Checkout',
+    })
+    const untickedRow = makeRow('DEMO-944', 'Jira summary for unticked card', {
+      topic: null,
+      group: 'needs_input',
+      line: untickedLine,
+      topicName: 'Checkout',
+    })
+    currentQueue = makeQueue([], [readyRow, untickedRow])
+    first.unmount()
+
+    const client2 = new PartIClient(currentQueue, { 'DEMO-942': snipDetail, 'DEMO-944': untickedDetail })
+    render(<TinSnipsApp client={client2} />)
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    expect(screen.getByText(snipLine)).toBeInTheDocument()
+    expect(screen.getByText(untickedLine)).toBeInTheDocument()
+    expect(screen.queryByText('Jira summary for snip card')).toBeNull()
+    expect(screen.queryByText('Jira summary for unticked card')).toBeNull()
+
+    // Open DEMO-942: crumb shows <ID> · <Topic>, title shows plain sentence, identical sentence is shown only once
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(snipLine) }))
+    const dialog = await screen.findByRole('dialog', { name: snipLine })
+    expect(within(dialog).getByText('DEMO-942 · Checkout')).toBeInTheDocument()
+    expect(within(dialog).getByRole('heading', { name: snipLine })).toBeInTheDocument()
+    expect(within(dialog).getAllByText(snipLine)).toHaveLength(1)
+  })
+
+  it('J3: keeps session N of M accepted in sessionStorage across reload while a new tab starts fresh', async () => {
+    const bulkCards = [1, 2].map(n => makeTopicCard(`DEMO-95${n}`, `Card 95${n}`, 'Checkout'))
+    const indivCards = [3, 4, 5, 6].map(n => makeRow(`DEMO-95${n}`, `Individual line 95${n}`, { topic: null, group: 'needs_input', line: `Individual line 95${n}` }))
+    let serverQueue = makeQueue([{ name: 'Checkout', cards: bulkCards }], indivCards)
+
+    const client1 = new PartIClient(serverQueue)
+    client1.onLoadQueue = async () => structuredClone(serverQueue)
+    const first = render(<TinSnipsApp client={client1} />)
+
+    expect(await screen.findByText('0 of 6 accepted · 0 saving')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Accept 2 cards' }))
+    await waitFor(() => expect(screen.getByText('2 of 6 accepted · 0 saving')).toBeInTheDocument())
+    expect(localStorage.getItem('tinsnips.acceptedToday')).toBeNull()
+
+    // Simulate server returning only the remaining 4 cards (or 3 if one left); reload in SAME tab keeps 2 of 6
+    serverQueue = makeQueue([], indivCards.slice(0, 3))
+    first.unmount()
+
+    const client2 = new PartIClient(serverQueue)
+    render(<TinSnipsApp client={client2} />)
+    expect(await screen.findByText('2 of 6 accepted · 0 saving')).toBeInTheDocument()
+    cleanup()
+
+    // New tab has clean sessionStorage -> starts at 0 of remaining queue total
+    sessionStorage.clear()
+    const client3 = new PartIClient(serverQueue)
+    render(<TinSnipsApp client={client3} />)
+    expect(await screen.findByText('0 of 3 accepted · 0 saving')).toBeInTheDocument()
+  })
+
+  it('J4: never renders "No destination recorded." and explains plainly why Accept card is off', async () => {
+    const row = makeRow('DEMO-961', 'Missing next Jira step card', {
+      topic: null,
+      group: 'needs_input',
+      line: 'Checks finished without a next Jira column.',
+      destination: null,
+    })
+    const detail = makeDetail('DEMO-961', 'Missing next Jira step card')
+    detail.line = 'Checks finished without a next Jira column.'
+    detail.destination = null
+    detail.approvalBlocker = null
+
+    const client = new PartIClient(makeQueue([], [row]), { 'DEMO-961': detail })
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Checks finished without a next Jira column/ }))
+
+    expect(await screen.findByRole('dialog')).toBeInTheDocument()
+    expect(screen.queryByText(/No destination recorded/i)).toBeNull()
+    expect(screen.getByText('Accept card is off because the next Jira step is missing.')).toBeInTheDocument()
+  })
+
+  it('J5: assigns deterministic non-grey prototype icon+colour pairs to unmatched topic names', () => {
+    const prototypePairs = new Set(['cloud:#87c4ff', 'bolt:#ffd180', 'phone:#bba5ff'])
+    const names = ['Billing ledger', 'Onboarding tour', 'Audit trail', 'Dispatch rules', 'Support notes', 'Shift handoff']
+    const assigned = names.map(name => topicVisual(name))
+
+    for (let i = 0; i < names.length; i += 1) {
+      const pair = assigned[i]!
+      expect(pair.color).not.toBe('#abb4c2')
+      expect(prototypePairs.has(`${pair.icon}:${pair.color}`)).toBe(true)
+      expect(topicVisual(names[i]!)).toEqual(pair)
+    }
+    expect(new Set(assigned.map(p => `${p.icon}:${p.color}`)).size).toBeGreaterThan(1)
   })
 })

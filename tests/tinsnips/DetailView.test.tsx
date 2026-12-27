@@ -76,10 +76,11 @@ describe('TinSnips detail screen', () => {
       onRefreshEvidence: vi.fn(), onLeaveForEvidence: vi.fn(), onRestoreUsed: vi.fn(),
     }
 
-    // 1. Prefers topicLine when present.
+    // 1. Shows the plain sentence as consistent title and ownerNote.got once under it.
     const { rerender } = render(<DetailView {...props} card={written} topicLine="Line shown in topic list." />)
-    expect(screen.getByText('Line shown in topic list.')).toBeInTheDocument()
-    expect(screen.getByText('You got')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Line shown in topic list.' })).toBeInTheDocument()
+    expect(screen.getAllByText('Got line from owner note.')).toHaveLength(1)
+    expect(screen.queryByText('You got')).toBeNull()
 
     // 2. Falls back to ownerNote.got without showing You got twice.
     rerender(<DetailView {...props} card={written} topicLine={null} />)

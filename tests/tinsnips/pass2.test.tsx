@@ -790,8 +790,8 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     fireEvent.click(screen.getByRole('button', { name: /Summary sentence from the queue/ }))
 
     const dialog = await screen.findByRole('dialog', { name: 'Loading card' })
-    expect(within(dialog).getByRole('heading', { name: 'First individual card' })).toBeInTheDocument()
-    expect(within(dialog).getByText('Summary sentence from the queue.')).toBeInTheDocument()
+    expect(within(dialog).getByRole('heading', { name: 'Summary sentence from the queue.' })).toBeInTheDocument()
+    expect(within(dialog).getAllByText('Summary sentence from the queue.')).toHaveLength(1)
     expect(within(dialog).queryByRole('button', { name: 'Next card' })).toBeNull()
 
     fireEvent.click(within(dialog).getByRole('button', { name: 'Skip' }))

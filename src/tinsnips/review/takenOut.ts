@@ -70,7 +70,7 @@ export function withTakenOut(answer: QueueAnswer, taken: TakenOut): QueueAnswer 
 /** The card as the owner knows it from the topic: the approved line, and no words about an Inspector result. */
 export function takenOutDetail(card: CardDetail, { line, destination }: TopicCard): CardDetail {
   return {
-    ...card, title: line, preparedTitle: null, gathering: false, stale: false, destination, batchEligible: false, approvalText: null, approvalBlocker: null,
+    ...card, title: line, line, preparedTitle: null, gathering: false, stale: false, destination, batchEligible: false, approvalText: null, approvalBlocker: null,
     // The line is the title already.
     ownerNote: { askedFor: card.askedFor === 'Not recorded' ? '' : card.askedFor, got: '', notPerfect: null, question: '', more: '' },
     criteria: card.criteria.map(item => ({ ...item, independentResult: '', statusLabel: '', gap: null,

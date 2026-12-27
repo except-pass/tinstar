@@ -767,10 +767,16 @@ function stripFrameSuffix(filename: string): string {
   return filename.replace(/\s*\(frame @ [^)]+\)\s*$/i, '').trim()
 }
 
+function looksLikeBuildVersion(value: string): boolean {
+  if (isUnstatedBuildRevision(value)) return false
+  if (/^(?=.*\d)[0-9a-f]{7,40}$/i.test(value)) return true
+  return /\d/.test(value)
+}
+
 function extractCommitOrBuildFromText(text: string): string | null {
-  const labeled = /\b(?:build(?:_revision)?|revision|commit|sha)\s*[:=#@]?\s*([A-Za-z0-9._/-]{4,64})\b/i.exec(text)
-  if (labeled?.[1] && !isUnstatedBuildRevision(labeled[1]) && !/^(?:is|was|are|were|the|unknown|none|null)$/i.test(labeled[1])) {
-    return labeled[1]
+  for (const match of text.matchAll(/\b(?:build(?:_revision)?|revision|commit|sha)\s*[:=#@]?\s*([A-Za-z0-9._/-]{4,64})\b/gi)) {
+    const value = match[1]
+    if (value && looksLikeBuildVersion(value)) return value
   }
   const commit = /\b(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-f])[0-9a-f]{7,40}\b/i.exec(text)
   return commit?.[0] ?? null

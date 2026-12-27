@@ -610,4 +610,171 @@ describe('Part I server invariants', () => {
       criteria: [{ criterion_id: oneCritId, confirmed: true }],
     })).toBe(true)
   })
+
+  it('keeps build unreported for prose phrases like build passed / the build shows / commit message while keeping real versions', async () => {
+    const nonVersionPhrases = [
+      'Everything in the build passed.',
+      'Screenshot from the build shows the updated drawer.',
+      'Check the latest commit message.',
+    ]
+    for (const phrase of nonVersionPhrases) {
+      const pkt = makePacket('DEMO-912', 'Attachment prose phrase does not invent a build version')
+      pkt.build = { ...pkt.build, revision: 'cur999c', source_kind: 'commit', source_url: null }
+      const critId = pkt.plan[0]!.criterion_id
+      pkt.evidence = [{
+        evidence_id: 'att-phrase',
+        criterion_ids: [critId],
+        role: 'worker',
+        environment: 'dev',
+        reported_by: 'worker-alex',
+        captured_at: '2026-12-27T01:55:00Z',
+        build_revision: 'unreported',
+        source: { kind: 'jira_attachment', id: 'att-phrase', url: null },
+        access: { status: 'available', reason: null },
+        media: [{ kind: 'file', url: null, caption: 'proof-note.txt' }],
+        observation: phrase,
+      }]
+
+      const opened: ReviewPacket['evidence'] = []
+      const verdict = await reviewSinglePacket({
+        packet: pkt,
+        allowUnstatedBuildProof: true,
+        cardDescription: `proof-note.txt: ${phrase}`,
+        recentComments: [{ id: 'c-1', created_at: '2026-12-27T01:56:00Z', body: `proof-note.txt — ${phrase}` }],
+        attachedTextFiles: [{
+          attachmentId: 'att-phrase',
+          number: 1,
+          filename: 'proof-note.txt',
+          createdAt: null,
+          author: null,
+          bytes: phrase.length,
+          totalChars: phrase.length,
+          shownChars: phrase.length,
+          truncatedNotice: null,
+          content: phrase,
+          evidenceId: 'att-phrase',
+        }],
+      }, {
+        independentCheck: async input => {
+          opened.push(...input.packet.evidence.filter(e => e.reported_by.startsWith('inspector:')))
+          return null
+        },
+        invokeModel: async () => ({
+          problem: null,
+          asked_for: null,
+          falsifying_tests: [
+            { criterion_id: critId, hypothesis: 'Fails', check_attempted: 'Read note', result: 'confirmed_true', evidence_ids: ['att-phrase'], note: 'Verified' },
+          ],
+          findings: [{
+            criterion_id: critId,
+            state: 'pass',
+            basis: 'independent',
+            evidence_ids: ['att-phrase'],
+            opened_proof: 'Confirmed from note',
+            needs_browser: false,
+            disclosed: 'none',
+            waiver_source: null,
+            follow_up_card: null,
+            follow_up_status: null,
+            remaining_gap: null,
+            action_beyond_owner_words: null,
+            owner_decision_ref: null,
+            note: 'Confirmed from note.',
+          }],
+          omitted_criteria_caught: [],
+          omitted_sources: [],
+          proposed_action: 'accept',
+          doubt: false,
+          question_for: null,
+          question_kind: null,
+          open_question: null,
+          needs_release: false,
+          short_reason: 'Checked note',
+          exact_consequence: '',
+          key_question: null,
+          proposed_next_action: null,
+          playbook_refs_used: [],
+          prompt_injection_detected: false,
+          topic: 'Checkout',
+          line: 'Checks attachment build phrase handling.',
+          card_kind: 'simple',
+        }),
+      })
+      const att = opened.find(e => e.evidence_id === 'opened-att-phrase')!
+      expect(att.build_revision).toBe('unreported')
+      expect(verdict.findings.find(f => f.criterion_id === critId)?.state).toBe('pass')
+    }
+
+    const versionPhrases: Array<[string, string]> = [
+      ['Measured on build v2.3 in staging.', 'v2.3'],
+      ['Tested against revision rc.45.', 'rc.45'],
+      ['Verified in build 1234.', '1234'],
+      ['Tested commit a1b2c3d cleanly.', 'a1b2c3d'],
+    ]
+    for (const [phrase, expected] of versionPhrases) {
+      const pkt = makePacket('DEMO-913', 'Attachment labelled version extraction')
+      pkt.build = { ...pkt.build, revision: 'cur999c', source_kind: 'commit', source_url: null }
+      const critId = pkt.plan[0]!.criterion_id
+      pkt.evidence = [{
+        evidence_id: 'att-ver',
+        criterion_ids: [critId],
+        role: 'worker',
+        environment: 'dev',
+        reported_by: 'worker-alex',
+        captured_at: '2026-12-27T01:55:00Z',
+        build_revision: 'unreported',
+        source: { kind: 'jira_attachment', id: 'att-ver', url: null },
+        access: { status: 'available', reason: null },
+        media: [{ kind: 'file', url: null, caption: 'version-note.txt' }],
+      }]
+
+      const opened: ReviewPacket['evidence'] = []
+      await reviewSinglePacket({
+        packet: pkt,
+        attachedTextFiles: [{
+          attachmentId: 'att-ver',
+          number: 1,
+          filename: 'version-note.txt',
+          createdAt: null,
+          author: null,
+          bytes: phrase.length,
+          totalChars: phrase.length,
+          shownChars: phrase.length,
+          truncatedNotice: null,
+          content: phrase,
+          evidenceId: 'att-ver',
+        }],
+      }, {
+        independentCheck: async input => {
+          opened.push(...input.packet.evidence.filter(e => e.reported_by.startsWith('inspector:')))
+          return null
+        },
+        invokeModel: async () => ({
+          problem: null,
+          asked_for: null,
+          falsifying_tests: [],
+          findings: [],
+          omitted_criteria_caught: [],
+          omitted_sources: [],
+          proposed_action: 'gathering',
+          doubt: false,
+          question_for: null,
+          question_kind: null,
+          open_question: null,
+          needs_release: false,
+          short_reason: 'Check version',
+          exact_consequence: '',
+          key_question: null,
+          proposed_next_action: null,
+          playbook_refs_used: [],
+          prompt_injection_detected: false,
+          topic: 'Checkout',
+          line: 'Checks attachment version extraction.',
+          card_kind: 'simple',
+        }),
+      })
+      const att = opened.find(e => e.evidence_id === 'opened-att-ver')!
+      expect(att.build_revision).toBe(expected)
+    }
+  })
 })

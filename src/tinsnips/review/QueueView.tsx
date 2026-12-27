@@ -1,5 +1,6 @@
+import { useEffect } from 'react'
 import { ProtoIcon } from './icons'
-import { bulkGroups, individualCards, preparingCards, topicVisual } from './queue'
+import { bulkGroups, cardDisplayTitle, individualCards, preparingCards, topicVisual } from './queue'
 import type { QueueAnswer, QueueCard, TopicCard, TopicGroup } from './types'
 
 export type QueueTab = 'bulk' | 'single' | 'prep'
@@ -16,6 +17,8 @@ interface QueueViewProps {
   tab: QueueTab
   onTab: (tab: QueueTab) => void
   acceptedCount: number
+  sessionTotalCount?: number
+  onSessionTotalChange?: (total: number) => void
   savingCount: number
   savingCardIds?: ReadonlySet<string>
   acceptedCardIds?: ReadonlySet<string>
@@ -41,6 +44,8 @@ export function QueueView({
   tab,
   onTab,
   acceptedCount,
+  sessionTotalCount = 0,
+  onSessionTotalChange,
   savingCount,
   savingCardIds,
   acceptedCardIds,
@@ -97,7 +102,13 @@ export function QueueView({
       .filter(item => item.onRetry && !allShownIds.has(item.cardId) && !savingSet.has(item.cardId) && !acceptedIdSet.has(item.cardId))
       .map(item => item.cardId),
   ).size
-  const totalCount = acceptedCount + savingCount + uncountedFailed + visibleIds.size
+  const liveTotalCount = acceptedCount + savingCount + uncountedFailed + visibleIds.size
+  const totalCount = Math.max(liveTotalCount, sessionTotalCount)
+  useEffect(() => {
+    if (onSessionTotalChange && liveTotalCount > sessionTotalCount) {
+      onSessionTotalChange(liveTotalCount)
+    }
+  }, [liveTotalCount, sessionTotalCount, onSessionTotalChange])
   const liveOff = !answer.sample && !answer.liveActionsEnabled && (bulkCount > 0 || individualList.length > 0)
 
   const emptyMessage = tab === 'prep'
@@ -244,7 +255,7 @@ export function QueueView({
           </>
         ) : tab === 'single' && individualList.length > 0 ? (
           individualList.map(card => {
-            const title = card.preparedTitle ?? card.title
+            const title = cardDisplayTitle(card)
             const hasClip = Boolean(card.hasClip || card.snipState === 'ready')
             const busy = Boolean(card.skipId && restoring.includes(card.skipId))
             const fallbackRetryBar = Boolean(card.snipState === 'fallback' && card.fallbackLine && onRetrySnip)
@@ -285,7 +296,7 @@ export function QueueView({
                   <ProtoIcon id="play" />
                 </span>
                 <span className="grow">
-                  {card.preparedTitle ?? card.title}
+                  {cardDisplayTitle(card)}
                   <br />
                   <small>{card.id} · Preparing…</small>
                 </span>

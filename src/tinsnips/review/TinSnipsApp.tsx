@@ -12,8 +12,11 @@ import {
   hiddenDecisionIds,
   readAcceptedToday,
   readPendingDecisions,
+  readSessionTotal,
   reconcileSaved,
   recordAcceptedToday,
+  recordSessionGone,
+  recordSessionTotal,
   savingDecisions,
   savingSummary,
   selectionVersion,
@@ -24,7 +27,7 @@ import {
 } from './pendingDecisions'
 import { ContextAnchor } from './links'
 import { QueueView, type FailedSaveNotice, type QueueTab } from './QueueView'
-import { bulkGroups, individualCards, needsInput, preparingCards, recommended, refreshFlow, reviewFlow } from './queue'
+import { bulkGroups, cardDisplayTitle, individualCards, needsInput, preparingCards, recommended, refreshFlow, reviewFlow } from './queue'
 import { clearCachedQueue, readCachedQueue, writeCachedQueue } from './queueCache'
 import { clearReturnState, loadReturnState, readingPlace, saveReturnState } from './returnState'
 import {
@@ -196,6 +199,14 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const [failedSnips, setFailedSnips] = useState<Record<string, SnipRequestEntry>>({})
   const [acceptedToday, setAcceptedToday] = useState<string[]>(() => readAcceptedToday(client.sample))
   const acceptedRef = useRef(acceptedToday)
+  const [sessionTotal, setSessionTotal] = useState<number>(() => readSessionTotal(client.sample))
+  useEffect(() => {
+    setSessionTotal(readSessionTotal(client.sample))
+  }, [client])
+  const updateSessionTotal = useCallback((total: number) => {
+    const next = recordSessionTotal(client.sample, total)
+    setSessionTotal(prev => Math.max(prev, next))
+  }, [client.sample])
   const [acceptedThisVisit, setAcceptedThisVisit] = useState(() => readAcceptedThisVisit(client.sample))
   const updateAcceptedThisVisit = useCallback((value: boolean) => {
     setAcceptedThisVisit(value)
@@ -276,6 +287,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     })
   }
   const [pending, setPending] = useState<PendingDecision[]>(() => readPendingDecisions(client.sample))
+  useEffect(() => {
+    const goneIds = pending.filter(entry => entry.state === 'failed' && entry.failureKind === 'gone').map(entry => entry.cardId)
+    if (!goneIds.length) return
+    setSessionTotal(recordSessionGone(client.sample, goneIds))
+  }, [pending, client.sample])
   const navigation = useRef(0)
   const [persisted, setPersisted] = useState(true)
   const pendingRef = useRef(pending)
@@ -370,9 +386,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
 
   const fromTopic = Boolean(current && taken[current.id])
   const currentTopicCard = fromTopic ? topicCard(queue, current?.id) : undefined
-  const savedLine = current ? taken[current.id]?.line : undefined
+  const savedLine = current ? (taken[current.id]?.line ?? snipRequests[current.id]?.line ?? current.line ?? undefined) : undefined
   const detail = useMemo(() => loaded && currentTopicCard?.id === loaded.id ? takenOutDetail(loaded, currentTopicCard)
-    : loaded && savedLine && loaded.id === current?.id ? { ...loaded, title: savedLine } : loaded, [loaded, currentTopicCard, savedLine, current?.id])
+    : loaded && savedLine && loaded.id === current?.id ? { ...loaded, line: savedLine, title: savedLine, preparedTitle: null } : loaded, [loaded, currentTopicCard, savedLine, current?.id])
   const rereadNotice = !fromTopic || currentTopicCard ? null
     : queue?.topicUnread?.some(card => card.id === current?.id) ? 'This card could not be read just now. The page tries again.'
     : 'This card is being read again.'
@@ -1595,14 +1611,14 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     if (!liveQueue || !detail || !current || !detailReady || detail.id !== current.id) return
     if (!actionsEnabled || detail.gathering || detail.stale || detail.hold) return
     if (!detail.destination) {
-      setCardError(detail.finding.questionIncomplete ? QUESTION_INCOMPLETE : 'No destination is recorded.')
+      setCardError(detail.finding.questionIncomplete ? QUESTION_INCOMPLETE : (detail.approvalBlocker ?? 'Accept card is off because the next Jira step is missing.'))
       return
     }
     if (!guardSend()) return
     updateAcceptedThisVisit(true)
     const frozen: PendingDecision = {
       cardId: detail.id,
-      cardTitle: savedLine ?? detail.preparedTitle ?? detail.title,
+      cardTitle: cardDisplayTitle({ line: savedLine ?? detail.line, preparedTitle: detail.preparedTitle, title: detail.title }),
       destination: detail.destination,
       sample: liveQueue.sample,
       snapshotId: liveQueue.snapshotId,
@@ -1722,7 +1738,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     const intent: ApproveIntent = { selectionOperationId: operationId, approveOperationId: operationId }
     const frozen: PendingDecision = {
       cardId: current.id,
-      cardTitle: savedLine ?? current.preparedTitle ?? current.title,
+      cardTitle: cardDisplayTitle({ line: savedLine ?? current.line, preparedTitle: current.preparedTitle, title: current.title }),
       destination: 'Skipped',
       action: 'skip',
       skipNote: null,
@@ -1923,6 +1939,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           tab={tab}
           onTab={selectTab}
           acceptedCount={acceptedToday.length}
+          sessionTotalCount={sessionTotal}
+          onSessionTotalChange={updateSessionTotal}
           savingCount={savingCount}
           savingCardIds={savingCardIds}
           acceptedCardIds={acceptedCardIds}
@@ -1970,7 +1988,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       ) : null}
       {current && !detailReady ? (
         <dialog className="reading" ref={node => { if (node && !node.open) node.showModal() }}
-          aria-label={cardError ? savedLine ?? current.preparedTitle ?? current.title : 'Loading card'} onCancel={() => {
+          aria-label={cardError ? cardDisplayTitle({ line: savedLine ?? current.line, preparedTitle: current.preparedTitle, title: current.title }) : 'Loading card'} onCancel={() => {
             closeDetail()
             dropCardHistory()
           }}>
@@ -1991,12 +2009,15 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           {detailPendingBanner}
           {messageList}
           <section className="wrap body">
-            <h2>{savedLine ?? current.title}</h2>
+            <h2>{cardDisplayTitle({ line: savedLine ?? current.line, preparedTitle: current.preparedTitle, title: current.title })}</h2>
             {(() => {
-              const loadingHeading = savedLine ?? current.title
-              const loadingLead = (current.preparedTitle && current.preparedTitle !== loadingHeading)
-                ? current.preparedTitle
-                : (current.line && current.line !== loadingHeading ? current.line : null)
+              const loadingHeading = cardDisplayTitle({ line: savedLine ?? current.line, preparedTitle: current.preparedTitle, title: current.title })
+              const normLoading = (a?: string | null, b?: string | null) =>
+                Boolean(a && b && a.replace(/\s+/g, ' ').replace(/[.!?]+$/, '').trim().toLowerCase()
+                  === b.replace(/\s+/g, ' ').replace(/[.!?]+$/, '').trim().toLowerCase())
+              const loadingLead = (current.line && !normLoading(current.line, loadingHeading))
+                ? current.line
+                : (current.preparedTitle && !normLoading(current.preparedTitle, loadingHeading) ? current.preparedTitle : null)
               return loadingLead ? <p className="lead">{loadingLead}</p> : null
             })()}
             {current.area && current.area !== 'Not recorded' ? (
@@ -2068,7 +2089,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           }}
           onMakeSnip={() => requestMakeSnip(snipEntryFromCard({
             id: detail.id,
-            title: detail.title,
+            title: cardDisplayTitle({ line: current?.line ?? detail.line ?? savedLine, preparedTitle: detail.preparedTitle, title: detail.title }),
+            line: current?.line ?? detail.line ?? savedLine ?? null,
             preparedTitle: detail.preparedTitle,
             cardUrl: detail.cardLink.url,
             destination: detail.destination,

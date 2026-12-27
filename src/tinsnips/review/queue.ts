@@ -9,7 +9,26 @@ export function recommended(cards: QueueCard[]): QueueCard[] {
   return cards.filter((card) => card.group === 'recommended' && card.batchEligible)
 }
 
-/** Maps words in a topic name to prototype icons and colours, with one neutral default. */
+const DEFAULT_TOPIC_VISUALS: ReadonlyArray<{ icon: ProtoIconId; color: string }> = [
+  { icon: 'cloud', color: '#87c4ff' },
+  { icon: 'bolt', color: '#ffd180' },
+  { icon: 'phone', color: '#bba5ff' },
+]
+
+function topicVisualHash(name: string): number {
+  let hash = 0
+  for (let i = 0; i < name.length; i += 1) {
+    hash = (hash * 31 + name.charCodeAt(i)) >>> 0
+  }
+  return hash
+}
+
+/** Picks the card's consistent plain title across Bulk, Individual, Preparing, and Detail. */
+export function cardDisplayTitle(card: { line?: string | null; preparedTitle?: string | null; title: string }): string {
+  return card.line?.trim() || card.preparedTitle?.trim() || card.title
+}
+
+/** Maps words in a topic name to prototype icons and colours, with a deterministic prototype default. */
 export function topicVisual(name: string): { icon: ProtoIconId; color: string } {
   if (/\b(firmware|guardian|inverter|gateway|power|energy|battery|grid|charger|hardware|relay|device)\b/i.test(name)) {
     return { icon: 'bolt', color: '#ffd180' }
@@ -20,7 +39,7 @@ export function topicVisual(name: string): { icon: ProtoIconId; color: string } 
   if (/\b(fleet|portal|cloud|web|api|export|report|site|checkout|sync|server|dashboard)\b/i.test(name)) {
     return { icon: 'cloud', color: '#87c4ff' }
   }
-  return { icon: 'shield', color: '#abb4c2' }
+  return DEFAULT_TOPIC_VISUALS[topicVisualHash(name.trim().toLowerCase()) % DEFAULT_TOPIC_VISUALS.length]!
 }
 
 /** Bulk = authoritative topic groups returned by the server. */

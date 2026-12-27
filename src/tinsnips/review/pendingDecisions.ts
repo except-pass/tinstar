@@ -34,25 +34,72 @@ function localDayKey(now = new Date()): string {
   return `${y}-${m}-${d}`
 }
 
-export function readAcceptedToday(sample: boolean): string[] {
+interface AcceptedSessionRecord {
+  day: string
+  keys: string[]
+  total: number
+  goneIds: string[]
+}
+
+function readAcceptedRecord(sample: boolean): AcceptedSessionRecord {
+  const day = localDayKey()
   try {
-    const parsed: unknown = JSON.parse(localStorage.getItem(acceptedKey(sample)) ?? 'null')
-    if (!parsed || typeof parsed !== 'object') return []
-    const record = parsed as { day?: unknown; keys?: unknown }
-    if (record.day !== localDayKey() || !Array.isArray(record.keys)) return []
-    return record.keys.filter((item): item is string => typeof item === 'string')
+    const parsed: unknown = JSON.parse(sessionStorage.getItem(acceptedKey(sample)) ?? 'null')
+    if (!parsed || typeof parsed !== 'object') return { day, keys: [], total: 0, goneIds: [] }
+    const record = parsed as { day?: unknown; keys?: unknown; total?: unknown; goneIds?: unknown }
+    if (record.day !== day) return { day, keys: [], total: 0, goneIds: [] }
+    const keys = Array.isArray(record.keys) ? record.keys.filter((item): item is string => typeof item === 'string') : []
+    const total = typeof record.total === 'number' && Number.isFinite(record.total) && record.total > 0 ? record.total : 0
+    const goneIds = Array.isArray(record.goneIds) ? record.goneIds.filter((item): item is string => typeof item === 'string') : []
+    return { day, keys, total, goneIds }
   } catch {
-    return []
+    return { day, keys: [], total: 0, goneIds: [] }
   }
 }
 
-export function recordAcceptedToday(sample: boolean, current: string[], keys: string[]): string[] {
-  const day = localDayKey()
-  const next = [...new Set([...current, ...keys])]
+function writeAcceptedRecord(sample: boolean, record: AcceptedSessionRecord) {
   try {
-    localStorage.setItem(acceptedKey(sample), JSON.stringify({ day, keys: next }))
+    sessionStorage.setItem(acceptedKey(sample), JSON.stringify(record))
   } catch { /* Then this tab keeps the count in memory. */ }
+}
+
+export function readAcceptedToday(sample: boolean): string[] {
+  return readAcceptedRecord(sample).keys
+}
+
+export function recordAcceptedToday(sample: boolean, current: string[], keys: string[]): string[] {
+  const existing = readAcceptedRecord(sample)
+  const next = [...new Set([...current, ...keys])]
+  writeAcceptedRecord(sample, { ...existing, keys: next })
   return next
+}
+
+export function readSessionTotal(sample: boolean): number {
+  return readAcceptedRecord(sample).total
+}
+
+export function recordSessionTotal(sample: boolean, total: number): number {
+  const existing = readAcceptedRecord(sample)
+  const nextTotal = Math.max(existing.total, total)
+  if (nextTotal > existing.total) {
+    writeAcceptedRecord(sample, { ...existing, total: nextTotal })
+  }
+  return nextTotal
+}
+
+export function recordSessionGone(sample: boolean, cardIds: string[]): number {
+  const existing = readAcceptedRecord(sample)
+  const seenGone = new Set(existing.goneIds)
+  const acceptedCardIds = new Set(existing.keys.map(key => key.split(':')[0]!).filter(Boolean))
+  const newlyGone = [...new Set(cardIds)].filter(id => !seenGone.has(id) && !acceptedCardIds.has(id))
+  if (!newlyGone.length) return existing.total
+  const nextTotal = Math.max(0, existing.total - newlyGone.length)
+  writeAcceptedRecord(sample, {
+    ...existing,
+    total: nextTotal,
+    goneIds: [...existing.goneIds, ...newlyGone],
+  })
+  return nextTotal
 }
 
 function isValidDecision(value: unknown, sample: boolean): value is PendingDecision {

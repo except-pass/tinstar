@@ -377,7 +377,7 @@ describe('TinSnips action honesty', () => {
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
-    expect(await screen.findByText('No destination recorded.')).toBeInTheDocument()
+    expect(await screen.findByText('Accept card is off because the next Jira step is missing.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Accept card' })).not.toBeInTheDocument()
     expect(screen.queryByText('Done')).not.toBeInTheDocument()
   })

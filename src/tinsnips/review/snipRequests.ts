@@ -3,6 +3,7 @@ import type { QueueAnswer, QueueCard, SnipState, TopicCard } from './types'
 export interface SnipRequestEntry {
   cardId: string
   title: string
+  line?: string | null
   cardUrl: string | null
   destination: string | null
   reviewCycleId: string
@@ -57,6 +58,7 @@ export function snipEntryFromTopic(card: TopicCard, operationId: string, topic?:
   return {
     cardId: card.id,
     title: card.line,
+    line: card.line,
     cardUrl: card.cardUrl,
     destination: card.destination,
     reviewCycleId: card.reviewCycleId ?? '',
@@ -73,6 +75,7 @@ export function snipEntryFromTopic(card: TopicCard, operationId: string, topic?:
 export function snipEntryFromCard(card: {
   id: string
   title: string
+  line?: string | null
   preparedTitle?: string | null
   cardUrl?: string | null
   destination: string | null
@@ -82,9 +85,11 @@ export function snipEntryFromCard(card: {
   liveActionAllowed?: boolean
   area?: string
 }, operationId: string): SnipRequestEntry {
+  const displayTitle = card.line?.trim() || card.preparedTitle?.trim() || card.title
   return {
     cardId: card.id,
-    title: card.preparedTitle ?? card.title,
+    title: displayTitle,
+    ...(card.line?.trim() ? { line: card.line.trim() } : {}),
     cardUrl: card.cardUrl ?? null,
     destination: card.destination,
     reviewCycleId: card.reviewCycleId ?? '',
@@ -102,6 +107,12 @@ export function withSnipRequests(answer: QueueAnswer, requests: Record<string, S
   if (!keys.length) return answer
 
   const active = new Map<string, SnipRequestEntry>()
+  const topicLines = new Map<string, string>()
+  for (const group of answer.topics) {
+    for (const card of group.cards) {
+      if (card.line) topicLines.set(card.id, card.line)
+    }
+  }
   for (const [id, entry] of Object.entries(requests)) {
     const row = answer.cards.find(card => card.id === id)
     const topic = answer.topics.flatMap(group => group.cards).find(card => card.id === id)
@@ -118,10 +129,13 @@ export function withSnipRequests(answer: QueueAnswer, requests: Record<string, S
     const fallback = card.snipState === 'fallback' || req.state === 'fallback'
     const hasClip = !fallback && Boolean(card.hasClip || card.preparedTitle || card.snipState === 'ready' || req.state === 'ready')
     const state: SnipState = fallback ? 'fallback' : hasClip ? 'ready' : 'preparing'
+    const displayTitle = req.line?.trim() || card.line?.trim() || topicLines.get(card.id) || req.title || card.title
     return {
       ...card,
-      title: req.title || card.title,
+      title: displayTitle,
+      line: req.line?.trim() || card.line || topicLines.get(card.id) || req.title || undefined,
       topic: null,
+      ...(req.topic && !card.topicName ? { topicName: req.topic } : {}),
       batchEligible: false,
       snipState: state,
       hasClip,
@@ -136,10 +150,12 @@ export function withSnipRequests(answer: QueueAnswer, requests: Record<string, S
 
   for (const [id, req] of active.entries()) {
     if (seen.has(id)) continue
+    const displayTitle = req.line?.trim() || topicLines.get(id) || req.title
     const extra: QueueCard = {
       id,
       area: req.area,
-      title: req.title,
+      title: displayTitle,
+      line: displayTitle,
       preparedTitle: null,
       group: req.state === 'ready' ? 'needs_input' : 'gathering',
       cardUrl: req.cardUrl,
@@ -154,6 +170,7 @@ export function withSnipRequests(answer: QueueAnswer, requests: Record<string, S
       packetVersion: req.packetVersion || null,
       liveActionAllowed: req.liveActionAllowed,
       topic: null,
+      ...(req.topic ? { topicName: req.topic } : {}),
       snipState: req.state,
       hasClip: req.state === 'ready',
     }

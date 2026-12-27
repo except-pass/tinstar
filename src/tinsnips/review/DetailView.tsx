@@ -135,7 +135,7 @@ export function DetailView({
   const [picture, setPicture] = useState(0)
   const [paused, setPaused] = useState(true)
   const [moreOpen, setMoreOpen] = useState(Boolean(place?.parts?.[0]))
-  const heading = card.preparedTitle ?? card.title
+  const heading = topicLine?.trim() || card.line?.trim() || card.preparedTitle?.trim() || card.title
   const activeChapter = card.chapters.find(chapter => chapter.id === chapterId)
   const stills = activeChapter?.stills ?? []
   const still = !recording && playback === 'clip' ? stills[Math.min(stills.length - 1, Math.floor(timeS * stills.length / (activeChapter?.durationS || 1)))] : undefined
@@ -200,11 +200,11 @@ export function DetailView({
     ? subtitle ?? activeChapter?.captions.map(c => c.text).join(' ') ?? activeChapter?.decisiveMoment ?? ''
     : ''
   const leadSentence = !hasAnyClip
-    ? [card.fallbackLine?.trim(), topicLine?.trim(), card.line?.trim(), card.ownerNote?.got?.trim(), firstSentence(findingCandidate)]
-        .find((text): text is string => Boolean(text && text !== heading.trim())) ?? null
+    ? [topicLine?.trim(), card.line?.trim(), card.ownerNote?.got?.trim(), firstSentence(findingCandidate)]
+        .find((text): text is string => Boolean(text && !normEq(text, heading))) ?? null
     : card.ownerNote?.got
       ? null
-      : [card.fallbackLine?.trim(), topicLine?.trim(), card.line?.trim(), firstSentence(clipSentenceSource)]
+      : [topicLine?.trim(), card.line?.trim(), firstSentence(clipSentenceSource)]
           .find((text): text is string => Boolean(text && !normEq(text, heading) && !normEq(text, captionShownText))) ?? null
   const formatBlocks = (activeChapter?.blocks ?? []).filter(
     (block) => block.format !== 'demonstration' || !(card.media.kind === 'video' && mediaSrc),
@@ -552,10 +552,13 @@ export function DetailView({
           <div className="card-copy">
         <h2 id="title">{heading}</h2>
         {leadSentence ? <p className="lead">{prose(leadSentence)}</p> : null}
+        {card.fallbackLine?.trim() && !normEq(card.fallbackLine, leadSentence) && !normEq(card.fallbackLine, heading) ? (
+          <p className="subtitle fallback-line">{card.fallbackLine.trim()}</p>
+        ) : null}
         {card.ownerNote ? (
           <div className="owner-note">
             {card.ownerNote.askedFor ? <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div> : null}
-            {card.ownerNote.got && card.ownerNote.got.trim() !== leadSentence && !normEq(card.ownerNote.got, captionShownText) ? <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div> : null}
+            {card.ownerNote.got && !normEq(card.ownerNote.got, leadSentence) && !normEq(card.ownerNote.got, heading) && !normEq(card.ownerNote.got, captionShownText) ? <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div> : null}
             {card.ownerNote.notPerfect ? <div><strong>Still open</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
             {card.ownerNote.question && card.ownerNote.question.trim() !== 'Accept this?' ? <p className="owner-question">{card.ownerNote.question}</p> : null}
           </div>
@@ -848,7 +851,11 @@ export function DetailView({
             {showStillPreparing ? 'This card is still being prepared.' : !enabled ? (actionsNotice ? null : 'Live actions are switched off.') : card.stale ? 'Accept card waits until the new check finishes.' : card.destination ? (
               card.approvalText ?? <>Accepting moves this card to <b>{card.destination}</b></>
             ) : (
-              fromTopic ? 'No destination recorded.' : card.approvalBlocker ?? (card.finding.questionIncomplete ? 'Accept card is off until Inspector asks again.' : 'No destination recorded.')
+              card.approvalBlocker
+                ?? (card.finding.questionIncomplete ? 'Accept card is off until Inspector asks again.' : null)
+                ?? (card.finding.toFix ? 'This card cannot be accepted until the fix is made.' : null)
+                ?? (card.finding.remainingQuestion ? 'This card needs an answer before it can be accepted.' : null)
+                ?? 'Accept card is off because the next Jira step is missing.'
             )}
             {stagedApproval ? ' · Approval staged. Tap Accept card to confirm.' : ''}
           </div>

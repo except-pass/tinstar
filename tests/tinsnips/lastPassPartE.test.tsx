@@ -247,9 +247,10 @@ describe('Last pass Part E start-page layout and completion state (E3-E4)', () =
       snipState: null,
     })
 
+    const fallbackCardLine = 'Fallback check verified the earlier capture.'
     const fallbackRow = makeRow('DEMO-981', 'Sample fallback visual card', {
       topicName: 'Sample lamps',
-      line: shortLine,
+      line: fallbackCardLine,
       hasClip: false,
       snipState: 'fallback',
       fallbackLine: 'A clip could not be made for this change.',
@@ -258,14 +259,17 @@ describe('Last pass Part E start-page layout and completion state (E3-E4)', () =
       ...visualNoClip,
       id: 'DEMO-981',
       title: 'Sample fallback visual card',
+      line: fallbackCardLine,
       snipState: 'fallback',
       fallbackLine: 'A clip could not be made for this change.',
     }
 
+    const twoRecLine = 'Two recordings match the updated switch state.'
     const visualTwoRecs: CardDetail = {
       ...visualNoClip,
       id: 'DEMO-982',
       title: 'Sample two-recording visual card',
+      line: twoRecLine,
       recordings: [
         { src: '/api/tinsnips/media/DEMO-982/m-cur', label: 'door-cur.mp4' },
         { src: '/api/tinsnips/media/DEMO-982/m-old', label: 'door-old.mp4' },
@@ -277,7 +281,7 @@ describe('Last pass Part E start-page layout and completion state (E3-E4)', () =
     }
     const visualTwoRow = makeRow('DEMO-982', 'Sample two-recording visual card', {
       topicName: 'Sample lamps',
-      line: shortLine,
+      line: twoRecLine,
       hasClip: false,
       snipState: null,
     })
@@ -299,9 +303,9 @@ describe('Last pass Part E start-page layout and completion state (E3-E4)', () =
     const fallbackMsg = await screen.findByText('A clip could not be made for this change.')
     expect(within(fallbackMsg.closest('article')!).getByRole('button', { name: 'Retry' })).toBeInTheDocument()
 
-    // Open visual card with no clip yet
-    fireEvent.click(screen.getByRole('button', { name: /Sample lamp follows the door/ }))
-    const dialog = await screen.findByRole('dialog', { name: 'Sample lamp follows the door' })
+    // Open visual card with no clip yet -> uses card.line consistently as title and keeps finding sentence below
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(shortLine) }))
+    const dialog = await screen.findByRole('dialog', { name: shortLine })
     const visual = dialog.querySelector('#visual') as HTMLElement
 
     expect(dialog.querySelector('video')).toHaveAttribute('src', '/api/tinsnips/media/DEMO-980/m-cur')
@@ -312,9 +316,8 @@ describe('Last pass Part E start-page layout and completion state (E3-E4)', () =
     expect(within(visual).queryByRole('button', { name: '1 of 3' })).toBeNull()
     expect(within(dialog).queryByText('door-cur.mp4')).toBeNull()
 
-    expect(within(dialog).getByText(shortLine)).toBeVisible()
-    expect(dialog.querySelector('.lead')?.textContent).toBe(shortLine)
-    expect(within(dialog).queryByText(/The recording for rev-cur independently confirms/)).toBeNull()
+    expect(within(dialog).getByRole('heading', { name: shortLine })).toBeVisible()
+    expect(dialog.querySelector('.lead')?.textContent).toBe('The recording for rev-cur independently confirms the long finding.')
 
     // Original files (switcher + filename) live behind "more"
     fireEvent.click(within(dialog).getByText('more'))
@@ -323,17 +326,18 @@ describe('Last pass Part E start-page layout and completion state (E3-E4)', () =
 
     // Open two-recording visual card -> door-cur.mp4 & door-old.mp4 hidden behind "more"
     fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }))
-    fireEvent.click(screen.getByRole('button', { name: /Sample two-recording visual card/ }))
-    const twoDialog = await screen.findByRole('dialog', { name: 'Sample two-recording visual card' })
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(twoRecLine) }))
+    const twoDialog = await screen.findByRole('dialog', { name: twoRecLine })
     expect(twoDialog.querySelector('video')).toHaveAttribute('src', '/api/tinsnips/media/DEMO-982/m-cur')
     expect(within(twoDialog).queryByRole('button', { name: 'door-old.mp4' })).toBeNull()
     fireEvent.click(within(twoDialog).getByText('more'))
     expect(within(twoDialog).getByRole('button', { name: 'door-old.mp4' })).toBeVisible()
 
-    // Open fallback visual card -> keeps fallback line under title
+    // Open fallback visual card -> keeps plain result sentence in lead and puts clip note below
     fireEvent.click(within(twoDialog).getByRole('button', { name: 'Close' }))
-    fireEvent.click(screen.getByRole('button', { name: /Sample fallback visual card/ }))
-    const fallbackDialog = await screen.findByRole('dialog', { name: 'Sample fallback visual card' })
-    expect(fallbackDialog.querySelector('.lead')?.textContent).toBe('A clip could not be made for this change.')
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(fallbackCardLine) }))
+    const fallbackDialog = await screen.findByRole('dialog', { name: fallbackCardLine })
+    expect(fallbackDialog.querySelector('.lead')?.textContent).toBe('The recording for rev-cur independently confirms the long finding.')
+    expect(fallbackDialog.querySelector('.subtitle.fallback-line')?.textContent).toBe('A clip could not be made for this change.')
   })
 })
