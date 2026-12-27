@@ -32,7 +32,7 @@ export interface CardHold {
 
 const MAX_ROWS = 6
 const QUANTITY = /(?<![\w.,-])(\d[\d,]*(?:\.\d+)?)\s?(ms|seconds?|minutes?|%|kWh|Wh|kW|MW|W|V|A|KB|MB|GB)(?!\w)/g
-const TEXT_FILE = /^text\/|\.(?:txt|md|csv|tsv|json|log)$/i
+const TEXT_FILE = /^text\/|application\/(?:json|javascript|x-javascript|typescript|x-sh|sql|xml|ya?ml)|\.(?:txt|md|csv|tsv|json|log|mjs|cjs|js|jsx|ts|tsx|py|sh|bash|zsh|sql|ya?ml|html?|htm|xml|css)$/i
 const CARD_KEY = /\b[A-Z][A-Z0-9_]*-[1-9]\d*\b/g
 
 const sentences = (text: string) => text.split(/(?<=[.!?])\s+(?=[\p{Lu}\d])|\s+\|\s+/u).map(item => item.replace(/^proof:\s*/i, '').trim()).filter(Boolean)

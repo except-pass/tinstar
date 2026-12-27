@@ -11,6 +11,7 @@ import { TinsnipsApi } from '../api'
 import { importVerdicts } from '../import'
 import { JiraCardSource, MemoryCardSource, packetFromCopy } from '../source'
 import { TinsnipsStore } from '../store'
+import { seedAutomaticResult } from './liveApi'
 
 export const checkedAt = '2026-01-02T00:00:00.000Z'
 const id = 'jira:demo.atlassian.net:10001:51'
@@ -70,28 +71,43 @@ export async function importedCard() {
   }) as typeof fetch)
   const store = new TinsnipsStore(join(root, 'live.sqlite'))
   const isolated = new TinsnipsStore(join(root, 'isolated.sqlite'))
-  const released = (entry: unknown) => writeFile(join(root, 'released.json'), JSON.stringify(entry ? { 'DEMO-51': entry === true ? checkedAt : entry } : {}))
-  await released(true)
   const folder = join(root, 'saved')
   await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'] },
-    tinsnips: { liveActions: true, live_action_cards: ['DEMO-51'], no_write_hosts: ['demo-computer'], results: folder } }))
+    tinsnips: { liveActions: true, intake: true, live_action_cards: ['DEMO-51'], no_write_hosts: ['demo-computer'], results: folder } }))
 
   await mkdir(join(folder, 'cards'), { recursive: true })
-  /** What Inspector does: read the card over the other route, judge it, and save both. */
+  /** What Inspector does: read the card over the other route, judge it, and save both as an automatic result. */
   const check = async (patch: Record<string, unknown> = {}, load = true) => {
     const copy = { ...jiraWorkReadback(await work.get(id, true)), attachments: await work.listAttachments(id),
       implementation_contract: { outcome: 'unavailable', reason: 'No completed contract with that version', versions: [] } }
     const packet = packetFromCopy(JSON.parse(JSON.stringify(copy)))
+    const opened_evidence = [{
+      evidence_id: 'opened-comment-1',
+      criterion_ids: ['P-01', 'P-02'],
+      role: 'inspector',
+      environment: 'isolated',
+      reported_by: 'inspector:sample',
+      captured_at: checkedAt,
+      build_revision: packet.build.revision,
+      source: { kind: 'jira_comment', id: '1', url: null },
+      access: { status: 'available', reason: null },
+      media: [],
+    }]
     const verdict = { schema: INSPECTOR_VERDICT_SCHEMA, card_key: 'DEMO-51', review_cycle_id: packet.review_cycle_id, logged_at: checkedAt,
       recommendation: { action: 'accept', eligible: true, intent: 'Accept', destination: 'Done', blockers: [], remaining_question: null, unmet_criterion_ids: [] },
       plan: [point('P-01'), point('P-02')], findings: [pass('P-01'), pass('P-02')], proposed_verb: 'Accept Final', proposed_next_status: 'Done',
       short_reason: 'Both points work.', exact_consequence: 'Done.', proof_links: [], falsifying_tests: [], effort_saved_estimate: 'None',
       owner_note: { asked_for: 'A timer.', got: 'The timer shows.', not_perfect: null, question: 'Accept this?', more: 'Seen on the phone.' },
-      exception_record: { needed: false, key_question: null, proposed_next_action: null }, model: 'sample', sandbox: 'read-only', ...patch }
-    await writeFile(join(folder, 'cards', 'DEMO-51.json'), JSON.stringify(copy))
+      exception_record: { needed: false, key_question: null, proposed_next_action: null }, model: 'sample', sandbox: 'read-only',
+      topic: 'Timer', line: 'The timer shows.', ...patch }
+    await writeFile(join(folder, 'cards', 'DEMO-51.json'), JSON.stringify({ ...copy, opened_evidence }))
     await writeFile(join(folder, 'results.jsonl'), JSON.stringify({ card_key: 'DEMO-51', review_cycle_id: packet.review_cycle_id,
       build_revision: packet.build.revision, logged_at: checkedAt, verdict }))
-    return load ? importVerdicts(folder, store) : null
+    if (!load) return null
+    const summary = await importVerdicts(folder, store)
+    const saved = store.latestVerdict('DEMO-51')
+    if (saved) seedAutomaticResult(store, packet, saved)
+    return summary
   }
 
   /** The computer at the second address may only read. */
@@ -99,10 +115,13 @@ export async function importedCard() {
   const source = new JiraCardSource(work, async () => ({ expected: jira.status === 'Ready for Review' ? 1 : 0, complete: true, reason: null,
     targets: jira.status === 'Ready for Review' ? [{ id, key: 'DEMO-51', title: jira.title }] : [] }))
   const api = new TinsnipsApi(source, new MemoryCardSource('isolated', []), store, root, isolated, undefined,
-    { whois: async address => {
-      const name = address.startsWith('192.0.2.10') ? 'demo-phone' : 'demo-computer'
-      return { Node: { ComputedName: name, Name: name + '.sample.example.' } }
-    } })
+    {
+      intake: { reviewsEnabled: false },
+      whois: async address => {
+        const name = address.startsWith('192.0.2.10') ? 'demo-phone' : 'demo-computer'
+        return { Node: { ComputedName: name, Name: name + '.sample.example.' } }
+      },
+    })
   const server = createServer((req, res) => void api.handle(req, res))
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   onTestFinished(async () => {
@@ -126,11 +145,11 @@ export async function importedCard() {
   const accept = async (purpose = 'single', beforeConfirm?: () => unknown): Promise<string> => {
     const { snapshot_id, cards } = await queue()
     const chosen = await call('selection', { operation_id: 'select-' + ++operation, scope: 'live', snapshot_id, purpose,
-      items: [{ card_key: 'DEMO-51', packet_version: cards[0]!.packet_version, verdict_at: cards[0]!.verdict_at, question: cards[0]!.owner_question ?? null }] })
+      items: [{ card_key: 'DEMO-51', packet_version: cards[0]?.packet_version ?? 'pkt-unknown', verdict_at: cards[0]?.verdict_at ?? null, question: cards[0]?.owner_question ?? null }] })
     if (!chosen.ok) return chosen.error.code
     await beforeConfirm?.()
     const answer = await call('approve', { operation_id: 'approve-' + operation, selection_id: chosen.data.selection_id, confirmed: true })
     return answer.ok ? answer.data.items[0].result : answer.error.code
   }
-  return { root, call, device, jira, store, check, released, row, card, accept, folder }
+  return { root, call, device, jira, store, check, row, card, accept, folder }
 }

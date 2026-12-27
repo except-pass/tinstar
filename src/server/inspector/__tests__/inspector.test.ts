@@ -1139,7 +1139,7 @@ describe('Inspector assembler', () => {
       card, contract: { verification_plan: { ...basePlan, criteria: [basePlan.criteria[0]!] } },
       comments: { complete: true, items: [{
         id: '1', author_id: 'reviewer', created_at: recent,
-        body: `Attached proof.png (12 bytes) via Tin Star (mate) [Jira attachment 11]\n\n[independent check] AC-01 ${verdict} build: rev-2 — header alignment`,
+        body: `Attached proof.png (12 bytes) via Tin Star (mate) [Jira attachment 11]\n\n[independent check] AC-01 ${verdict} build: rev-2 — header alignment in proof.png`,
       }] },
       attachments: { status: 'available', items: [attachment] },
     })
@@ -1372,11 +1372,22 @@ describe('Inspector assembler', () => {
     expect(packet.evidence.filter(e => e.evidence_id !== 'comment-2').every(e => !e.criterion_ids.length)).toBe(true)
   })
 
+  it('keeps an attachment unlabelled when only the previous result has a build', () => {
+    const packet = assembleReviewPacket({
+      card, contract: { verification_plan: basePlan },
+      comments: { complete: true, items: [
+        { id: '1', body: 'Previous build: rev-2 failed.\nAttached proof.png (12 bytes) via Tin Star (mate) [Jira attachment 11]', created_at: old },
+      ] },
+      attachments: { status: 'available', items: [attachment] },
+    })
+    expect(packet.evidence.find(e => e.evidence_id === 'att-11')?.build_revision).toBe('unreported')
+  })
+
   it('retains attachment provenance, separates unreported builds and ignores zero failures', () => {
     const packet = assembleReviewPacket({
       card, contract: { verification_plan: basePlan },
       comments: { complete: true, items: [
-        { id: '1', body: 'Attached proof.png (12 bytes) via Tin Star (mate) [Jira attachment 11]\nAC-01 build: rev-2 env: lab role: tester', created_at: old },
+        { id: '1', body: 'Attached proof.png (12 bytes) via Tin Star (mate) [Jira attachment 11]\nproof.png AC-01 build: rev-2 env: lab role: tester', created_at: old },
         { id: '2', body: 'Independent check AC-02 PASS', created_at: recent },
         { id: '3', body: 'Independent check AC-01 PASS build: rev-2', created_at: old },
       ] },

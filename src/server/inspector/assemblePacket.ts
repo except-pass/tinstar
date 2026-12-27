@@ -5,6 +5,7 @@ import { jiraWorkReadback, redactJiraText } from '../reconciliation/workReadback
 import { createHash } from 'node:crypto'
 import {
   NO_CRITERIA_ID,
+  attachmentSentences,
   criterionMatcher,
   REVIEW_PACKET_SCHEMA,
   isEvidenceStaleForBuild,
@@ -650,7 +651,9 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
       : undefined
     const missingAttachment = attachedMatch && input.attachments.status === 'available' && !attachment
     if (attachment) {
-      provenance.set(attachment.id, { ids: criterionIds, build: commentBuild, environment, role })
+      const named = attachmentSentences(original.body, attachment.filename)
+      const build = comment.build_revision ?? inferBuildFromText(named.join('\n')).revision ?? 'unreported'
+      provenance.set(attachment.id, { ids: criterionIds, build, environment, role })
       if (!comment.body && !comment.outcome && !comment.kind && !comment.waiver && !comment.verifier && !comment.access_status) continue
     }
     const reportedBy = clampLabel(

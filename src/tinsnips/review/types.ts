@@ -1,15 +1,17 @@
 import type { PresentationBlock } from '../presentation'
 
 export type QueueGroup = 'needs_input' | 'recommended' | 'gathering' | 'skipped'
-export type QueueFilter = 'all' | 'needs' | 'recommended'
 export type SourceState = 'available' | 'missing' | 'stale' | 'closed'
 export type ActionResult = 'accepted' | 'skipped' | 'failed' | 'uncertain'
+export type SnipState = 'preparing' | 'ready' | 'fallback'
 
 export interface QueueCard {
   id: string
   area: string
   title: string
+  line?: string
   preparedTitle: string | null
+  fallbackLine?: string | null
   group: QueueGroup
   cardUrl: string | null
   readReason: string | null
@@ -28,6 +30,9 @@ export interface QueueCard {
   packetVersion: string | null
   liveActionAllowed: boolean
   topic?: string | null
+  topicName?: string | null
+  hasClip?: boolean
+  snipState?: SnipState | null
 }
 
 export interface TopicCard {
@@ -44,6 +49,7 @@ export interface TopicCard {
   commentMarks?: CardDetail['commentMarks']
   verdictAt?: string | null
   ownerQuestion?: string | null
+  purpose?: 'topic' | 'batch'
 }
 
 export interface TopicGroup {
@@ -55,6 +61,8 @@ export interface TopicGroup {
 
 export interface QueueAnswer {
   snapshotId: string
+  takenAt?: string
+  complete?: boolean
   sample: boolean
   liveActionsEnabled: boolean
   liveActionsNotice: string | null
@@ -104,6 +112,8 @@ export interface TimedText {
 export interface ChapterView {
   originalSrc: string | null
   clipSrc: string | null
+  width?: number | null
+  height?: number | null
   durationS: number
   decisiveMoment: string | null
   id: string
@@ -112,7 +122,7 @@ export interface ChapterView {
   originalStartS: number | null
   originalEndS: number | null
   originalOffsetS: number
-  stills?: Array<{ src: string; label: string }>
+  stills?: Array<{ src: string; label: string; width?: number | null; height?: number | null }>
   poster: string | null
   fallbackText: string | null
   narrated: boolean
@@ -127,6 +137,8 @@ export interface MediaView {
   kind: 'video' | 'image' | 'none'
   originalSrc: string | null
   clipSrc: string | null
+  width?: number | null
+  height?: number | null
   label: string
   caption: string | null
   sourceState: SourceState
@@ -161,9 +173,12 @@ export interface ReviewRunView {
 
 export interface CardDetail {
   id: string
+  topicName?: string | null
+  line?: string | null
   area: string
   title: string
   preparedTitle: string | null
+  fallbackLine?: string | null
   readAt: string | null
   hold: string | null
   destination: string | null
@@ -201,6 +216,7 @@ export interface CardDetail {
   stale?: boolean
   commentMarks?: import('../../shared/reviewPacket').CommentMark[]
   reviewCycleId: string
+  snipState?: SnipState | null
 }
 
 export interface CardAnswer {
@@ -217,4 +233,5 @@ export interface CardReceipt {
   result: ActionResult
   reason: string | null
   receipt: string | null
+  recordedAt?: string
 }

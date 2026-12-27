@@ -1,4 +1,5 @@
-import { commentAddedSince, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
+import { attachmentSentences, commentAddedSince, type EvidenceItem, type ReviewPacket, type ReviewerVerdictRef } from '../../../shared/reviewPacket'
+import type { SecondLookResult } from '../secondLook'
 import type { TinsnipsMediaDescriptor } from '../../../shared/tinsnipsApi'
 import { ownerDecision, QUESTION_INCOMPLETE } from '../../../shared/ownerDecision'
 import { NAMED_RECORDING, formatTime, mentionsMedia, scanCitations, type TimeCitation } from './citations'
@@ -26,9 +27,13 @@ export function isRecording(media: TinsnipsMediaDescriptor): boolean {
     || (media.mime_type === 'application/octet-stream' && RECORDING_FILE.test(media.filename))
 }
 
+export function isUnstatedBuild(value: string | null | undefined): boolean {
+  return UNKNOWN_BUILD.has((value ?? '').trim().toLowerCase())
+}
+
 function knownBuild(value: string | null | undefined): string | null {
   const text = value?.trim() ?? ''
-  return UNKNOWN_BUILD.has(text.toLowerCase()) ? null : text
+  return isUnstatedBuild(text) ? null : text
 }
 
 /** Short and full commit ids of one commit are the same build. A link and a commit cannot be compared. */
@@ -53,9 +58,59 @@ export function sourceBuild(packet: ReviewPacket, media: TinsnipsMediaDescriptor
   const own = knownBuild(evidenceFor(packet, media)?.build_revision)
   if (own) return own
   const naming = packet.evidence
-    .filter(item => knownBuild(item.build_revision) && item.observation && mentionsMedia(item.observation, media, files))
+    .filter(item => knownBuild(item.build_revision) && item.observation
+      && attachmentSentences(item.observation, media.filename).some(sentence =>
+        (sentence === item.observation || sentence.toLowerCase().includes(item.build_revision.toLowerCase()))
+        && mentionsMedia(sentence, media, files)))
     .sort((a, b) => b.captured_at.localeCompare(a.captured_at))
   return naming[0]?.build_revision ?? null
+}
+
+export interface ProofBuildProvenance {
+  buildRevision: string | null
+  relation: 'same' | 'different' | 'unknown'
+  confirmedCurrent: boolean
+}
+
+export function proofBuildProvenance(input: {
+  packet: ReviewPacket
+  verdict?: ReviewerVerdictRef | null
+  secondLook?: SecondLookResult | null
+  media: TinsnipsMediaDescriptor[]
+  item: TinsnipsMediaDescriptor
+}): ProofBuildProvenance {
+  const { packet, verdict, secondLook, media, item } = input
+  const maybeOpened = (verdict as { opened_evidence?: ReviewPacket['evidence'] } | null)?.opened_evidence
+  const openedEvidence = Array.isArray(maybeOpened) ? maybeOpened : []
+  const opened = { ...packet, evidence: openedEvidence }
+  const evidence = [evidenceFor(packet, item), evidenceFor(opened, item)]
+  const builds = [sourceBuild(packet, item, media), sourceBuild(opened, item, media)]
+  const different = builds.find(build => buildRelation(build, packet.build.revision) === 'different')
+  if (different) return { buildRevision: different, relation: 'different', confirmedCurrent: false }
+  const same = builds.find(build => buildRelation(build, packet.build.revision) === 'same')
+  if (same) return { buildRevision: same, relation: 'same', confirmedCurrent: true }
+  const secondLookMatches = Boolean(
+    secondLook
+    && secondLook.review_cycle_id === packet.review_cycle_id
+    && secondLook.packet_version === packet.packet_version
+    && (!verdict || secondLook.verdict_logged_at === verdict.logged_at),
+  )
+  const criteriaConfirmed = new Map<string, boolean>()
+  if (secondLookMatches && secondLook) {
+    for (const c of secondLook.criteria) criteriaConfirmed.set(c.criterion_id, c.confirmed)
+  }
+  const findings = [
+    ...(Array.isArray(verdict?.findings) ? verdict.findings as ReviewPacket['findings'] : []),
+    ...packet.findings,
+  ]
+  const confirmedCurrent = evidence.some(ev => {
+    if (!ev || !criteriaConfirmed.size) return false
+    const citations = findings.filter(f => f.evidence_ids.includes(ev.evidence_id))
+    return citations.length
+      ? citations.some(f => criteriaConfirmed.get(f.criterion_id))
+      : ev.criterion_ids.some(id => criteriaConfirmed.get(id))
+  }) || (!evidence.some(Boolean) && item.current && !isUnstatedBuild(packet.build.revision))
+  return { buildRevision: null, relation: 'unknown', confirmedCurrent }
 }
 
 /** A verdict for another review or build says nothing about this one. */

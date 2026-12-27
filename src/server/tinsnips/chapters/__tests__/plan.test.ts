@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { QUESTION_INCOMPLETE } from '../../../../shared/ownerDecision'
 import { scanCitations } from '../citations'
-import { buildRelation, planChapters } from '../plan'
+import { buildRelation, planChapters, sourceBuild } from '../plan'
 import { demoComment, demoContext, demoMedia, demoPacket, demoVerdict } from './demo'
 
 const lamp = demoMedia('5001', 'lamp.mp4')
@@ -40,6 +40,11 @@ describe('recording times in text', () => {
 })
 
 describe('chapter plan', () => {
+  it.each(['Previous build build-6 failed.\nNow see lamp.mp4', 'See lamp.mp4 first. Next build build-6 failed.'])('does not inherit a build from another sentence in %s', observation => {
+    const packet = demoPacket({ evidence: [demoComment('1', observation, { build_revision: 'build-6' })] })
+    expect(sourceBuild(packet, lamp, [lamp])).toBeNull()
+  })
+
   it('starts before the cited moment and carries request, moment, question, action and revision', () => {
     const [chapter, ...rest] = planChapters(demoContext()).chapters
     expect(rest).toEqual([])

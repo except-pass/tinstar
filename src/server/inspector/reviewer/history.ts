@@ -50,6 +50,11 @@ const NARROWING_OR_CORRECTION_PATTERNS: Array<{ re: RegExp; label: string }> = [
   { re: /\bnot\s+verified\b/i, label: 'unverified aspect' },
 ]
 
+export function hasReviewConflict(body: string): boolean {
+  return ALWAYS_CANCEL_CONFLICT_PATTERNS.some(pattern => pattern.re.test(body))
+    || NARROWING_OR_CORRECTION_PATTERNS.some(pattern => pattern.re.test(body))
+}
+
 function fieldLines(body: string | undefined): { reason: string | null; evidence: string | null } {
   if (!body) return { reason: null, evidence: null }
   const reasonMatch = body.match(/^Reason:\s*(.+)$/m)
@@ -206,7 +211,7 @@ const isTestIdentityNote = (body: string) => {
   return /^[^(\r\n]+ via Tin Star \(tinsnips-test:/i.test(text) || /\nvia Tin Star \(tinsnips-test:[^)]+\)\s*$/i.test(text)
 }
 
-function isOwnerAuthoredComment(body: string): boolean {
+export function isOwnerAuthoredComment(body: string): boolean {
   if (isTestIdentityNote(body)) return false
   const receipt = ownerReceipt(body)
   if (receipt && classifyOwnerSource(receipt.actor, body) === 'owner-chatgpt') return true
@@ -1335,10 +1340,7 @@ export function assessLaterComments(
     const alwaysMatch = invalidProof ? { label: 'withdrawn claim' }
       : ALWAYS_CANCEL_CONFLICT_PATTERNS.find(pattern => pattern.re.test(statement))
     // Removing a false hold must never promote an old proof into an accept.
-    if (!alwaysMatch && statement !== body && (
-      ALWAYS_CANCEL_CONFLICT_PATTERNS.some(pattern => pattern.re.test(body))
-      || NARROWING_OR_CORRECTION_PATTERNS.some(pattern => pattern.re.test(body))
-    )) {
+    if (!alwaysMatch && statement !== body && hasReviewConflict(body)) {
       proofReview ??= {
         reason: 'Review the evidence against later comment ' + comment.id + ' before accepting.',
         question: 'Review the evidence against the later comment before accepting.',

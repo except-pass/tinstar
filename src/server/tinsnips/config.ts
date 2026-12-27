@@ -4,7 +4,6 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { getConfigRoot } from '../configRoot'
 import { askConfigSchema } from '../ask/routes'
-import { readReleases } from './openPoints'
 
 export const TINSNIPS_OWNER_PATH = 'tinsnips-owner' as const
 
@@ -29,6 +28,10 @@ export const tinsnipsConfigSchema = z.object({
   no_write_hosts: z.array(z.string()).catch([]),
   test_identity: testIdentitySchema.optional().catch(undefined),
   results: z.string().trim().min(1).optional(),
+  intake: z.boolean().default(false),
+  reviews_per_hour: z.number().int().min(0).max(1000).default(6),
+  snips_per_day: z.number().int().min(0).max(1000).default(20),
+  model_command: z.string().trim().min(1).optional(),
 }).passthrough()
 export type TinsnipsConfig = z.infer<typeof tinsnipsConfigSchema>
 
@@ -43,6 +46,10 @@ export interface LoadedTinsnipsConfig {
   /** Only the test copy (pilot.ts) uses it. */
   testIdentity: TestIdentity | null
   results: string | null
+  intake: boolean
+  reviewsPerHour: number
+  snipsPerDay: number
+  modelCommand: string | null
 }
 
 /** Live writes need the switch and a named card. An empty list keeps every card off. */
@@ -68,6 +75,10 @@ function parseLoadedConfig(raw: Record<string, unknown>): LoadedTinsnipsConfig {
     noWriteHosts: parsed.no_write_hosts,
     testIdentity: parsed.test_identity ?? null,
     results: parsed.results ?? null,
+    intake: parsed.intake === true,
+    reviewsPerHour: parsed.reviews_per_hour,
+    snipsPerDay: parsed.snips_per_day,
+    modelCommand: parsed.model_command ?? process.env.TINSNIPS_MODEL_COMMAND?.trim() ?? null,
   }
 }
 
@@ -85,8 +96,4 @@ export async function loadTinsnipsConfig(root = getConfigRoot()): Promise<Loaded
   } catch {
     return parseLoadedConfig({})
   }
-}
-
-export function releasedResults(root = getConfigRoot()): Record<string, string> {
-  return readReleases(root).results
 }

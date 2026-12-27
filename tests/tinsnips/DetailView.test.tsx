@@ -1,15 +1,19 @@
 import { fireEvent, render, screen, within } from '@testing-library/react'
 
 import { describe, expect, it, vi } from 'vitest'
+import { DetailView } from '../../src/tinsnips/review/DetailView'
 import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 
 describe('TinSnips detail screen', () => {
-  it('opens the same detail view from a row and from Review', async () => {
+  it('opens the same detail view from a row with top ID/context, Close, and deduplicated written result', async () => {
     render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
     const opened = await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
-    expect(within(opened).getByRole('button', { name: /Queue/ })).toBeInTheDocument()
+    expect(within(opened).getByText(/^DEMO-201/)).toBeInTheDocument()
+    expect(within(opened).getByRole('button', { name: 'Close' })).toBeInTheDocument()
+    expect(within(opened).queryByRole('button', { name: /Queue/ })).toBeNull()
     expect(screen.getByText('You asked for')).toBeVisible()
     expect(screen.getByText('You got')).toBeVisible()
     expect(opened.querySelector('.owner-question')).toBeTruthy()
@@ -23,33 +27,91 @@ describe('TinSnips detail screen', () => {
     expect(screen.getByRole('heading', { name: /Inspector/ })).toBeVisible()
     expect(screen.getByText('Original design and background')).toBeVisible()
     expect(screen.queryByText(/Checks and evidence/)).toBeVisible()
-    expect(screen.getByText('Original design and background')).toBeVisible()
     expect(screen.getByText('Implementation and sources')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Send Back' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Skip' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Approve' })).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /Queue/ }))
+    expect(screen.getByRole('button', { name: 'Accept card' })).toBeInTheDocument()
+    fireEvent.click(within(opened).getByRole('button', { name: 'Close' }))
 
-    const options = screen.getByRole('region', { name: 'Review options' })
-    fireEvent.click(within(options).getByRole('button', { name: 'Review' }))
-    const reviewCard = await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
-    expect(within(reviewCard).getByText('1 of 3')).toBeInTheDocument()
-    fireEvent.click(within(reviewCard).getByRole('button', { name: /Queue/ }))
-
-    fireEvent.click(screen.getByRole('heading', { level: 3, name: 'Keep sample export jobs idempotent' }))
+    fireEvent.click(screen.getByRole('button', { name: /Keep sample export jobs idempotent/ }))
     const detail = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })
-    expect(within(detail).getByText('1 of 2')).toBeInTheDocument()
+    expect(within(detail).queryByText('1 of 2')).toBeNull()
     expect(within(detail).getByRole('heading', { level: 2, name: 'Keep sample export jobs idempotent' })).toBeInTheDocument()
+  })
+
+  it('shows topic in top line or card ID alone when topic is absent', async () => {
+    const client = new SampleTinSnipsClient()
+    const base = (await client.loadCard('DEMO-201')).card
+    const props = {
+      gathering: false, sample: false, actionsEnabled: true, changedMeanwhile: false,
+      stagedApproval: false, restore: null, busy: false, actionError: null,
+      receiptMessage: null,
+      onClose: vi.fn(), onSkip: vi.fn(), onApprove: vi.fn(), onStageApproval: vi.fn(),
+      onLeaveForEvidence: vi.fn(), onRestoreUsed: vi.fn(),
+    }
+    const { rerender } = render(<DetailView {...props} card={{ ...base, area: 'Portal' }} topic="Fleet portal" />)
+    expect(screen.getByText('DEMO-201 · Fleet portal')).toBeInTheDocument()
+
+    rerender(<DetailView {...props} card={{ ...base, area: 'Portal' }} topic={null} />)
+    expect(screen.getByText('DEMO-201')).toBeInTheDocument()
+    expect(screen.queryByText(/DEMO-201 ·/)).toBeNull()
+  })
+
+  it('shows one deduplicated lead result sentence under the title on written cards only', async () => {
+    const client = new SampleTinSnipsClient()
+    const base = (await client.loadCard('DEMO-202')).card
+    const written = {
+      ...base,
+      chapters: [],
+      recordings: [],
+      media: { ...base.media, kind: 'none' as const, clipSrc: null, originalSrc: null },
+      ownerNote: { askedFor: 'Fix export', got: 'Got line from owner note.', notPerfect: null, question: '', more: '' },
+      finding: { ...base.finding, form: 'recommend' as const, observation: 'First finding sentence. Second sentence.' },
+    }
+    const props = {
+      gathering: false, sample: false, actionsEnabled: true, changedMeanwhile: false,
+      stagedApproval: false, restore: null, busy: false, actionError: null,
+      receiptMessage: null,
+      onClose: vi.fn(), onSkip: vi.fn(), onApprove: vi.fn(), onStageApproval: vi.fn(),
+      onLeaveForEvidence: vi.fn(), onRestoreUsed: vi.fn(),
+    }
+
+    // 1. Shows the plain sentence as consistent title and ownerNote.got once under it.
+    const { rerender } = render(<DetailView {...props} card={written} topicLine="Line shown in topic list." />)
+    expect(screen.getByRole('heading', { name: 'Line shown in topic list.' })).toBeInTheDocument()
+    expect(screen.getAllByText('Got line from owner note.')).toHaveLength(1)
+    expect(screen.queryByText('You got')).toBeNull()
+
+    // 2. Falls back to ownerNote.got without showing You got twice.
+    rerender(<DetailView {...props} card={written} topicLine={null} />)
+    expect(screen.getAllByText('Got line from owner note.')).toHaveLength(1)
+    expect(screen.queryByText('You got')).toBeNull()
+
+    // 3. Falls back to first finding sentence without repeating it inside more when single-sentence.
+    const singleObs = {
+      ...written,
+      ownerNote: null,
+      finding: { ...written.finding, observation: 'Only finding sentence.' },
+    }
+    rerender(<DetailView {...props} card={singleObs} topicLine={null} />)
+    expect(screen.getByText('Only finding sentence.')).toBeInTheDocument()
+    fireEvent.click(screen.getByText('more'))
+    expect(screen.getAllByText('Only finding sentence.')).toHaveLength(1)
+
+    // 4. Shows no invented sentence when none exists.
+    rerender(<DetailView {...props} card={{ ...singleObs, finding: { ...singleObs.finding, observation: '', unverifiedNote: 'Not checked yet.' }, criteria: [] }} topicLine={null} />)
+    expect(document.querySelector('.reading .lead')).toBeNull()
   })
 
   it('keeps worker reports and independent results separate and shows missing proof', async () => {
     render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
     fireEvent.click(await screen.findByText('more'))
     fireEvent.click(await screen.findByText(/Checks and evidence/))
     expect(screen.queryByText('Worker report')).not.toBeInTheDocument()
     expect(screen.queryByText('Independent result')).not.toBeInTheDocument()
     expect(screen.getByText('Not checked')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Refresh evidence' })).toBeInTheDocument()
   })
 
   it('shows a prepared clip title and keeps the full card title under more', async () => {
@@ -61,7 +123,8 @@ describe('TinSnips detail screen', () => {
     client.loadQueue = async () => queue
     client.loadCard = async () => answer
     render(<TinSnipsApp client={client} />)
-    fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Sample clip title' }))
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Sample clip title/ }))
     expect(await screen.findByRole('heading', { level: 2, name: 'Sample clip title' })).toBeInTheDocument()
     expect(screen.queryByText('Keep sample export jobs idempotent')).toBeNull()
     fireEvent.click(screen.getByText('more'))
@@ -76,7 +139,8 @@ describe('TinSnips detail screen', () => {
       answer.card.readAt = '2026-12-24T09:20:00.000Z'
       client.loadCard = async () => answer
       render(<TinSnipsApp client={client} />)
-      fireEvent.click(await screen.findByRole('heading', { level: 3, name: answer.card.title }))
+      fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+      fireEvent.click(await screen.findByRole('button', { name: new RegExp(answer.card.title) }))
       fireEvent.click(await screen.findByText('more'))
       expect(screen.getByText('Last read 24 Dec, 14:50')).toBeVisible()
     } finally {

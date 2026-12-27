@@ -79,6 +79,7 @@ export async function matchSavedInput(source: CardSource, store: TinsnipsStore, 
     if (same && textHash(jiraWorkReadback(read!.card!)) === text && fileList(list!).join() === files.join()
       && entry && entry.occurredAt !== null && entry.occurredAt <= at && packet.review_cycle_id.endsWith('-' + entry.entryId)) {
       store.renameVerdict(target.key, verdict.logged_at, packet.review_cycle_id, packet.packet_version)
+      store.syncRenamedIntakeVerdict(target.key, verdict.logged_at, packet)
       return { ...verdict, packet_version: packet.packet_version, review_cycle_id: packet.review_cycle_id }
     }
   } catch { return verdict }

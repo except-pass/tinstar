@@ -5,7 +5,7 @@ import { TestRecordsBand } from './TestRecordsBand'
 import { FindingText } from './FindingText'
 import { FormatStage } from './FormatStage'
 import { readSwipe, swipeAllowed } from './gestures'
-import { Icon } from './icons'
+import { Icon, ProtoIcon } from './icons'
 import { ContextAnchor, LinkedText, isSafeHttpUrl, sameOriginMediaUrl, sourceStateLabel } from './links'
 import type { CardDetail, ChapterView } from './types'
 import type { ReadingPlace } from './returnState'
@@ -22,12 +22,12 @@ interface DetailViewProps {
   card: CardDetail
   gathering: boolean
   fromTopic?: boolean
+  topic?: string | null
+  topicLine?: string | null
   sample: boolean
   actionsEnabled: boolean
   /** Why this device may not decide. Shown in place of the buttons. */
   actionsNotice?: string | null
-  position: number
-  total: number
   changedMeanwhile: boolean
   stagedApproval: boolean
   restore: PlaybackSnapshot | null
@@ -36,26 +36,35 @@ interface DetailViewProps {
   busy: boolean
   actionError: string | null
   receiptMessage: ReactNode
-  refreshing: boolean
   onClose: () => void
   onSkip: () => void
+  onSendBack?: () => void
   onApprove: () => void
   onStageApproval: () => void
-  onRefreshEvidence: () => void
   onOpenEvidence?: () => void
   onLeaveForEvidence: (snapshot: PlaybackSnapshot) => void
   onRestoreUsed: () => void
-  remainingApprovals: number
-  onApproveRest: () => void
+  onMakeSnip?: () => void
   pendingBanner?: ReactNode
+  sessionAutoplay?: boolean
+  onPlaybackStarted?: () => void
+  soundMuted?: boolean
+  onSoundChange?: (muted: boolean) => void
+}
+
+function firstSentence(text?: string | null): string | null {
+  const clean = text?.trim()
+  if (!clean) return null
+  const match = clean.match(/^.+?[.!?](?=\s|$)/)
+  return (match ? match[0] : clean).trim()
 }
 
 function stamp(t: number): string {
   return `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`
 }
 
-function runLabel(card: CardDetail, busy: boolean): string | null {
-  if (busy || card.reviewRun.state === 'running') return 'Inspector is checking this card.'
+function runLabel(card: CardDetail): string | null {
+  if (card.reviewRun.state === 'running') return 'Inspector is checking this card.'
   if (card.reviewRun.state === 'failed') return card.reviewRun.message ?? 'The Inspector run failed.'
   if (card.reviewRun.state === 'quota_exhausted') {
     return card.reviewRun.message ?? 'The model allowance is used up. Try again later.'
@@ -67,11 +76,11 @@ export function DetailView({
   card,
   gathering,
   fromTopic = false,
+  topic = null,
+  topicLine = null,
   sample,
   actionsEnabled: enabled,
   actionsNotice = null,
-  position,
-  total,
   changedMeanwhile,
   stagedApproval,
   restore,
@@ -79,36 +88,40 @@ export function DetailView({
   busy,
   actionError,
   receiptMessage,
-  refreshing,
   onClose,
   onSkip,
+  onSendBack,
   onApprove,
   onStageApproval,
-  onRefreshEvidence,
   onOpenEvidence,
   onLeaveForEvidence,
   onRestoreUsed,
-  remainingApprovals,
-  onApproveRest,
+  onMakeSnip,
   pendingBanner = null,
+  sessionAutoplay = false,
+  onPlaybackStarted,
+  soundMuted = false,
+  onSoundChange,
 }: DetailViewProps) {
-  const actionsEnabled = enabled && !gathering && !card.stale
+  const stalePreparedClip = Boolean(card.stale && card.chapters.some(ch => ch.id === 'prepared' || sameOriginMediaUrl(ch.clipSrc)?.includes('/prepared')))
+  const actionsEnabled = enabled && !stalePreparedClip
+  const showStillPreparing = gathering && !fromTopic && !card.stale && !card.fallbackLine && card.snipState !== 'fallback'
   const showArea = card.area && card.area !== 'Not recorded' &&
     card.area.trim().toLowerCase() !== card.workItem?.label.trim().toLowerCase()
   const showProblem = card.problem && card.problem !== 'Not recorded'
   const showRequest = card.askedFor && card.askedFor !== 'Not recorded'
-  const canApprove = actionsEnabled && !card.hold && Boolean(card.destination) && !busy
+  const canApprove = actionsEnabled && !gathering && !card.stale && !card.hold && Boolean(card.destination) && !busy
   const dialogRef = useRef<HTMLDialogElement>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
   const swipeStart = useRef<{ x: number; y: number } | null>(null)
   const first = card.chapters.find(chapter => chapter.clipSrc) ?? card.chapters.find(chapter => chapter.originalSrc) ?? card.chapters[0]
-  const defaultFile = first?.clipSrc ? 'clip' : 'original'
+  const defaultFile = (first ? first.clipSrc : card.media.clipSrc) ? 'clip' : 'original'
   const [chapterId, setChapterId] = useState(restore?.chapterId ?? first?.id ?? null)
   const [playback, setPlayback] = useState<'original' | 'clip'>(restore?.playback ?? defaultFile)
   const initialTime = restore?.timeS ?? (first?.clipSrc ? first.startS : first?.originalStartS ?? 0)
   const [timeS, setTimeS] = useState(initialTime)
   const [seek, setSeek] = useState<{ time: number; play: boolean; scroll?: boolean } | null>(
-    restore ? null : { time: initialTime, play: false },
+    restore ? null : { time: initialTime, play: Boolean(sessionAutoplay && defaultFile === 'clip') },
   )
   const [player, setPlayer] = useState<'initial' | 'native' | 'blocked'>('initial')
   const [zoomed, setZoomed] = useState(false)
@@ -118,19 +131,41 @@ export function DetailView({
   const [picture, setPicture] = useState(0)
   const [paused, setPaused] = useState(true)
   const [moreOpen, setMoreOpen] = useState(Boolean(place?.parts?.[0]))
-  const heading = card.preparedTitle ?? card.title
+  const heading = topicLine?.trim() || card.line?.trim() || card.preparedTitle?.trim() || card.title
   const activeChapter = card.chapters.find(chapter => chapter.id === chapterId)
   const stills = activeChapter?.stills ?? []
   const still = !recording && playback === 'clip' ? stills[Math.min(stills.length - 1, Math.floor(timeS * stills.length / (activeChapter?.durationS || 1)))] : undefined
   const originalSrc = sameOriginMediaUrl(recording ?? (still ? null : activeChapter ? activeChapter.originalSrc : card.media.originalSrc))
   const recordingIndex = recordings.findIndex(item => sameOriginMediaUrl(item.src) === originalSrc)
+  const hasOriginalRecording = Boolean(originalSrc && recordings.some(item => sameOriginMediaUrl(item.src) === originalSrc))
   const clipSrc = recording ? null : sameOriginMediaUrl(activeChapter ? activeChapter.clipSrc : card.media.clipSrc)
+  const hasAnyClip = Boolean(clipSrc || card.chapters.some(ch => Boolean(sameOriginMediaUrl(ch.clipSrc))))
+  const topContext = topic?.trim() || card.topicName?.trim() || ''
+  const topLine = topContext ? `${card.id} · ${topContext}` : card.id
+  const normEq = (a?: string | null, b?: string | null) =>
+    Boolean(a && b && a.replace(/\s+/g, ' ').replace(/[.!?]+$/, '').trim().toLowerCase()
+      === b.replace(/\s+/g, ' ').replace(/[.!?]+$/, '').trim().toLowerCase())
+  const clipSentenceSource = card.finding.observation?.trim()
+    || card.criteria.find(c => c.independentResult.trim())?.independentResult.trim()
+    || card.criteria.find(c => c.workerReport.trim())?.workerReport.trim()
+    || ''
+  const findingCandidate = card.finding.observation?.trim()
+    || (card.finding.unverifiedNote && !/^(Not checked yet\.|Checked before the card changed\.)$/.test(card.finding.unverifiedNote.trim())
+      ? card.finding.unverifiedNote.trim() : '')
+    || card.criteria.find(c => c.independentResult.trim())?.independentResult.trim()
+    || card.criteria.find(c => c.workerReport.trim())?.workerReport.trim()
+    || ''
   const mediaSrc = playback === 'clip' ? clipSrc ?? originalSrc : originalSrc ?? clipSrc
   useEffect(() => {
     setPlayer('initial')
     setPaused(true)
+    if (videoRef.current) videoRef.current.muted = Boolean(soundMuted)
   }, [mediaSrc])
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.muted = Boolean(soundMuted)
+  }, [soundMuted])
   const play = (video: HTMLVideoElement) => {
+    video.muted = Boolean(soundMuted)
     setPlayer('native')
     void video.play()?.catch(() => {
       if (videoRef.current === video && video.getAttribute('src') === mediaSrc) setPlayer('blocked')
@@ -160,26 +195,51 @@ export function DetailView({
   const spoken = recording || (!inChapter && activeChapter)
     ? null : cue ?? caption ?? silent?.reason ?? (preparedClip ? null : activeChapter?.decisiveMoment ?? card.media.caption)
   const subtitle = player === 'blocked' ? 'Press Play to listen.' : spoken
+  const captionShownText = card.media.kind === 'video' && mediaSrc
+    ? subtitle ?? activeChapter?.captions.map(c => c.text).join(' ') ?? activeChapter?.decisiveMoment ?? ''
+    : ''
+  const leadSentence = !hasAnyClip
+    ? [topicLine?.trim(), card.line?.trim(), card.ownerNote?.got?.trim(), firstSentence(findingCandidate)]
+        .find((text): text is string => Boolean(text && !normEq(text, heading))) ?? null
+    : card.ownerNote?.got
+      ? null
+      : [topicLine?.trim(), card.line?.trim(), firstSentence(clipSentenceSource)]
+          .find((text): text is string => Boolean(text && !normEq(text, heading) && !normEq(text, captionShownText))) ?? null
   const formatBlocks = (activeChapter?.blocks ?? []).filter(
     (block) => block.format !== 'demonstration' || !(card.media.kind === 'video' && mediaSrc),
   )
   const localTime = Math.max(0, timeS - (activeChapter ? chapterTime(activeChapter) : 0))
 
   const pictures = card.pictures.filter(item => sameOriginMediaUrl(item.src))
-  const extraMediaBehindMore = preparedClip && (pictures.length > 0 || recordings.length > 1)
+  const extraMediaBehindMore = Boolean(
+    (hasAnyClip && (pictures.length > 0 || recordings.length > 1))
+    || (card.media.kind === 'video' && Boolean(mediaSrc) && (
+      pictures.length > 0
+      || recordings.length > 2
+      || (recordings.length > 1 && Boolean(card.line || topicLine))
+    )),
+  )
   const leadPictures = extraMediaBehindMore ? [] : pictures
   const clipLabel = activeChapter?.narrated ? 'Narrated clip' : 'Clip'
   const noClipWords = fromTopic && !clipSrc
   const noClip = noClipWords ? null : activeChapter?.fallbackText
   const chapterNotes = noClipWords ? [] : card.chapterNotes.filter(note => note !== subtitle && note !== card.media.sourceNote &&
     !formatBlocks.some(block => block.summary === note) && note !== card.finding.remainingQuestion)
-  const mediaLabel = preparedClip ? null
+  const mediaLabel = hasAnyClip ? null
+    : card.media.kind === 'video' && mediaSrc ? 'Verified result'
     : pictures.length > 6 && card.media.kind === 'image' ? null
-    : playback === 'clip' && clipSrc ? clipLabel
     : recordings.length > 1 ? 'Recording'
     : pictures.length > 1 && card.media.kind === 'image' ? 'Picture' : card.media.label
   const shot = still ?? leadPictures[picture] ?? leadPictures[0]
   const shotSrc = sameOriginMediaUrl(shot?.src ?? null)
+  const sizedSource = [
+    playback === 'clip' ? activeChapter : null,
+    still,
+    card.media,
+  ].find(item => Boolean(item?.width && item.width > 0 && item.height && item.height > 0))
+  const videoAspectRatio = sizedSource?.width && sizedSource?.height
+    ? `${sizedSource.width} / ${sizedSource.height}`
+    : '16 / 10'
   const hasVisual = mediaSrc || shotSrc || formatBlocks.some(block =>
     block.format !== 'measurement' && block.format !== 'sequence')
   const missing = 'No recording or picture on this card.'
@@ -187,6 +247,7 @@ export function DetailView({
   const mediaMessage = failed ?? noClip ?? (sourceNotice || !hasVisual
     ? card.media.sourceNote ?? (card.media.sourceState === 'missing' ? missing : sourceNotice ?? missing)
     : null)
+  const hideMissingAbove = mediaMessage === missing && !failed && !(!sourceNotice && Boolean(originalSrc))
   const leaveForEvidence = () => {
     const video = videoRef.current
     onLeaveForEvidence({
@@ -341,13 +402,10 @@ export function DetailView({
       <nav>
         {sample && <TestRecordsBand />}
         <div className="wrap">
+          <small className="top-id">{topLine}</small>
           <button type="button" onClick={onClose}>
-            <Icon id="close" size={18} /> Queue
+            Close <Icon id="close" size={16} />
           </button>
-          {total > 1 ? <span className="progress">
-            {position} of {total}
-          </span> : <span />}
-          <small />
         </div>
       </nav>
       {pendingBanner}
@@ -359,7 +417,7 @@ export function DetailView({
         ) : null}
         {actionError ? <p className="action-error">{actionError}</p> : null}
         <div className="card-layout">
-          {(fromTopic && (!hasVisual || sourceNotice)) || (gathering && mediaMessage === missing) ? null : <figure className="jump" id="visual">
+          {(fromTopic && (!hasVisual || sourceNotice)) || (gathering && mediaMessage === missing) || hideMissingAbove ? null : <figure className="jump" id="visual">
             {mediaMessage ? (
               <p className="subtitle" role={failed ? 'alert' : undefined}>
                 {mediaMessage}
@@ -371,8 +429,8 @@ export function DetailView({
             ) : <>
             {((card.media.chapterUnavailable && !noClipWords) || (clipSrc && failure?.src === clipSrc)) &&
               <p className="subtitle">The saved clip needs to be refreshed.</p>}
-            {mediaLabel && <div className="ehead"><span>{mediaLabel}</span></div>}
-            {card.voiceNotice && !noClipWords && card.media.kind === 'video' && mediaSrc ? <p className="source-state">{card.voiceNotice}</p> : null}
+            {mediaLabel && <div className="ehead"><span className={mediaLabel === 'Verified result' ? 'mint' : undefined}>{mediaLabel}</span></div>}
+            {hasAnyClip && card.voiceNotice && !noClipWords && card.media.kind === 'video' && mediaSrc ? <p className="source-state">{card.voiceNotice}</p> : null}
             {card.media.kind === 'video' && mediaSrc ? (
               <>
                 {!extraMediaBehindMore && recordings.length > 1 && (
@@ -392,7 +450,7 @@ export function DetailView({
                 {still && shotSrc && <a href={shotSrc} target="_blank" rel="noopener noreferrer" onClick={leaveForEvidence}>
                   Open original · {still.label}
                 </a>}
-                {originalSrc && clipSrc ? (
+                {hasOriginalRecording && clipSrc ? (
                   <div className="choices">
                     {(['clip', 'original'] as const).map(file => (
                       <button key={file} type="button" aria-pressed={playback === file}
@@ -404,38 +462,59 @@ export function DetailView({
                 ) : null}
                 {preparedClip && card.stale && <p role="alert">This card changed after the clip was made. Decisions are disabled.</p>}
                 <div className="viewer clip">
-                  {player === 'initial' && (
-                    <button className="play-clip" type="button" aria-label="Play clip with sound" onClick={() => {
-                      const video = videoRef.current
-                      if (!video) return
-                      video.muted = false
-                      play(video)
-                    }}>
-                      <Icon id="play" size={28} />
-                    </button>
-                  )}
-                  <video
-                    onError={event => {
-                      if (mediaSrc === clipSrc && originalSrc && originalSrc !== clipSrc) switchFile('original')
-                      const code = event.currentTarget.error?.code
-                      const reason = code === 2 ? 'The recording could not be downloaded.' :
-                        code === 3 ? 'This device could not decode the recording.' : 'The recording is missing or cannot be opened.'
-                      setFailure({ src: mediaSrc, reason: card.media.sourceNote ?? reason })
-                    }}
-                    ref={videoRef}
-                    playsInline
-                    controls={player !== 'initial'}
-                    muted={false}
-                    preload="metadata"
-                    src={mediaSrc}
-                    poster={playback === 'clip' ? sameOriginMediaUrl(activeChapter?.poster ?? null) ?? undefined : undefined}
-                    aria-label={card.media.label}
-                    onTimeUpdate={event => sync(event.currentTarget.currentTime)}
-                    onPlay={() => { setPaused(false); setPlayer('native') }}
-                    onPause={() => setPaused(true)}
-                  />
+                  <div className="stage">
+                    {player === 'initial' && (
+                      <button className="play-clip" type="button" aria-label="Play clip with sound" onClick={() => {
+                        const video = videoRef.current
+                        if (!video) return
+                        onPlaybackStarted?.()
+                        play(video)
+                      }}>
+                        <Icon id="play" size={28} />
+                      </button>
+                    )}
+                    <video
+                      onError={event => {
+                        if (mediaSrc === clipSrc && originalSrc && originalSrc !== clipSrc) switchFile('original')
+                        const code = event.currentTarget.error?.code
+                        const reason = code === 2 ? 'The recording could not be downloaded.' :
+                          code === 3 ? 'This device could not decode the recording.' : 'The recording is missing or cannot be opened.'
+                        setFailure({ src: mediaSrc, reason: card.media.sourceNote ?? reason })
+                      }}
+                      ref={videoRef}
+                      style={{ aspectRatio: videoAspectRatio }}
+                      playsInline
+                      controls={player !== 'initial'}
+                      muted={Boolean(soundMuted)}
+                      preload="metadata"
+                      src={mediaSrc}
+                      poster={playback === 'clip' ? sameOriginMediaUrl(activeChapter?.poster ?? null) ?? undefined : undefined}
+                      aria-label={card.media.label}
+                      onTimeUpdate={event => sync(event.currentTarget.currentTime)}
+                      onPlay={() => {
+                        setPaused(false)
+                        setPlayer('native')
+                        onPlaybackStarted?.()
+                      }}
+                      onVolumeChange={event => {
+                        onSoundChange?.(event.currentTarget.muted)
+                      }}
+                      onPause={() => setPaused(true)}
+                      onEnded={event => {
+                        const start = card.chapters.find(chapter =>
+                          sameOriginMediaUrl(playback === 'clip' ? chapter.clipSrc : chapter.originalSrc) === mediaSrc)
+                        const replayAt = start ? chapterTime(start) : 0
+                        event.currentTarget.currentTime = replayAt
+                        sync(replayAt)
+                        setPaused(true)
+                        setPlayer('initial')
+                      }}
+                    />
+                  </div>
+                  {card.media.kind === 'video' && mediaSrc
+                    ? <div className="subtitle caption-room">{subtitle}</div>
+                    : null}
                 </div>
-                {recordingIndex >= 0 && <div className="subtitle">{recordings[recordingIndex]?.label}</div>}
                 {card.chapters.length > 1 ? (
                   <div className="chapters">
                     {card.chapters.map((chapter) => (
@@ -481,28 +560,64 @@ export function DetailView({
                 </div>
               </>
             ) : null}
-            {card.media.kind === 'video' && mediaSrc
-              ? <div className="subtitle caption-room">{subtitle}</div>
-              : subtitle ? <div className="subtitle">{subtitle}</div> : null}
+            {!(card.media.kind === 'video' && mediaSrc) && subtitle ? <div className="subtitle">{subtitle}</div> : null}
             {card.media.sourceNote && !noClipWords && card.media.sourceNote !== subtitle && !sourceNotice && card.media.kind !== 'none' ? <div className="subtitle">{card.media.sourceNote}</div> : null}
-            {formats}
+            {!hasAnyClip && formats}
             {chapterNotes.map(note => <p className="subtitle" key={note}>{prose(note)}</p>)}
             </>}
           </figure>}
           <div className="card-copy">
         <h2 id="title">{heading}</h2>
+        {leadSentence ? <p className="lead">{prose(leadSentence)}</p> : null}
+        {card.fallbackLine?.trim() && !normEq(card.fallbackLine, leadSentence) && !normEq(card.fallbackLine, heading) ? (
+          <p className="subtitle fallback-line">{card.fallbackLine.trim()}</p>
+        ) : null}
         {card.ownerNote ? (
           <div className="owner-note">
             {card.ownerNote.askedFor ? <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div> : null}
-            {card.ownerNote.got ? <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div> : null}
+            {card.ownerNote.got && !normEq(card.ownerNote.got, leadSentence) && !normEq(card.ownerNote.got, heading) && !normEq(card.ownerNote.got, captionShownText) ? <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div> : null}
             {card.ownerNote.notPerfect ? <div><strong>Still open</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
-            {card.ownerNote.question ? <p className="owner-question">{card.ownerNote.question}</p> : null}
+            {card.ownerNote.question && card.ownerNote.question.trim() !== 'Accept this?' ? <p className="owner-question">{card.ownerNote.question}</p> : null}
           </div>
-        ) : gathering && !fromTopic ? <p className="notice">This card is still being prepared.</p> : null}
+        ) : null}
+        {actionsEnabled && ((!hasAnyClip && !gathering && !card.stale && onMakeSnip) || onSendBack) ? (
+          <div className="detail-actions">
+            {!hasAnyClip && !gathering && !card.stale && onMakeSnip ? (
+              <button
+                type="button"
+                className="mint"
+                disabled={busy}
+                onClick={() => {
+                  videoRef.current?.pause()
+                  onMakeSnip()
+                }}
+              >
+                <ProtoIcon id="film" />
+                Make Snip
+              </button>
+            ) : null}
+            {onSendBack ? (
+              <button
+                type="button"
+                className="mint"
+                disabled={busy}
+                onClick={() => {
+                  videoRef.current?.pause()
+                  onSendBack()
+                }}
+              >
+                Send Back
+              </button>
+            ) : null}
+          </div>
+        ) : null}
         <details open={moreOpen}>
           <summary onClick={event => { event.preventDefault(); setMoreOpen(open => !open) }}>more</summary>
         {moreOpen ? <>
         {card.preparedTitle ? <p>{card.title}</p> : null}
+        {(hasAnyClip || (card.media.kind === 'video' && Boolean(mediaSrc))) && recordingIndex >= 0 ? <p className="subtitle">{recordings[recordingIndex]?.label}</p> : null}
+        {hasAnyClip && !mediaMessage && !sourceNotice && originalSrc && !formatBlocks.some(b => b.format === 'demonstration' || b.format === 'sequence') ? <p><a href={originalSrc} target="_blank" rel="noopener noreferrer" onClick={leaveForEvidence}>Open original</a></p> : null}
+        {hasAnyClip && formats}
         <div className="crumb">
           {showArea && <span className="area">{card.area}</span>}
           {card.workItem ? (
@@ -529,17 +644,17 @@ export function DetailView({
         )}
         <div className="demo">
           <aside className="finding">
-            {!fromTopic && runLabel(card, refreshing) && <p className="source-state">{runLabel(card, refreshing)}</p>}
+            {!fromTopic && runLabel(card) && <p className="source-state">{runLabel(card)}</p>}
             {fromTopic ? null : card.finding.form === 'recommend' ? (
               <>
                 <h3>
                   Inspector <span className={card.finding.tone}>· {card.finding.recommendation}</span>
                 </h3>
-                {card.finding.observation && <FindingText onLeave={leaveForEvidence} text={card.finding.observation} />}
+                {card.finding.observation && card.finding.observation.trim() !== leadSentence && <FindingText onLeave={leaveForEvidence} text={card.finding.observation} />}
               </>
             ) : (
               <>
-                {card.finding.observation && <>
+                {card.finding.observation && card.finding.observation.trim() !== leadSentence && <>
                   <h3>What the tester saw</h3>
                   <FindingText onLeave={leaveForEvidence} tester text={card.finding.observation} />
                 </>}
@@ -547,7 +662,7 @@ export function DetailView({
                   <h3>
                     Inspector <span className="gold">· Unverified</span>
                   </h3>
-                  {card.finding.unverifiedNote && <FindingText onLeave={leaveForEvidence} text={card.finding.unverifiedNote} />}
+                  {card.finding.unverifiedNote && card.finding.unverifiedNote.trim() !== leadSentence && <FindingText onLeave={leaveForEvidence} text={card.finding.unverifiedNote} />}
                 </div>
               </>
             )}
@@ -591,9 +706,6 @@ export function DetailView({
           <summary>
             Checks and evidence <small>{card.criteria.length} {card.criteria.length === 1 ? 'check' : 'checks'}</small>
           </summary>
-          {!gathering && !fromTopic && <button className="refresh" type="button" onClick={onRefreshEvidence} disabled={!enabled || busy || refreshing || card.reviewRun.state === 'running'}>
-            Refresh evidence
-          </button>}
           {!hasVisual && !sourceNotice && formats}
           <p>{card.criteria.length ? card.criteriaIntro : 'The card states no checks.'}</p>
           {card.criteria.map((item) => (
@@ -683,6 +795,7 @@ export function DetailView({
           </div>
         </details>
         {card.ownerNote?.more ? <p>{prose(card.ownerNote.more)}</p> : null}
+        {hideMissingAbove && !gathering ? <p className="subtitle">{missing}</p> : null}
         {extraMediaBehindMore ? (
           <div className="extra-media">
             {recordings.length > 1 ? (
@@ -749,28 +862,26 @@ export function DetailView({
       <footer>
         <div className="wrap">
           <div className="transit">
-            {gathering && !fromTopic ? 'This card is still being prepared.' : !enabled ? (actionsNotice ? null : 'Live actions are switched off.') : card.destination ? (
-              card.approvalText ?? <>Approval moves this card to <b>{card.destination}</b></>
+            {showStillPreparing ? 'This card is still being prepared.' : !enabled ? (actionsNotice ? null : 'Live actions are switched off.') : card.stale ? 'Accept card waits until the new check finishes.' : card.destination ? (
+              card.approvalText ?? <>Accepting moves this card to <b>{card.destination}</b></>
             ) : (
-              fromTopic ? 'No destination recorded.' : card.approvalBlocker ?? (card.finding.questionIncomplete ? 'Approve is off until Inspector asks again.' : 'No destination recorded.')
+              card.approvalBlocker
+                ?? (card.finding.questionIncomplete ? 'Accept card is off until Inspector asks again.' : null)
+                ?? (card.finding.toFix ? 'This card cannot be accepted until the fix is made.' : null)
+                ?? (card.finding.remainingQuestion ? 'This card needs an answer before it can be accepted.' : null)
+                ?? 'Accept card is off because the next Jira step is missing.'
             )}
-            {stagedApproval ? ' · Approval staged. Tap Approve to confirm.' : ''}
+            {stagedApproval ? ' · Approval staged. Tap Accept card to confirm.' : ''}
           </div>
           {actionsNotice ? <p className="notice" role="status">{actionsNotice}</p> : <div className="rc">
-            {actionsEnabled && remainingApprovals > 0 ? (
-              <button className="approveRest" type="button" onClick={onApproveRest} disabled={busy}>
-                Approve all {remainingApprovals}
-              </button>
-            ) : null}
             {actionsEnabled ? (
               <button className="btn" type="button" onClick={skip} disabled={busy}>
                 Skip
               </button>
             ) : null}
-            {actionsEnabled && !card.hold && (Boolean(card.destination) || busy) ? (
+            {canApprove || (actionsEnabled && !card.hold && Boolean(card.destination) && busy) ? (
               <button className="btn green" type="button" onClick={onApprove} disabled={!canApprove}>
-                <Icon id="yes" size={18} />
-                Approve
+                Accept card
               </button>
             ) : null}
           </div>}

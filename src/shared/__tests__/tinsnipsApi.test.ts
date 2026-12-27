@@ -119,11 +119,11 @@ describe('tinsnips API types and invented fixture', () => {
     expect(fixture.selection.scope).toBe('isolated')
   })
 
-  it('requires explicit approve confirmation and a reason for request changes', () => {
+  it('requires explicit approve confirmation and a reason for request changes, and rejects more_evidence requests', () => {
     expect(tinsnipsApproveRequestSchema.safeParse({ ...fixture.requests.approve, confirmed: false }).success).toBe(false)
     expect(tinsnipsSkipRequestSchema.safeParse({ ...fixture.requests.skip_request_changes, reason: null }).success).toBe(false)
     expect(tinsnipsSkipRequestSchema.parse(fixture.requests.skip_later).path).toBe('later')
-    expect(tinsnipsSkipRequestSchema.parse(fixture.requests.skip_more_evidence).path).toBe('more_evidence')
+    expect(tinsnipsSkipRequestSchema.safeParse({ ...fixture.requests.skip_later, path: 'more_evidence', request_text: 'Capture more.' }).success).toBe(false)
   })
 })
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { needsInput, recommended, visibleCards } from '../../src/tinsnips/review/queue'
+import { bulkGroups, individualCards, needsInput, recommended } from '../../src/tinsnips/review/queue'
 import { SAMPLE_QUEUE } from './sampleClient'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 
@@ -13,21 +13,40 @@ describe('TinSnips queue derivation', () => {
     })
     expect(needsInput(SAMPLE_QUEUE.cards)).toHaveLength(counts.needs)
     expect(recommended(SAMPLE_QUEUE.cards)).toHaveLength(counts.recommended)
-    expect(visibleCards(SAMPLE_QUEUE, 'all', '')).toHaveLength(counts.needs + counts.recommended)
+    expect(individualCards(SAMPLE_QUEUE)).toHaveLength(counts.needs + counts.recommended)
     expect(recommended(SAMPLE_QUEUE.cards).every((card) => card.batchEligible)).toBe(true)
   })
 
-  it('keeps gathering cards out of the two summary groups', () => {
-    const ids = visibleCards(SAMPLE_QUEUE, 'all', '').map((card) => card.id)
-    expect(ids).not.toContain('DEMO-204')
+  it('keeps gathering cards out of Bulk and Individual', () => {
+    const indIds = individualCards(SAMPLE_QUEUE).map((card) => card.id)
+    const bulkIds = bulkGroups(SAMPLE_QUEUE).flatMap(g => g.cards.map(c => c.id))
+    expect(indIds).not.toContain('DEMO-204')
+    expect(bulkIds).not.toContain('DEMO-204')
     expect(SAMPLE_QUEUE.counts.gathering).toBeGreaterThan(0)
   })
 
-  it('filters and searches without changing the source counts', () => {
-    expect(visibleCards(SAMPLE_QUEUE, 'needs', '').every((card) => card.group === 'needs_input')).toBe(true)
-    expect(visibleCards(SAMPLE_QUEUE, 'recommended', '').every((card) => card.batchEligible)).toBe(true)
-    expect(visibleCards(SAMPLE_QUEUE, 'all', 'DEMO-202').map((card) => card.id)).toEqual(['DEMO-202'])
-    expect(SAMPLE_QUEUE.counts.needs).toBe(TINSNIPS_API_FIXTURE_V1.queue.counts.needs_input)
+  it('uses server topics as the single authoritative Bulk source and ignores topic fields on cards alone', () => {
+    const base = SAMPLE_QUEUE.cards.find(c => c.id === 'DEMO-202')!
+    const fromTopics = {
+      ...SAMPLE_QUEUE,
+      topics: [{ name: 'Export', eligible: true, cards: [{ ...base, line: base.line ?? base.title, destination: 'Done' as const, topic: 'Export' }] }],
+      cards: SAMPLE_QUEUE.cards.map(card =>
+        card.id === 'DEMO-202' ? { ...card, topic: 'Export' }
+          : card.id === 'DEMO-201' ? { ...card, topic: 'Export' }
+          : card,
+      ),
+    }
+    expect(bulkGroups(fromTopics).map(g => [g.name, g.cards.map(c => c.id)])).toEqual([['Export', ['DEMO-202']]])
+    expect(individualCards(fromTopics).map(c => c.id)).not.toContain('DEMO-202')
+    expect(individualCards(fromTopics).map(c => c.id)).toContain('DEMO-201')
+
+    const staleCardsOnly = {
+      ...SAMPLE_QUEUE,
+      topics: [],
+      cards: SAMPLE_QUEUE.cards.map(card => (card.id === 'DEMO-202' ? { ...card, topic: 'Export' } : card)),
+    }
+    expect(bulkGroups(staleCardsOnly)).toEqual([])
+    expect(individualCards(staleCardsOnly).map(c => c.id)).toContain('DEMO-202')
   })
 
   it('uses only invented DEMO keys', () => {

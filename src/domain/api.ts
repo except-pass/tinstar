@@ -16,6 +16,7 @@ export type ErrorCode =
   | 'puller-upgrade-required' // bridge client cannot safely use the current contract
   | 'PATH_OUTSIDE_WORKSPACE'  // path-traversal guard hit
   | 'FORBIDDEN'               // permission/safety guard
+  | 'OWNER_AUTH_REQUIRED'     // tailnet owner authentication missing or revoked
   // Switchboard per-session override guard (fail-closed launch-time checks)
   | 'OVERRIDE_MODEL_NOT_CONFIGURED'  // model override attempted but switchboard.allowedModels is empty
   | 'OVERRIDE_MODEL_NOT_ALLOWED'     // requested model is not in switchboard.allowedModels

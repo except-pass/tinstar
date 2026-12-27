@@ -8,6 +8,7 @@ import { tinsnipsOperationOkSchema, tinsnipsQueueOkSchema, tinsnipsSelectionOkSc
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
 import { TinsnipsStore } from '../store'
+import { seedAutomaticResult } from './liveApi'
 
 it('allows live accept, send back and skip only for named cards and rechecks the list', async () => {
   const root = await mkdtemp(join(tmpdir(), 'review-live-cards-'))
@@ -17,13 +18,10 @@ it('allows live accept, send back and skip only for named cards and rechecks the
   const source = new IsolatedSource(join(root, 'control'), live, packets)
   const other = new IsolatedSource(root, isolated, structuredClone(packets))
   for (const row of fixture.cards) if (row.verdict && packets.some(packet => packet.card_key === row.packet.card_key))
-    live.saveVerdict(row.packet.card_key, row.verdict)
-  await writeFile(join(root, 'released.json'), JSON.stringify(Object.fromEntries(
-    packets.map(packet => [packet.card_key, live.latestVerdict(packet.card_key)!.logged_at]),
-  )))
+    seedAutomaticResult(live, row.packet, row.verdict)
   const writeConfig = (cards: string[]) => writeFile(join(root, 'config.json'), JSON.stringify({
     ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
-    tinsnips: { liveActions: true, live_action_cards: cards, no_write_hosts: ['demo-computer'] },
+    tinsnips: { liveActions: true, intake: true, live_action_cards: cards, no_write_hosts: ['demo-computer'] },
   }))
   await writeConfig(['DEMO-201', 'DEMO-202'])
   const api = new TinsnipsApi({

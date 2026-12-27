@@ -5,7 +5,6 @@ import { jiraTransitions } from '../reconciliation/jiraWorkRules'
 import type { InspectorCardTarget } from '../inspector/reader'
 import { MemoryCardSource } from './source'
 import type { TinsnipsStore } from './store'
-import type { TopicEntry } from './topics'
 
 const site = 'demo.atlassian.net'
 const projectId = '10001'
@@ -17,7 +16,6 @@ const moves = (['Accept Final', 'Accept Review', 'Reject Review'] as const).flat
 // Every Jira request terminates here. There is no network fallback or live credential.
 export class IsolatedSource extends MemoryCardSource {
   afterSelection?: (keys: string[]) => void
-  sampleTopics?: Record<string, TopicEntry>
 
   override async readFacts(target: InspectorCardTarget) {
     return { area: 'Sample storefront', card_url: '/tinsnips.html?scope=isolated#' + target.key,

@@ -8,8 +8,16 @@ export interface SkipInput {
   verdictAt?: string | null
   commentMarks?: CardAnswer['card']['commentMarks']
   packetVersion: string
-  path: 'later' | 'more_evidence' | 'request_changes'
+  path: 'later' | 'request_changes'
   note: string | null
+  operationId: string
+}
+
+export interface MakeSnipInput {
+  cardId: string
+  reviewCycleId: string
+  resultVersion?: string
+  packetVersion?: string | null
   operationId: string
 }
 
@@ -41,9 +49,9 @@ export interface TinSnipsClient {
   loadQueue(onCount?: (count: number) => void, wait?: boolean): Promise<QueueAnswer>
   /** With `fresh` the server reads the card now. Otherwise it may answer with its last copy. */
   loadCard(cardId: string, fresh?: boolean): Promise<CardAnswer>
-  refreshEvidence(cardId: string, operationId: string): Promise<CardAnswer>
   skip(input: SkipInput, onProgress?: (progress: ApproveProgress) => void): Promise<CardReceipt>
   restoreSkip(cardId: string, skipId: string): Promise<void>
+  makeSnip?(input: MakeSnipInput): Promise<{ state: 'preparing' | 'ready' | 'fallback' }>
   approve(
     items: ApproveItem[],
     snapshotId: string,
@@ -58,7 +66,11 @@ export interface TinSnipsClient {
 export class UnknownOutcome extends Error {}
 
 export class SelectionChanged extends Error {
-  constructor() {
-    super('The selection changed. Check the cards and destinations again before approving.')
+  readonly detail?: string
+  readonly recordedAt?: string
+  constructor(detail?: string, recordedAt?: string) {
+    super(detail ?? 'The selection changed. Check the cards and destinations again before approving.')
+    this.detail = detail
+    this.recordedAt = recordedAt
   }
 }

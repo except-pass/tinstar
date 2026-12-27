@@ -37,7 +37,7 @@ export {
   type MemoryLimitedExecutorConfig,
 } from './ffmpegRunner'
 export { produceClip } from './produceClip'
-export { clipFrame, makeNarratedClip, probeRecording, type RecordingProbe } from './narratedClip'
+export { clipFrame, makeNarratedClip, makeSegmentedClip, probeRecording, type RecordingProbe, type SegmentedClipPiece } from './narratedClip'
 export {
   isClipCurrentForCard,
   reconcileClipsForCards,

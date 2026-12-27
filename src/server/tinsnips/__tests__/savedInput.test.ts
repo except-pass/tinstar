@@ -1,8 +1,7 @@
 import { expect, it } from 'vitest'
 import { importVerdicts } from '../import'
-import { checkedAt, importedCard } from './importedCard'
+import { importedCard } from './importedCard'
 
-const outdated = { verdict_currency: 'stale', eligible: false }
 const later = '2026-01-03T00:00:00.000Z'
 
 it('keeps an imported result current on a server that reads the same card in another way', async () => {
@@ -36,8 +35,8 @@ it.each<[string, (jira: Awaited<ReturnType<typeof importedCard>>['jira']) => voi
   const { jira, check, row, card, accept } = await importedCard()
   await check()
   change(jira)
-  expect(await row()).toMatchObject(outdated)
-  expect(await card()).toMatchObject(outdated)
+  expect(await row()).toBeUndefined()
+  expect(await card()).toMatchObject({ eligible: false })
   expect(await accept()).toBe('CONFLICT')
   expect(jira.moved).toEqual([])
 })
@@ -52,7 +51,7 @@ it.each<[string, (jira: Awaited<ReturnType<typeof importedCard>>['jira']) => voi
   await check()
   expect(await row()).toMatchObject({ verdict_currency: 'current' })
   change(jira)
-  expect(await row()).toMatchObject(outdated)
+  expect(await row()).toBeUndefined()
   expect(await accept()).toBe('CONFLICT')
 })
 
@@ -60,19 +59,16 @@ it.each(['changelog', 'attachment/content', 'comment'])('is outdated while %s ca
   const { jira, check, row } = await importedCard()
   await check()
   jira.fails = part
-  expect((await row()).eligible).toBe(false)
+  expect(await row()).toBeUndefined()
   jira.fails = ''
   expect(await row()).toMatchObject({ verdict_currency: 'current', eligible: true })
 })
 
-it('compares only released results, and a changed card only once', async () => {
-  const { jira, store, check, released, row } = await importedCard()
-  await released(false)
+it('compares a changed card only once and restores current on revert', async () => {
+  const { jira, store, check, row } = await importedCard()
   await check()
   const imported = store.latestVerdict('DEMO-51')!.packet_version
-  expect((await row()).eligible).toBe(false)
   expect(store.latestVerdict('DEMO-51')!.packet_version).toBe(imported)
-  await released(true)
   expect(await row()).toMatchObject({ verdict_currency: 'current' })
 
   jira.title = 'Blue timer'
@@ -93,6 +89,6 @@ it('never makes a result current that Inspector gave for an earlier copy', async
   const { saved_input: _input, ...old } = store.latestVerdict('DEMO-51')!
   store.saveVerdict('DEMO-51', { ...old, packet_version: 'pkt-earlier' })
   await importVerdicts(folder, store)
-  expect(await row()).toMatchObject({ ...outdated, verdict_at: checkedAt })
+  expect(await row()).toBeUndefined()
   expect(jira.moved).toEqual([])
 })

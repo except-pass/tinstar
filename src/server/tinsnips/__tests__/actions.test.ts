@@ -4,11 +4,10 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { expect, it, onTestFinished } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
-import { tinsnipsReviewOkSchema, tinsnipsCardOkSchema, tinsnipsOperationOkSchema, tinsnipsSelectionOkSchema, tinsnipsQueueOkSchema } from '../../../shared/tinsnipsApi'
+import { tinsnipsCardOkSchema, tinsnipsOperationOkSchema, tinsnipsSelectionOkSchema, tinsnipsQueueOkSchema } from '../../../shared/tinsnipsApi'
 import { QUESTION_INCOMPLETE } from '../../../shared/ownerDecision'
 import { assembleReviewPacket } from '../../inspector/assemblePacket'
 import type { Reviewer } from '../review'
-import { QuotaRefusalError } from '../../inspector/reviewer/runner'
 import { rankCard } from '../queue'
 import { displayed } from './liveApi'
 import { TinsnipsApi } from '../api'
@@ -129,67 +128,32 @@ it('counts a note of the test identity as an ordinary comment, never as the owne
   expect(marks('tinsnips-test:sample')).toHaveLength(1)
 })
 
-it('persists the requested revision with no automatic reviews or duplicate taps', async () => {
-  let checks = 0
-  const { call } = await setup(async (_source, _target, packet) => {
-    checks++
-    return { packet_version: packet.packet_version, review_cycle_id: packet.review_cycle_id,
-      logged_at: new Date().toISOString(), recommendation: packet.recommendation, short_reason: 'Fresh review' }
-  })
-  expect(checks).toBe(0)
-  const route = 'review/DEMO-202'
-  const result = tinsnipsReviewOkSchema.parse(await call(route, fixture.requests.review)).data
-  expect(result.review_run.state).toBe('succeeded')
-  expect(result.review_run.revision_id).toBeTruthy()
-  await call(route, fixture.requests.review)
-  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=isolated')).data
-  expect(card.review_run).toEqual(result.review_run)
-  expect(card.presentation?.context.takeaway_observed).toBe('Fresh review')
-  expect(checks).toBe(1)
-})
-
-it('records an evidence blocker, leaves review open and keeps the card out of a batch', async () => {
-  const { call, source } = await setup()
-  const request = displayed(fixture.requests.skip_more_evidence)
-  const result = tinsnipsOperationOkSchema.parse(await call('skip', request)).data
-  expect(result.skip?.evidence_request?.state).toBe('blocked')
-  expect(result.skip?.receipt).toBe('Evidence check blocked. ' + result.skip?.evidence_request?.result?.blocker)
-  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-204?scope=isolated')).data
-  expect(card.evidence_requests.at(-1)).toEqual(result.skip?.evidence_request)
-  expect(card.bucket).toBe('needs_input')
-  expect(source.writes).toEqual([])
-})
-
-it('reports model allowance refusal without exposing internal error text', async () => {
-  const { call } = await setup(async () => { throw new QuotaRefusalError('internal') })
-  const answer = tinsnipsReviewOkSchema.parse(await call('review/DEMO-202', fixture.requests.review)).data
-  expect(answer.review_run.state).toBe('quota_exhausted')
-  expect(answer.review_run.message).toMatch(/allowance/)
-})
-
-it('shows a pending evidence request and permits only one review at a time', async () => {
-  let release!: () => void
-  let started!: () => void
-  const reviewing = new Promise<void>(resolve => { started = resolve })
-  const finish = new Promise<void>(resolve => { release = resolve })
-  const { call } = await setup(async (_source, _target, packet) => {
-    started()
-    await finish
-    return { packet_version: packet.packet_version, review_cycle_id: packet.review_cycle_id,
-      logged_at: new Date().toISOString(), recommendation: packet.recommendation }
-  })
-  const first = call('skip', displayed(fixture.requests.skip_more_evidence))
-  await reviewing
-  try {
-    const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-204?scope=isolated')).data
-    expect(card.review_run.state).toBe('running')
-    expect(card.evidence_requests.at(-1)?.state).toBe('open')
-    const second = tinsnipsReviewOkSchema.parse(await call('review/DEMO-202', fixture.requests.review))
-    expect(second.data.review_run.message).toMatch(/already checking/)
-  } finally {
-    release()
-    await first
+it('rejects new more_evidence skip actions while keeping historical records readable', async () => {
+  const { call, source, store } = await setup()
+  const request = {
+    operation_id: 'op-demo-skip-more',
+    scope: 'isolated' as const,
+    card_key: 'DEMO-204',
+    review_cycle_id: 'rc-demo-204',
+    packet_version: 'pkt-demo-204-1',
+    path: 'more_evidence',
+    request_text: 'Capture the missing sample recording.',
+    text_version: 'DEMO-204',
   }
+  expect(await call('skip', request)).toMatchObject({ error: { code: 'BAD_REQUEST' } })
+  expect(source.writes).toEqual([])
+  store.saveRequest({
+    request_id: 'op-hist-more',
+    card_key: 'DEMO-204',
+    review_cycle_id: 'rc-demo-204',
+    text: 'Capture the missing sample recording.',
+    requested_at: '2026-12-20T00:00:00Z',
+    state: 'answered',
+    result: { evidence_ids: ['ev-204'], blocker: null },
+  })
+  expect(store.requests('DEMO-204', 'rc-demo-204')).toHaveLength(1)
+  const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-204?scope=isolated')).data
+  expect(card.evidence_requests).toHaveLength(1)
 })
 
 it('uses the last worker result within the submission, excluding plans and later comments', () => {

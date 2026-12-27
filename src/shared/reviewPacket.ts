@@ -359,6 +359,14 @@ export type DesignHistory = z.infer<typeof designHistorySchema>
 export const commentMarkSchema = z.object({ id: z.string(), at: z.string(), hash: z.string() })
 export type CommentMark = z.infer<typeof commentMarkSchema>
 
+export function attachmentSentences(text: string, filename: string): string[] {
+  const name = filename.trim().toLowerCase()
+  if (!name) return []
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const pattern = new RegExp('(?<![\\w.-])' + escaped + '(?![\\w-]|\\.\\w)', 'i')
+  return text.split(/\r?\n|(?<=[.!?])\s+/).filter(part => pattern.test(part))
+}
+
 export const reviewPacketSchema = z.object({
   schema: z.literal(REVIEW_PACKET_SCHEMA),
   card_key: shortLabel,
@@ -607,6 +615,9 @@ export const reviewerVerdictRefSchema = z.object({
   problem: z.string().trim().min(1).optional(),
   asked_for: z.string().trim().min(1).optional(),
   owner_note: z.unknown().optional(),
+  topic: z.string().trim().min(1).optional(),
+  line: z.string().trim().min(1).optional(),
+  card_kind: z.enum(['visual', 'hard', 'simple']).optional(),
   review_cycle_id: shortLabel,
   packet_version: shortLabel,
   recommendation: reviewRecommendationSchema,

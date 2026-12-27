@@ -6,6 +6,7 @@ import type { RawWorkCardRecord } from '../inspector/reviewer/types'
 import { readFile } from 'node:fs/promises'
 import type { ReviewPacket } from '../../shared/reviewPacket'
 import type { TinsnipsHold, TinsnipsMediaDescriptor } from '../../shared/tinsnipsApi'
+import { buildRelation, sourceBuild } from './chapters/plan'
 import { holdFromCard, holdFromText } from './hold'
 import { InspectorReader, parseContractReadback, type InspectorCardTarget, type InspectorContractReader } from '../inspector/reader'
 import type { JiraAttachmentSummary, JiraWork } from '../reconciliation/jiraWork'
@@ -61,7 +62,6 @@ export interface CardSource {
   readHold?(target: InspectorCardTarget): Promise<TinsnipsHold | null>
   /** Throws when the attachments could not be listed. For playing, such a list is empty. */
   listMedia?(target: InspectorCardTarget, packet: ReviewPacket): Promise<TinsnipsMediaDescriptor[]>
-  playbackMedia?(target: InspectorCardTarget): Promise<TinsnipsMediaDescriptor[]>
   openMedia?(target: InspectorCardTarget, mediaId: string, range?: string, signal?: AbortSignal): Promise<OpenedMedia>
 }
 
@@ -88,6 +88,8 @@ export function configuredSource(config: Pick<LoadedTinsnipsConfig, 'source' | '
 }
 
 export class MemoryCardSource implements CardSource {
+  jiraTarget?: JiraWork
+
   constructor(
     readonly kind: 'live' | 'isolated',
     private packets: ReviewPacket[],
@@ -214,11 +216,11 @@ export class JiraCardSource implements CardSource {
       has_blocker: Boolean(result.card.blocker || (result.card as { prerequisite?: unknown }).prerequisite) }
   }
 
-  playbackMedia(target: InspectorCardTarget) { return this.listMedia(target).catch(() => []) }
+  playbackMedia(target: InspectorCardTarget) { return this.readPacket(target).then(packet => this.listMedia(target, packet)).catch(() => []) }
 
-  async listMedia(target: InspectorCardTarget): Promise<TinsnipsMediaDescriptor[]> {
+  async listMedia(target: InspectorCardTarget, packet?: ReviewPacket): Promise<TinsnipsMediaDescriptor[]> {
     const attachments = await this.jiraTarget.listAttachments(target.id)
-    return attachments
+    const items: TinsnipsMediaDescriptor[] = attachments
       .filter(item => !/^tinstar-contract-[a-f0-9-]+\.json$/i.test(item.filename))
       .map(item => ({
         media_id: item.id,
@@ -229,9 +231,14 @@ export class JiraCardSource implements CardSource {
         duration_s: null,
         access: 'available' as const,
         access_reason: null,
-        current: true,
+        current: false,
         media_url: `/api/tinsnips/media/${encodeURIComponent(target.key)}/${encodeURIComponent(item.id)}`,
       }))
+    if (!packet) return items
+    return items.map(item => ({
+      ...item,
+      current: buildRelation(sourceBuild(packet, item, items), packet.build.revision) === 'same',
+    }))
   }
 
   async openMedia(target: InspectorCardTarget, mediaId: string, range?: string, signal?: AbortSignal): Promise<OpenedMedia> {
@@ -381,13 +388,18 @@ export class RemoteTinStarSource implements CardSource {
     return result.data.attachments.filter(item => !/^tinstar-contract-[a-f0-9-]+\.json$/i.test(item.filename))
   }
 
-  playbackMedia(target: InspectorCardTarget) { return this.listMedia(target).catch(() => []) }
+  playbackMedia(target: InspectorCardTarget) { return this.readPacket(target).then(packet => this.listMedia(target, packet)).catch(() => []) }
 
-  async listMedia(target: InspectorCardTarget): Promise<TinsnipsMediaDescriptor[]> {
-    return (await this.attachments(target)).map(item => ({
+  async listMedia(target: InspectorCardTarget, packet?: ReviewPacket): Promise<TinsnipsMediaDescriptor[]> {
+    const items: TinsnipsMediaDescriptor[] = (await this.attachments(target)).map(item => ({
       media_id: item.id, card_key: target.key, filename: item.filename, mime_type: item.mime_type,
-      size_bytes: item.size, duration_s: null, access: 'available', access_reason: null, current: true,
+      size_bytes: item.size, duration_s: null, access: 'available', access_reason: null, current: false,
       media_url: `/api/tinsnips/media/${encodeURIComponent(target.key)}/${item.id}`,
+    }))
+    if (!packet) return items
+    return items.map(item => ({
+      ...item,
+      current: buildRelation(sourceBuild(packet, item, items), packet.build.revision) === 'same',
     }))
   }
 

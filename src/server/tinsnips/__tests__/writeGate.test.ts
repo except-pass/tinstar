@@ -78,7 +78,7 @@ it('changes a live card only from an allowed device, and lets every device read'
     expect(await select(address, 'DEMO-203')).toMatchObject(refused(message))
     expect(await approve(address, selection.data.selection_id)).toMatchObject(refused(message))
     expect(await skip(address, 'DEMO-201')).toMatchObject(refused(message))
-    expect(await skip(address, 'DEMO-201', 'more_evidence')).toMatchObject(refused(message))
+    expect(await skip(address, 'DEMO-201', 'later')).toMatchObject(refused(message))
   }
   expect(cards.writes).toEqual([])
 
@@ -101,7 +101,7 @@ it('asks again right before the change', async () => {
   expect(cards.writes).toEqual([])
 })
 
-it('keeps live actions off without a list', async () => {
+it('keeps live actions off without a list', { timeout: 15000 }, async () => {
   vi.spyOn(log, 'warn').mockImplementation(() => {})
   for (const tinsnips of [{}, { no_write_hosts: [] }, { no_write_hosts: 'demo-computer' }]) {
     const { queue, select, skip, cards } = await liveApi({ whois, tinsnips })

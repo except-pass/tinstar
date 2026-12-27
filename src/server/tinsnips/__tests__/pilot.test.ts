@@ -24,12 +24,14 @@ it('serves six isolated formats with generated media and an owner-only page', as
     const queue = tinsnipsQueueOkSchema.parse(await (await fetch(url + '/api/tinsnips/queue?scope=isolated', { headers })).json()).data
     expect(queue.scope).toBe('isolated')
     expect(queue.live_actions_enabled).toBe(true)
+    const comparison = queue.cards.find(row => row.card_key === 'DEMO-201')
+    expect(comparison).toBeDefined()
     const formats = new Set<string>()
     for (const row of queue.cards) {
       const response = await fetch(url + '/api/tinsnips/card/' + row.card_key + '?scope=isolated', { headers })
       const card = tinsnipsCardOkSchema.parse(await response.json()).data
       for (const chapter of card.presentation!.chapters) for (const block of chapter.blocks) formats.add(block.format)
-      if (row === queue.cards[0]) {
+      if (row === comparison) {
         for (const media of card.media) {
           const bytes = await fetch(url + media.media_url, { headers: { ...headers, Range: 'bytes=0-15' } })
           expect(bytes.status).toBe(206)
@@ -60,7 +62,10 @@ it('keeps the live queue open when sample media cannot be created', async () => 
       return tinsnipsQueueOkSchema.parse(await response.json()).data
     }
     expect((await queue('isolated')).coverage.reason).toMatch(/sample media/i)
-    expect((await queue('live')).coverage.reason).toMatch(/source/i)
+    const live = await queue('live')
+    expect(live.scope).toBe('live')
+    expect(live.cards).toEqual([])
+    expect(live.coverage.complete).toBe(true)
   } finally {
     server.closeAllConnections()
     await new Promise<void>(resolve => server.close(() => resolve()))

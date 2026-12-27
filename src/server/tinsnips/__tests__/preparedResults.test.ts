@@ -11,6 +11,7 @@ import { IsolatedSource } from '../isolated'
 import { MemoryCardSource } from '../source'
 import { TinsnipsStore } from '../store'
 import { refreshSavedResults } from '../savedResults'
+import { seedAutomaticResult } from './liveApi'
 
 const roots: string[] = []
 const servers: Server[] = []
@@ -36,7 +37,7 @@ async function startLive(root: string, source: IsolatedSource | MemoryCardSource
     }
     : source
   const other = new IsolatedSource(join(root, 'other'), isolated, structuredClone(fixture.cards.map(row => row.packet)))
-  const api = new TinsnipsApi(live, other, store, root, isolated)
+  const api = new TinsnipsApi(live, other, store, root, isolated, undefined, { intake: { reviewsEnabled: false } })
   const server = createServer((req, res) => void api.handle(req, res))
   servers.push(server)
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -97,11 +98,10 @@ it('serves a matching prepared clip with ranges and skips clip generation', asyn
   const store = new TinsnipsStore(join(root, 'live.sqlite'))
   const isolated = new TinsnipsStore(join(root, 'isolated.sqlite'))
   stores.push(store, isolated)
-  store.saveVerdict('DEMO-202', verdict)
+  seedAutomaticResult(store, packet, verdict)
   await writeFile(join(root, 'config.json'), JSON.stringify({
-    ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) }, tinsnips: { liveActions: false },
+    ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) }, tinsnips: { liveActions: false, intake: true },
   }))
-  await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': verdict.logged_at }))
   await mkdir(join(root, 'prepared-clips'))
   await writeFile(join(root, 'prepared-clips', 'DEMO-202.json'), JSON.stringify({
     result_at: verdict.logged_at, video: 'clip.mp4', captions: 'clip.vtt', poster: 'clip.jpg', title: 'Sample clip title',
@@ -150,16 +150,12 @@ it('serves a matching prepared clip with ranges and skips clip generation', asyn
   expect(opened).toBe(0)
   source.replace([{ ...packet, packet_version: 'changed' }])
   const stale = tinsnipsCardOkSchema.parse(await (await call('card/DEMO-202?wait=1')).json()).data
-  expect(stale).toMatchObject({ verdict_currency: 'stale', destination: null, eligible: false, owner_note: null,
-    chapters: [{ chapter_id: 'prepared' }] })
+  expect(stale).toMatchObject({ verdict_currency: 'missing', destination: null, eligible: false, owner_note: null, chapters: [] })
   source.replace([{ ...packet, card_key: 'DEMO-203', card_title: 'Hold sample checkout until production verification' }])
   await call('queue?wait=1')
   for (const file of ['prepared', 'prepared-poster', 'prepared-captions'])
     expect((await call('media/DEMO-202/' + file)).status).toBe(404)
   source.replace([packet])
-
-  await writeFile(join(root, 'released.json'), JSON.stringify({ 'DEMO-202': '2020-01-01T00:00:00Z' }))
-  expect((await call('media/DEMO-202/prepared')).status).toBe(404)
 })
 
 it('accepts, sends back and skips isolated cards, keeps the reason, and restores a later skip', async () => {

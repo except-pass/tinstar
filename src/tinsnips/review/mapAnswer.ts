@@ -47,6 +47,7 @@ function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     area: card.area,
     title: card.card_title,
     preparedTitle: card.prepared_title ?? null,
+    fallbackLine: (card as { fallback_line?: string | null }).fallback_line ?? null,
     group: card.bucket,
     evidenceRequested: card.skip_path === 'more_evidence',
     held: Boolean(card.hold),
@@ -63,6 +64,12 @@ function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     ownerQuestion: card.owner_question ?? null,
     liveActionAllowed: card.live_action_allowed !== false,
     topic: card.topic ?? null,
+    topicName: (card as { topic_label?: string | null }).topic_label ?? card.topic ?? null,
+    ...(supplied((card as { line?: string | null }).line) ? { line: supplied((card as { line?: string | null }).line)! } : {}),
+    hasClip: (card as { snip_state?: string }).snip_state === 'fallback'
+      ? false
+      : (card as { has_clip?: boolean }).has_clip ?? (card.media_status === 'available' || Boolean(card.prepared_title) || (card as { snip_state?: string }).snip_state === 'ready'),
+    snipState: ((card as { snip_state?: 'preparing' | 'ready' | 'fallback' | null }).snip_state ?? null),
   }
 }
 
@@ -86,6 +93,14 @@ function mapTopicCard(card: TinsnipsTopicCard) {
 
 export function mapQueueAnswer(answer: TinsnipsQueueAnswer): QueueAnswer {
   const cards = answer.cards.map(mapQueueCard)
+  const topicLines = new Map<string, string>()
+  for (const group of answer.topics ?? []) {
+    for (const card of group.cards) topicLines.set(card.card_key, card.line)
+  }
+  for (const card of cards) {
+    const line = topicLines.get(card.id)
+    if (line) card.line = line
+  }
   // Failed reads can lack card metadata. Reuse the queue's Jira browse path only
   // when all recorded links point to one board, so keys never cross sites.
   const paths = new Set<string>()
@@ -101,6 +116,8 @@ export function mapQueueAnswer(answer: TinsnipsQueueAnswer): QueueAnswer {
   }
   return {
     snapshotId: answer.snapshot_id,
+    takenAt: answer.taken_at,
+    complete: answer.coverage.complete,
     sample: answer.scope === 'isolated',
     liveActionsEnabled: answer.live_actions_enabled,
     liveActionsNotice: answer.live_actions_notice,
@@ -233,10 +250,11 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   const nonBlockingGap = Array.isArray(verdict?.limits_named_by_reviewer)
     ? verdict.limits_named_by_reviewer.flatMap(item => Array.isArray(item?.sentences) ? item.sentences : []).join(' ') : null
   const originalMedia = answer.media.find(item => item.media_url === chapter?.original_url) ?? media
+  const beforeOriginal = chapter?.current && originalMedia && chapter.before_media_ids?.includes(originalMedia.media_id)
   const originalPicture = originalMedia?.mime_type.startsWith('image/')
   const sourceState = mediaState(
     chapter?.fallback_reason === 'access_denied' ? 'inaccessible'
-      : chapter?.fallback_reason === 'stale_build' || originalMedia?.current === false ? 'stale'
+      : chapter?.fallback_reason === 'stale_build' || (originalMedia?.current === false && !beforeOriginal) ? 'stale'
       : chapter?.current === false && !chapter.original_url ? 'missing' : 'available',
     originalMedia?.access,
   )
@@ -272,8 +290,10 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     .sort((a, b) => b.requested_at.localeCompare(a.requested_at))
     .map(item => item.state === 'blocked' ? `${item.text} · Blocked · ${item.result?.blocker}` : item.text)
     .join(' · ') || null
-  const originalSrc = sourceState === 'available' ? chapter?.original_url ?? media?.media_url ?? null : null
   const clipSrc = sourceState === 'available' && chapter?.current ? chapter.media_url : null
+  const originalSrc = sourceState === 'available'
+    ? (clipSrc ? chapter?.original_url ?? media?.media_url : media?.media_url ?? chapter?.original_url) ?? null
+    : null
   const workItem = context?.work_item
   const parentAssigned = Boolean(workItem && workItem.key !== 'not-recorded' && workItem.label !== 'Not recorded')
 
@@ -281,11 +301,16 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   const observationText = independentCurrent ? reason : testerSaw
   const detail: CardDetail = {
     id: packet.card_key,
+    topicName: (answer as { topic_label?: string | null }).topic_label ?? null,
+    line: supplied(typeof (verdict as { line?: unknown } | null)?.line === 'string'
+      ? (verdict as { line: string }).line
+      : (answer as { review_line?: string | null }).review_line ?? null),
     gathering: answer.bucket === 'gathering',
     fromCard: supplied(context?.from_card),
     area: answer.area ?? recorded(context?.area, 'Not recorded'),
     title: packet.card_title,
     preparedTitle: answer.prepared_title ?? null,
+    fallbackLine: (answer as { fallback_line?: string | null }).fallback_line ?? null,
     readAt: answer.read_at ?? null,
     destination: approvalDestination(answer.destination),
     hold: answer.hold?.text ?? null,
@@ -309,7 +334,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
       const note = answer.verdict_currency === 'current' ? readOwnerNote(answer.owner_note ?? verdict) : null
       return note ? { askedFor: note.asked_for, got: note.got, notPerfect: note.not_perfect ?? null, question: note.question, more: note.more } : null
     })(),
-    recordings: answer.media.filter(item => item.current && item.access === 'available' && item.mime_type.startsWith('video/'))
+    recordings: answer.media.filter(item => item.access === 'available' && item.mime_type.startsWith('video/'))
       .map(item => ({ src: item.media_url, label: item.filename })),
     pictures: answer.media.filter(item => item.current && item.access === 'available' && item.mime_type.startsWith('image/'))
       .map(item => ({ src: item.media_url, label: item.filename })),
@@ -413,6 +438,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     approvalText: answer.approval_text,
     approvalBlocker: answer.approval_blocker,
     reviewCycleId: packet.review_cycle_id,
+    snipState: ((answer as { snip_state?: 'preparing' | 'ready' | 'fallback' | null }).snip_state ?? null),
   }
 
   return {

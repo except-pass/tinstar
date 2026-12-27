@@ -90,6 +90,7 @@ export const tinsnipsQueueCardSchema = z.object({
   area: z.string().trim().max(256),
   poster_url: nullableText.optional(),
   prepared_title: nullableText.optional(),
+  fallback_line: nullableText.optional(),
   card_url: nullableText,
   review_cycle_id: shortLabel.nullable(),
   packet_version: shortLabel.nullable(),
@@ -121,6 +122,8 @@ export const tinsnipsQueueCardSchema = z.object({
   live_action_allowed: z.boolean().optional(),
   /** The approved list this card is shown in, when it needs no look. */
   topic: shortLabel.nullable().optional(),
+  snip_state: z.enum(['preparing', 'ready', 'fallback']).nullable().optional(),
+  has_clip: z.boolean().optional(),
 }).passthrough().superRefine((card, ctx) => {
   if (card.eligible && card.bucket !== 'recommended') {
     ctx.addIssue({ code: 'custom', path: ['eligible'], message: 'Only recommended cards can be eligible' })
@@ -147,6 +150,34 @@ export const tinsnipsQueueCountsSchema = z.object({
   gathering: nonNegInt,
 }).passthrough()
 export type TinsnipsQueueCounts = z.infer<typeof tinsnipsQueueCountsSchema>
+
+export const tinsnipsFollowUpKindSchema = z.enum([
+  'missing_proof',
+  'fault',
+  'concern',
+  'disagreement',
+  'hold',
+  'unreadable',
+  'comments_cut',
+  'run_failed',
+])
+export type TinsnipsFollowUpKind = z.infer<typeof tinsnipsFollowUpKindSchema>
+
+export const tinsnipsFollowUpItemSchema = z.object({
+  card_key: shortLabel,
+  version_key: shortLabel,
+  review_cycle_id: shortLabel,
+  packet_version: shortLabel,
+  kind: tinsnipsFollowUpKindSchema,
+  reason: nonEmptyText,
+  recorded_at: isoDateTime,
+}).passthrough()
+export type TinsnipsFollowUpItem = z.infer<typeof tinsnipsFollowUpItemSchema>
+
+export const tinsnipsFollowUpListSchema = z.object({
+  items: z.array(tinsnipsFollowUpItemSchema),
+}).passthrough()
+export type TinsnipsFollowUpList = z.infer<typeof tinsnipsFollowUpListSchema>
 
 export const tinsnipsTopicCardSchema = z.object({
   card_key: shortLabel,
@@ -257,6 +288,7 @@ export const tinsnipsChapterSchema = z.object({
   poster_url: nullableText.optional(),
   source_media_id: nullableText.optional(),
   source_media_ids: z.array(shortLabel).optional(),
+  before_media_ids: z.array(shortLabel).optional(),
   source_card_key: nullableText.optional(),
   source_label: nullableText.optional(),
   source_build_revision: nullableText.optional(),
@@ -391,6 +423,8 @@ export const tinsnipsCardAnswerSchema = z.object({
   voice_notice: nullableText,
   owner_note: z.unknown().optional(),
   prepared_title: nullableText.optional(),
+  fallback_line: nullableText.optional(),
+  snip_state: z.enum(['preparing', 'ready', 'fallback']).nullable().optional(),
   read_at: nullableText.optional(),
 }).passthrough().superRefine((card, ctx) => {
   if (card.record_kind === 'isolated' && !card.record_label) {
@@ -465,6 +499,7 @@ export const tinsnipsSelectionRequestSchema = z.object({
 export type TinsnipsSelectionRequest = z.infer<typeof tinsnipsSelectionRequestSchema>
 
 export const tinsnipsSelectionAnswerSchema = batchSelectionSchema.extend({
+  recorded_at: isoDateTime.optional(),
   scope: tinsnipsScopeSchema,
   destinations: z.array(z.object({
     card_key: shortLabel,
@@ -489,18 +524,14 @@ export const tinsnipsSkipRequestSchema = z.object({
   card_key: shortLabel,
   review_cycle_id: shortLabel,
   packet_version: shortLabel,
-  path: skipPathSchema,
+  path: z.enum(['later', 'request_changes']),
   text_version: nonEmptyText.optional(),
   /** Null for a finished card, which has no Inspector result. */
   verdict_at: shortLabel.nullable().optional(),
   result_version: shortLabel.optional(),
   comment_marks: z.array(commentMarkSchema).optional(),
   reason: z.string().min(1).max(12000).nullable().optional().default(null),
-  request_text: nullableText.optional().default(null),
 }).passthrough().superRefine((skip, ctx) => {
-  if (skip.path === 'more_evidence' && !skip.request_text) {
-    ctx.addIssue({ code: 'custom', path: ['request_text'], message: 'Get more evidence needs a note' })
-  }
   if (skip.path === 'request_changes' && !skip.reason?.trim()) {
     ctx.addIssue({ code: 'custom', path: ['reason'], message: 'Request changes needs a reason' })
   }
@@ -508,6 +539,7 @@ export const tinsnipsSkipRequestSchema = z.object({
 export type TinsnipsSkipRequest = z.infer<typeof tinsnipsSkipRequestSchema>
 
 export const tinsnipsSkipReceiptSchema = z.object({
+  changed: z.boolean().optional(),
   card_key: shortLabel,
   path: skipPathSchema,
   result: approvalItemResultSchema,
@@ -538,6 +570,7 @@ export const tinsnipsOperationAnswerSchema = z.object({
   items: z.array(z.object({
     card_key: shortLabel,
     card_title: nonEmptyText,
+    changed: z.boolean().optional(),
     result: approvalItemResultSchema,
     reason: z.string().max(12000).nullable(),
     receipt: nullableText,
@@ -571,12 +604,63 @@ export const tinsnipsReelAnswerSchema = z.object({
 }).passthrough()
 export type TinsnipsReelAnswer = z.infer<typeof tinsnipsReelAnswerSchema>
 
+export const tinsnipsSnipStateSchema = z.enum(['preparing', 'ready', 'fallback'])
+export type TinsnipsSnipState = z.infer<typeof tinsnipsSnipStateSchema>
+
+export const tinsnipsSnipRequestSchema = z.object({
+  operation_id: operationIdSchema,
+  scope: tinsnipsScopeSchema,
+  card_key: shortLabel,
+  review_cycle_id: shortLabel.nullable().optional(),
+  result_version: shortLabel.optional(),
+  packet_version: shortLabel.nullable().optional(),
+}).passthrough()
+export type TinsnipsSnipRequest = z.infer<typeof tinsnipsSnipRequestSchema>
+
+export const tinsnipsSnipAnswerSchema = z.object({
+  card_key: shortLabel,
+  review_cycle_id: shortLabel,
+  result_version: shortLabel,
+  operation_id: operationIdSchema,
+  requested_at: isoDateTime,
+  state: tinsnipsSnipStateSchema,
+}).passthrough()
+export type TinsnipsSnipAnswer = z.infer<typeof tinsnipsSnipAnswerSchema>
+
 export const tinsnipsQueueOkSchema = tinsnipsOkSchema(tinsnipsQueueAnswerSchema)
 export const tinsnipsCardOkSchema = tinsnipsOkSchema(tinsnipsCardAnswerSchema)
 export const tinsnipsReviewOkSchema = tinsnipsOkSchema(tinsnipsReviewAnswerSchema)
 export const tinsnipsSelectionOkSchema = tinsnipsOkSchema(tinsnipsSelectionAnswerSchema)
 export const tinsnipsOperationOkSchema = tinsnipsOkSchema(tinsnipsOperationAnswerSchema)
 export const tinsnipsReelOkSchema = tinsnipsOkSchema(tinsnipsReelAnswerSchema)
+export const tinsnipsSnipOkSchema = tinsnipsOkSchema(tinsnipsSnipAnswerSchema)
+
+export const tinsnipsTokenCountsSchema = z.object({
+  input: z.number().int().min(0),
+  output: z.number().int().min(0),
+  cached: z.number().int().min(0),
+  total: z.number().int().min(0),
+})
+
+export const tinsnipsClipUsageAnswerSchema = z.object({
+  day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  limit: z.number().int().min(0),
+  used: z.number().int().min(0),
+  remaining: z.number().int().min(0),
+  tokens: tinsnipsTokenCountsSchema,
+  measured_tokens: tinsnipsTokenCountsSchema.optional(),
+  estimated_tokens: tinsnipsTokenCountsSchema.optional(),
+  clips: z.array(z.object({
+    card_key: shortLabel,
+    kind: z.enum(['before_after', 'walkthrough']).nullable(),
+    state: z.enum(['queued', 'running', 'waiting_quota', 'completed', 'written_fallback']),
+    tokens_total: z.number().int().min(0),
+    duration_s: z.number().min(0).nullable(),
+    fallback_line: nullableText,
+  })),
+}).passthrough()
+export type TinsnipsClipUsageAnswer = z.infer<typeof tinsnipsClipUsageAnswerSchema>
+export const tinsnipsClipUsageOkSchema = tinsnipsOkSchema(tinsnipsClipUsageAnswerSchema)
 
 export const tinsnipsApiFixtureSchema = z.object({
   schema: z.literal(TINSNIPS_API_SCHEMA),
@@ -590,7 +674,6 @@ export const tinsnipsApiFixtureSchema = z.object({
     selection: tinsnipsSelectionRequestSchema,
     approve: tinsnipsApproveRequestSchema,
     skip_later: tinsnipsSkipRequestSchema,
-    skip_more_evidence: tinsnipsSkipRequestSchema,
     skip_request_changes: tinsnipsSkipRequestSchema,
     media: tinsnipsMediaRequestSchema,
   }).passthrough(),

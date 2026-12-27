@@ -2,18 +2,28 @@ import { useEffect, useRef, useState } from 'react'
 import { Icon } from './icons'
 
 interface SkipSheetProps {
-  cardId: string
   busy: boolean
   error: string | null
+  initialNote?: string
+  onNoteChange?: (note: string) => void
   onCancel: () => void
-  onLater: () => void
-  onNote: (choice: 'more_evidence' | 'request_changes', note: string) => void
+  onSendBack: (note: string) => void
 }
 
-export function SkipSheet({ cardId, busy, error, onCancel, onLater, onNote }: SkipSheetProps) {
+export function SkipSheet({
+  busy,
+  error,
+  initialNote = '',
+  onNoteChange,
+  onCancel,
+  onSendBack,
+}: SkipSheetProps) {
   const dialogRef = useRef<HTMLDialogElement>(null)
-  const [mode, setMode] = useState<'menu' | 'more_evidence' | 'request_changes'>('menu')
-  const [note, setNote] = useState('')
+  const [note, setNote] = useState(initialNote)
+
+  useEffect(() => {
+    setNote(initialNote)
+  }, [initialNote])
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -34,59 +44,38 @@ export function SkipSheet({ cardId, busy, error, onCancel, onLater, onNote }: Sk
       }}
     >
       <div className="space">
-        <h2 id="skip-title">
-          {mode === 'menu'
-            ? `Skip ${cardId}?`
-            : mode === 'more_evidence'
-              ? 'What proof is missing?'
-              : 'What should the team change?'}
-        </h2>
+        <h2 id="skip-title">What should the team change?</h2>
         <button className="icon" type="button" aria-label="Close panel" onClick={onCancel}>
           <Icon id="close" />
         </button>
       </div>
       {error ? <p className="action-error">{error}</p> : null}
-      {mode === 'menu' ? (
-        <>
-          <button className="option" type="button" onClick={onLater} disabled={busy}>
-            Review later
-            <small>Keep this card in your queue.</small>
-          </button>
-          <button className="option" type="button" onClick={() => setMode('more_evidence')} disabled={busy}>
-            Get more evidence
-            <small>Send the card back and say which proof is missing.</small>
-          </button>
-          <button className="option" type="button" onClick={() => setMode('request_changes')} disabled={busy}>
-            Send back
-            <small>Send this card back to the team with your words.</small>
-          </button>
-        </>
-      ) : (
-        <>
-          <textarea
-            autoFocus
-            rows={4}
-            aria-label="Review note"
-            placeholder="Add a note for this card"
-            value={note}
-            onChange={(event) => setNote(event.target.value)}
-            disabled={busy}
-          />
-          <div className="actions">
-            <button className="btn" type="button" onClick={onCancel}>
-              Cancel
-            </button>
-            <button
-              className="btn green"
-              type="button"
-              disabled={!note.trim() || busy}
-              onClick={() => onNote(mode, note)}
-            >
-              Send back
-            </button>
-          </div>
-        </>
-      )}
+      <textarea
+        autoFocus
+        rows={4}
+        aria-label="Review note"
+        placeholder="Add a note for this card"
+        value={note}
+        onChange={(event) => {
+          const next = event.target.value
+          setNote(next)
+          onNoteChange?.(next)
+        }}
+        disabled={busy}
+      />
+      <div className="actions">
+        <button className="btn" type="button" onClick={onCancel}>
+          Cancel
+        </button>
+        <button
+          className="btn green"
+          type="button"
+          disabled={!note.trim() || busy}
+          onClick={() => onSendBack(note)}
+        >
+          Send Back
+        </button>
+      </div>
     </dialog>
   )
 }

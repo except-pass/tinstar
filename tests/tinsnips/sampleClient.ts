@@ -27,10 +27,6 @@ export class SampleTinSnipsClient implements TinSnipsClient {
     return mapCardAnswer(card)
   }
 
-  async refreshEvidence(cardId: string, _operationId: string): Promise<CardAnswer> {
-    return this.loadCard(cardId)
-  }
-
   async skip(input: SkipInput): Promise<CardReceipt> {
     this.queue.cards = this.queue.cards.map((card) =>
       card.card_key === input.cardId
@@ -42,12 +38,6 @@ export class SampleTinSnipsClient implements TinSnipsClient {
       detail.skip_path = input.path
       detail.bucket = 'needs_input'
       detail.eligible = false
-      if (input.path === 'more_evidence' && input.note) {
-        detail.evidence_requests.push({
-          request_id: input.operationId, card_key: input.cardId, review_cycle_id: input.reviewCycleId,
-          text: input.note, requested_at: new Date().toISOString(), state: 'open', result: null,
-        })
-      }
     }
     this.recount()
     return {

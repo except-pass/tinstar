@@ -6,22 +6,34 @@ import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 import { loadReturnState, saveReturnState } from '../../src/tinsnips/review/returnState'
 
 afterEach(() => {
+  localStorage.clear()
   sessionStorage.clear()
 })
 
 it('shows a Jira receipt after accept and an empty state after the last card', async () => {
-  render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
-  fireEvent.click(await screen.findByText('Hold sample checkout until production verification'))
-  fireEvent.click(await screen.findByRole('button', { name: 'Approve' }))
-  expect(await screen.findByText(/moved to Waiting for Prod Release in Jira/)).toBeInTheDocument()
+  const client = new SampleTinSnipsClient()
+  const load = client.loadQueue.bind(client)
+  client.loadQueue = async () => {
+    const q = await load()
+    return { ...q, cards: q.cards.filter(card => !['DEMO-207', 'DEMO-208'].includes(card.id)) }
+  }
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  fireEvent.click(await screen.findByRole('button', { name: /Hold sample checkout until production verification/ }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
+  expect(await screen.findByText(/DEMO-203 accepted/)).toBeInTheDocument()
+  expect(screen.queryByText(/moved to Waiting for Prod Release in Jira/)).toBeNull()
   expect(screen.getByRole('button', { name: 'Back to queue' })).toBeInTheDocument()
 })
 
-it('keeps a later skip restorable with Show it again', async () => {
+it('moves one-tap skipped cards to the end of Individual immediately', async () => {
   render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
-  fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
   const cards = [
     { id: 'DEMO-201', title: 'Confirm sample cart footer spacing' },
+    { id: 'DEMO-202', title: 'Keep sample export jobs idempotent' },
+    { id: 'DEMO-203', title: 'Hold sample checkout until production verification' },
     { id: 'DEMO-207', title: 'Wait for a blocked sample lab capture' },
     { id: 'DEMO-208', title: 'Review a waived sample accessibility check' },
   ]
@@ -29,20 +41,18 @@ it('keeps a later skip restorable with Show it again', async () => {
     const card = cards[i]!
     await screen.findByRole('dialog', { name: card.title })
     fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
-    fireEvent.click(await screen.findByRole('button', { name: /Review later/ }))
-    await screen.findByText(new RegExp(`${card.id} stays in Ready for Review`))
     if (i + 1 < cards.length) {
       await screen.findByRole('dialog', { name: cards[i + 1]!.title })
     }
   }
-  expect(await screen.findByRole('button', { name: 'Show it again' })).toBeInTheDocument()
-  fireEvent.click(screen.getByRole('button', { name: 'Show it again' }))
-  expect(await screen.findByText('Confirm sample cart footer spacing')).toBeInTheDocument()
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.getByText('Confirm sample cart footer spacing')).toBeInTheDocument()
 })
 
 it('saves the open card so a reload can return to it', async () => {
   render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
-  fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
   await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
   window.dispatchEvent(new Event('pagehide'))
   expect(loadReturnState()?.cardId).toBe('DEMO-201')
@@ -52,10 +62,11 @@ it('starts an opened card at the top and returns the list to its old place', asy
   const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
   Object.defineProperty(window, 'scrollY', { configurable: true, value: 420 })
   render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
-  fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
   await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
   expect(scrollTo).toHaveBeenCalledWith(0, 0)
-  fireEvent.click(screen.getByRole('button', { name: /Queue/ }))
+  fireEvent.click(screen.getByRole('button', { name: 'Close' }))
   await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Confirm sample cart footer spacing' })).toBeNull())
   expect(scrollTo).toHaveBeenCalledWith(0, 420)
   scrollTo.mockRestore()
@@ -63,14 +74,15 @@ it('starts an opened card at the top and returns the list to its old place', asy
 
 it('lets Back close an open card and return to the list', async () => {
   render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
-  fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
   await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
   history.back()
   await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Confirm sample cart footer spacing' })).toBeNull())
   expect(screen.getByText('Review queue')).toBeInTheDocument()
 })
 
-it('says One moment on Show it again until the new list is there', async () => {
+it('takes a skip back when opening a skipped card in Individual', async () => {
   const client = new SampleTinSnipsClient()
   const queue = await client.loadQueue()
   Object.assign(queue.cards[0]!, { group: 'skipped', skipId: 'skip-1' })
@@ -84,23 +96,21 @@ it('says One moment on Show it again until the new list is there', async () => {
     await held
     return { ...queue, cards: queue.cards.slice(1) }
   }
-  client.restoreSkip = async () => {}
+  const restore = vi.spyOn(client, 'restoreSkip').mockResolvedValue()
   render(<TinSnipsApp client={client} />)
-  fireEvent.click(await screen.findByRole('button', { name: 'Show it again' }))
-  expect(screen.getByRole('button', { name: 'One moment' })).toBeDisabled()
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  const row = await screen.findByRole('button', { name: /DEMO-201/ })
+  fireEvent.click(row)
+  expect(restore).toHaveBeenCalledWith('DEMO-201', 'skip-1')
   await waitFor(() => expect(reads).toBe(2))
-  expect(screen.getByRole('button', { name: 'One moment' })).toBeDisabled()
   fail(new Error('Sample fault'))
-  fireEvent.click(await screen.findByRole('button', { name: 'Show it again' }))
-  await waitFor(() => expect(reads).toBe(3))
-  expect(screen.getByRole('button', { name: 'One moment' })).toBeDisabled()
   release()
-  await waitFor(() => expect(screen.queryByRole('button', { name: 'One moment' })).toBeNull())
 })
 
 it('keeps the reading place when the owner comes back from a link', async () => {
   render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
-  fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
   const dialog = await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
   const body = dialog.querySelector('.body')!
   fireEvent.click(within(dialog).getByText('more'))
@@ -114,17 +124,17 @@ it('keeps the reading place when the owner comes back from a link', async () => 
   expect(body.scrollTop).toBe(300)
 })
 
-it('does not open a card again that was being skipped when the page was loaded again', async () => {
+it('keeps a one-tap skipped card out of active flow when reloading', async () => {
   const title = 'Confirm sample cart footer spacing'
   const client = new SampleTinSnipsClient()
   const old = structuredClone(await client.loadQueue())
   client.skip = () => new Promise(() => {})
   const first = render(<TinSnipsApp client={client} />)
-  fireEvent.click(await screen.findByRole('heading', { level: 3, name: title }))
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  fireEvent.click(await screen.findByRole('button', { name: new RegExp(title) }))
   await screen.findByRole('dialog', { name: title })
   fireEvent.click(await screen.findByRole('button', { name: 'Skip' }))
-  fireEvent.click(await screen.findByRole('button', { name: /Review later/ }))
-  await waitFor(() => expect(screen.getByRole('dialog', { name: title })).toBeInTheDocument())
+  expect(screen.queryByRole('dialog', { name: title })).toBeNull()
   window.dispatchEvent(new Event('pagehide'))
   first.unmount()
 
@@ -132,9 +142,10 @@ it('does not open a card again that was being skipped when the page was loaded a
   const again = new SampleTinSnipsClient()
   again.loadQueue = async () => old
   render(<TinSnipsApp client={again} />)
-  await screen.findByRole('heading', { level: 3, name: title })
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  await screen.findByRole('button', { name: new RegExp(title) })
   await new Promise(resolve => setTimeout(resolve, 50))
-  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.queryByRole('dialog', { name: title })).toBeNull()
 })
 
 it('closes an open card when the new list says that it was skipped', async () => {
@@ -156,8 +167,9 @@ it('closes an open card when the new list says that it was skipped', async () =>
   render(<TinSnipsApp client={client} />)
   await screen.findByRole('dialog', { name: title })
   release()
-  expect(await screen.findByRole('button', { name: 'Show it again' })).toBeInTheDocument()
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  fireEvent.click(screen.getByRole('button', { name: /^Individual/ }))
+  expect(await screen.findByRole('button', { name: new RegExp(title) })).toBeInTheDocument()
 })
 
 it('says only that a card is still being prepared while its data is not complete', async () => {
@@ -170,7 +182,8 @@ it('says only that a card is still being prepared while its data is not complete
     return answer
   }
   render(<TinSnipsApp client={client} />)
-  fireEvent.click(await screen.findByRole('heading', { level: 3, name: 'Confirm sample cart footer spacing' }))
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
   expect((await screen.findAllByText('This card is still being prepared.')).length).toBeGreaterThan(0)
   expect(screen.queryByText('No recording or picture on this card.')).toBeNull()
   expect(screen.queryByText('Live actions are switched off.')).toBeNull()
@@ -179,7 +192,8 @@ it('says only that a card is still being prepared while its data is not complete
 it('opens a thrown-away page again at the reading place, with the same parts open', async () => {
   const title = 'Confirm sample cart footer spacing'
   const first = render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
-  fireEvent.click(await screen.findByRole('heading', { level: 3, name: title }))
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  fireEvent.click(await screen.findByRole('button', { name: new RegExp(title) }))
   const dialog = await screen.findByRole('dialog', { name: title })
   const parts = () => [...screen.getByRole('dialog', { name: title }).querySelectorAll('details')].map(item => item.open)
   fireEvent.click(within(dialog).getByText('more'))
@@ -215,7 +229,8 @@ it('keeps "more" open when a part inside it is closed, also after loading again'
     return { more, nested: more.querySelector('details')! }
   }
   const first = render(<TinSnipsApp client={new SampleTinSnipsClient()} />)
-  fireEvent.click(await screen.findByRole('heading', { level: 3, name: title }))
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  fireEvent.click(await screen.findByRole('button', { name: new RegExp(title) }))
   const dialog = await screen.findByRole('dialog', { name: title })
   fireEvent.click(within(dialog).getByText('more'))
   parts().nested.open = true

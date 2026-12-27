@@ -6,6 +6,10 @@ export interface TopicRun {
   /** The operation id of the acceptance. */
   id: string
   topic: string
+  snapshotId?: string
+  purpose?: 'topic' | 'batch'
+  selectionOperationId?: string
+  createdAt?: number
   /** The cards that were sent. The topic itself can get others in the meantime. */
   cards: TopicCard[]
   /** The cards without a tick. They leave the topic when at least one of the others was accepted. */
@@ -18,7 +22,7 @@ export interface TopicRun {
 export const runActive = (run: TopicRun | undefined) => Boolean(run && !run.receipts && !run.error)
 
 const storeKey = (sample: boolean) => sample ? 'tinsnips.topicRuns.sample' : 'tinsnips.topicRuns'
-type StoredRun = Pick<TopicRun, 'id' | 'topic' | 'cards' | 'left'>
+type StoredRun = Pick<TopicRun, 'id' | 'topic' | 'cards' | 'left' | 'snapshotId' | 'purpose' | 'selectionOperationId' | 'createdAt'>
 
 /** The acceptances whose end this tab has not seen. They survive a reload. */
 export function storedRuns(sample: boolean): StoredRun[] {
@@ -34,3 +38,6 @@ function write(sample: boolean, runs: StoredRun[]) {
 
 export const forgetRun = (sample: boolean, id: string) => write(sample, storedRuns(sample).filter(run => run.id !== id))
 export const storeRun = (sample: boolean, run: StoredRun) => write(sample, [...storedRuns(sample).filter(item => item.id !== run.id), run])
+export const clearTopicRuns = (sample: boolean) => {
+  try { sessionStorage.removeItem(storeKey(sample)) } catch { /* Ignore storage failures on clear. */ }
+}

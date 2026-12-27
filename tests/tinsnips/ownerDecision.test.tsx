@@ -13,9 +13,9 @@ function show(question: string, extra: object = {}, change: Partial<(typeof TINS
   if (!answer.decision!.answerable) answer.destination = null
   const { card } = mapCardAnswer({ ...answer, ...change })
   const none = vi.fn()
-  render(<DetailView card={card} gathering={false} sample actionsEnabled position={1} total={1} changedMeanwhile={false} stagedApproval={false}
-    restore={null} busy={false} actionError={null} receiptMessage={null} refreshing={false} remainingApprovals={0} onClose={none} onSkip={none}
-    onApprove={none} onStageApproval={none} onRefreshEvidence={none} onLeaveForEvidence={none} onRestoreUsed={none} onApproveRest={none} />)
+  render(<DetailView card={card} gathering={false} sample actionsEnabled changedMeanwhile={false} stagedApproval={false}
+    restore={null} busy={false} actionError={null} receiptMessage={null} onClose={none} onSkip={none}
+    onApprove={none} onStageApproval={none} onLeaveForEvidence={none} onRestoreUsed={none} />)
   fireEvent.click(screen.getByText('more'))
   return screen.queryByRole('heading', { name: 'Your decision' })?.parentElement ?? null
 }
@@ -31,7 +31,7 @@ it('shows what was done and what was approved in the decision box, with the rest
   expect(box.getByRole('button', { name: 'Show all' })).toBeInTheDocument()
   expect(box.getByRole('heading', { name: 'What you approved on 5 January 2026' })).toBeInTheDocument()
   expect(box.getByText('Repaint lamp 2 only.')).toBeInTheDocument()
-  expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled()
+  expect(screen.getByRole('button', { name: 'Accept card' })).toBeEnabled()
 })
 
 it('lists the other open points under the question', () => {
@@ -41,11 +41,11 @@ it('lists the other open points under the question', () => {
   expect(box).not.toHaveTextContent('see the notes')
 })
 
-it('shows no decision box and keeps Approve off when the question names nothing', () => {
+it('shows no decision box and keeps Accept card off when the question names nothing', () => {
   expect(show('Do you approve the action shown below?')).toBeNull()
   expect(screen.getByText(QUESTION_INCOMPLETE)).toBeInTheDocument()
-  expect(screen.getByText('Approve is off until Inspector asks again.')).toBeInTheDocument()
-  expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+  expect(screen.getByText('Accept card is off until Inspector asks again.')).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Accept card' })).not.toBeInTheDocument()
 })
 
 it('shows the work for the worker on a returned card, not as a question to the owner', () => {
@@ -53,7 +53,7 @@ it('shows the work for the worker on a returned card, not as a question to the o
   const block = screen.getByRole('heading', { name: 'What has to be fixed' }).parentElement!
   expect(block).toHaveTextContent('Repaint the red lamp and show a photo.')
   expect(block).not.toHaveTextContent('?')
-  expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Accept card' })).not.toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Skip' })).toBeEnabled()
 })
 

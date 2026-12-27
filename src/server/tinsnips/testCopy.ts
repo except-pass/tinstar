@@ -12,7 +12,9 @@ async function listTestCards(jira: JiraWork, keys: string[]): Promise<CardListRe
   for (const key of keys) {
     try {
       const card = await jira.readCardByKey(key)
-      if (card.status === 'Ready for Review') targets.push({ id: card.id, key: card.key, title: card.name })
+      if (card.status === 'Ready for Review') {
+        targets.push({ id: card.id, key: card.key, title: card.name, ...(card.updated_at ? { lastEdited: card.updated_at } : {}) })
+      }
     } catch { unread.push(key) }
   }
   return { targets, expected: targets.length + unread.length, complete: unread.length === 0,

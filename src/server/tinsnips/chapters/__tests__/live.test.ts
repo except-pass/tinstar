@@ -4,15 +4,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { reviewerVerdictRefSchema, type ReviewPacket } from '../../../../shared/reviewPacket'
-import { tinsnipsCardOkSchema, type TinsnipsReviewAnswer } from '../../../../shared/tinsnipsApi'
+import { tinsnipsCardOkSchema } from '../../../../shared/tinsnipsApi'
 import type { FfmpegExecutor } from '../../../inspector/producer'
 import { TinsnipsApi } from '../../api'
-import { Reviews } from '../../review'
 import { MemoryCardSource } from '../../source'
 import type { CardSource } from '../../source'
 import { TinsnipsStore } from '../../store'
 import { LiveClips } from '../live'
 import type { Speak } from '../voice'
+import { seedAutomaticResult } from '../../__tests__/liveApi'
 import { demoMedia, demoPacket } from './demo'
 
 let root: string
@@ -40,13 +40,12 @@ const verdict = (question: string | null) => reviewerVerdictRefSchema.parse({
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'tinsnips-live-clips-'))
   mkdirSync(join(root, 'tinsnips'), { recursive: true })
-  writeFileSync(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) } }))
+  writeFileSync(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) }, tinsnips: { intake: true } }))
   writeFileSync(join(root, 'tinsnips', 'moments.json'), JSON.stringify({ 'DEMO-1': { 5001: [
     { at_s: 40, label: 'Menu', source: 'demo contract' }, { at_s: 60, label: 'Lamp', source: 'demo contract' },
   ] } }))
   store = new TinsnipsStore(join(root, 'live.sqlite'))
   packet = demoPacket()
-  writeFileSync(join(root, 'released.json'), JSON.stringify({ 'DEMO-1': verdict(null).logged_at }))
   opened = []
 })
 afterEach(() => {
@@ -83,9 +82,9 @@ it('makes the clips after a verdict, keeps unchanged ones, and follows a new que
 })
 
 it('serves the clips through the card answer and the media route', async () => {
-  store.saveVerdict('DEMO-1', verdict(null))
+  seedAutomaticResult(store, packet, verdict(null))
   await new LiveClips(source(), store, root, { speak, clipJobs: { ffmpegExec } }).request('DEMO-1')
-  const api = new TinsnipsApi(source(), new MemoryCardSource('isolated', []), store, root)
+  const api = new TinsnipsApi(source(), new MemoryCardSource('isolated', []), store, root, new TinsnipsStore(join(root, 'isolated.sqlite')), undefined, { intake: { reviewsEnabled: false } })
   const server = createServer((req, res) => void api.handle(req, res))
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const get = (path: string, headers = {}) => fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}${path}`,
@@ -114,19 +113,9 @@ it('serves the clips through the card answer and the media route', async () => {
   }
 })
 
-it('asks for new clips only when a verdict was saved', async () => {
-  const verdictSaved = vi.fn()
-  const scope = { source: source(), store, refuseWrite: async () => null, invalidate: () => {}, verdictSaved }
-  const answer = () => ({ review_run: { card_key: 'DEMO-1', state: 'running', kind: 'review', message: null, started_at: null, finished_at: null, packet_version: 'pkt-1' } }) as unknown as TinsnipsReviewAnswer
-  await new Reviews(async () => { throw new Error('unavailable') }, root).run(scope, target, packet, answer(), null, () => {}, async () => {})
-  expect(verdictSaved).not.toHaveBeenCalled()
-  await new Reviews(async () => verdict(null), root).run(scope, target, packet, answer(), null, () => {}, async () => {})
-  expect(verdictSaved).toHaveBeenCalledWith('DEMO-1')
-})
-
 it('keeps a card open when its clips were stored by an earlier version, and makes them again', async () => {
   const live = source()
-  store.saveVerdict('DEMO-1', verdict(null))
+  seedAutomaticResult(store, packet, verdict(null))
   const clips = new LiveClips(live, store, root, { speak, clipJobs: { ffmpegExec } })
   await clips.request('DEMO-1')
   const file = join(root, 'tinsnips', 'chapters', 'cards', 'DEMO-1.json')
@@ -135,7 +124,7 @@ it('keeps a card open when its clips were stored by an earlier version, and make
   delete old.result_at
   writeFileSync(file, JSON.stringify(old))
 
-  const api = new TinsnipsApi(live, new MemoryCardSource('isolated', []), store, root, new TinsnipsStore(join(root, 'isolated.sqlite')))
+  const api = new TinsnipsApi(live, new MemoryCardSource('isolated', []), store, root, new TinsnipsStore(join(root, 'isolated.sqlite')), undefined, { intake: { reviewsEnabled: false } })
   const server = createServer((req, res) => void api.handle(req, res))
   const log = vi.spyOn(console, 'error').mockImplementation(() => {})
   try {
