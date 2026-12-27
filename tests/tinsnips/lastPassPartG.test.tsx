@@ -32,7 +32,7 @@ function makeDetail(id: string, title: string): CardDetail {
 function makeTopicCard(id: string, title: string): TopicCard {
   return {
     id,
-    topic: 'Checkout',
+    cardUrl: null,
     line: title,
     title,
     destination: 'Done',
@@ -83,14 +83,13 @@ class UnreadRetryClient implements TinSnipsClient {
   constructor(private readonly failWith: string) {
     this.queue = {
       snapshotId: 'snap-g-1',
-      label: null,
+      liveActionsNotice: null,
       liveActionsEnabled: true,
       sample: false,
       refreshing: false,
       complete: true,
-      pending: 0,
-      refreshedAt: '2026-01-01T10:00:00Z',
-      counts: { needs_input: 0, gathering: 0, blocked: 0, recommended: 3 },
+      takenAt: '2026-01-01T10:00:00Z',
+      counts: { needs: 0, gathering: 0, recommended: 3 },
       topics: [{
         name: 'Checkout',
         cards: [
@@ -112,7 +111,8 @@ class UnreadRetryClient implements TinSnipsClient {
   }
 
   async loadCard(cardId: string): Promise<CardAnswer> {
-    return { card: makeDetail(cardId, cardId) }
+    const { snapshotId, sample, liveActionsEnabled } = this.queue
+    return { snapshotId, sample, liveActionsEnabled, card: makeDetail(cardId, cardId) }
   }
 
   async skip(input: SkipInput): Promise<CardReceipt> {
@@ -235,13 +235,12 @@ describe('Part G4 background polling, visibility, and stale-clip single-card vie
           }
         return {
           snapshotId: `snap-prep-${step}`,
-          label: null,
+          liveActionsNotice: null,
           liveActionsEnabled: true,
           sample: false,
           refreshing: false,
           complete: true,
-          pending: 0,
-          refreshedAt: '2026-01-01T10:00:00Z',
+          takenAt: '2026-01-01T10:00:00Z',
           counts: { needs: step === 1 ? 0 : 1, recommended: 0, gathering: step === 1 ? 1 : 0 },
           topics: [],
           cards: [row],
@@ -269,13 +268,12 @@ describe('Part G4 background polling, visibility, and stale-clip single-card vie
     let callNum = 0
     const baseQueue: QueueAnswer = {
       snapshotId: 'snap-vis-1',
-      label: null,
+      liveActionsNotice: null,
       liveActionsEnabled: true,
       sample: false,
       refreshing: false,
       complete: true,
-      pending: 0,
-      refreshedAt: '2026-01-01T10:00:00Z',
+      takenAt: '2026-01-01T10:00:00Z',
       counts: { needs: 0, recommended: 0, gathering: 0 },
       topics: [],
       cards: [],
@@ -343,18 +341,17 @@ describe('Part G4 background polling, visibility, and stale-clip single-card vie
     detail821.reviewCycleId = indCard.reviewCycleId!
     detail821.verdictAt = indCard.verdictAt ?? null
     detail821.ownerQuestion = indCard.ownerQuestion ?? null
-    vi.spyOn(client, 'loadCard').mockResolvedValue({ card: detail821 })
+    vi.spyOn(client, 'loadCard').mockResolvedValue({ snapshotId: 'snap-bg-1', sample: false, liveActionsEnabled: true, card: detail821 })
     vi.spyOn(client, 'loadQueue').mockImplementation(async () => {
       readCount++
       return {
         snapshotId: `snap-bg-${readCount}`,
-        label: null,
+        liveActionsNotice: null,
         liveActionsEnabled: true,
         sample: false,
         refreshing: false,
         complete: true,
-        pending: 0,
-        refreshedAt: '2026-01-01T10:00:00Z',
+        takenAt: '2026-01-01T10:00:00Z',
         counts: { needs: 1, recommended: readCount === 1 ? 2 : 3, gathering: 1 },
         topics: [{
           name: 'Checkout',
@@ -431,18 +428,18 @@ describe('Part G4 background polling, visibility, and stale-clip single-card vie
 
     vi.spyOn(client, 'loadQueue').mockResolvedValue({
       snapshotId: 'snap-single-g4',
-      label: null,
+      liveActionsNotice: null,
       liveActionsEnabled: true,
       sample: false,
       refreshing: false,
       complete: true,
-      pending: 0,
-      refreshedAt: '2026-01-01T10:00:00Z',
+      takenAt: '2026-01-01T10:00:00Z',
       counts: { needs: 1, recommended: 0, gathering: 1 },
       topics: [],
       cards: [prepRow, currentAfterStaleClipRow],
     })
     vi.spyOn(client, 'loadCard').mockImplementation(async id => ({
+      snapshotId: 'snap-single-g4', sample: false, liveActionsEnabled: true,
       card: id === 'DEMO-830' ? stillPrepDetail : currentAfterStaleClipDetail,
     }))
 
@@ -469,13 +466,12 @@ describe('Part G4 background polling, visibility, and stale-clip single-card vie
     // Open DEMO-830 directly by clicking accept-less Individual row with gathering=true
     const prepIndividual: QueueAnswer = {
       snapshotId: 'snap-prep-check',
-      label: null,
+      liveActionsNotice: null,
       liveActionsEnabled: true,
       sample: false,
       refreshing: false,
       complete: true,
-      pending: 0,
-      refreshedAt: '2026-01-01T10:00:00Z',
+      takenAt: '2026-01-01T10:00:00Z',
       counts: { needs: 1, recommended: 0, gathering: 0 },
       topics: [],
       cards: [{ ...makeRow('DEMO-830', 'Still preparing detail'), group: 'needs_input', topic: null, batchEligible: false, destination: null }],

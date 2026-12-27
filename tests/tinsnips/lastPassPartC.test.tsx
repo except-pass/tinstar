@@ -74,7 +74,7 @@ class PartCTestClient implements TinSnipsClient {
   async loadCard(id: string): Promise<CardAnswer> {
     this.loadedCards.push(id)
     if (this.holdCardLoad?.cardId === id) return this.holdCardLoad.promise
-    return { snapshotId: this.queue.snapshotId, card: this.details[id]! }
+    return { snapshotId: this.queue.snapshotId, sample: this.queue.sample, liveActionsEnabled: this.queue.liveActionsEnabled, card: this.details[id]! }
   }
 
   async approve(items: ApproveItem[], _snapshotId: string, _intent: ApproveIntent, _purpose: 'single' | 'batch' | 'topic', _onProgress?: (p: ApproveProgress) => void): Promise<CardReceipt[]> {
@@ -83,13 +83,15 @@ class PartCTestClient implements TinSnipsClient {
         this.pendingApprove = { resolve, reject }
       })
     }
-    return items.map(item => ({ id: item.id, result: 'accepted', destination: 'Done', reason: null, receiptId: `r-${item.id}`, readBackAt: '2026-12-26T12:00:00Z' }))
+    return items.map(item => ({ id: item.id, title: item.id, result: 'accepted', destination: 'Done', reason: null, receipt: `r-${item.id}`, recordedAt: '2026-12-26T12:00:00Z' }))
   }
 
   async skip(input: SkipInput): Promise<CardReceipt> {
     this.skips.push(input)
-    return { id: input.cardId, result: 'skipped', destination: input.path === 'request_changes' ? 'Queued' : null, reason: input.note, receiptId: `rs-${input.cardId}`, readBackAt: '2026-12-26T12:00:00Z' }
+    return { id: input.cardId, title: input.cardId, result: 'skipped', destination: input.path === 'request_changes' ? 'Queued' : null, reason: input.note, receipt: `rs-${input.cardId}`, recordedAt: '2026-12-26T12:00:00Z' }
   }
+
+  async restoreSkip(): Promise<void> {}
 
   async makeSnip(input: MakeSnipInput) {
     return { cardId: input.cardId, state: 'preparing' as const }
@@ -140,7 +142,7 @@ describe('Last pass Part C UI guarantees (Points 8-11)', () => {
     // While viewing DEMO-931, DEMO-933 (the 2nd ahead card) is prefetched automatically
     await waitFor(() => expect(client.loadedCards).toContain('DEMO-933'))
 
-    await act(async () => { finishTopicSave([{ id: 'DEMO-930', result: 'accepted', destination: 'Done', reason: null, receiptId: 'r-930', readBackAt: '2026-12-26T12:00:00Z' }]) })
+    await act(async () => { finishTopicSave([{ id: 'DEMO-930', title: tCard.title, result: 'accepted', destination: 'Done', reason: null, receipt: 'r-930', recordedAt: '2026-12-26T12:00:00Z' }]) })
   })
 
   it('Point 10: keeps Bulk changed-card failure notices on the queue page instead of inside DetailView', async () => {

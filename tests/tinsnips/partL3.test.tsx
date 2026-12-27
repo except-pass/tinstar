@@ -176,19 +176,6 @@ describe('Part L3 page fixes', () => {
       reviewCycleId: 'rc-t',
       packetVersion: 'pkt-t',
     }
-    const takenSkipped: QueueCard = {
-      ...takenOutRecord(takenTopicCard, 'Checkout').row,
-      id: 'DEMO-L315T',
-      title: 'Unticked bulk card',
-      group: 'skipped',
-      skipId: 'pending-skip-1',
-    }
-    const takenActive: QueueCard = {
-      ...takenOutRecord({ ...takenTopicCard, id: 'DEMO-L315U', title: 'Unticked unskipped' }, 'Checkout').row,
-      id: 'DEMO-L315U',
-      title: 'Unticked unskipped',
-      group: 'needs_input',
-    }
     const regularCard: QueueCard = {
       id: 'DEMO-L315A',
       area: 'Checkout',
@@ -206,6 +193,19 @@ describe('Part L3 page fixes', () => {
       packetVersion: 'pkt-a',
       liveActionAllowed: true,
       topic: null,
+    }
+    const takenSkipped: QueueCard = {
+      ...regularCard,
+      ...takenTopicCard,
+      group: 'skipped',
+      skipId: 'pending-skip-1',
+    }
+    const takenActive: QueueCard = {
+      ...regularCard,
+      ...takenTopicCard,
+      id: 'DEMO-L315U',
+      title: 'Unticked unskipped',
+      group: 'needs_input',
     }
     const serverSkipped: QueueCard = {
       ...regularCard,

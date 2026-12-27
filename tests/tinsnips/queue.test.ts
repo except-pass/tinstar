@@ -29,7 +29,7 @@ describe('TinSnips queue derivation', () => {
     const base = SAMPLE_QUEUE.cards.find(c => c.id === 'DEMO-202')!
     const fromTopics = {
       ...SAMPLE_QUEUE,
-      topics: [{ name: 'Export', eligible: true, cards: [{ ...base, topic: 'Export' }] }],
+      topics: [{ name: 'Export', eligible: true, cards: [{ ...base, line: base.line ?? base.title, destination: 'Done' as const, topic: 'Export' }] }],
       cards: SAMPLE_QUEUE.cards.map(card =>
         card.id === 'DEMO-202' ? { ...card, topic: 'Export' }
           : card.id === 'DEMO-201' ? { ...card, topic: 'Export' }

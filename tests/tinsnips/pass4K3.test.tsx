@@ -180,7 +180,7 @@ class K3Client implements TinSnipsClient {
   async loadCard(cardId: string): Promise<CardAnswer> {
     const card = this.details[cardId]
     if (!card) throw new Error(`Missing card ${cardId}`)
-    return { snapshotId: this.queue.snapshotId, sample: false, liveActionsEnabled: true, liveActionsNotice: null, card: structuredClone(card) }
+    return { snapshotId: this.queue.snapshotId, sample: false, liveActionsEnabled: true, card: structuredClone(card) }
   }
 
   approve(
@@ -350,7 +350,6 @@ describe('Part K3 & K4 client fixes', () => {
   })
 
   it('R20: toggling soundMuted in DetailView updates video muted property without resetting playback state', async () => {
-    const client = new K3Client(SAMPLE_QUEUE)
     const cardWithClip = (await new (await import('./sampleClient')).SampleTinSnipsClient().loadCard('DEMO-202')).card
     const playMock = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(HTMLMediaElement.prototype, 'play', { configurable: true, value: playMock })
@@ -483,7 +482,6 @@ describe('Part K3 & K4 client fixes', () => {
             review_cycle_id: r.review_cycle_id,
             contract_version: null,
             build_revision: r.build_revision,
-            target_id: r.target_id,
           })),
         })),
         cards: rows,

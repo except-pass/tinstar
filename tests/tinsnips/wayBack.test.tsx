@@ -13,8 +13,8 @@ afterEach(() => {
 it('shows a Jira receipt after accept and an empty state after the last card', async () => {
   const client = new SampleTinSnipsClient()
   const load = client.loadQueue.bind(client)
-  client.loadQueue = async (onCount, fresh) => {
-    const q = await load(onCount, fresh)
+  client.loadQueue = async () => {
+    const q = await load()
     return { ...q, cards: q.cards.filter(card => !['DEMO-207', 'DEMO-208'].includes(card.id)) }
   }
   render(<TinSnipsApp client={client} />)

@@ -35,10 +35,9 @@ function makeDetail(id: string, title: string): CardDetail {
   return detail
 }
 
-function makeTopicCard(id: string, title: string, topic = 'Checkout'): TopicCard {
+function makeTopicCard(id: string, title: string): TopicCard {
   return {
     id,
-    topic,
     line: title,
     title,
     destination: 'Done',
@@ -120,12 +119,13 @@ class PartIClient implements TinSnipsClient {
 
   async loadCard(cardId: string): Promise<CardAnswer> {
     const custom = this.details[cardId]
-    if (custom) return { card: structuredClone(custom) }
-    return { card: makeDetail(cardId, `Detail for ${cardId}`) }
+    const { snapshotId, sample, liveActionsEnabled } = this.queueAnswer
+    const card = custom ? structuredClone(custom) : makeDetail(cardId, `Detail for ${cardId}`)
+    return { snapshotId, sample, liveActionsEnabled, card }
   }
 
   async skip(_input: SkipInput): Promise<CardReceipt> {
-    return { id: _input.cardId, destination: 'To Do', result: 'skipped', receipt: null, reason: null }
+    return { id: _input.cardId, title: _input.cardId, destination: 'To Do', result: 'skipped', receipt: null, reason: null }
   }
 
   async restoreSkip(): Promise<void> {}
@@ -149,7 +149,7 @@ class PartIClient implements TinSnipsClient {
   ): Promise<CardReceipt[]> {
     this.approveCalls.push({ items, purpose, opId: intent.approveOperationId })
     if (this.onApprove) return this.onApprove(items, purpose, intent, onProgress)
-    return items.map(item => ({ id: item.id, destination: item.destination, result: 'accepted', receipt: 'ok', reason: null }))
+    return items.map(item => ({ id: item.id, title: item.id, destination: item.destination, result: 'accepted', receipt: 'ok', reason: null }))
   }
 }
 
@@ -157,13 +157,12 @@ describe('Part I UI repairs', () => {
   it('R2: keeps unticked cards in Individual after topic accept and across reload/refresh when server topics omit them', async () => {
     const initialQueue: QueueAnswer = {
       snapshotId: 'snap-r2-1',
-      label: null,
+      liveActionsNotice: null,
       liveActionsEnabled: true,
       sample: false,
       refreshing: false,
       complete: true,
-      pending: 0,
-      refreshedAt: '2026-12-27T01:00:00Z',
+      takenAt: '2026-12-27T01:00:00Z',
       counts: { needs: 0, recommended: 2, gathering: 0 },
       topics: [{
         name: 'Checkout',
@@ -184,7 +183,7 @@ describe('Part I UI repairs', () => {
         topics: [],
         cards: [makeRow('DEMO-912', 'Unticked card stays individual', { topic: 'Checkout', group: 'recommended', batchEligible: true })],
       }
-      return items.map(item => ({ id: item.id, destination: item.destination, result: 'accepted', receipt: 'ok', reason: null }))
+      return items.map(item => ({ id: item.id, title: item.id, destination: item.destination, result: 'accepted', receipt: 'ok', reason: null }))
     }
 
     render(<TinSnipsApp client={client} />)
@@ -211,13 +210,12 @@ describe('Part I UI repairs', () => {
   it('R4: resumes pre-reload unconfirmed Make Snip with the same operationId once, and reverts to Retry if refused', async () => {
     const queue: QueueAnswer = {
       snapshotId: 'snap-r4',
-      label: null,
+      liveActionsNotice: null,
       liveActionsEnabled: true,
       sample: false,
       refreshing: false,
       complete: true,
-      pending: 0,
-      refreshedAt: '2026-12-27T01:00:00Z',
+      takenAt: '2026-12-27T01:00:00Z',
       counts: { needs: 0, recommended: 1, gathering: 0 },
       topics: [{ name: 'Checkout', cards: [makeTopicCard('DEMO-915', 'Needs resumed snip')] }],
       cards: [makeRow('DEMO-915', 'Needs resumed snip')],
@@ -290,13 +288,12 @@ describe('Part I UI repairs', () => {
   it('R6: keeps topic purpose on Retry and marks a card as changed without accepting if Make Snip or topic removal arrived', async () => {
     const queue: QueueAnswer = {
       snapshotId: 'snap-r6-1',
-      label: null,
+      liveActionsNotice: null,
       liveActionsEnabled: true,
       sample: false,
       refreshing: false,
       complete: true,
-      pending: 0,
-      refreshedAt: '2026-12-27T01:00:00Z',
+      takenAt: '2026-12-27T01:00:00Z',
       counts: { needs: 0, recommended: 1, gathering: 0 },
       topics: [{ name: 'Checkout', cards: [makeTopicCard('DEMO-921', 'Failed topic save')] }],
       cards: [makeRow('DEMO-921', 'Failed topic save')],
@@ -306,11 +303,11 @@ describe('Part I UI repairs', () => {
     client.onApprove = async (items, purpose) => {
       attempt++
       if (attempt === 1) {
-        return items.map(item => ({ id: item.id, destination: item.destination, result: 'failed', receipt: null, reason: 'Temporary error' }))
+        return items.map(item => ({ id: item.id, title: item.id, destination: item.destination, result: 'failed', receipt: null, reason: 'Temporary error' }))
       }
       expect(purpose).toBe('topic')
       client.queueAnswer = { ...queue, snapshotId: 'snap-r6-2', counts: { needs: 0, recommended: 0, gathering: 0 }, topics: [], cards: [] }
-      return items.map(item => ({ id: item.id, destination: item.destination, result: 'accepted', receipt: 'ok', reason: null }))
+      return items.map(item => ({ id: item.id, title: item.id, destination: item.destination, result: 'accepted', receipt: 'ok', reason: null }))
     }
 
     render(<TinSnipsApp client={client} />)
@@ -329,6 +326,7 @@ describe('Part I UI repairs', () => {
     const clientSnipped = new PartIClient(queue)
     clientSnipped.onApprove = async items => items.map(item => ({
       id: item.id,
+      title: item.id,
       destination: item.destination,
       result: 'failed',
       receipt: null,
@@ -355,13 +353,12 @@ describe('Part I UI repairs', () => {
   it('R9: clears cached queue and screen content when load/refresh gets 401 or 403', async () => {
     const queue: QueueAnswer = {
       snapshotId: 'snap-r9',
-      label: null,
+      liveActionsNotice: null,
       liveActionsEnabled: true,
       sample: false,
       refreshing: false,
       complete: true,
-      pending: 0,
-      refreshedAt: '2026-12-27T01:00:00Z',
+      takenAt: '2026-12-27T01:00:00Z',
       counts: { needs: 0, recommended: 1, gathering: 0 },
       topics: [{ name: 'Checkout', cards: [makeTopicCard('DEMO-931', 'Sensitive queued card')] }],
       cards: [makeRow('DEMO-931', 'Sensitive queued card')],
@@ -383,6 +380,7 @@ describe('Part I UI repairs', () => {
   })
 
   it('R17: SequenceView renders timestamps, step actor, and Decisive moment badge', () => {
+    const stepMedia = { source_evidence_id: null, media_url: null, poster_url: null, media_caption: null }
     const seqBlock: SequenceBlock = {
       block_id: 'blk-seq-r17',
       format: 'sequence',
@@ -396,8 +394,8 @@ describe('Part I UI repairs', () => {
       silent_stretches: [],
       evidence_categories: ['functional'],
       steps: [
-        { step_id: 's1', order: 1, timestamp_s: 0, timestamp_label: '0:00', actor: 'Reviewer', action: 'Open export', observation: 'Button is responsive' },
-        { step_id: 's2', order: 2, timestamp_s: 4.5, timestamp_label: '0:04', actor: 'Proof', action: 'Save once', observation: 'Second save ignored', decisive: true },
+        { ...stepMedia, decisive: false, step_id: 's1', order: 1, timestamp_s: 0, timestamp_label: '0:00', actor: 'Reviewer', action: 'Open export', observation: 'Button is responsive' },
+        { ...stepMedia, step_id: 's2', order: 2, timestamp_s: 4.5, timestamp_label: '0:04', actor: 'Proof', action: 'Save once', observation: 'Second save ignored', decisive: true },
       ],
       media_url: null,
       poster_url: null,
@@ -449,11 +447,11 @@ describe('Part I UI repairs', () => {
   it('J2: keeps the card plain sentence consistently across Bulk, Make Snip, clip ready, unticking, open detail, and reload', async () => {
     const snipLine = 'Saved filter resets only when Clear is tapped.'
     const untickedLine = 'Search box keeps focus after submitting a query.'
-    const bulkSnip = makeTopicCard('DEMO-942', 'Jira summary for snip card', 'Checkout')
+    const bulkSnip = makeTopicCard('DEMO-942', 'Jira summary for snip card')
     bulkSnip.line = snipLine
-    const bulkTicked = makeTopicCard('DEMO-943', 'Jira summary for ticked card', 'Checkout')
+    const bulkTicked = makeTopicCard('DEMO-943', 'Jira summary for ticked card')
     bulkTicked.line = 'Pagination keeps page size after filter change.'
-    const bulkUnticked = makeTopicCard('DEMO-944', 'Jira summary for unticked card', 'Checkout')
+    const bulkUnticked = makeTopicCard('DEMO-944', 'Jira summary for unticked card')
     bulkUnticked.line = untickedLine
 
     const snipDetail = makeDetail('DEMO-942', 'Jira summary for snip card')
@@ -523,7 +521,7 @@ describe('Part I UI repairs', () => {
   })
 
   it('J3: keeps session N of M accepted in sessionStorage across reload while a new tab starts fresh', async () => {
-    const bulkCards = [1, 2].map(n => makeTopicCard(`DEMO-95${n}`, `Card 95${n}`, 'Checkout'))
+    const bulkCards = [1, 2].map(n => makeTopicCard(`DEMO-95${n}`, `Card 95${n}`))
     const indivCards = [3, 4, 5, 6].map(n => makeRow(`DEMO-95${n}`, `Individual line 95${n}`, { topic: null, group: 'needs_input', line: `Individual line 95${n}` }))
     let serverQueue = makeQueue([{ name: 'Checkout', cards: bulkCards }], indivCards)
 
@@ -590,7 +588,7 @@ describe('Part I UI repairs', () => {
 
   it('polls again within a few seconds while refreshing stays true after a failed refresh', async () => {
     vi.useFakeTimers()
-    const card = makeTopicCard('DEMO-990', 'Fast refresh topic card', 'Checkout')
+    const card = makeTopicCard('DEMO-990', 'Fast refresh topic card')
     const refreshingQueue = { ...makeQueue([{ name: 'Checkout', cards: [card] }], []), refreshing: true }
     const completeQueue = { ...makeQueue([{ name: 'Checkout', cards: [card] }], []), refreshing: false }
     let calls = 0

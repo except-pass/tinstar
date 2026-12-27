@@ -66,7 +66,8 @@ class PartETestClient implements TinSnipsClient {
   }
 
   async loadCard(cardId: string): Promise<CardAnswer> {
-    return { card: structuredClone(this.details[cardId] ?? makeDetail(cardId, cardId)) }
+    const { snapshotId, sample, liveActionsEnabled } = this.queue
+    return { snapshotId, sample, liveActionsEnabled, card: structuredClone(this.details[cardId] ?? makeDetail(cardId, cardId)) }
   }
 
   async skip(input: SkipInput): Promise<CardReceipt> {
