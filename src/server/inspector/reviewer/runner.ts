@@ -495,7 +495,7 @@ interface ModelRequest {
   env: Record<string, string>
   timeoutMs: number
   images?: OpenedImageAttachment[]
-  kind?: 'inspector' | 'second_look' | 'snip_plan' | 'planner'
+  kind?: 'inspector' | 'second_look' | 'snip_plan' | 'clip_verify' | 'planner'
   cardKey?: string
   onUsage?: (usage: TokenUsage) => void
 }

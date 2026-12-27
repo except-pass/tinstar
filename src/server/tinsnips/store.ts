@@ -32,6 +32,8 @@ export interface ClipJobRecord {
   priority: number
   state: ClipJobState
   attempts: number
+  quota_pauses?: number
+  next_retry_at?: string | null
   kind: 'before_after' | 'walkthrough' | null
   fallback_line: string | null
   tokens_input: number
@@ -158,6 +160,7 @@ export class TinsnipsStore {
         card_key TEXT NOT NULL,
         review_cycle_id TEXT NOT NULL,
         result_version TEXT NOT NULL,
+        packet_version TEXT,
         operation_id TEXT NOT NULL,
         requested_at TEXT NOT NULL,
         state TEXT NOT NULL CHECK (state IN ('preparing', 'ready', 'fallback')),
@@ -175,6 +178,8 @@ export class TinsnipsStore {
         priority INTEGER NOT NULL DEFAULT 0,
         state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'waiting_quota', 'completed', 'written_fallback')),
         attempts INTEGER NOT NULL DEFAULT 0,
+        quota_pauses INTEGER NOT NULL DEFAULT 0,
+        next_retry_at TEXT,
         kind TEXT,
         fallback_line TEXT,
         tokens_input INTEGER NOT NULL DEFAULT 0,
@@ -257,22 +262,28 @@ export class TinsnipsStore {
           card_key TEXT NOT NULL,
           review_cycle_id TEXT NOT NULL,
           result_version TEXT NOT NULL,
+          packet_version TEXT,
           operation_id TEXT NOT NULL,
           requested_at TEXT NOT NULL,
           state TEXT NOT NULL CHECK (state IN ('preparing', 'ready', 'fallback')),
           fallback_line TEXT,
           PRIMARY KEY (card_key, review_cycle_id, result_version)
         );
-        INSERT INTO snip_requests_migrated (card_key, review_cycle_id, result_version, operation_id, requested_at, state, fallback_line)
-        SELECT card_key, review_cycle_id, result_version, operation_id, requested_at, state, NULL FROM snip_requests;
+        INSERT INTO snip_requests_migrated (card_key, review_cycle_id, result_version, packet_version, operation_id, requested_at, state, fallback_line)
+        SELECT card_key, review_cycle_id, result_version, NULL, operation_id, requested_at, state, NULL FROM snip_requests;
         DROP TABLE snip_requests;
         ALTER TABLE snip_requests_migrated RENAME TO snip_requests;
         CREATE UNIQUE INDEX IF NOT EXISTS snip_requests_op ON snip_requests (operation_id);
       `)
     }
+    const snipCols = (this.db.prepare(`PRAGMA table_info(snip_requests)`).all() as Array<{ name: string }>).map(c => c.name)
+    if (!snipCols.includes('packet_version')) this.db.exec(`ALTER TABLE snip_requests ADD COLUMN packet_version TEXT;`)
     const jobCols = (this.db.prepare(`PRAGMA table_info(intake_jobs)`).all() as Array<{ name: string }>).map(c => c.name)
     if (!jobCols.includes('quota_pauses')) this.db.exec(`ALTER TABLE intake_jobs ADD COLUMN quota_pauses INTEGER NOT NULL DEFAULT 0;`)
     if (!jobCols.includes('follow_up_day')) this.db.exec(`ALTER TABLE intake_jobs ADD COLUMN follow_up_day TEXT;`)
+    const clipCols = (this.db.prepare(`PRAGMA table_info(clip_jobs)`).all() as Array<{ name: string }>).map(c => c.name)
+    if (!clipCols.includes('quota_pauses')) this.db.exec(`ALTER TABLE clip_jobs ADD COLUMN quota_pauses INTEGER NOT NULL DEFAULT 0;`)
+    if (!clipCols.includes('next_retry_at')) this.db.exec(`ALTER TABLE clip_jobs ADD COLUMN next_retry_at TEXT;`)
   }
 
   /** Restarts jobs that were in flight when the server stopped. Also grants one extra try after restart for run_failed jobs. */
@@ -344,8 +355,10 @@ export class TinsnipsStore {
   hasOwnActionOnPacket(cardKey: string, reviewCycleId: string, packetVersion: string): boolean {
     if (this.skip(cardKey, reviewCycleId, packetVersion)) return true
     const row = this.db.prepare(`
-      SELECT 1 AS found FROM snip_requests WHERE card_key = ? AND review_cycle_id = ? LIMIT 1
-    `).get(cardKey, reviewCycleId) as { found: number } | undefined
+      SELECT 1 AS found FROM snip_requests
+      WHERE card_key = ? AND review_cycle_id = ? AND packet_version = ?
+      LIMIT 1
+    `).get(cardKey, reviewCycleId, packetVersion) as { found: number } | undefined
     return Boolean(row?.found)
   }
 
@@ -672,9 +685,15 @@ export class TinsnipsStore {
   }
 
   /** Saves one Snip request per card result version; sending it twice keeps one request. */
-  saveSnipRequest(record: TinsnipsSnipAnswer): TinsnipsSnipAnswer {
+  saveSnipRequest(record: TinsnipsSnipAnswer & { packet_version?: string | null }): TinsnipsSnipAnswer {
     const existing = this.snipRequest(record.card_key, record.review_cycle_id, record.result_version)
     if (existing) {
+      if (record.packet_version) {
+        this.db.prepare(`
+          UPDATE snip_requests SET packet_version = COALESCE(packet_version, ?)
+          WHERE card_key = ? AND review_cycle_id = ? AND result_version = ?
+        `).run(record.packet_version, record.card_key, record.review_cycle_id, record.result_version)
+      }
       if (record.state === 'ready' && existing.state !== 'ready') {
         this.markSnipReady(record.card_key, record.review_cycle_id, record.result_version)
         return { ...existing, state: 'ready' }
@@ -682,11 +701,17 @@ export class TinsnipsStore {
       return existing
     }
     this.db.prepare(`
-      INSERT INTO snip_requests (card_key, review_cycle_id, result_version, operation_id, requested_at, state, fallback_line)
-      VALUES (?, ?, ?, ?, ?, ?, NULL)
+      INSERT INTO snip_requests (card_key, review_cycle_id, result_version, packet_version, operation_id, requested_at, state, fallback_line)
+      VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
       ON CONFLICT(card_key, review_cycle_id, result_version) DO NOTHING
-    `).run(record.card_key, record.review_cycle_id, record.result_version, record.operation_id, record.requested_at, record.state)
+    `).run(record.card_key, record.review_cycle_id, record.result_version, record.packet_version ?? null, record.operation_id, record.requested_at, record.state)
     return this.snipRequest(record.card_key, record.review_cycle_id, record.result_version)!
+  }
+
+  closeSnipRequest(cardKey: string, reviewCycleId: string) {
+    this.db.prepare(`
+      DELETE FROM snip_requests WHERE card_key = ? AND review_cycle_id = ? AND state = 'preparing'
+    `).run(cardKey, reviewCycleId)
   }
 
   markSnipReady(cardKey: string, reviewCycleId: string, resultVersion: string, state: TinsnipsSnipState = 'ready') {
@@ -736,9 +761,9 @@ export class TinsnipsStore {
     this.db.prepare(`
       INSERT INTO clip_jobs (
         job_key, card_key, review_cycle_id, packet_version, result_version, day_key,
-        priority, state, attempts, kind, fallback_line, tokens_input, tokens_output, tokens_cached, tokens_total,
+        priority, state, attempts, quota_pauses, next_retry_at, kind, fallback_line, tokens_input, tokens_output, tokens_cached, tokens_total,
         planner_model, duration_s, error, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, NULL, NULL, 0, 0, 0, 0, NULL, NULL, NULL, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, 0, NULL, NULL, NULL, 0, 0, 0, 0, NULL, NULL, NULL, ?, ?)
     `).run(jobKey, input.card_key, input.review_cycle_id, input.packet_version, input.result_version, dayKey, input.priority ?? 0, nowIso, nowIso)
     return this.clipJob(jobKey)!
   }
@@ -752,7 +777,10 @@ export class TinsnipsStore {
     return this.clipJob(this.clipJobKey(cardKey, reviewCycleId, resultVersion))
   }
 
-  nextRunnableClipJob(todayKey: string, limit: number): ClipJobRecord | null {
+  nextRunnableClipJob(todayKey: string, limit: number, nowIso = new Date().toISOString()): ClipJobRecord | null {
+    const pausedUntil = this.getQuotaPausedUntil()
+    if (pausedUntil && pausedUntil > nowIso) return null
+    if (pausedUntil && pausedUntil <= nowIso) this.setQuotaPausedUntil(null)
     // Release waiting_quota jobs when a new day starts.
     this.db.prepare(`
       UPDATE clip_jobs SET state = 'queued', day_key = ?
@@ -760,26 +788,51 @@ export class TinsnipsStore {
     `).run(todayKey, todayKey)
     const row = this.db.prepare(`
       SELECT * FROM clip_jobs
-      WHERE state = 'queued' OR (state = 'waiting_quota' AND day_key < ?)
+      WHERE (state = 'queued' OR (state = 'waiting_quota' AND day_key < ?))
+        AND (next_retry_at IS NULL OR next_retry_at <= ?)
       ORDER BY priority DESC, created_at ASC, rowid ASC LIMIT 1
-    `).get(todayKey) as ClipJobRecord | undefined
+    `).get(todayKey, nowIso) as ClipJobRecord | undefined
     if (!row) return null
     const usage = this.todayClipUsage(todayKey, limit)
     if (usage.used >= limit) {
       this.db.prepare(`
         UPDATE clip_jobs SET state = 'waiting_quota', day_key = ?, updated_at = ?
         WHERE state = 'queued'
-      `).run(todayKey, new Date().toISOString())
+      `).run(todayKey, nowIso)
       return null
     }
     return row
   }
 
+  pendingClipRetryAt(): string | null {
+    const row = this.db.prepare(`
+      SELECT next_retry_at FROM clip_jobs
+      WHERE state = 'queued' AND next_retry_at IS NOT NULL
+      ORDER BY next_retry_at ASC LIMIT 1
+    `).get() as { next_retry_at: string } | undefined
+    return row?.next_retry_at ?? null
+  }
+
   markClipJobRunning(jobKey: string, nowIso = new Date().toISOString()) {
     this.db.prepare(`
-      UPDATE clip_jobs SET state = 'running', day_key = ?, attempts = attempts + 1, updated_at = ?
+      UPDATE clip_jobs SET state = 'running', day_key = ?, attempts = attempts + 1, next_retry_at = NULL, updated_at = ?
       WHERE job_key = ?
     `).run(nowIso.slice(0, 10), nowIso, jobKey)
+  }
+
+  pauseClipJobForQuota(jobKey: string, pauseUntilIso: string, error: string, tokens?: { input: number; output: number; cached?: number; total: number }, nowIso = new Date().toISOString()) {
+    this.setQuotaPausedUntil(pauseUntilIso)
+    this.db.prepare(`
+      UPDATE clip_jobs SET state = 'queued', attempts = MAX(0, attempts - 1), quota_pauses = quota_pauses + 1,
+        next_retry_at = ?, error = ?,
+        tokens_input = tokens_input + ?, tokens_output = tokens_output + ?, tokens_cached = tokens_cached + ?, tokens_total = tokens_total + ?,
+        updated_at = ?
+      WHERE job_key = ?
+    `).run(pauseUntilIso, error.slice(0, 500), tokens?.input ?? 0, tokens?.output ?? 0, tokens?.cached ?? 0, tokens?.total ?? 0, nowIso, jobKey)
+  }
+
+  dropClipJob(jobKey: string) {
+    this.db.prepare(`DELETE FROM clip_jobs WHERE job_key = ?`).run(jobKey)
   }
 
   requeueClipJob(jobKey: string, error: string, tokens?: { input: number; output: number; cached?: number; total: number }, nowIso = new Date().toISOString()) {

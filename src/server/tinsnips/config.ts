@@ -31,6 +31,7 @@ export const tinsnipsConfigSchema = z.object({
   results: z.string().trim().min(1).optional(),
   intake: z.boolean().default(false),
   snips_per_day: z.number().int().min(0).max(1000).default(20),
+  model_command: z.string().trim().min(1).optional(),
 }).passthrough()
 export type TinsnipsConfig = z.infer<typeof tinsnipsConfigSchema>
 
@@ -47,6 +48,7 @@ export interface LoadedTinsnipsConfig {
   results: string | null
   intake: boolean
   snipsPerDay: number
+  modelCommand: string | null
 }
 
 /** Live writes need the switch and a named card. An empty list keeps every card off. */
@@ -74,6 +76,7 @@ function parseLoadedConfig(raw: Record<string, unknown>): LoadedTinsnipsConfig {
     results: parsed.results ?? null,
     intake: parsed.intake === true,
     snipsPerDay: parsed.snips_per_day,
+    modelCommand: parsed.model_command ?? process.env.TINSNIPS_MODEL_COMMAND?.trim() ?? null,
   }
 }
 

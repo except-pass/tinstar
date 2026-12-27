@@ -250,6 +250,12 @@ export function QueueView({
                   </span>
                   <span className="grow">
                     {title}
+                    {card.fallbackLine ? (
+                      <>
+                        <br />
+                        <small>{card.fallbackLine}</small>
+                      </>
+                    ) : null}
                     <br />
                     <small>{card.id} · {hasClip ? 'Narrated Snip' : 'Written review'}</small>
                   </span>

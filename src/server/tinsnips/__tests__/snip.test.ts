@@ -79,11 +79,12 @@ async function setupLiveAndIsolated(withTopics = false) {
     root,
     isolatedStore,
     undefined,
-    { whois },
+    { whois, intake: { reviewsEnabled: false, invokeClipPlanner: () => new Promise(() => {}) } },
   )
   const server = createServer((req, res) => void api.handle(req, res))
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   onTestFinished(async () => {
+    api.intake?.stop()
     server.closeAllConnections()
     server.close()
     isolatedStore.close()

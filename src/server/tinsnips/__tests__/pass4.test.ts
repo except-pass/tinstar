@@ -9,7 +9,13 @@ import ffmpegStatic from 'ffmpeg-static'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../../shared/reviewPacket'
 import { tinsnipsClipUsageOkSchema, type TinsnipsQueueAnswer } from '../../../shared/tinsnipsApi'
 import { loadTinsnipsConfigSync } from '../config'
-import { verifyClipPlan } from '../chapters/clipJob'
+import {
+  renderWalkthroughDiagramPng,
+  runClipJobForCard,
+  streamMediaToFile,
+  verifyClipPlan,
+} from '../chapters/clipJob'
+import { ChapterService } from '../chapters/service'
 import { IntakeWorker } from '../intake'
 import { MemoryCardSource, type OpenedMedia } from '../source'
 import { TinsnipsStore } from '../store'
@@ -524,11 +530,12 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     const card402 = (await invokeApi(api, 'GET', '/api/tinsnips/card/DEMO-402?scope=live')).json.data as { chapters: Array<{ blocks?: Array<{ steps: Array<{ actor: string }> }> }> }
     expect(card402.chapters[0]!.blocks![0]!.steps.some(s => s.actor === 'Explanation')).toBe(true)
 
-    // DEMO-403 had no proof -> moved out of Preparing to Individual (`fallback`) with explicit first line
+    // DEMO-403 had no proof -> moved out of Preparing to Individual (`fallback`) with fixed fallback_line preserving title
     expect(row403.snip_state).toBe('fallback')
     expect(row403.bucket).toBe('needs_input')
     expect(row403.has_clip).toBe(false)
-    expect(row403.prepared_title).toBe('There is no recording of this change.')
+    expect(row403.prepared_title).toBeNull()
+    expect(row403.fallback_line).toBe('There is no recording of this change.')
 
     // Daily quota was 3: DEMO-404 (auto), DEMO-401, DEMO-402 used all 3 slots -> DEMO-405 stayed waiting_quota (`preparing`)!
     expect(row405.snip_state).toBe('preparing')
@@ -584,7 +591,409 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     storeAlt.close()
 
     api.intake!.stop()
+    await api.intake!.waitForIdle()
     store.close()
     expect(existsSync(join(dir, 'tinsnips', 'chapters', 'cards', 'DEMO-401.json'))).toBe(true)
+  }, 60_000)
+
+  it('repairs 1-8 & 10-11: attaches visuals, verifies before/after & customer data, plays moving recordings, distinguishes proof vs card quotes, exact arrows, 40-word re-ask, voice gate & streamed download', async () => {
+    const dir = makeRoot()
+    const { mp4Bytes, pngBytes } = makeSampleMedia(dir)
+    const pkt = makePacket({
+      card_key: 'DEMO-420',
+      card_title: 'Card headline text',
+      recommendation: { action: 'accept', destination: 'Done', eligible: true, blockers: [], remaining_question: null, intent: 'Card summary body.', unmet_criterion_ids: [] },
+      evidence: [],
+    })
+    const source = new MemoryCardSource('live', [pkt], null)
+    source.listMedia = async () => [
+      { media_id: 'm-rec', card_key: 'DEMO-420', filename: 'before-after.mp4', mime_type: 'video/mp4', size_bytes: mp4Bytes.length, duration_s: null, media_url: '/m-rec', access: 'available', access_reason: null, current: true },
+      { media_id: 'm-pic', card_key: 'DEMO-420', filename: 'after-shot.png', mime_type: 'image/png', size_bytes: pngBytes.length, duration_s: null, media_url: '/m-pic', access: 'available', access_reason: null, current: true },
+      { media_id: 'm-txt', card_key: 'DEMO-420', filename: 'proof.log', mime_type: 'text/plain', size_bytes: 80, duration_s: null, media_url: '/m-txt', access: 'available', access_reason: null, current: true },
+    ]
+    source.openMedia = async (_t, id): Promise<OpenedMedia> => {
+      if (id === 'm-rec') return { status: 200, headers: { 'Content-Type': 'video/mp4' }, body: mp4Bytes, closedReason: null }
+      if (id === 'm-pic') return { status: 200, headers: { 'Content-Type': 'image/png' }, body: pngBytes, closedReason: null }
+      return { status: 200, headers: { 'Content-Type': 'text/plain' }, body: Buffer.from('Attached log confirms saved state.'), closedReason: null }
+    }
+    const chapters = new ChapterService({ dir: `${dir}/chapters` })
+    const lockOpts = { lockFilePath: join(dir, 'clip420.lock') }
+    let plannerImagesCount = 0
+    let plannerPromptSeen = ''
+    let verifierImagesCount = 0
+    let plannerCalls = 0
+
+    // Points 1, 2, 3, 6, 10: planner gets visuals, over-40 triggers re-ask, verifier drops contradicting sentence & rejects unconfirmed before
+    const res1 = await runClipJobForCard({
+      source,
+      target: { id: '420', key: 'DEMO-420', title: pkt.card_title },
+      packet: pkt,
+      verdict: makeVerdict(pkt, 'visual'),
+      cardKind: 'visual',
+      chapters,
+      dir: `${dir}/chapters`,
+      resultVersion: 'rv-420-1',
+      clipJobs: lockOpts,
+      speak: async (_t, wav) => makeTestWav(wav, 1.2),
+      invokePlanner: async ({ images, prompt }) => {
+        plannerCalls++
+        plannerImagesCount = images?.length ?? 0
+        plannerPromptSeen = prompt
+        if (plannerCalls === 1) {
+          return {
+            tokens: { input: 10, output: 10, total: 20 },
+            output: {
+              kind: 'before_after',
+              title: 'Too long first pass',
+              sentences: [{ text: Array.from({ length: 45 }, () => 'word').join(' '), side: 'after', media_id: 'm-pic' }],
+              missing_proof: null,
+            },
+          }
+        }
+        return {
+          tokens: { input: 10, output: 10, total: 20 },
+          output: {
+            kind: 'before_after',
+            title: 'Moving filter clip',
+            sentences: [
+              { text: 'Contradicted claim about picture.', side: 'before', media_id: 'm-pic' },
+              { text: 'Filter stays active while scrolling.', side: 'after', media_id: 'm-rec', start_s: 0.2, end_s: 2.2 },
+            ],
+            missing_proof: null,
+          },
+        }
+      },
+      invokeVerifier: async ({ images }) => {
+        verifierImagesCount = images?.length ?? 0
+        return {
+          tokens: { input: 5, output: 5, total: 10 },
+          output: {
+            sentences: [
+              { sentence_index: 0, confirmed: false, side_confirmed: false, note: 'Contradicts image.' },
+              { sentence_index: 1, confirmed: true, side_confirmed: true, note: null },
+            ],
+            private_data_media_ids: [],
+          },
+        }
+      },
+    })
+    expect(res1.error).toBeNull()
+    expect(res1).toMatchObject({ ok: true })
+    expect(plannerCalls).toBe(2)
+    expect(plannerPromptSeen).toContain('Your previous plan had 45 spoken words')
+    expect(plannerPromptSeen).toContain('time_s=')
+    expect(plannerImagesCount).toBeGreaterThanOrEqual(2)
+    expect(verifierImagesCount).toBeGreaterThanOrEqual(2)
+    // No confirmed 'before' -> downgraded from 'before_after' to 'walkthrough'
+    expect(res1.kind).toBe('walkthrough')
+    // Single moving recording starts immediately at offset 0 and plays moving >= 2.0s
+    const stored420 = chapters.chapters('DEMO-420', pkt.packet_version, [], null)[0]!
+    expect(stored420.original_offset_s).toBe(0)
+    expect(stored420.duration_s).toBeGreaterThanOrEqual(2.0)
+
+    // Point 4: private customer data triggers fixed fallback 'The recording shows customer data.'
+    const resPriv = await runClipJobForCard({
+      source,
+      target: { id: '420', key: 'DEMO-420', title: pkt.card_title },
+      packet: pkt,
+      verdict: makeVerdict(pkt, 'visual'),
+      cardKind: 'visual',
+      chapters,
+      dir: `${dir}/chapters`,
+      resultVersion: 'rv-420-priv',
+      clipJobs: lockOpts,
+      speak: async (_t, wav) => makeTestWav(wav, 0.8),
+      invokePlanner: async () => ({
+        tokens: { input: 5, output: 5, total: 10 },
+        output: { kind: 'before_after', title: 'Private', sentences: [{ text: 'Shows billing address.', side: 'after', media_id: 'm-rec', start_s: 0.1, end_s: 1.5 }], missing_proof: 'Custom hint ignored' },
+      }),
+      invokeVerifier: async () => ({
+        tokens: { input: 5, output: 5, total: 10 },
+        output: { sentences: [{ sentence_index: 0, confirmed: true, side_confirmed: true, note: null }], private_data_media_ids: ['m-rec'] },
+      }),
+    })
+    expect(resPriv.ok).toBe(false)
+    expect(resPriv.noProof).toBe(true)
+    expect(resPriv.fallbackLine).toBe('The recording shows customer data.')
+
+    // Point 8: Voice returning null fails clip (never saves silent clip)
+    const resNoVoice = await runClipJobForCard({
+      source,
+      target: { id: '420', key: 'DEMO-420', title: pkt.card_title },
+      packet: pkt,
+      verdict: makeVerdict(pkt, 'visual'),
+      cardKind: 'visual',
+      chapters,
+      dir: `${dir}/chapters`,
+      resultVersion: 'rv-420-nv',
+      clipJobs: lockOpts,
+      speak: async () => null,
+      invokePlanner: async () => ({
+        tokens: { input: 5, output: 5, total: 10 },
+        output: { kind: 'walkthrough', title: 'No voice', sentences: [{ text: 'After shot shown.', side: 'none', media_id: 'm-pic' }], missing_proof: null },
+      }),
+    })
+    expect(resNoVoice.ok).toBe(false)
+    expect(resNoVoice.noProof).toBe(false)
+
+    // Point 5 & 6 & 10: Quoted proof vs From the card, invalid arrow refusal & non-adjacent diagram PNG, end-only truncation
+    const qVerify = verifyClipPlan({
+      plan: {
+        kind: 'walkthrough',
+        title: 'Quotes and arrows',
+        sentences: [
+          { text: 'First log sentence.', side: 'none', media_id: 'm-txt', quote: 'Attached log confirms saved state.' },
+          { text: 'Second card headline sentence.', side: 'none', media_id: null, quote: 'Card headline text' },
+          { text: 'Bad arrow rejected.', side: 'none', media_id: 'm-txt', quote: 'Attached log confirms saved state.', diagram: { heading: 'Bad', boxes: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }], arrows: [{ from: 'a', to: 'missing' }] } },
+        ],
+      },
+      media: [{ media_id: 'm-txt', card_key: 'DEMO-420', filename: 'proof.log', mime_type: 'text/plain', size_bytes: 80, duration_s: null, media_url: '/m-txt', access: 'available', access_reason: null, current: true }],
+      probes: {},
+      textByMediaId: { 'm-txt': 'Attached log confirms saved state.' },
+      cardCorpus: 'Card headline text',
+    })
+    expect(qVerify.kept).toHaveLength(2)
+    expect(qVerify.kept[0]!.quoteSourceKind).toBe('proof')
+    expect(qVerify.kept[1]!.quoteSourceKind).toBe('card')
+
+    const endTrunc = verifyClipPlan({
+      plan: {
+        kind: 'walkthrough',
+        title: 'Order check',
+        sentences: [
+          { text: Array.from({ length: 28 }, () => 'first').join(' '), side: 'none', media_id: null, quote: 'Card headline text' },
+          { text: Array.from({ length: 16 }, () => 'second').join(' '), side: 'none', media_id: null, quote: 'Card headline text' },
+          { text: 'short third.', side: 'none', media_id: null, quote: 'Card headline text' },
+        ],
+      },
+      media: [],
+      probes: {},
+      textByMediaId: {},
+      cardCorpus: 'Card headline text',
+    })
+    // Sentence 1 (28 words) stays; sentence 2 causes truncation from the end so sentence 3 NEVER skips ahead of 2!
+    expect(endTrunc.overWordLimit).toBe(true)
+    expect(endTrunc.kept).toHaveLength(1)
+
+    const diagPath = join(dir, 'diag-jump.png')
+    await renderWalkthroughDiagramPng(
+      { heading: 'Jump', boxes: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }, { id: 'c', label: 'C' }], arrows: [{ from: 'a', to: 'c', label: 'skip' }] },
+      diagPath,
+      lockOpts,
+    )
+    expect(existsSync(diagPath)).toBe(true)
+
+    // Point 11: streamMediaToFile enforces maxBytes cleanly without loading unbounded body
+    const webOver = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(Buffer.alloc(60, 1))
+        c.enqueue(Buffer.alloc(60, 2))
+        c.close()
+      },
+    })
+    const streamFail = await streamMediaToFile(webOver, join(dir, 'over.bin'), 100)
+    expect(streamFail.ok).toBe(false)
+    expect(existsSync(join(dir, 'over.bin'))).toBe(false)
+  }, 60_000)
+
+  it('repairs 9 & 12: clip quota pauses without counting attempt or leaving Preparing; version change mid-clip drops without fallback', async () => {
+    const dir = makeRoot()
+    const { pngBytes } = makeSampleMedia(dir)
+    const pQ = makePacket({ card_key: 'DEMO-430', review_cycle_id: 'rc-430-1', packet_version: 'pkt-430-1' })
+    const pSup1 = makePacket({ card_key: 'DEMO-431', review_cycle_id: 'rc-431-1', packet_version: 'pkt-431-1' })
+    const pSup2 = makePacket({ card_key: 'DEMO-431', review_cycle_id: 'rc-431-1', packet_version: 'pkt-431-2' })
+    const src = new MemoryCardSource('live', [pQ], null)
+    src.listMedia = async (_t, p) => [{ media_id: 'm-pic', card_key: p?.card_key ?? 'DEMO-430', filename: 'shot.png', mime_type: 'image/png', size_bytes: pngBytes.length, duration_s: null, media_url: '/m-pic', access: 'available', access_reason: null, current: true }]
+    src.openMedia = async () => ({ status: 200, headers: { 'Content-Type': 'image/png' }, body: pngBytes, closedReason: null })
+
+    const store = new TinsnipsStore(join(dir, 't.sqlite'))
+    let nowMs = Date.parse('2026-12-26T10:00:00Z')
+    let quotaCalls = 0
+    const worker = new IntakeWorker(src, store, {
+      root: dir,
+      now: () => nowMs,
+      quotaDelaysMs: [300_000, 1_800_000, 7_200_000],
+      speak: async (_t, w) => makeTestWav(w, 0.7),
+      clipJobs: { lockFilePath: join(dir, 'clip430.lock') },
+      invokeClipPlanner: async ({ cardKey }) => {
+        if (cardKey === 'DEMO-430') {
+          quotaCalls++
+          if (quotaCalls === 1) throw new Error('429 quota exceeded')
+        }
+        if (cardKey === 'DEMO-431') {
+          // Simulate packet update mid-clip before storing finished clip
+          src.replace([pQ, pSup2])
+        }
+        return {
+          tokens: { input: 5, output: 5, total: 10 },
+          output: { kind: 'walkthrough', title: 'OK', sentences: [{ text: 'Updated shot.', side: 'none', media_id: 'm-pic' }], missing_proof: null },
+        }
+      },
+    })
+
+    // Enqueue Make Snip + clip job on DEMO-430
+    store.saveSnipRequest({ card_key: 'DEMO-430', review_cycle_id: 'rc-430-1', result_version: 'rv-430', operation_id: 'op-430', requested_at: new Date(nowMs).toISOString(), state: 'preparing' })
+    const job430 = store.enqueueClipJob({ card_key: 'DEMO-430', review_cycle_id: 'rc-430-1', packet_version: 'pkt-430-1', result_version: 'rv-430', priority: 1, nowIso: new Date(nowMs).toISOString() })
+    worker.wake()
+    await worker.waitForIdle()
+    expect(quotaCalls).toBe(1)
+    expect(store.clipJob(job430.job_key)?.state).toBe('queued')
+    expect(store.clipJob(job430.job_key)?.attempts).toBe(0)
+    expect(store.snipRequest('DEMO-430', 'rc-430-1', 'rv-430')?.state).toBe('preparing')
+
+    nowMs += 300_001
+    worker.wake()
+    await worker.waitForIdle()
+    expect(store.clipJob(job430.job_key)?.state).toBe('completed')
+    expect(store.snipRequest('DEMO-430', 'rc-430-1', 'rv-430')?.state).toBe('ready')
+
+    // Point 12: DEMO-431 changes mid-clip -> stale job dropped without writing fallback line
+    src.replace([pQ, pSup1])
+    store.saveSnipRequest({ card_key: 'DEMO-431', review_cycle_id: 'rc-431-1', result_version: 'rv-431', operation_id: 'op-431', requested_at: new Date(nowMs).toISOString(), state: 'preparing' })
+    const job431 = store.enqueueClipJob({ card_key: 'DEMO-431', review_cycle_id: 'rc-431-1', packet_version: 'pkt-431-1', result_version: 'rv-431', priority: 1, nowIso: new Date(nowMs).toISOString() })
+    worker.wake()
+    await worker.waitForIdle()
+    expect(store.clipJob(job431.job_key)).toBeNull()
+    expect(store.snipRequest('DEMO-431', 'rc-431-1', 'rv-431')?.state).toBe('preparing')
+
+    worker.stop()
+    await worker.waitForIdle()
+    store.close()
+  }, 60_000)
+
+  it('repairs 15 & 16: runs clips when intake is false + planner configured, falls back when unconfigured, drops delisted jobs quietly, retries transient reads, and closes round changes', async () => {
+    // Point 15a: intake: false without any planner returns immediate fallback instead of leaving Preparing stuck
+    const dirNoPlan = makeRoot({
+      ask: { ownerLogins: ['owner@example.ts.net'] },
+      tinsnips: { intake: false, liveActions: true, no_write_hosts: ['demo-computer'], live_action_cards: ['DEMO-440'] },
+    })
+    const p440 = makePacket({ card_key: 'DEMO-440', review_cycle_id: 'rc-440-1', packet_version: 'pkt-440-1' })
+    const v440 = makeVerdict(p440)
+    const srcNoPlan = new MemoryCardSource('live', [p440], null)
+    srcNoPlan.jiraTarget = fakeTargetWork()
+    const storeNoPlan = new TinsnipsStore(join(dirNoPlan, 'live.sqlite'))
+    storeNoPlan.saveVerdict('DEMO-440', v440)
+    const apiNoPlan = new TinsnipsApi(srcNoPlan, new MemoryCardSource('isolated', []), storeNoPlan, dirNoPlan, new TinsnipsStore(join(dirNoPlan, 'iso.sqlite')), undefined, {
+      whois: async () => ({ Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } }),
+    })
+    expect(apiNoPlan.intake).toBeNull()
+    const snipNoPlan = await invokeApi(apiNoPlan, 'POST', '/api/tinsnips/snip', {
+      scope: 'live',
+      operation_id: 'op-snip-440',
+      card_key: 'DEMO-440',
+      review_cycle_id: p440.review_cycle_id,
+      packet_version: p440.packet_version,
+    })
+    expect(snipNoPlan.status).toBe(200)
+    expect((snipNoPlan.json.data as { state: string; fallback_line?: string }).state).toBe('fallback')
+    storeNoPlan.close()
+
+    // Point 15b: intake: false WITH planner config/invoker starts worker for clips (no review intake runs)
+    const dirWithPlan = makeRoot({
+      ask: { ownerLogins: ['owner@example.ts.net'] },
+      tinsnips: { intake: false, liveActions: true, no_write_hosts: ['demo-computer'], live_action_cards: ['DEMO-441'] },
+    })
+    const { pngBytes } = makeSampleMedia(dirWithPlan)
+    const p441 = makePacket({ card_key: 'DEMO-441', review_cycle_id: 'rc-441-1', packet_version: 'pkt-441-1' })
+    const v441 = makeVerdict(p441)
+    const src441 = new MemoryCardSource('live', [p441], null)
+    src441.jiraTarget = fakeTargetWork()
+    src441.listMedia = async () => [{ media_id: 'm-pic', card_key: 'DEMO-441', filename: 'shot.png', mime_type: 'image/png', size_bytes: pngBytes.length, duration_s: null, media_url: '/m-pic', access: 'available', access_reason: null, current: true }]
+    src441.openMedia = async () => ({ status: 200, headers: { 'Content-Type': 'image/png' }, body: pngBytes, closedReason: null })
+    const store441 = new TinsnipsStore(join(dirWithPlan, 'live.sqlite'))
+    store441.saveVerdict('DEMO-441', v441)
+    let reviewCalls = 0
+    const apiWithPlan = new TinsnipsApi(src441, new MemoryCardSource('isolated', []), store441, dirWithPlan, new TinsnipsStore(join(dirWithPlan, 'iso.sqlite')), undefined, {
+      whois: async () => ({ Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } }),
+      intake: {
+        reviewsEnabled: false,
+        clipJobs: { lockFilePath: join(dirWithPlan, 'clip441.lock') },
+        speak: async (_t, w) => makeTestWav(w, 0.7),
+        runInspector: async () => { reviewCalls++; throw new Error('Should not run intake reviews') },
+        invokeClipPlanner: async () => ({
+          tokens: { input: 5, output: 5, total: 10 },
+          output: { kind: 'walkthrough', title: 'OK', sentences: [{ text: 'Updated shot.', side: 'none', media_id: 'm-pic' }], missing_proof: null },
+        }),
+      },
+    })
+    expect(apiWithPlan.intake).not.toBeNull()
+    const snip441 = await invokeApi(apiWithPlan, 'POST', '/api/tinsnips/snip', {
+      scope: 'live',
+      operation_id: 'op-snip-441',
+      card_key: 'DEMO-441',
+      review_cycle_id: p441.review_cycle_id,
+      packet_version: p441.packet_version,
+    })
+    expect(snip441.status).toBe(200)
+    await apiWithPlan.intake!.waitForIdle()
+    expect(reviewCalls).toBe(0)
+    expect(store441.latestSnipRequest('DEMO-441')?.state).toBe('ready')
+    apiWithPlan.intake!.stop()
+    store441.close()
+
+    // Point 16: card leaving queue drops clip quietly; transient read retries once; round change closes Preparing
+    const dir16 = makeRoot()
+    const pDelisted = makePacket({ card_key: 'DEMO-442', review_cycle_id: 'rc-442-1', packet_version: 'pkt-442-1' })
+    const pFlaky = makePacket({ card_key: 'DEMO-443', review_cycle_id: 'rc-443-1', packet_version: 'pkt-443-1' })
+    const pRound1 = makePacket({ card_key: 'DEMO-444', review_cycle_id: 'rc-444-1', packet_version: 'pkt-444-1' })
+    const pRound2 = makePacket({ card_key: 'DEMO-444', review_cycle_id: 'rc-444-2', packet_version: 'pkt-444-2' })
+    const src16 = new MemoryCardSource('live', [pFlaky, pRound2], null)
+    src16.listMedia = async (_t, p) => [{ media_id: 'm-pic', card_key: p?.card_key ?? 'DEMO-443', filename: 'shot.png', mime_type: 'image/png', size_bytes: pngBytes.length, duration_s: null, media_url: '/m-pic', access: 'available', access_reason: null, current: true }]
+    src16.openMedia = async () => ({ status: 200, headers: { 'Content-Type': 'image/png' }, body: pngBytes, closedReason: null })
+    const origReadPacket = src16.readPacket.bind(src16)
+    let flakyReads = 0
+    src16.readPacket = async target => {
+      if (target.key === 'DEMO-443') {
+        flakyReads++
+        if (flakyReads === 1) throw new Error('temporary network blip')
+      }
+      return origReadPacket(target)
+    }
+
+    const store16 = new TinsnipsStore(join(dir16, 'pt16.sqlite'))
+    let nowMs16 = Date.parse('2026-12-26T10:00:00Z')
+    const worker16 = new IntakeWorker(src16, store16, {
+      root: dir16,
+      reviewsEnabled: false,
+      now: () => nowMs16,
+      retryDelaysMs: [10, 20, 30],
+      speak: async (_t, w) => makeTestWav(w, 0.7),
+      clipJobs: { lockFilePath: join(dir16, 'clip16.lock') },
+      invokeClipPlanner: async () => ({
+        tokens: { input: 5, output: 5, total: 10 },
+        output: { kind: 'walkthrough', title: 'OK', sentences: [{ text: 'Shot proved.', side: 'none', media_id: 'm-pic' }], missing_proof: null },
+      }),
+    })
+    worker16.observeListed([
+      { id: 'p-443', key: 'DEMO-443', title: pFlaky.card_title },
+      { id: 'p-444', key: 'DEMO-444', title: pRound2.card_title },
+    ])
+
+    // 1) Delisted DEMO-442 -> dropped quietly without writing fallback line
+    store16.saveSnipRequest({ card_key: 'DEMO-442', review_cycle_id: 'rc-442-1', result_version: 'rv-442', packet_version: 'pkt-442-1', operation_id: 'op-442', requested_at: new Date(nowMs16).toISOString(), state: 'preparing' })
+    const job442 = store16.enqueueClipJob({ card_key: 'DEMO-442', review_cycle_id: 'rc-442-1', packet_version: 'pkt-442-1', result_version: 'rv-442', priority: 1, nowIso: new Date(nowMs16).toISOString() })
+    // 2) Flaky DEMO-443 -> retried once on transient read error, then completes
+    store16.saveSnipRequest({ card_key: 'DEMO-443', review_cycle_id: 'rc-443-1', result_version: 'rv-443', packet_version: 'pkt-443-1', operation_id: 'op-443', requested_at: new Date(nowMs16).toISOString(), state: 'preparing' })
+    const job443 = store16.enqueueClipJob({ card_key: 'DEMO-443', review_cycle_id: 'rc-443-1', packet_version: 'pkt-443-1', result_version: 'rv-443', priority: 1, nowIso: new Date(nowMs16).toISOString() })
+    // 3) Round changed DEMO-444 (job rc-444-1, packet rc-444-2) -> dropped and closes Preparing
+    store16.saveSnipRequest({ card_key: 'DEMO-444', review_cycle_id: pRound1.review_cycle_id, result_version: 'rv-444', packet_version: pRound1.packet_version, operation_id: 'op-444', requested_at: new Date(nowMs16).toISOString(), state: 'preparing' })
+    const job444 = store16.enqueueClipJob({ card_key: 'DEMO-444', review_cycle_id: pRound1.review_cycle_id, packet_version: pRound1.packet_version, result_version: 'rv-444', priority: 1, nowIso: new Date(nowMs16).toISOString() })
+
+    worker16.wake()
+    await worker16.waitForIdle()
+    await new Promise(resolve => setTimeout(resolve, 40))
+    await worker16.waitForIdle()
+
+    expect(store16.clipJob(job442.job_key)).toBeNull()
+    expect(store16.snipRequest('DEMO-442', 'rc-442-1', 'rv-442')).toBeNull()
+    expect(flakyReads).toBeGreaterThanOrEqual(2)
+    expect(store16.clipJob(job443.job_key)?.state).toBe('completed')
+    expect(store16.snipRequest('DEMO-443', 'rc-443-1', 'rv-443')?.state).toBe('ready')
+    expect(store16.clipJob(job444.job_key)).toBeNull()
+    expect(store16.snipRequest('DEMO-444', 'rc-444-1', 'rv-444')).toBeNull()
+
+    worker16.stop()
+    await worker16.waitForIdle()
+    store16.close()
   }, 60_000)
 })

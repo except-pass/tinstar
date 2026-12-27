@@ -92,6 +92,30 @@ function acceptedKey(cardId: string, reviewCycleId: string | null | undefined, p
 
 type SendBackDrafts = Record<string, { packetVersion: string; note: string }>
 const draftKey = (sample: boolean) => sample ? 'tinsnips.sendBackDraft.sample' : 'tinsnips.sendBackDraft'
+const tabStoreKey = (sample: boolean) => sample ? 'tinsnips.tab.sample' : 'tinsnips.tab'
+const sentBackShownKey = (sample: boolean) => sample ? 'tinsnips.sentBackShown.sample' : 'tinsnips.sentBackShown'
+
+function readSavedTab(sample: boolean): QueueTab {
+  try {
+    const raw = sessionStorage.getItem(tabStoreKey(sample))
+    return raw === 'single' || raw === 'prep' ? raw : 'bulk'
+  } catch {
+    return 'bulk'
+  }
+}
+
+function claimSentBackNotice(sample: boolean, key: string): boolean {
+  try {
+    const raw: unknown = JSON.parse(sessionStorage.getItem(sentBackShownKey(sample)) ?? '[]')
+    const list = Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string') : []
+    if (list.includes(key)) return false
+    const next = [...list.slice(-49), key]
+    sessionStorage.setItem(sentBackShownKey(sample), JSON.stringify(next))
+    return true
+  } catch {
+    return true
+  }
+}
 
 function readDrafts(sample: boolean): SendBackDrafts {
   try {
@@ -140,7 +164,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const [queueError, setQueueError] = useState<string | null>(null)
   const [cardError, setCardError] = useState<string | null>(null)
   const [skipError, setSkipError] = useState<string | null>(null)
-  const [tab, setTab] = useState<QueueTab>('bulk')
+  const [tab, setTab] = useState<QueueTab>(() => readSavedTab(client.sample))
+  const selectTab = useCallback((next: QueueTab) => {
+    setTab(next)
+    try { sessionStorage.setItem(tabStoreKey(client.sample), next) } catch {}
+  }, [client.sample])
   const [openTopic, setOpenTopic] = useState<string | null | undefined>(undefined)
   const [frozenOpenTopic, setFrozenOpenTopic] = useState<{ topic: string; ids: Set<string> } | null>(null)
   const touchedTopicsRef = useRef(new Set<string>())
@@ -775,6 +803,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     detailCache.current = new Map()
     cardLoads.current = new Map()
     prefetched.current = new Set()
+    setTab(readSavedTab(client.sample))
     const stored = readPendingDecisions(client.sample)
     pendingRef.current = stored
     setPending(stored)
@@ -793,49 +822,39 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     }
   }, [client])
 
-  const preload = useRef(Promise.resolve())
+  const prefetchCards = useCallback(async (cards: QueueCard[], serial = true) => {
+    const loadOne = async (card: QueueCard) => {
+      const version = card.id + selectionVersion(card)
+      const cached = detailCache.current.get(card.id)
+      if (prefetched.current.has(version) && cached) return
+      prefetched.current.add(version)
+      if (card.poster) new Image().src = card.poster
+      try {
+        const answer = await fetchCard(card.id)
+        rememberCard(answer.card)
+      } catch {
+        // Ignore speculative prefetch failures
+      }
+    }
+    if (serial) {
+      for (const card of cards) await loadOne(card)
+      return
+    }
+    await Promise.all(cards.map(loadOne))
+  }, [client])
+
   useEffect(() => {
     if (!liveQueue) return
-    let cancelled = false
     if (!current) {
       const ahead = individualCards(liveQueue)
         .filter(card => card.group !== 'skipped' && !hiddenIds.has(card.id))
         .slice(0, 2)
-      void Promise.all(ahead.map(async card => {
-        if (cancelled) return
-        const version = card.id + selectionVersion(card)
-        if (prefetched.current.has(version)) return
-        prefetched.current.add(version)
-        if (card.poster) new Image().src = card.poster
-        try {
-          const answer = await fetchCard(card.id)
-          rememberCard(answer.card)
-        } catch {}
-      }))
-      return () => { cancelled = true }
+      void prefetchCards(ahead, false)
+      return
     }
     const ahead = flow.slice(pos + 1).filter(card => !hiddenIds.has(card.id)).slice(0, 3)
-    preload.current = preload.current.then(async () => {
-      for (const card of ahead) {
-        if (cancelled) return
-        const version = card.id + selectionVersion(card)
-        if (prefetched.current.has(version)) {
-          const inflight = cardLoads.current.get(card.id)
-          if (inflight) {
-            try { await inflight } catch {}
-          }
-          continue
-        }
-        prefetched.current.add(version)
-        if (card.poster) new Image().src = card.poster
-        try {
-          const answer = await fetchCard(card.id)
-          rememberCard(answer.card)
-        } catch {}
-      }
-    })
-    return () => { cancelled = true }
-  }, [client, liveQueue, current?.id, pos, flow, hiddenIds])
+    void prefetchCards(ahead, true)
+  }, [client, liveQueue, current?.id, pos, flow, hiddenIds, prefetchCards])
 
   useEffect(() => {
     if (!queue || !liveQueue || restored.current) return
@@ -1400,9 +1419,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           clearDraft(decision.cardId)
           if (snipRef.current[item.id]) updateSnips(({ [item.id]: _gone, ...rest }) => rest)
           markHandled([item.id])
-          const text = `${item.id} sent back.`
-          if (reviewRef.current.finished) setFinished({ text })
-          else addMessage(text)
+          if (claimSentBackNotice(client.sample, `${opId}:${decision.cardId}`)) {
+            const text = `${item.id} sent back.`
+            if (reviewRef.current.finished) setFinished({ text })
+            else addMessage(text)
+          }
         } else {
           putBack(decision.cardId)
         }
@@ -1568,6 +1589,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     if (!startDecision([detail.id], frozen)) return
     setSkipError(null)
     if (action === 'send_back') setSkipOpen(false)
+    prefetchCards(flow.slice(pos + 1).filter(card => !hiddenIds.has(card.id)).slice(0, 2))
     advance(false)
     void sendApproval(frozen, 'send')
   }
@@ -1594,6 +1616,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     approveTap.changed()
     if (!startDecision([current.id], frozen)) return
     setSkipError(null)
+    prefetchCards(flow.slice(pos + 1).filter(card => !hiddenIds.has(card.id)).slice(0, 2))
     advance(false)
     void sendApproval(frozen, 'send')
   }
@@ -1754,7 +1777,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         <QueueView
           answer={liveQueue}
           tab={tab}
-          onTab={setTab}
+          onTab={selectTab}
           acceptedCount={acceptedToday.length}
           savingCount={savingCount}
           savingCardIds={savingCardIds}

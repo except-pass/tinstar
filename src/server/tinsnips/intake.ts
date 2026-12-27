@@ -3,9 +3,10 @@ import type { InspectorCardTarget } from '../inspector/reader'
 import type { ClipJobRunOptions } from '../inspector/producer'
 import { isQuotaRefusalText, QuotaRefusalError, type ReviewerRunnerOptions, type TokenUsage } from '../inspector/reviewer/runner'
 import { loadTinsnipsConfigSync } from './config'
-import { runClipJobForCard, type ClipPlannerInvoker } from './chapters/clipJob'
+import { runClipJobForCard, type ClipPlannerInvoker, type ClipVerifierInvoker } from './chapters/clipJob'
 import { ChapterService } from './chapters/service'
 import type { Speak } from './chapters/voice'
+import { readReleases } from './openPoints'
 import { inspect, type InspectOptions } from './review'
 import { openSecondLookProof, runSecondLook, type RunSecondLookOptions, type SecondLookInvoker } from './secondLook'
 import { evaluateBulkRule } from './bulkRule'
@@ -21,10 +22,12 @@ export const DEFAULT_INTAKE_QUOTA_DELAYS_MS = [300_000, 1_800_000, 7_200_000] as
 
 export interface IntakeWorkerOptions {
   root?: string
+  reviewsEnabled?: boolean
   modelCommand?: string
   invokeInspector?: ReviewerRunnerOptions['invokeModel']
   invokePlanner?: ReviewerRunnerOptions['invokePlanner']
   invokeClipPlanner?: ClipPlannerInvoker
+  invokeClipVerifier?: ClipVerifierInvoker
   invokeSecondLook?: SecondLookInvoker
   runInspector?: (source: CardSource, target: InspectorCardTarget, packet: ReviewPacket, options?: InspectOptions) => Promise<ReviewerVerdictRef>
   chapters?: ChapterService
@@ -70,6 +73,7 @@ export class IntakeWorker {
   private readonly quotaDelaysMs: readonly number[]
   private readonly nowMs: () => number
   private lastJobKind: 'review' | 'clip' | null = null
+  private hasObservedBoard = false
   private readonly chapters: ChapterService
 
   constructor(
@@ -99,6 +103,7 @@ export class IntakeWorker {
   /** Accepts targets already listed by the queue reader without polling the board again. */
   observeListed(targets: CardListResult['targets'], packets?: Map<string, ReviewPacket>) {
     if (this.stopped) return
+    this.hasObservedBoard = true
     const next = new Map<string, CardListResult['targets'][number]>()
     for (const target of this.scopeTargets(targets)) {
       next.set(target.key, target)
@@ -156,6 +161,11 @@ export class IntakeWorker {
     const quotaUntil = this.store.getQuotaPausedUntil()
     if (quotaUntil) {
       const ms = Date.parse(quotaUntil)
+      if (Number.isFinite(ms)) candidates.push(ms)
+    }
+    const clipRetry = this.store.pendingClipRetryAt()
+    if (clipRetry) {
+      const ms = Date.parse(clipRetry)
       if (Number.isFinite(ms)) candidates.push(ms)
     }
     if (candidates.length === 0) return
@@ -223,16 +233,19 @@ export class IntakeWorker {
 
   private async drain() {
     this.running = true
+    const reviewsEnabled = this.options.reviewsEnabled !== false
     try {
       while (!this.stopped) {
         this.wakePending = false
-        await this.syncObservedTargets()
         const nowIso = new Date(this.nowMs()).toISOString()
         const dayKey = nowIso.slice(0, 10)
-        this.store.requeueFollowUpsOnNewDay(dayKey, nowIso)
-        const nextClip = this.store.nextRunnableClipJob(dayKey, this.snipsPerDayLimit())
+        if (reviewsEnabled) {
+          await this.syncObservedTargets()
+          this.store.requeueFollowUpsOnNewDay(dayKey, nowIso)
+        }
+        const nextClip = this.store.nextRunnableClipJob(dayKey, this.snipsPerDayLimit(), nowIso)
         let nextReview = null as IntakeJobRecord | null
-        if (!nextClip || this.lastJobKind !== 'review') {
+        if (reviewsEnabled && (!nextClip || this.lastJobKind !== 'review')) {
           nextReview = this.store.claimNextIntakeJob(nowIso)
         }
         if (nextReview && (!nextClip || this.lastJobKind !== 'review')) {
@@ -246,7 +259,7 @@ export class IntakeWorker {
           await this.processClipJob(nextClip)
           continue
         }
-        const fallbackReview = nextReview ?? this.store.claimNextIntakeJob(nowIso)
+        const fallbackReview = reviewsEnabled ? (nextReview ?? this.store.claimNextIntakeJob(nowIso)) : null
         if (!fallbackReview) break
         this.lastJobKind = 'review'
         await this.processJob(fallbackReview)
@@ -259,11 +272,16 @@ export class IntakeWorker {
 
   private async processClipJob(job: ClipJobRecord): Promise<void> {
     const nowIso = () => new Date(this.nowMs()).toISOString()
+    if (this.hasObservedBoard && !this.latestTargets.has(job.card_key)) {
+      this.store.dropClipJob(job.job_key)
+      this.store.closeSnipRequest(job.card_key, job.review_cycle_id)
+      this.options.onResult?.(job.card_key)
+      return
+    }
     const target = this.latestTargets.get(job.card_key) ?? await this.source.resolveCard?.(job.card_key) ?? null
     if (!target) {
-      const line = 'There is no recording or verified proof for a clip on this card.'
-      this.store.failClipJobFallback({ jobKey: job.job_key, fallbackLine: line, error: 'Card not found', nowIso: nowIso() })
-      this.store.markSnipFallback(job.card_key, job.review_cycle_id, job.result_version, line)
+      this.store.dropClipJob(job.job_key)
+      this.store.closeSnipRequest(job.card_key, job.review_cycle_id)
       this.options.onResult?.(job.card_key)
       return
     }
@@ -272,6 +290,11 @@ export class IntakeWorker {
     try {
       packet = await this.source.readPacket(target)
     } catch {
+      const latest = this.store.clipJob(job.job_key)
+      if ((latest?.attempts ?? job.attempts) < 2) {
+        this.store.requeueClipJob(job.job_key, 'Packet unreadable', undefined, nowIso())
+        return
+      }
       const line = 'The card files could not be read to make a clip.'
       this.store.failClipJobFallback({ jobKey: job.job_key, fallbackLine: line, error: 'Packet unreadable', nowIso: nowIso() })
       this.store.markSnipFallback(job.card_key, job.review_cycle_id, job.result_version, line)
@@ -279,16 +302,36 @@ export class IntakeWorker {
       return
     }
 
-    if (packet.review_cycle_id !== job.review_cycle_id) {
-      this.store.failClipJobFallback({ jobKey: job.job_key, fallbackLine: 'The card changed before a clip was made.', error: 'superseded', nowIso: nowIso() })
+    const root = this.options.root ?? getConfigRoot()
+    const intakeRec = this.store.intakeVerdictForPacket(packet)
+    const initialVerdict = intakeRec?.verdict ?? this.store.latestVerdict(packet.card_key, target.id)
+    const initialOpen = this.source.kind === 'live' ? readReleases(root).open[target.key] : undefined
+    const initialRv = resultVersion(initialVerdict, initialOpen)
+    const enforceExactJobRv = job.result_version === initialRv
+
+    const isStillCurrent = async () => {
+      const curPacket = await this.source.readPacket(target).catch(() => null)
+      if (!curPacket || curPacket.review_cycle_id !== job.review_cycle_id || curPacket.packet_version !== job.packet_version) {
+        return false
+      }
+      const curIntake = this.store.intakeVerdictForPacket(curPacket)
+      const curVerdict = curIntake?.verdict ?? this.store.latestVerdict(curPacket.card_key, target.id)
+      const curOpen = this.source.kind === 'live' ? readReleases(root).open[target.key] : undefined
+      const curRv = resultVersion(curVerdict, curOpen)
+      return enforceExactJobRv ? curRv === job.result_version : curRv === initialRv
+    }
+
+    if (packet.review_cycle_id !== job.review_cycle_id || packet.packet_version !== job.packet_version) {
+      this.store.dropClipJob(job.job_key)
+      if (packet.review_cycle_id !== job.review_cycle_id) {
+        this.store.closeSnipRequest(job.card_key, job.review_cycle_id)
+      }
       this.options.onResult?.(job.card_key)
       return
     }
 
-    const intakeRec = this.store.intakeVerdictForPacket(packet)
-    const verdict = intakeRec?.verdict ?? this.store.latestVerdict(packet.card_key, target.id)
+    const verdict = initialVerdict
     const cardKind = intakeRec?.card_kind ?? ((verdict as (ReviewerVerdictRef & { card_kind?: 'visual' | 'hard' | 'simple' }) | null)?.card_kind ?? null)
-    const root = this.options.root ?? getConfigRoot()
     const outcome = await runClipJobForCard({
       source: this.source,
       target,
@@ -300,10 +343,22 @@ export class IntakeWorker {
       resultVersion: job.result_version,
       modelCommand: this.options.modelCommand,
       invokePlanner: this.options.invokeClipPlanner,
+      invokeVerifier: this.options.invokeClipVerifier,
       speak: this.options.speak,
       clipJobs: this.options.clipJobs,
+      isStillCurrent,
       now: nowIso,
     })
+
+    if (outcome.superseded || !(await isStillCurrent())) {
+      this.store.dropClipJob(job.job_key)
+      const cur = await this.source.readPacket(target).catch(() => null)
+      if (cur && cur.review_cycle_id !== job.review_cycle_id) {
+        this.store.closeSnipRequest(job.card_key, job.review_cycle_id)
+      }
+      this.options.onResult?.(job.card_key)
+      return
+    }
 
     if (outcome.ok) {
       this.store.completeClipJob({
@@ -316,6 +371,15 @@ export class IntakeWorker {
       })
       this.store.markSnipReady(job.card_key, job.review_cycle_id, job.result_version, 'ready')
       this.options.onResult?.(job.card_key)
+      return
+    }
+
+    if (outcome.quotaRefused) {
+      const latestQuota = this.store.clipJob(job.job_key)
+      const pauseIdx = Math.min(latestQuota?.quota_pauses ?? 0, this.quotaDelaysMs.length - 1)
+      const delayMs = this.quotaDelaysMs[pauseIdx]!
+      const untilIso = new Date(this.nowMs() + delayMs).toISOString()
+      this.store.pauseClipJobForQuota(job.job_key, untilIso, outcome.error ?? 'quota', outcome.tokens, nowIso())
       return
     }
 

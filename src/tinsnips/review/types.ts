@@ -11,6 +11,7 @@ export interface QueueCard {
   title: string
   line?: string
   preparedTitle: string | null
+  fallbackLine?: string | null
   group: QueueGroup
   cardUrl: string | null
   readReason: string | null
@@ -170,6 +171,7 @@ export interface CardDetail {
   area: string
   title: string
   preparedTitle: string | null
+  fallbackLine?: string | null
   readAt: string | null
   hold: string | null
   destination: string | null

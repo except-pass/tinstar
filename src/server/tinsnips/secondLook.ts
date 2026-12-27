@@ -1,11 +1,12 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { zodToJsonSchema } from 'zod-to-json-schema'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
+import type { TinsnipsMediaDescriptor } from '../../shared/tinsnipsApi'
 import type { InspectorCardTarget } from '../inspector/reader'
-import { extractPosterFrame, type ClipJobRunOptions } from '../inspector/producer'
+import { probeRecording, type ClipJobRunOptions, type RecordingProbe } from '../inspector/producer'
 import {
   DEFAULT_REVIEWER_MODEL,
   DEFAULT_REVIEWER_TIMEOUT_MS,
@@ -15,6 +16,7 @@ import {
   type TokenUsage,
 } from '../inspector/reviewer/runner'
 import type { OpenedImageAttachment, OpenedTextAttachment } from '../inspector/reviewer/types'
+import { DEFAULT_MAX_ATTACHMENT_BYTES, readBoundedTextFile, samplePlannerVisuals, streamMediaToFile } from './chapters/clipJob'
 import { isRecording } from './chapters/plan'
 import { isTextFile } from './chapters/written'
 import type { CardSource } from './source'
@@ -104,12 +106,8 @@ export async function openSecondLookProof(
   const unopenedProof: Array<{ evidenceId: string; filename: string; reason: string }> = []
   const cleanup = () => rmSync(workDir, { recursive: true, force: true })
 
-  if (!source.openMedia) {
-    return { textFiles, images, unopenedProof, cleanup }
-  }
-
   const seenIds = new Set<string>()
-  const descriptors: Awaited<ReturnType<NonNullable<CardSource['listMedia']>>> = []
+  const descriptors: TinsnipsMediaDescriptor[] = []
   for (const list of [
     await source.listMedia?.(target, packet).catch(() => []) ?? [],
     await source.playbackMedia?.(target).catch(() => []) ?? [],
@@ -121,11 +119,31 @@ export async function openSecondLookProof(
     }
   }
 
-  for (const item of descriptors) {
-    if (item.card_key !== packet.card_key) continue
+  const cardDescriptors = descriptors.filter(item => item.card_key === packet.card_key)
+  const evidenceIdFor = (item: TinsnipsMediaDescriptor) => {
     const matchingEv = packet.evidence.find(ev =>
       ev.source.id === item.media_id || ev.evidence_id === item.media_id || ev.media.some(m => m.caption === item.filename))
-    const evidenceId = matchingEv?.evidence_id ?? item.media_id
+    return matchingEv?.evidence_id ?? item.media_id
+  }
+
+  if (!source.openMedia) {
+    for (const item of cardDescriptors) {
+      unopenedProof.push({ evidenceId: evidenceIdFor(item), filename: item.filename, reason: 'Proof media reader is unavailable.' })
+    }
+    return { textFiles, images, unopenedProof, cleanup }
+  }
+
+  const downloaded = new Map<string, string>()
+  const evidenceIdByMediaId = new Map<string, string>()
+  const bytesByMediaId = new Map<string, number>()
+  const capturedAtByMediaId = new Map<string, string | null>()
+  const visualMedia: TinsnipsMediaDescriptor[] = []
+  const probes: Record<string, RecordingProbe> = {}
+  const recordingItems: TinsnipsMediaDescriptor[] = []
+
+  for (const item of cardDescriptors) {
+    const evidenceId = evidenceIdFor(item)
+    evidenceIdByMediaId.set(item.media_id, evidenceId)
     if (item.access !== 'available') {
       unopenedProof.push({ evidenceId, filename: item.filename, reason: item.access_reason ?? 'Proof file is not accessible.' })
       continue
@@ -136,67 +154,102 @@ export async function openSecondLookProof(
         unopenedProof.push({ evidenceId, filename: item.filename, reason: opened.closedReason ?? 'Proof file could not be opened.' })
         continue
       }
-      const bytes = Buffer.isBuffer(opened.body)
-        ? opened.body
-        : Buffer.from(await new Response(opened.body as unknown as ReadableStream).arrayBuffer())
+      const isText = isTextFile(item)
+      const isImage = IMAGE_MIME.test(item.mime_type) || /\.(?:png|jpe?g|webp|gif)$/i.test(item.filename)
+      const isVideo = isRecording(item)
+      if (!isText && !isImage && !isVideo) {
+        unopenedProof.push({
+          evidenceId,
+          filename: item.filename,
+          reason: `Unsupported proof file '${item.filename}' cannot be opened.`,
+        })
+        continue
+      }
+
+      const safeName = item.media_id.replace(/[^\w.-]/g, '_')
+      const defaultExt = isText ? '.txt' : isImage ? '.png' : '.mp4'
+      const ext = item.filename.match(/(\.[a-z0-9]{1,8})$/i)?.[1] ?? defaultExt
+      const filePath = join(workDir, `${safeName}${ext}`)
+      mkdirSync(workDir, { recursive: true })
+      const streamed = await streamMediaToFile(opened.body, filePath, DEFAULT_MAX_ATTACHMENT_BYTES)
+      if (!streamed.ok) {
+        unopenedProof.push({ evidenceId, filename: item.filename, reason: streamed.reason })
+        continue
+      }
+
       const capturedAt = typeof item.captured_at === 'string' ? item.captured_at : null
-      if (isTextFile(item)) {
-        const fullText = bytes.toString('utf8')
+      if (isText) {
+        const fullText = readBoundedTextFile(filePath, MAX_SL_TEXT_CHARS * 4)
         const shownText = fullText.slice(0, MAX_SL_TEXT_CHARS)
+        const truncated = streamed.bytes > Buffer.byteLength(fullText, 'utf8') || fullText.length > MAX_SL_TEXT_CHARS
         textFiles.push({
           attachmentId: item.media_id,
           number: textFiles.length + 1,
           filename: item.filename,
           createdAt: capturedAt,
           author: null,
-          bytes: bytes.length,
+          bytes: streamed.bytes,
           totalChars: fullText.length,
           shownChars: shownText.length,
-          truncatedNotice: fullText.length > MAX_SL_TEXT_CHARS ? `Truncated to ${MAX_SL_TEXT_CHARS} chars.` : null,
+          truncatedNotice: truncated ? `Truncated to ${shownText.length} chars.` : null,
           content: shownText,
           evidenceId,
         })
-      } else if (IMAGE_MIME.test(item.mime_type) || /\.(?:png|jpe?g|webp|gif)$/i.test(item.filename)) {
-        const safeName = item.media_id.replace(/[^\w.-]/g, '_')
-        const ext = item.filename.match(/(\.[a-z0-9]{1,8})$/i)?.[1] ?? '.png'
-        const filePath = join(workDir, `${safeName}${ext}`)
-        mkdirSync(workDir, { recursive: true })
-        writeFileSync(filePath, bytes)
-        images.push({
-          attachmentId: item.media_id,
-          number: images.length + 1,
-          filename: item.filename,
-          createdAt: capturedAt,
-          mimeType: IMAGE_MIME.test(item.mime_type) ? item.mime_type : 'image/png',
-          bytes: bytes.length,
-          path: filePath,
-          evidenceId,
-        })
-      } else if (isRecording(item)) {
-        const safeName = item.media_id.replace(/[^\w.-]/g, '_')
-        const ext = item.filename.match(/(\.[a-z0-9]{1,8})$/i)?.[1] ?? '.mp4'
-        const vidPath = join(workDir, `${safeName}${ext}`)
-        const framePath = join(workDir, `${safeName}-frame.png`)
-        mkdirSync(workDir, { recursive: true })
-        writeFileSync(vidPath, bytes)
+      } else if (isImage) {
+        downloaded.set(item.media_id, filePath)
+        bytesByMediaId.set(item.media_id, streamed.bytes)
+        capturedAtByMediaId.set(item.media_id, capturedAt)
+        visualMedia.push(item)
+      } else {
         try {
-          await extractPosterFrame({ sourcePath: vidPath, timeS: 0.2, outputPath: framePath, ...clipJobs })
-          images.push({
-            attachmentId: item.media_id,
-            number: images.length + 1,
-            filename: `${item.filename} (frame)`,
-            createdAt: capturedAt,
-            mimeType: 'image/png',
-            bytes: bytes.length,
-            path: framePath,
-            evidenceId,
-          })
+          const probe = await probeRecording(filePath, clipJobs)
+          if (probe.duration_s <= 0) {
+            unopenedProof.push({ evidenceId, filename: item.filename, reason: 'Recording frames could not be extracted.' })
+            continue
+          }
+          downloaded.set(item.media_id, filePath)
+          bytesByMediaId.set(item.media_id, streamed.bytes)
+          capturedAtByMediaId.set(item.media_id, capturedAt)
+          probes[item.media_id] = probe
+          visualMedia.push(item)
+          recordingItems.push(item)
         } catch {
-          unopenedProof.push({ evidenceId, filename: item.filename, reason: 'Recording frame could not be extracted.' })
+          unopenedProof.push({ evidenceId, filename: item.filename, reason: 'Recording frames could not be extracted.' })
         }
       }
     } catch (error) {
       unopenedProof.push({ evidenceId, filename: item.filename, reason: error instanceof Error ? error.message : 'Proof read failed.' })
+    }
+  }
+
+  if (visualMedia.length > 0) {
+    mkdirSync(workDir, { recursive: true })
+    const sampled = await samplePlannerVisuals({
+      media: visualMedia,
+      downloaded,
+      probes,
+      workDir,
+      evidenceIdByMediaId,
+      clipJobs,
+    })
+    for (const entry of sampled) {
+      images.push({
+        ...entry.image,
+        number: images.length + 1,
+        createdAt: capturedAtByMediaId.get(entry.mediaId) ?? null,
+        bytes: bytesByMediaId.get(entry.mediaId) ?? 0,
+        filename: typeof entry.timeS === 'number' ? `${entry.filename} (frame @ ${entry.timeS.toFixed(1)}s)` : entry.filename,
+        timeS: entry.timeS,
+      })
+    }
+    for (const rec of recordingItems) {
+      if (!sampled.some(s => s.mediaId === rec.media_id)) {
+        unopenedProof.push({
+          evidenceId: evidenceIdByMediaId.get(rec.media_id) ?? rec.media_id,
+          filename: rec.filename,
+          reason: 'Recording frames could not be extracted.',
+        })
+      }
     }
   }
 
@@ -252,6 +305,7 @@ export function buildSecondLookPrompt(input: {
       evidence_id: img.evidenceId,
       filename: img.filename,
       mime_type: img.mimeType,
+      ...(typeof img.timeS === 'number' ? { time_s: img.timeS } : {}),
     })), nonce)] : []),
     ...(input.unopenedProof?.length ? ['', wrapUntrustedCardData('unopened_proof_files', input.unopenedProof, nonce)] : []),
     '',
@@ -333,7 +387,6 @@ export async function runSecondLook(input: {
   const draft = secondLookDraftSchema.parse(raw)
   const unopened = input.unopenedProof ?? options.unopenedProof ?? []
   if (unopened.length > 0) {
-    const unopenedIds = new Set(unopened.map(u => u.evidenceId))
     const plan = (input.verdict as { plan?: ReviewPacket['plan'] }).plan ?? input.packet.plan
     const findings = (input.verdict as { findings?: ReviewPacket['findings'] }).findings ?? input.packet.findings
     for (const entry of draft.criteria) {
@@ -341,9 +394,12 @@ export async function runSecondLook(input: {
         ...findings.filter(f => f.criterion_id === entry.criterion_id).flatMap(f => f.evidence_ids),
         ...input.packet.evidence.filter(e => e.criterion_ids.includes(entry.criterion_id)).map(e => e.evidence_id),
       ])
-      if (plan.some(c => c.criterion_id === entry.criterion_id) && ([...evIds].some(id => unopenedIds.has(id)) || evIds.size === 0)) {
+      const matched = unopened.filter(u => evIds.has(u.evidenceId))
+      if (plan.some(c => c.criterion_id === entry.criterion_id) && (matched.length > 0 || evIds.size === 0)) {
         entry.confirmed = false
-        entry.note = unopened[0]!.reason || 'Proof file could not be opened.'
+        entry.note = matched.length > 0
+          ? matched.map(u => `${u.filename}: ${u.reason || 'Proof file could not be opened.'}`).join('; ')
+          : 'No proof files are linked to this criterion.'
       }
     }
   }

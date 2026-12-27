@@ -90,6 +90,7 @@ export const tinsnipsQueueCardSchema = z.object({
   area: z.string().trim().max(256),
   poster_url: nullableText.optional(),
   prepared_title: nullableText.optional(),
+  fallback_line: nullableText.optional(),
   card_url: nullableText,
   review_cycle_id: shortLabel.nullable(),
   packet_version: shortLabel.nullable(),
@@ -421,6 +422,7 @@ export const tinsnipsCardAnswerSchema = z.object({
   voice_notice: nullableText,
   owner_note: z.unknown().optional(),
   prepared_title: nullableText.optional(),
+  fallback_line: nullableText.optional(),
   snip_state: z.enum(['preparing', 'ready', 'fallback']).nullable().optional(),
   read_at: nullableText.optional(),
 }).passthrough().superRefine((card, ctx) => {

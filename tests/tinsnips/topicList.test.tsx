@@ -104,7 +104,7 @@ describe('TinSnips inline topic lists', () => {
     await waitFor(() => expect(purposes).toEqual(['topic']))
     first.unmount()
 
-    render(<TinSnipsApp client={client} />)
+    const second = render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     fireEvent.click(screen.getByText('The pay button stays reachable.'))
     const detail = await screen.findByRole('dialog', { name: 'The pay button stays reachable.' })
@@ -118,6 +118,8 @@ describe('TinSnips inline topic lists', () => {
     expect(await screen.findByText(/DEMO-242 accepted/)).toBeInTheDocument()
     expect(screen.queryByText(/moved to .* in Jira/)).toBeNull()
     expect(purposes.at(-1)).toBe('topic')
+    second.unmount()
+    sessionStorage.clear()
 
     // Also verify send back with reason works on a taken-out card.
     const nextTaken = render(<TinSnipsApp client={client} />)

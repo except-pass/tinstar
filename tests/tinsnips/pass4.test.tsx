@@ -269,4 +269,78 @@ describe('Pass 4 playback autoplay, sound memory, and AC-05 flow', () => {
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     expect(await screen.findByText(/DEMO-914 · Narrated Snip/)).toBeInTheDocument()
   })
+
+  it('repairs 7, a, b, c: preserves title with fallbackLine, persists active tab across reload, shows sent-back once, and prefetches ahead on load and Skip', async () => {
+    const base920 = makeClipCard('DEMO-920', 'Card with written fallback')
+    const c1: CardDetail = {
+      ...base920.detail,
+      preparedTitle: null,
+      fallbackLine: 'There is no recording of this change.',
+      media: { ...base920.detail.media, kind: 'none', sourceState: 'missing', clipSrc: null, originalSrc: null },
+      chapters: [],
+    }
+    const r1 = {
+      ...base920.row,
+      preparedTitle: null,
+      fallbackLine: 'There is no recording of this change.',
+      hasClip: false,
+      snipState: 'fallback' as const,
+    }
+    const c2 = makeClipCard('DEMO-921', 'Second waiting card')
+    const c3 = makeClipCard('DEMO-922', 'Third prefetched on Skip')
+    const queue: QueueAnswer = {
+      ...SAMPLE_QUEUE,
+      snapshotId: 'snap-ab7',
+      sample: false,
+      liveActionsEnabled: true,
+      liveActionsNotice: null,
+      topics: [],
+      cards: [r1, c2.row, c3.row],
+      counts: { needs: 3, recommended: 0, gathering: 0 },
+    }
+    const cardFetches: string[] = []
+    class TrackingClient extends Pass4Client {
+      override async loadCard(id: string) {
+        cardFetches.push(id)
+        return super.loadCard(id)
+      }
+    }
+    const client = new TrackingClient(queue, { 'DEMO-920': c1, 'DEMO-921': c2.detail, 'DEMO-922': c3.detail })
+    const view1 = render(<TinSnipsApp client={client} />)
+
+    // c: First two Individual cards are prefetched while Bulk tab is on screen
+    await waitFor(() => {
+      expect(cardFetches).toContain('DEMO-920')
+      expect(cardFetches).toContain('DEMO-921')
+    })
+
+    // a & Point 7: Open Individual -> title AND fallbackLine shown cleanly -> reload stays on Individual
+    fireEvent.click(screen.getByRole('button', { name: /^Individual/ }))
+    expect(screen.getByText('Card with written fallback')).toBeInTheDocument()
+    expect(screen.getByText('There is no recording of this change.')).toBeInTheDocument()
+
+    view1.unmount()
+    const view2 = render(<TinSnipsApp client={client} />)
+    expect(await screen.findByText('Card with written fallback')).toBeInTheDocument()
+    expect(screen.getByText('There is no recording of this change.')).toBeInTheDocument()
+
+    // c: Open card 1 & click Skip -> starts prefetching card #3 immediately
+    fireEvent.click(screen.getByRole('button', { name: /Card with written fallback/ }))
+    await screen.findByRole('dialog', { name: 'Card with written fallback' })
+    fireEvent.click(screen.getByRole('button', { name: 'Skip' }))
+    await waitFor(() => expect(cardFetches).toContain('DEMO-922'))
+
+    // b: Send back DEMO-921 shows receipt once, and a reload does not show it again
+    await screen.findByRole('dialog', { name: 'Second waiting card' })
+    fireEvent.click(screen.getAllByRole('button', { name: 'Send Back' }).at(-1)!)
+    const box = await screen.findByRole('textbox')
+    fireEvent.change(box, { target: { value: 'Needs clearer reproduction.' } })
+    fireEvent.click(screen.getAllByRole('button', { name: 'Send Back' }).at(-1)!)
+    expect(await screen.findByText('DEMO-921 sent back.')).toBeInTheDocument()
+
+    view2.unmount()
+    render(<TinSnipsApp client={client} />)
+    await screen.findByRole('heading', { name: 'Review queue' })
+    expect(screen.queryByText('DEMO-921 sent back.')).not.toBeInTheDocument()
+  })
 })

@@ -24,10 +24,18 @@ export function wavSeconds(path: string): number | null {
 /** The program that speaks, with its arguments, for example `python3 /opt/voice/say.py`. Not set means no voice. */
 export const voiceCommand = () => process.env.TINSNIPS_VOICE_COMMAND?.trim() ?? ''
 
+let warnedMissingVoice = false
+
 /** Runs the voice command with the text on stdin and the WAV path as its last argument. */
 export const commandVoice: Speak = async (text, wavPath) => {
   const [program, ...args] = voiceCommand().split(/\s+/)
-  if (!program) return null
+  if (!program) {
+    if (!warnedMissingVoice) {
+      warnedMissingVoice = true
+      console.warn('[tinsnips] Voice command is not configured; cannot render narrated clips.')
+    }
+    return null
+  }
   if (existsSync(wavPath)) return wavSeconds(wavPath)
   // Voice programs choose the format by the ending of the name, so it stays .wav.
   const partial = `${wavPath}.${process.pid}.part.wav`

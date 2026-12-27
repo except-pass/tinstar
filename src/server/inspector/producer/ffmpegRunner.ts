@@ -167,6 +167,7 @@ export function createMemoryLimitedFfmpegExecutor(
     return new Promise((resolve) => {
       const child = spawn('flock', flockArgs, {
         detached: true,
+        env: { ...process.env, MALLOC_ARENA_MAX: '2' },
         stdio: ['ignore', 'ignore', 'pipe'],
       })
 

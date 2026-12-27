@@ -45,6 +45,7 @@ export interface Scope {
   verdictSaved?(cardKey: string): void
   /** Enqueues/wakes Pass 4 clip generation when a Make Snip request is saved. */
   onSnipQueued?(cardKey: string): void
+  hasClipPlanner?: boolean
   hasClip?(target: InspectorCardTarget, packet: ReviewPacket, verdict: ReviewerVerdictRef | null): Promise<boolean>
 }
 type Operation = TinsnipsOperationAnswer
@@ -154,11 +155,19 @@ export class Actions {
       card_key: target.key,
       review_cycle_id: raw.review_cycle_id,
       result_version: rv,
+      packet_version: raw.packet_version,
       operation_id: request.operation_id,
       requested_at: now(),
       state: hasClip ? 'ready' : 'preparing',
     })
     if (saved.state === 'preparing' && scope.source.kind === 'live') {
+      if (scope.hasClipPlanner === false) {
+        const line = 'A clip could not be made for this change.'
+        scope.store.markSnipFallback(target.key, raw.review_cycle_id, rv, line)
+        const updated = scope.store.snipRequest(target.key, raw.review_cycle_id, rv)!
+        scope.invalidate([target.key])
+        return tinsnipsSnipAnswerSchema.parse(updated)
+      }
       scope.store.enqueueClipJob({
         card_key: target.key,
         review_cycle_id: raw.review_cycle_id,

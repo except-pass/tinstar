@@ -150,7 +150,7 @@ export function DetailView({
     || card.criteria.find(c => c.workerReport.trim())?.workerReport.trim()
     || ''
   const leadSentence = !hasAnyClip
-    ? [topicLine?.trim(), card.ownerNote?.got?.trim(), firstSentence(findingCandidate)]
+    ? [card.fallbackLine?.trim(), topicLine?.trim(), card.ownerNote?.got?.trim(), firstSentence(findingCandidate)]
         .find((text): text is string => Boolean(text && text !== heading.trim())) ?? null
     : null
   const mediaSrc = playback === 'clip' ? clipSrc ?? originalSrc : originalSrc ?? clipSrc

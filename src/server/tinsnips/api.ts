@@ -56,11 +56,16 @@ export class TinsnipsApi {
     this.refuseWrite = async req => options.test ? null : gate.refusal(req, (await loadTinsnipsConfig(root)).noWriteHosts)
     this.clips = new LiveClips(liveSource, store, root ?? getConfigRoot())
     const cfg = loadTinsnipsConfigSync(root)
-    this.intake = cfg.intake || options.intake
+    const clipModelCommand = options.intake?.modelCommand ?? cfg.modelCommand ?? undefined
+    const hasClipPlanner = Boolean(options.intake?.invokeClipPlanner || clipModelCommand)
+    const reviewsEnabled = Boolean(cfg.intake || (options.intake && options.intake.reviewsEnabled !== false))
+    this.intake = reviewsEnabled || hasClipPlanner
       ? new IntakeWorker(liveSource, store, {
         root: root ?? getConfigRoot(),
         chapters: this.clips.service,
         snipsPerDay: cfg.snipsPerDay,
+        reviewsEnabled,
+        modelCommand: clipModelCommand,
         ...options.intake,
         onResult: key => {
           this.forget('live', [key])
@@ -82,6 +87,7 @@ export class TinsnipsApi {
       live: { source: liveSource, store, test: options.test, refuseWrite: this.refuseWrite, target: liveSource.jiraTarget, invalidate: keys => this.forget('live', keys),
         verdictSaved: key => void this.clips.request(key),
         onSnipQueued: () => this.intake?.wake(),
+        hasClipPlanner,
         hasClip: (target, packet, verdict) => cardHasReadyClip({ source: liveSource, target, packet, verdict, store, clips: this.clips.service, root: rootDir }) },
       isolated: { source: isolatedSource, store: isolatedStore, refuseWrite: async () => null, target: isolatedSource instanceof IsolatedSource ? isolatedSource.jiraTarget : undefined, invalidate: keys => this.forget('isolated', keys),
         hasClip: (target, packet, verdict) => cardHasReadyClip({ source: isolatedSource, target, packet, verdict, store: isolatedStore, root: rootDir }) },
@@ -103,10 +109,11 @@ export class TinsnipsApi {
     try {
       const config = await loadTinsnipsConfig(this.root)
       const rank = (card: TinsnipsQueueAnswer['cards'][number]) => {
-        if (!card.topic && card.bucket !== 'skipped' && card.bucket !== 'gathering') return 0
-        if (!card.topic && card.bucket !== 'skipped') return 1
-        if (!card.topic) return 2
-        return 3
+        if (!card.topic && card.bucket === 'needs_input') return 0
+        if (!card.topic && card.bucket !== 'skipped' && card.bucket !== 'gathering') return 1
+        if (!card.topic && card.bucket !== 'skipped') return 2
+        if (!card.topic) return 3
+        return 4
       }
       const first = (card: { card_key: string }) => Number(liveActionAllowed(config, card.card_key))
       while (this.toWarm) {

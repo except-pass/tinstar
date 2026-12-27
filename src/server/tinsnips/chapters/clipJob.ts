@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdirSync, rmSync } from 'node:fs'
+import { closeSync, createWriteStream, mkdirSync, openSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import type { ReviewPacket, ReviewerVerdictRef, TinSnipCaption } from '../../../shared/reviewPacket'
@@ -10,15 +10,23 @@ import {
   clipFrame,
   createMemoryLimitedFfmpegExecutor,
   extractPosterFrame,
-  makeNarratedClip,
+  makeSegmentedClip,
   probeRecording,
   toPlainCaptionSentence,
   type ClipJobRunOptions,
-  type NarratedClipSpec,
   type RecordingProbe,
+  type SegmentedClipPiece,
 } from '../../inspector/producer'
 import { runAtomicFfmpegOutputJob } from '../../inspector/producer/ffmpegRunner'
-import { buildSanitizedReviewerEnv, DEFAULT_REVIEWER_MODEL, runStructuredModelCommand, type TokenUsage } from '../../inspector/reviewer/runner'
+import {
+  buildSanitizedReviewerEnv,
+  DEFAULT_REVIEWER_MODEL,
+  isQuotaRefusalText,
+  QuotaRefusalError,
+  runStructuredModelCommand,
+  type TokenUsage,
+} from '../../inspector/reviewer/runner'
+import type { OpenedImageAttachment } from '../../inspector/reviewer/types'
 import type { CardFacts, CardSource } from '../source'
 import { isRecording } from './plan'
 import type { ChapterService } from './service'
@@ -30,6 +38,9 @@ import { commandVoice, type Speak } from './voice'
 const MAX_SPOKEN_WORDS = 40
 const STILL_HOLD_MIN_S = 3.2
 const DIAGRAM_BOX_LIMIT = 4
+const MAX_PLANNER_IMAGES = 12
+export const DEFAULT_MAX_ATTACHMENT_BYTES = 128 * 1024 * 1024
+const MAX_TEXT_READ_BYTES = 131_072
 
 export const diagramBoxSchema = z.object({
   id: z.string().trim().min(1).max(32),
@@ -50,6 +61,7 @@ export const explanationDiagramSchema = z.object({
 
 export const modelClipSentenceSchema = z.object({
   text: z.string().trim().min(1).max(280),
+  side: z.enum(['before', 'after', 'none']).optional().default('none'),
   media_id: z.string().trim().min(1).max(256).nullable().optional(),
   start_s: z.number().min(0).nullable().optional(),
   end_s: z.number().min(0).nullable().optional(),
@@ -68,6 +80,43 @@ export type ModelClipPlan = z.infer<typeof modelClipPlanSchema>
 export type ModelClipSentence = z.infer<typeof modelClipSentenceSchema>
 export type ExplanationDiagram = z.infer<typeof explanationDiagramSchema>
 
+export const clipVerifyResultSchema = z.object({
+  sentences: z.array(z.object({
+    sentence_index: z.number().int().min(0),
+    confirmed: z.boolean(),
+    side_confirmed: z.boolean().default(true),
+    note: z.string().max(400).nullable().optional(),
+  })),
+  private_data_media_ids: z.array(z.string()).default([]),
+})
+export type ClipVerifyResult = z.infer<typeof clipVerifyResultSchema>
+
+export const CLIP_VERIFY_JSON_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['sentences', 'private_data_media_ids'],
+  properties: {
+    sentences: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['sentence_index', 'confirmed', 'side_confirmed', 'note'],
+        properties: {
+          sentence_index: { type: 'integer' },
+          confirmed: { type: 'boolean' },
+          side_confirmed: { type: 'boolean' },
+          note: { type: ['string', 'null'] },
+        },
+      },
+    },
+    private_data_media_ids: {
+      type: 'array',
+      items: { type: 'string' },
+    },
+  },
+} as const
+
 export const CLIP_PLAN_JSON_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -81,9 +130,10 @@ export const CLIP_PLAN_JSON_SCHEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['text', 'media_id', 'start_s', 'end_s', 'quote', 'diagram'],
+        required: ['text', 'side', 'media_id', 'start_s', 'end_s', 'quote', 'diagram'],
         properties: {
           text: { type: 'string' },
+          side: { type: 'string', enum: ['before', 'after', 'none'] },
           media_id: { type: ['string', 'null'] },
           start_s: { type: ['number', 'null'] },
           end_s: { type: ['number', 'null'] },
@@ -126,11 +176,14 @@ export const CLIP_PLAN_JSON_SCHEMA = {
 
 export interface VerifiedSentence {
   text: string
+  side: 'before' | 'after' | 'none'
+  sideConfirmed: boolean
   proofKind: 'recording' | 'picture' | 'quote'
   media: TinsnipsMediaDescriptor | null
   startS: number | null
   endS: number | null
   quote: string | null
+  quoteSourceKind: 'proof' | 'card' | null
   quoteSourceLabel: string | null
   diagram: ExplanationDiagram | null
 }
@@ -140,6 +193,8 @@ export interface VerifyClipPlanResult {
   title: string
   kept: VerifiedSentence[]
   droppedReasons: string[]
+  totalCandidateWords: number
+  overWordLimit: boolean
   fallbackLine: string | null
 }
 
@@ -153,10 +208,21 @@ function cleanSentence(raw: string): string {
   return /[.!?]$/.test(plain) ? plain : `${plain}.`
 }
 
-function chooseFallbackLine(kind: 'before_after' | 'walkthrough', media: TinsnipsMediaDescriptor[], droppedReasons: string[], hint?: string | null): string {
-  const cleanHint = hint?.replace(/\s+/g, ' ').trim()
-  if (cleanHint && cleanHint.length >= 8 && !/\b[A-Z]+-\d+\b|https?:\/\//.test(cleanHint)) {
-    return /[.!?]$/.test(cleanHint) ? cleanHint : `${cleanHint}.`
+/** Validates diagram boxes/arrows: every arrow must connect two distinct existing boxes (Point 6). */
+export function validateDiagramArrows(diagram: ExplanationDiagram): boolean {
+  const boxes = diagram.boxes.slice(0, DIAGRAM_BOX_LIMIT)
+  const ids = new Set(boxes.map(b => b.id))
+  for (const arrow of diagram.arrows) {
+    if (!ids.has(arrow.from) || !ids.has(arrow.to) || arrow.from === arrow.to) {
+      return false
+    }
+  }
+  return true
+}
+
+function chooseFallbackLine(kind: 'before_after' | 'walkthrough', media: TinsnipsMediaDescriptor[], droppedReasons: string[]): string {
+  if (droppedReasons.some(r => r.includes('customer data'))) {
+    return 'The recording shows customer data.'
   }
   const hasRecordingOrPic = media.some(m => m.access === 'available' && (isRecording(m) || isPicture(m)))
   if (kind === 'before_after' && !hasRecordingOrPic) {
@@ -174,29 +240,41 @@ function chooseFallbackLine(kind: 'before_after' | 'walkthrough', media: Tinsnip
   return 'There is not enough verifiable proof to make a clip.'
 }
 
+function trimSentenceWordsFromEnd(text: string, maxWords: number): string {
+  if (maxWords <= 0) return ''
+  const words = text.trim().split(/\s+/).filter(Boolean)
+  if (words.length <= maxWords) return text
+  const cut = words.slice(0, maxWords).join(' ').replace(/[,:;—-]+$/, '')
+  return /[.!?]$/.test(cut) ? cut : `${cut}.`
+}
+
 /**
  * Checks every sentence of the model clip plan against actual card proof files,
- * recording durations, and verbatim text quotes. Drops unsupported sentences
- * and enforces the 40-word spoken budget.
+ * recording durations, drawable diagram arrows, and verbatim quotes (distinguishing
+ * attached/comment proof from card text). Truncates over-limit plans ONLY from the end.
  */
 export function verifyClipPlan(input: {
-  plan: ModelClipPlan
+  plan: z.input<typeof modelClipPlanSchema>
   media: TinsnipsMediaDescriptor[]
   probes: Record<string, RecordingProbe>
   textByMediaId: Record<string, string>
   cardCorpus: string
 }): VerifyClipPlanResult {
-  const { plan, media, probes, textByMediaId, cardCorpus } = input
+  const parsedPlan = modelClipPlanSchema.parse(input.plan)
+  const { media, probes, textByMediaId, cardCorpus } = input
+  const plan = parsedPlan
   const byId = new Map(media.filter(m => m.access === 'available').map(m => [m.media_id, m]))
-  const kept: VerifiedSentence[] = []
+  const candidates: VerifiedSentence[] = []
   const droppedReasons: string[] = []
-  let usedWords = 0
 
   for (const raw of plan.sentences) {
     const text = cleanSentence(raw.text)
-    const count = wordCount(text)
-    if (!count || usedWords + count > MAX_SPOKEN_WORDS) {
-      droppedReasons.push(`Sentence exceeded the ${MAX_SPOKEN_WORDS}-word spoken limit.`)
+    if (!wordCount(text)) continue
+    const side = raw.side ?? 'none'
+
+    let validatedDiagram = plan.kind === 'walkthrough' ? raw.diagram ?? null : null
+    if (validatedDiagram && !validateDiagramArrows(validatedDiagram)) {
+      droppedReasons.push('Diagram arrow refers to a missing or undrawable box.')
       continue
     }
 
@@ -221,53 +299,60 @@ export function verifyClipPlan(input: {
         droppedReasons.push(`Cited end time for ${item.filename} is invalid.`)
         continue
       }
-      kept.push({
+      candidates.push({
         text,
+        side,
+        sideConfirmed: false,
         proofKind: 'recording',
         media: item,
         startS: raw.start_s,
         endS: Math.min(endS, probe.duration_s),
         quote: null,
+        quoteSourceKind: null,
         quoteSourceLabel: item.filename,
-        diagram: plan.kind === 'walkthrough' ? raw.diagram ?? null : null,
+        diagram: validatedDiagram,
       })
-      usedWords += count
       continue
     }
 
     if (item && isPicture(item)) {
-      kept.push({
+      candidates.push({
         text,
+        side,
+        sideConfirmed: false,
         proofKind: 'picture',
         media: item,
         startS: null,
         endS: null,
         quote: null,
+        quoteSourceKind: null,
         quoteSourceLabel: item.filename,
-        diagram: plan.kind === 'walkthrough' ? raw.diagram ?? null : null,
+        diagram: validatedDiagram,
       })
-      usedWords += count
       continue
     }
 
     if (plan.kind === 'walkthrough' && raw.quote && raw.quote.trim().length >= 4) {
       const needle = normalizeSpace(raw.quote)
-      const haystack = item ? textByMediaId[item.media_id] ?? '' : cardCorpus
+      const isFileProof = Boolean(item && textByMediaId[item.media_id] !== undefined)
+      const haystack = isFileProof ? textByMediaId[item!.media_id]! : cardCorpus
       if (!normalizeSpace(haystack).includes(needle)) {
         droppedReasons.push(`Cited quote was not found verbatim in ${item?.filename ?? 'card text'}.`)
         continue
       }
-      kept.push({
+      candidates.push({
         text,
+        side,
+        sideConfirmed: false,
         proofKind: 'quote',
-        media: item,
+        media: isFileProof ? item : null,
         startS: null,
         endS: null,
         quote: raw.quote.trim(),
-        quoteSourceLabel: item?.filename ?? 'Card details',
-        diagram: raw.diagram ?? null,
+        quoteSourceKind: isFileProof ? 'proof' : 'card',
+        quoteSourceLabel: isFileProof ? item!.filename : 'From the card',
+        diagram: validatedDiagram,
       })
-      usedWords += count
       continue
     }
 
@@ -276,12 +361,38 @@ export function verifyClipPlan(input: {
       : 'Sentence lacked a valid picture, recording timestamp, or verbatim quote.')
   }
 
+  const totalCandidateWords = candidates.reduce((sum, s) => sum + wordCount(s.text), 0)
+  const overWordLimit = totalCandidateWords > MAX_SPOKEN_WORDS
+
+  // Point 10: keep sequential order and truncate strictly from the end if over 40 words.
+  const kept: VerifiedSentence[] = []
+  let usedWords = 0
+  for (const s of candidates) {
+    const count = wordCount(s.text)
+    if (usedWords + count <= MAX_SPOKEN_WORDS) {
+      kept.push(s)
+      usedWords += count
+    } else {
+      const remaining = MAX_SPOKEN_WORDS - usedWords
+      if (kept.length === 0 && remaining >= 3) {
+        const trimmed = trimSentenceWordsFromEnd(s.text, remaining)
+        if (wordCount(trimmed) > 0) {
+          kept.push({ ...s, text: trimmed })
+        }
+      }
+      droppedReasons.push(`Sentence exceeded the ${MAX_SPOKEN_WORDS}-word spoken limit.`)
+      break
+    }
+  }
+
   return {
     kind: plan.kind,
     title: plan.title,
     kept,
     droppedReasons,
-    fallbackLine: kept.length === 0 ? chooseFallbackLine(plan.kind, media, droppedReasons, plan.missing_proof) : null,
+    totalCandidateWords,
+    overWordLimit,
+    fallbackLine: kept.length === 0 ? chooseFallbackLine(plan.kind, media, droppedReasons) : null,
   }
 }
 
@@ -335,15 +446,54 @@ export async function renderWalkthroughDiagramPng(
     'drawbox=x=44:y=36:w=180:h=44:color=0x23303d@0.95:t=fill',
     'drawbox=x=44:y=36:w=180:h=44:color=0xffd180@0.85:t=2',
   ]
+  const boxIndexById = new Map<string, number>()
   for (let i = 0; i < boxes.length; i++) {
     const b = boxes[i]!
+    boxIndexById.set(b.id, i)
     drawFilters.push(`drawbox=x=${b.x}:y=${b.y}:w=${b.w}:h=${b.h}:color=0x16222e@1:t=fill`)
     drawFilters.push(`drawbox=x=${b.x}:y=${b.y}:w=${b.w}:h=${b.h}:color=0x87c4ff@0.9:t=3`)
-    if (i < boxes.length - 1) {
-      const arrowX = b.x + b.w + 4
-      const arrowW = gap - 8
-      const arrowY = boxY + Math.floor(boxH / 2) - 2
-      drawFilters.push(`drawbox=x=${arrowX}:y=${arrowY}:w=${arrowW}:h=4:color=0x61e3db@1:t=fill`)
+  }
+
+  // Point 6: draw ONLY the exact stated arrows (both adjacent and non-adjacent jumps).
+  let topLane = 0
+  let bottomLane = 0
+  const arrowEvents: string[] = []
+  for (const arrow of diagram.arrows) {
+    const fromIdx = boxIndexById.get(arrow.from)
+    const toIdx = boxIndexById.get(arrow.to)
+    if (fromIdx === undefined || toIdx === undefined || fromIdx === toIdx) continue
+    const fromBox = boxes[fromIdx]!
+    const toBox = boxes[toIdx]!
+    const goRight = toIdx > fromIdx
+    if (Math.abs(toIdx - fromIdx) === 1) {
+      const leftBox = goRight ? fromBox : toBox
+      const lineX = leftBox.x + leftBox.w + 4
+      const lineW = gap - 8
+      const lineY = boxY + Math.floor(boxH / 2) - 2
+      drawFilters.push(`drawbox=x=${lineX}:y=${lineY}:w=${lineW}:h=4:color=0x61e3db@1:t=fill`)
+      const glyph = goRight ? '>' : '<'
+      const txt = arrow.label ? `${escAss(arrow.label)}\\N${glyph}` : glyph
+      arrowEvents.push(`Dialogue: 0,0:00:00.00,0:00:05.00,Arrow,{\\pos(${lineX + Math.round(lineW / 2)},${lineY - 14})}${txt}`)
+    } else {
+      const useTop = topLane <= bottomLane
+      const laneIdx = useTop ? topLane++ : bottomLane++
+      const trackY = useTop ? (245 - laneIdx * 32) : (boxY + boxH + 40 + laneIdx * 32)
+      const startXCenter = fromBox.x + Math.round(fromBox.w / 2)
+      const endXCenter = toBox.x + Math.round(toBox.w / 2)
+      const stemStartY = useTop ? trackY : boxY + boxH
+      const stemHeight = useTop ? (boxY - trackY) : (trackY - (boxY + boxH) + 4)
+      drawFilters.push(`drawbox=x=${startXCenter - 2}:y=${stemStartY}:w=4:h=${stemHeight}:color=0x61e3db@1:t=fill`)
+      drawFilters.push(`drawbox=x=${endXCenter - 2}:y=${stemStartY}:w=4:h=${stemHeight}:color=0x61e3db@1:t=fill`)
+      const minX = Math.min(startXCenter, endXCenter)
+      const spanW = Math.abs(endXCenter - startXCenter) + 4
+      drawFilters.push(`drawbox=x=${minX - 2}:y=${trackY}:w=${spanW}:h=4:color=0x61e3db@1:t=fill`)
+      const glyph = useTop ? 'v' : '^'
+      const midX = Math.round((startXCenter + endXCenter) / 2)
+      const labelY = useTop ? trackY - 26 : trackY + 8
+      if (arrow.label) {
+        arrowEvents.push(`Dialogue: 0,0:00:00.00,0:00:05.00,Arrow,{\\pos(${midX},${labelY})}${escAss(arrow.label)}`)
+      }
+      arrowEvents.push(`Dialogue: 0,0:00:00.00,0:00:05.00,Arrow,{\\pos(${endXCenter},${useTop ? boxY - 14 : boxY + boxH + 4})}${glyph}`)
     }
   }
 
@@ -354,7 +504,7 @@ export async function renderWalkthroughDiagramPng(
     'Style: Badge,DejaVu Sans,22,&H0080D1FF,&H00000000,&H00000000,1,1,0,0,7,0,0,0',
     'Style: Title,DejaVu Sans,34,&H00FBF7F3,&H00000000,&H00000000,1,1,0,0,8,0,0,0',
     'Style: Box,DejaVu Sans,22,&H00FBF7F3,&H00000000,&H00000000,0,1,0,0,5,0,0,0',
-    'Style: Arrow,DejaVu Sans,26,&H00DBE361,&H00000000,&H00000000,1,1,0,0,5,0,0,0',
+    'Style: Arrow,DejaVu Sans,24,&H00DBE361,&H00000000,&H00000000,1,1,0,0,5,0,0,0',
     '',
     '[Events]', 'Format: Layer, Start, End, Style, Text',
     `Dialogue: 0,0:00:00.00,0:00:05.00,Badge,{\\pos(66,46)}Explanation`,
@@ -363,12 +513,7 @@ export async function renderWalkthroughDiagramPng(
       const label = wrapLines(b.label, 18, 3).map(escAss).join('\\N')
       return `Dialogue: 0,0:00:00.00,0:00:05.00,Box,{\\pos(${b.x + Math.round(b.w / 2)},${b.y + Math.round(b.h / 2)})}${label}`
     }),
-    ...boxes.slice(0, -1).map((b, idx) => {
-      const next = boxes[idx + 1]!
-      const arrow = diagram.arrows.find(a => a.from === b.id && a.to === next.id)
-      const txt = arrow?.label ? `${escAss(arrow.label)}\\N>` : '>'
-      return `Dialogue: 0,0:00:00.00,0:00:05.00,Arrow,{\\pos(${b.x + b.w + Math.round(gap / 2)},${boxY + Math.round(boxH / 2) - 18})}${txt}`
-    }),
+    ...arrowEvents,
     '',
   ].join('\n')
 
@@ -407,11 +552,14 @@ export async function renderQuoteSlidePng(
   quote: string,
   sourceLabel: string,
   outputPath: string,
-  options: ClipJobRunOptions = {},
+  options: ClipJobRunOptions & { sourceKind?: 'proof' | 'card' } = {},
 ): Promise<void> {
   const width = 1280
   const height = 720
   const lines = wrapLines(`“${quote}”`, 48, 6).map(escAss).join('\\N')
+  const badge = options.sourceKind === 'card'
+    ? 'From the card'
+    : `Quoted proof · ${escAss(sourceLabel.slice(0, 60))}`
   const assLines = [
     '[Script Info]', 'ScriptType: v4.00+', `PlayResX: ${width}`, `PlayResY: ${height}`, '',
     '[V4+ Styles]',
@@ -420,7 +568,7 @@ export async function renderQuoteSlidePng(
     'Style: Quote,DejaVu Sans,30,&H00FBF7F3,&H00000000,&H00000000,0,1,0,0,5,0,0,0',
     '',
     '[Events]', 'Format: Layer, Start, End, Style, Text',
-    `Dialogue: 0,0:00:00.00,0:00:05.00,Source,{\\pos(64,52)}Quoted proof · ${escAss(sourceLabel.slice(0, 60))}`,
+    `Dialogue: 0,0:00:00.00,0:00:05.00,Source,{\\pos(64,52)}${badge}`,
     `Dialogue: 0,0:00:00.00,0:00:05.00,Quote,{\\pos(640,360)}${lines}`,
     '',
   ].join('\n')
@@ -450,17 +598,257 @@ export type ClipPlannerInvoker = (input: {
   prompt: string
   schema: Record<string, unknown>
   model: string
+  images?: OpenedImageAttachment[]
+}) => Promise<{ output: unknown; tokens: TokenUsage; model?: string }>
+
+export type ClipVerifierInvoker = (input: {
+  cardKey: string
+  prompt: string
+  schema: Record<string, unknown>
+  model: string
+  images?: OpenedImageAttachment[]
 }) => Promise<{ output: unknown; tokens: TokenUsage; model?: string }>
 
 export interface RunClipJobResult {
   ok: boolean
   noProof?: boolean
+  quotaRefused?: boolean
+  superseded?: boolean
   kind: 'before_after' | 'walkthrough' | null
   durationS: number | null
   fallbackLine: string | null
   model: string | null
   tokens: TokenUsage
   error: string | null
+}
+
+/** Streams an attachment or recording body to disk while enforcing a strict byte limit (Point 11). */
+export async function streamMediaToFile(
+  body: Buffer | ReadableStream<Uint8Array>,
+  destPath: string,
+  maxBytes = DEFAULT_MAX_ATTACHMENT_BYTES,
+): Promise<{ ok: true; bytes: number } | { ok: false; reason: string }> {
+  if (Buffer.isBuffer(body)) {
+    if (body.length > maxBytes) {
+      return { ok: false, reason: `File exceeds ${maxBytes} byte limit.` }
+    }
+    writeFileSync(destPath, body)
+    return { ok: true, bytes: body.length }
+  }
+  const reader = (body as ReadableStream<Uint8Array>).getReader()
+  const fd = openSync(destPath, 'w')
+  const out = createWriteStream(destPath, { fd })
+  out.on('error', () => {})
+  const closeOut = () => new Promise<void>(resolve => {
+    if (out.closed || out.destroyed) {
+      resolve()
+      return
+    }
+    out.once('close', () => resolve())
+    out.destroy()
+  })
+  let total = 0
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      if (!value || value.byteLength === 0) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        await closeOut()
+        rmSync(destPath, { force: true })
+        return { ok: false, reason: `File exceeds ${maxBytes} byte limit.` }
+      }
+      if (!out.write(value)) {
+        await new Promise<void>((resolve, reject) => {
+          out.once('drain', resolve)
+          out.once('error', reject)
+        })
+      }
+    }
+    await new Promise<void>((resolve, reject) => {
+      out.end(() => resolve())
+      out.once('error', reject)
+    })
+    return { ok: true, bytes: total }
+  } catch (err) {
+    await closeOut()
+    rmSync(destPath, { force: true })
+    return { ok: false, reason: err instanceof Error ? err.message : 'Stream failed' }
+  }
+}
+
+export function readBoundedTextFile(path: string, maxBytes = MAX_TEXT_READ_BYTES): string {
+  const fd = openSync(path, 'r')
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes)
+    const n = readSync(fd, buf, 0, maxBytes, 0)
+    return buf.subarray(0, n).toString('utf8')
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function shouldScaleImage(srcPath: string): boolean {
+  const fd = openSync(srcPath, 'r')
+  try {
+    const buf = Buffer.allocUnsafe(Math.min(4096, statSync(srcPath).size))
+    const n = readSync(fd, buf, 0, buf.length, 0)
+    if (n < 24) return false
+    // PNG: 8-byte signature + IHDR width at 16..19
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+      return buf.readUInt32BE(16) > 768
+    }
+    // GIF: GIF87a / GIF89a + width at 6..7
+    if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) {
+      return buf.readUInt16LE(6) > 768
+    }
+    // JPEG: SOI (FF D8)
+    if (buf[0] === 0xff && buf[1] === 0xd8) {
+      let off = 2
+      while (off + 8 < n) {
+        if (buf[off] !== 0xff) break
+        const marker = buf[off + 1]!
+        if (marker >= 0xc0 && marker <= 0xc3) {
+          return buf.readUInt16BE(off + 7) > 768
+        }
+        const len = buf.readUInt16BE(off + 2)
+        if (len < 2) break
+        off += 2 + len
+      }
+      return statSync(srcPath).size >= 65_536
+    }
+    return false
+  } catch {
+    return false
+  } finally {
+    closeSync(fd)
+  }
+}
+
+export async function scaleImageForModel(srcPath: string, outPath: string, options: ClipJobRunOptions = {}): Promise<string> {
+  if (!shouldScaleImage(srcPath)) return srcPath
+  try {
+    const exec = options.ffmpegExec ?? createMemoryLimitedFfmpegExecutor({
+      detectLimiter: options.detectMemoryLimiter,
+      detectFlock: options.detectFlock,
+      lockFilePath: options.lockFilePath,
+      lockMode: options.lockMode,
+      lockWaitTimeoutMs: options.lockWaitTimeoutMs,
+    })
+    await runAtomicFfmpegOutputJob({
+      outputPath: outPath,
+      failureLabel: 'Reduced preview frame',
+      options: { ...options, ffmpegExec: exec },
+      buildArgs: (tmp: string) => [
+        '-hide_banner', '-nostats', '-i', srcPath,
+        '-vf', "scale='min(768,iw)':-2",
+        '-frames:v', '1', '-y', tmp,
+      ],
+    })
+    return outPath
+  } catch {
+    return srcPath
+  }
+}
+
+export interface SampledFrameMeta {
+  mediaId: string
+  filename: string
+  timeS: number | null
+  image: OpenedImageAttachment
+}
+
+/** Samples pictures + reduced recording frames (first, last, evenly spaced; <= 12 total) for planner & verifier (Point 1). */
+export async function samplePlannerVisuals(input: {
+  media: TinsnipsMediaDescriptor[]
+  downloaded: Map<string, string>
+  probes: Record<string, RecordingProbe>
+  workDir: string
+  evidenceIdByMediaId?: Map<string, string>
+  clipJobs?: ClipJobRunOptions
+}): Promise<SampledFrameMeta[]> {
+  const { media, downloaded, probes, workDir, evidenceIdByMediaId, clipJobs } = input
+  const pictures = media.filter(m => m.access === 'available' && isPicture(m) && downloaded.has(m.media_id))
+  const recordings = media.filter(m => m.access === 'available' && isRecording(m) && downloaded.has(m.media_id) && (probes[m.media_id]?.duration_s ?? 0) > 0)
+
+  const result: SampledFrameMeta[] = []
+  let num = 0
+
+  const picBudget = Math.min(pictures.length, Math.max(0, MAX_PLANNER_IMAGES - Math.min(recordings.length * 2, MAX_PLANNER_IMAGES)))
+  for (let i = 0; i < picBudget; i++) {
+    const pic = pictures[i]!
+    const evId = evidenceIdByMediaId?.get(pic.media_id) ?? pic.media_id
+    const outPath = join(workDir, `plan-pic-${i + 1}.png`)
+    const path = await scaleImageForModel(downloaded.get(pic.media_id)!, outPath, clipJobs)
+    num++
+    result.push({
+      mediaId: pic.media_id,
+      filename: pic.filename,
+      timeS: null,
+      image: {
+        attachmentId: pic.media_id,
+        number: num,
+        filename: pic.filename,
+        createdAt: null,
+        mimeType: 'image/png',
+        bytes: 0,
+        path,
+        evidenceId: evId,
+        timeS: null,
+      },
+    })
+  }
+
+  const remaining = Math.max(0, MAX_PLANNER_IMAGES - result.length)
+  if (recordings.length > 0 && remaining > 0) {
+    const perRecBase = Math.max(2, Math.floor(remaining / recordings.length))
+    for (let rIdx = 0; rIdx < recordings.length && result.length < MAX_PLANNER_IMAGES; rIdx++) {
+      const rec = recordings[rIdx]!
+      const evId = evidenceIdByMediaId?.get(rec.media_id) ?? rec.media_id
+      const dur = probes[rec.media_id]!.duration_s
+      const count = Math.min(perRecBase, MAX_PLANNER_IMAGES - result.length)
+      const times: number[] = []
+      if (count === 1) {
+        times.push(0)
+      } else {
+        const lastT = Math.max(0, Number((dur - 0.1).toFixed(2)))
+        for (let k = 0; k < count; k++) {
+          const frac = k / (count - 1)
+          times.push(Number((frac * lastT).toFixed(2)))
+        }
+      }
+      for (const t of times) {
+        const rawFrame = join(workDir, `plan-rec-${rIdx + 1}-${Math.round(t * 100)}.png`)
+        const reducedFrame = join(workDir, `plan-rec-${rIdx + 1}-${Math.round(t * 100)}-sm.png`)
+        try {
+          await extractPosterFrame({ sourcePath: downloaded.get(rec.media_id)!, timeS: t, outputPath: rawFrame, ...clipJobs })
+          const path = await scaleImageForModel(rawFrame, reducedFrame, clipJobs)
+          num++
+          result.push({
+            mediaId: rec.media_id,
+            filename: rec.filename,
+            timeS: t,
+            image: {
+              attachmentId: rec.media_id,
+              number: num,
+              filename: `${rec.filename}@${t.toFixed(1)}s`,
+              createdAt: null,
+              mimeType: 'image/png',
+              bytes: 0,
+              path,
+              evidenceId: evId,
+              timeS: t,
+            },
+          })
+        } catch {
+          // Skip unextractable frame time
+        }
+      }
+    }
+  }
+  return result
 }
 
 function buildClipPlannerPrompt(input: {
@@ -471,8 +859,10 @@ function buildClipPlannerPrompt(input: {
   probes: Record<string, RecordingProbe>
   textByMediaId: Record<string, string>
   facts: CardFacts | null
+  sampledVisuals: SampledFrameMeta[]
+  extraWordNote?: string
 }): string {
-  const { packet, verdict, cardKind, media, probes, textByMediaId, facts } = input
+  const { packet, verdict, cardKind, media, probes, textByMediaId, facts, sampledVisuals, extraWordNote } = input
   const kindHint = cardKind === 'hard' ? 'walkthrough' : 'before_after'
   const mediaLines = media.map(m => {
     const kind = isRecording(m) ? 'recording' : isPicture(m) ? 'picture' : isTextFile(m) ? 'text' : 'other'
@@ -481,16 +871,21 @@ function buildClipPlannerPrompt(input: {
     const textPreview = textByMediaId[m.media_id] ? `\nText content:\n${textByMediaId[m.media_id]!.slice(0, 1800)}` : ''
     return `- media_id=${m.media_id} kind=${kind} access=${m.access} filename="${m.filename}"${dur}${textPreview}`
   }).join('\n')
+  const frameLines = sampledVisuals.map((f, idx) =>
+    `  image #${idx + 1}: media_id=${f.mediaId} time_s=${f.timeS === null ? 'still' : f.timeS.toFixed(2)} filename="${f.filename}"`,
+  ).join('\n')
 
   return [
     `Write a JSON clip plan for TinSnips card ${packet.card_key} (${packet.card_title}).`,
-    `Preferred kind: ${kindHint} ("before_after" for visual changes with recordings/pictures; "walkthrough" for hard backend/logic changes with pictures, quoted text, and optional explanation diagrams).`,
+    `Preferred kind: ${kindHint} ("before_after" for visual changes with real before AND after proof; "walkthrough" for explanation with pictures, quotes, recordings, and optional explanation diagrams).`,
     'Rules:',
     '1. Total spoken words across ALL sentences MUST be at most 40 words. Plain everyday English, no ticket IDs or URLs.',
-    '2. Every sentence MUST cite real proof on this card:',
+    '2. Set side per sentence ("before", "after", or "none") ONLY when the image or card notes genuinely identify that file/time as before vs after. Never guess a before state.',
+    '3. Every sentence MUST cite real proof on this card:',
     '   - For before_after: ONLY cite recordings (media_id + finite start_s & end_s inside duration) or pictures (media_id). No diagrams.',
-    '   - For walkthrough: cite pictures (media_id), verbatim quotes from attached text or card text (quote), and optionally a simple explanation diagram (heading, 2-4 boxes, arrows) that clarifies the mechanism without claiming to be proof.',
-    '3. Never invent file names, timestamps, measurements, or quotes.',
+    '   - For walkthrough: cite pictures (media_id), recordings (media_id + start_s/end_s), verbatim quotes from attached text or card text (quote), and optionally a simple explanation diagram (heading, 2-4 boxes, exact arrows between existing boxes).',
+    '4. Never invent file names, timestamps, measurements, private customer details, or quotes.',
+    ...(extraWordNote ? ['', extraWordNote] : []),
     '',
     `Summary intent: ${verdict?.recommendation.intent ?? packet.recommendation.intent}`,
     facts?.description ? `Card description:\n${facts.description.slice(0, 1800)}` : '',
@@ -498,7 +893,52 @@ function buildClipPlannerPrompt(input: {
     ...(Array.isArray(verdict?.findings) ? verdict.findings as ReviewPacket['findings'] : packet.findings).map(f => `- [${f.state}/${f.basis}] ${f.note ?? ''}`),
     'Attachments:',
     mediaLines || '(none)',
+    ...(frameLines ? ['Attached pictures and sampled recording frames:', frameLines] : []),
   ].filter(Boolean).join('\n')
+}
+
+function buildClipVerifyPrompt(input: {
+  packet: ReviewPacket
+  sentences: VerifiedSentence[]
+  citedVisuals: SampledFrameMeta[]
+  facts: CardFacts | null
+}): string {
+  const { packet, sentences, citedVisuals, facts } = input
+  const rows = sentences.map((s, idx) => ({
+    sentence_index: idx,
+    text: s.text,
+    claimed_side: s.side,
+    media_id: s.media?.media_id ?? null,
+    filename: s.media?.filename ?? null,
+    start_s: s.startS,
+    end_s: s.endS,
+    quote: s.quote,
+    quote_source: s.quoteSourceLabel,
+  }))
+  const visualRows = citedVisuals.map((v, idx) =>
+    `- image #${idx + 1}: media_id=${v.mediaId} time_s=${v.timeS === null ? 'still' : v.timeS.toFixed(2)} filename="${v.filename}"`,
+  ).join('\n')
+  return [
+    'You are an independent verifier checking a proposed clip plan against the attached pictures, recording frames, and quotes.',
+    'Rules:',
+    '1. For each sentence in sentences_to_check: set confirmed=true ONLY if every claim in text is directly visible in the cited picture/frame or stated in the cited quote without exaggeration or contradiction. Otherwise confirmed=false.',
+    '2. If claimed_side is "before" or "after": set side_confirmed=true ONLY if the cited visual or the card words about that file confirm it actually shows before vs after. Otherwise side_confirmed=false.',
+    '3. Inspect EVERY cited picture/frame for customer private data (customer names, street/postal addresses, email addresses, phone numbers, or hardware serial numbers). Put any media_id showing such private data in private_data_media_ids.',
+    '',
+    `Card title: ${packet.card_title}`,
+    ...(facts?.description ? [`Card notes:\n${facts.description.slice(0, 1200)}`] : []),
+    ...(visualRows ? ['Attached visual proof:', visualRows] : []),
+    `sentences_to_check:\n${JSON.stringify(rows, null, 2)}`,
+  ].join('\n')
+}
+
+function addTokens(a: TokenUsage, b: TokenUsage): TokenUsage {
+  return {
+    input: a.input + b.input,
+    output: a.output + b.output,
+    cached: (a.cached ?? 0) + (b.cached ?? 0),
+    total: a.total + b.total,
+  }
 }
 
 export async function runClipJobForCard(input: {
@@ -513,8 +953,11 @@ export async function runClipJobForCard(input: {
   model?: string
   modelCommand?: string
   invokePlanner?: ClipPlannerInvoker
+  invokeVerifier?: ClipVerifierInvoker
   speak?: Speak
   clipJobs?: ClipJobRunOptions
+  maxAttachmentBytes?: number
+  isStillCurrent?: () => Promise<boolean>
   now?: () => string
 }): Promise<RunClipJobResult> {
   const { source, target, packet, verdict, cardKind, chapters, dir } = input
@@ -527,14 +970,22 @@ export async function runClipJobForCard(input: {
 
   try {
     const facts = source.readFacts ? await source.readFacts(target).catch(() => null) : null
-    const media = (source.playbackMedia
-      ? await source.playbackMedia(target).catch(() => [])
-      : await source.listMedia?.(target, packet).catch(() => []) ?? [])
-      .filter(m => m.card_key === packet.card_key)
+    const rawMediaList = [
+      ...await source.listMedia?.(target, packet).catch(() => []) ?? [],
+      ...await source.playbackMedia?.(target).catch(() => []) ?? [],
+    ]
+    const seenMediaIds = new Set<string>()
+    const media: TinsnipsMediaDescriptor[] = []
+    for (const item of rawMediaList) {
+      if (item.card_key !== packet.card_key || seenMediaIds.has(item.media_id)) continue
+      seenMediaIds.add(item.media_id)
+      media.push(item)
+    }
 
     const downloaded = new Map<string, string>()
     const probes: Record<string, RecordingProbe> = {}
     const textByMediaId: Record<string, string> = {}
+    const maxBytes = input.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES
 
     if (source.openMedia) {
       for (const m of media) {
@@ -545,15 +996,13 @@ export async function runClipJobForCard(input: {
           if (opened.closedReason || !opened.body || opened.status >= 400) continue
           const ext = m.filename.match(/(\.[a-z0-9]{1,8})$/i)?.[1] ?? ''
           const localPath = join(workDir, `src-${m.media_id.replace(/[^\w.-]/g, '_')}${ext}`)
-          const bytes = Buffer.isBuffer(opened.body)
-            ? opened.body
-            : Buffer.from(await new Response(opened.body as unknown as ReadableStream).arrayBuffer())
-          await import('node:fs').then(fs => fs.writeFileSync(localPath, bytes))
+          const streamed = await streamMediaToFile(opened.body, localPath, maxBytes)
+          if (!streamed.ok) continue
           downloaded.set(m.media_id, localPath)
           if (isRecording(m)) {
             probes[m.media_id] = await probeRecording(localPath, input.clipJobs)
           } else if (isTextFile(m)) {
-            textByMediaId[m.media_id] = bytes.toString('utf8')
+            textByMediaId[m.media_id] = readBoundedTextFile(localPath)
           }
         } catch {
           // Missing/unreadable attachment handled during verification
@@ -565,42 +1014,63 @@ export async function runClipJobForCard(input: {
       packet.card_title,
       facts?.description ?? '',
       packet.recommendation.intent,
-      ...packet.evidence.map(e => e.observation ?? ''),
       ...packet.findings.map(f => f.note ?? ''),
     ].filter(Boolean).join('\n')
 
-    const prompt = buildClipPlannerPrompt({ packet, verdict, cardKind, media, probes, textByMediaId, facts })
-    let rawPlanOutput: unknown
+    const sampledVisuals = await samplePlannerVisuals({
+      media,
+      downloaded,
+      probes,
+      workDir,
+      clipJobs: input.clipJobs,
+    })
+    const plannerImages = sampledVisuals.map(v => v.image)
+
     let plannerModel = model
-    if (input.invokePlanner) {
-      const planned = await input.invokePlanner({
-        cardKey: packet.card_key,
-        prompt,
-        schema: CLIP_PLAN_JSON_SCHEMA as unknown as Record<string, unknown>,
-        model,
+    const callPlanner = async (extraWordNote?: string) => {
+      const prompt = buildClipPlannerPrompt({
+        packet, verdict, cardKind, media, probes, textByMediaId, facts, sampledVisuals, extraWordNote,
       })
-      rawPlanOutput = planned.output
-      totalTokens = planned.tokens
-      if (planned.model) plannerModel = planned.model
-    } else if (input.modelCommand) {
-      const planned = await runStructuredModelCommand({
-        command: input.modelCommand,
-        model,
-        prompt,
-        schema: CLIP_PLAN_JSON_SCHEMA as unknown as Record<string, unknown>,
-        env: buildSanitizedReviewerEnv(),
-        timeoutMs: 90_000,
-        kind: 'snip_plan',
-        cardKey: packet.card_key,
-      })
-      rawPlanOutput = planned.output
-      totalTokens = planned.tokens
-    } else {
+      if (input.invokePlanner) {
+        const planned = await input.invokePlanner({
+          cardKey: packet.card_key,
+          prompt,
+          schema: CLIP_PLAN_JSON_SCHEMA as unknown as Record<string, unknown>,
+          model,
+          images: plannerImages,
+        })
+        totalTokens = addTokens(totalTokens, planned.tokens)
+        if (planned.model) plannerModel = planned.model
+        return modelClipPlanSchema.parse(planned.output)
+      }
+      if (input.modelCommand) {
+        const planned = await runStructuredModelCommand({
+          command: input.modelCommand,
+          model,
+          prompt,
+          schema: CLIP_PLAN_JSON_SCHEMA as unknown as Record<string, unknown>,
+          env: buildSanitizedReviewerEnv(),
+          timeoutMs: 90_000,
+          images: plannerImages,
+          kind: 'snip_plan',
+          cardKey: packet.card_key,
+        })
+        totalTokens = addTokens(totalTokens, planned.tokens)
+        return modelClipPlanSchema.parse(planned.output)
+      }
       throw new Error('No clip planner configured')
     }
 
-    const parsedPlan = modelClipPlanSchema.parse(rawPlanOutput)
-    const verified = verifyClipPlan({ plan: parsedPlan, media, probes, textByMediaId, cardCorpus })
+    let parsedPlan = await callPlanner()
+    let verified = verifyClipPlan({ plan: parsedPlan, media, probes, textByMediaId, cardCorpus })
+
+    // Point 10: if spoken words exceeded 40, ask planner once more with exact count before truncating from end.
+    if (verified.overWordLimit) {
+      parsedPlan = await callPlanner(
+        `Your previous plan had ${verified.totalCandidateWords} spoken words across its sentences. Shorten it to at most ${MAX_SPOKEN_WORDS} spoken words total.`,
+      )
+      verified = verifyClipPlan({ plan: parsedPlan, media, probes, textByMediaId, cardCorpus })
+    }
 
     if (verified.fallbackLine || verified.kept.length === 0) {
       return {
@@ -615,124 +1085,252 @@ export async function runClipJobForCard(input: {
       }
     }
 
-    // Build voice tracks, captions, stills or excerpt, and render via makeNarratedClip + extractPosterFrame
+    // Points 1, 2, 4: independent look verifies cited visuals/quotes, confirms before/after sides, and checks private customer data.
+    const citedVisuals: SampledFrameMeta[] = []
+    const seenCitedKeys = new Set<string>()
+    for (const s of verified.kept) {
+      if (!s.media || !downloaded.has(s.media.media_id)) continue
+      if (s.proofKind === 'picture') {
+        const key = `${s.media.media_id}:still`
+        if (seenCitedKeys.has(key)) continue
+        seenCitedKeys.add(key)
+        const existing = sampledVisuals.find(v => v.mediaId === s.media!.media_id && v.timeS === null)
+        if (existing) citedVisuals.push(existing)
+      } else if (s.proofKind === 'recording') {
+        const tStart = s.startS ?? 0
+        const tEnd = s.endS ?? tStart
+        const tMid = Number(((tStart + tEnd) / 2).toFixed(2))
+        for (const t of [...new Set([tStart, tMid, Math.max(tStart, tEnd - 0.1)])]) {
+          const key = `${s.media.media_id}:${t.toFixed(2)}`
+          if (seenCitedKeys.has(key) || citedVisuals.length >= MAX_PLANNER_IMAGES) continue
+          seenCitedKeys.add(key)
+          const existing = sampledVisuals.find(v => v.mediaId === s.media!.media_id && v.timeS !== null && Math.abs(v.timeS - t) < 0.2)
+          if (existing) {
+            citedVisuals.push(existing)
+            continue
+          }
+          const rawF = join(workDir, `verify-${citedVisuals.length + 1}.png`)
+          const redF = join(workDir, `verify-${citedVisuals.length + 1}-sm.png`)
+          try {
+            await extractPosterFrame({ sourcePath: downloaded.get(s.media.media_id)!, timeS: t, outputPath: rawF, ...input.clipJobs })
+            const path = await scaleImageForModel(rawF, redF, input.clipJobs)
+            citedVisuals.push({
+              mediaId: s.media.media_id,
+              filename: s.media.filename,
+              timeS: t,
+              image: {
+                attachmentId: s.media.media_id,
+                number: citedVisuals.length + 1,
+                filename: `${s.media.filename}@${t.toFixed(1)}s`,
+                createdAt: null,
+                mimeType: 'image/png',
+                bytes: 0,
+                path,
+                evidenceId: s.media.media_id,
+              },
+            })
+          } catch { /* skip */ }
+        }
+      }
+    }
+
+    let verifierResult: ClipVerifyResult | null = null
+    if (input.invokeVerifier || input.modelCommand) {
+      const verifyPrompt = buildClipVerifyPrompt({
+        packet,
+        sentences: verified.kept,
+        citedVisuals,
+        facts,
+      })
+      const verifyImages = citedVisuals.map(v => v.image)
+      if (input.invokeVerifier) {
+        const res = await input.invokeVerifier({
+          cardKey: packet.card_key,
+          prompt: verifyPrompt,
+          schema: CLIP_VERIFY_JSON_SCHEMA as unknown as Record<string, unknown>,
+          model,
+          images: verifyImages,
+        })
+        totalTokens = addTokens(totalTokens, res.tokens)
+        verifierResult = clipVerifyResultSchema.parse(res.output)
+      } else if (input.modelCommand) {
+        const res = await runStructuredModelCommand({
+          command: input.modelCommand,
+          model,
+          prompt: verifyPrompt,
+          schema: CLIP_VERIFY_JSON_SCHEMA as unknown as Record<string, unknown>,
+          env: buildSanitizedReviewerEnv(),
+          timeoutMs: 60_000,
+          images: verifyImages,
+          kind: 'clip_verify',
+          cardKey: packet.card_key,
+        })
+        totalTokens = addTokens(totalTokens, res.tokens)
+        verifierResult = clipVerifyResultSchema.parse(res.output)
+      }
+    }
+
+    const privateMedia = new Set(verifierResult?.private_data_media_ids ?? [])
+    const finalKept: VerifiedSentence[] = []
+    const dropReasons = [...verified.droppedReasons]
+    for (const [idx, s] of verified.kept.entries()) {
+      if (s.media && privateMedia.has(s.media.media_id)) {
+        dropReasons.push('The recording shows customer data.')
+        continue
+      }
+      if (verifierResult) {
+        const check = verifierResult.sentences.find(item => item.sentence_index === idx)
+        if (!check || !check.confirmed) {
+          dropReasons.push(check?.note ?? 'Sentence could not be confirmed by independent look.')
+          continue
+        }
+        finalKept.push({
+          ...s,
+          sideConfirmed: s.side !== 'none' && check.side_confirmed,
+        })
+      } else {
+        finalKept.push({
+          ...s,
+          sideConfirmed: s.side !== 'none',
+        })
+      }
+    }
+
+    if (finalKept.length === 0) {
+      return {
+        ok: false,
+        noProof: true,
+        kind: verified.kind,
+        durationS: null,
+        fallbackLine: chooseFallbackLine(verified.kind, media, dropReasons),
+        model: plannerModel,
+        tokens: totalTokens,
+        error: dropReasons[0] ?? 'no_verified_proof',
+      }
+    }
+
+    // Point 2: never claim "before_after" or a "Before" label unless at least one genuine Before sentence was confirmed.
+    const hasConfirmedBefore = finalKept.some(s => s.side === 'before' && s.sideConfirmed)
+    const effectiveKind: 'before_after' | 'walkthrough' = verified.kind === 'before_after' && hasConfirmedBefore
+      ? 'before_after'
+      : 'walkthrough'
+
+    // Point 8: generate ALL voice tracks; missing or failed voice refuses silent clip and falls back via normal retry.
     const voiceDir = join(dir, 'voice')
     mkdirSync(voiceDir, { recursive: true })
-    const speechItems = verified.kept.map(s => spokenText(s.text))
+    const speechItems = finalKept.map(s => spokenText(s.text))
     const voiceFiles = new Map<string, { path: string; seconds: number }>()
-    let allVoiced = true
     for (const spoken of speechItems) {
       const vPath = join(voiceDir, `${createHash('sha256').update(`pass4\n${spoken}`).digest('hex').slice(0, 16)}.wav`)
       const secs = await speak(spoken, vPath)
-      if (secs === null) {
-        allVoiced = false
-        break
+      if (secs === null || !(secs > 0)) {
+        return {
+          ok: false,
+          noProof: false,
+          kind: effectiveKind,
+          durationS: null,
+          fallbackLine: 'A clip could not be made for this change.',
+          model: plannerModel,
+          tokens: totalTokens,
+          error: 'Voice generation failed',
+        }
       }
       voiceFiles.set(spoken, { path: vPath, seconds: secs })
     }
 
-    const recordings = verified.kept.filter(s => s.proofKind === 'recording' && s.media && downloaded.has(s.media.media_id))
-    const useSingleRecording = verified.kind === 'before_after' && recordings.length === 1 && verified.kept.length === 1
+    // Compute uniform target frame from first recording if available, else 1280x720.
+    const firstRec = finalKept.find(s => s.proofKind === 'recording' && s.media && probes[s.media.media_id])
+    const firstProbe = firstRec?.media ? probes[firstRec.media.media_id] : null
+    const clipDimensions = firstProbe?.width && firstProbe?.height
+      ? clipFrame(firstProbe.width, firstProbe.height)
+      : { width: 1280, height: 720 }
+
     const clipId = `clip-${createHash('sha256').update(input.resultVersion).digest('hex').slice(0, 10)}`
     const clipsDir = join(dir, 'clips')
     mkdirSync(clipsDir, { recursive: true })
     const clipOutPath = join(clipsDir, `${packet.card_key}-${clipId}.mp4`)
     const posterOutPath = join(clipsDir, `${packet.card_key}-${clipId}-poster.png`)
 
-    let spec: NarratedClipSpec
-    let durationS = 0
+    const segments: SegmentedClipPiece[] = []
     const captions: TinSnipCaption[] = []
     const steps: SequenceStep[] = []
+    let at = 0
+    let slideIdx = 0
     let hasExplanation = false
 
-    if (useSingleRecording) {
-      const only = recordings[0]!
-      const probe = probes[only.media!.media_id]!
-      const startS = only.startS!
-      const endS = only.endS!
-      const span = Math.max(0.5, endS - startS)
-      const spoken = spokenText(only.text)
-      const lineDur = allVoiced ? voiceFiles.get(spoken)!.seconds : Math.max(2.5, wordCount(only.text) / 2.5)
-      const holdBefore = Number((lineDur + 0.6).toFixed(2))
-      const frame = probe.width && probe.height ? clipFrame(probe.width, probe.height) : { width: 1280, height: 720 }
-      durationS = Number((holdBefore + span + 0.4).toFixed(2))
-      captions.push({
-        start_s: 0.3,
-        end_s: Number((0.3 + lineDur).toFixed(2)),
-        text: only.text,
-        role: 'takeaway',
-      })
-      spec = {
-        frame,
-        hold_before_s: holdBefore,
-        hold_after_s: 0.4,
-        has_video: probe.width !== null,
-        has_audio: probe.has_audio,
-        mono_audio: probe.mono,
-        voice: allVoiced ? [{ path: voiceFiles.get(spoken)!.path, start_s: 0.3 }] : [],
-        labels: [
-          { start_s: 0, end_s: holdBefore, text: 'Before' },
-          { start_s: holdBefore, end_s: durationS, text: 'After' },
-        ],
-      }
-      await makeNarratedClip({
-        spec,
-        source: { path: downloaded.get(only.media!.media_id)!, startS, endS },
-        stills: [],
-        outputPath: clipOutPath,
-        ...input.clipJobs,
-      })
-      await extractPosterFrame({ sourcePath: clipOutPath, timeS: Math.min(durationS * 0.5, holdBefore + 0.2), outputPath: posterOutPath, ...input.clipJobs })
-      steps.push({
-        step_id: 'step-1',
-        timestamp_label: `${startS.toFixed(1)}s`,
-        timestamp_s: startS,
-        actor: 'Proof recording',
-        action: only.quoteSourceLabel ?? only.media!.filename,
-        observation: only.text,
-        decisive: true,
-        source_evidence_id: only.media!.media_id,
-        media_url: only.media!.media_url,
-        poster_url: null,
-        media_caption: only.media!.filename,
-      })
-    } else {
-      const stills: Array<{ path: string; durationS: number }> = []
-      const labels: NarratedClipSpec['labels'] = []
-      const voice: NarratedClipSpec['voice'] = []
-      let at = 0
-      let slideIdx = 0
+    for (const s of finalKept) {
+      const spoken = spokenText(s.text)
+      const voiceTrack = voiceFiles.get(spoken)!
+      const lineDur = voiceTrack.seconds
+      const stepLabel = s.quoteSourceLabel ?? 'Proof'
+      const topLabel = effectiveKind === 'before_after' && s.sideConfirmed && (s.side === 'before' || s.side === 'after')
+        ? (s.side === 'before' ? 'Before' : 'After')
+        : s.proofKind === 'quote'
+          ? (s.quoteSourceKind === 'card' ? 'From the card' : `Quoted proof · ${stepLabel.slice(0, 24)}`)
+          : stepLabel.slice(0, 32)
+      const hasDiag = effectiveKind === 'walkthrough' && Boolean(s.diagram)
+      const voiceOnDiagramOnly = hasDiag && s.proofKind === 'quote'
 
-      for (const s of verified.kept) {
-        const spoken = spokenText(s.text)
-        const lineDur = allVoiced ? voiceFiles.get(spoken)!.seconds : Math.max(STILL_HOLD_MIN_S, wordCount(s.text) / 2.5)
-        const segDur = Number(Math.max(STILL_HOLD_MIN_S, lineDur + 0.5).toFixed(2))
+      if (s.proofKind === 'recording' && s.media && downloaded.has(s.media.media_id)) {
+        const probe = probes[s.media.media_id]!
+        const startS = s.startS!
+        const endS = s.endS!
+        const rawSpan = Math.max(0.4, endS - startS)
+        const segDur = Number(Math.max(rawSpan, lineDur + 0.4).toFixed(2))
+        segments.push({
+          kind: 'recording',
+          path: downloaded.get(s.media.media_id)!,
+          startS,
+          endS,
+          hasVideo: probe.width !== null,
+          hasAudio: probe.has_audio,
+          monoAudio: probe.mono,
+          voicePath: voiceTrack.path,
+          voiceDurS: lineDur,
+          label: topLabel,
+        })
+        captions.push({ start_s: Number((at + 0.15).toFixed(2)), end_s: Number((at + 0.15 + lineDur).toFixed(2)), text: s.text, role: 'takeaway' })
+        steps.push({
+          step_id: `step-${steps.length + 1}`,
+          timestamp_label: `${startS.toFixed(1)}s`,
+          timestamp_s: startS,
+          actor: 'Proof recording',
+          action: s.media.filename,
+          observation: s.text,
+          decisive: true,
+          source_evidence_id: s.media.media_id,
+          media_url: s.media.media_url,
+          poster_url: null,
+          media_caption: s.media.filename,
+        })
+        at = Number((at + segDur).toFixed(2))
+      } else {
         let slidePath: string | null = null
-        let stepLabel = s.quoteSourceLabel ?? 'Proof'
-
         if (s.proofKind === 'picture' && s.media && downloaded.has(s.media.media_id)) {
           slidePath = downloaded.get(s.media.media_id)!
         } else if (s.proofKind === 'quote' && s.quote) {
           slidePath = join(workDir, `quote-${++slideIdx}.png`)
-          await renderQuoteSlidePng(s.quote, stepLabel, slidePath, input.clipJobs)
-        } else if (s.proofKind === 'recording' && s.media && downloaded.has(s.media.media_id)) {
-          slidePath = join(workDir, `frame-${++slideIdx}.png`)
-          await extractPosterFrame({ sourcePath: downloaded.get(s.media.media_id)!, timeS: s.startS ?? 0, outputPath: slidePath, ...input.clipJobs })
+          await renderQuoteSlidePng(s.quote, stepLabel, slidePath, { ...input.clipJobs, sourceKind: s.quoteSourceKind ?? 'proof' })
         }
-
         if (slidePath) {
-          stills.push({ path: slidePath, durationS: segDur })
-          const topLabel = verified.kind === 'before_after'
-            ? (slideIdx === 0 && stills.length === 1 ? 'Before' : 'After')
-            : s.proofKind === 'quote' ? `Quote · ${stepLabel.slice(0, 28)}` : stepLabel.slice(0, 32)
-          labels.push({ start_s: at, end_s: Number((at + segDur).toFixed(2)), text: topLabel })
-          captions.push({ start_s: Number((at + 0.2).toFixed(2)), end_s: Number((at + lineDur + 0.2).toFixed(2)), text: s.text, role: 'takeaway' })
-          if (allVoiced) voice.push({ path: voiceFiles.get(spoken)!.path, start_s: Number((at + 0.2).toFixed(2)) })
+          const segDur = voiceOnDiagramOnly
+            ? 2.2
+            : Number(Math.max(STILL_HOLD_MIN_S, lineDur + 0.5).toFixed(2))
+          segments.push({
+            kind: 'still',
+            path: slidePath,
+            durationS: segDur,
+            ...(voiceOnDiagramOnly ? {} : { voicePath: voiceTrack.path, voiceDurS: lineDur }),
+            label: topLabel,
+          })
+          if (!voiceOnDiagramOnly) {
+            captions.push({ start_s: Number((at + 0.15).toFixed(2)), end_s: Number((at + 0.15 + lineDur).toFixed(2)), text: s.text, role: 'takeaway' })
+          }
           steps.push({
             step_id: `step-${steps.length + 1}`,
             timestamp_label: `${at.toFixed(0)}s`,
             timestamp_s: at,
-            actor: 'Proof',
+            actor: s.quoteSourceKind === 'card' ? 'From the card' : 'Proof',
             action: stepLabel,
             observation: s.quote ?? s.text,
             decisive: true,
@@ -743,61 +1341,87 @@ export async function runClipJobForCard(input: {
           })
           at = Number((at + segDur).toFixed(2))
         }
-
-        if (verified.kind === 'walkthrough' && s.diagram) {
-          hasExplanation = true
-          const diagDur = 3.5
-          const diagPath = join(workDir, `diag-${++slideIdx}.png`)
-          await renderWalkthroughDiagramPng(s.diagram, diagPath, input.clipJobs)
-          stills.push({ path: diagPath, durationS: diagDur })
-          labels.push({ start_s: at, end_s: Number((at + diagDur).toFixed(2)), text: 'Explanation' })
-          captions.push({ start_s: Number((at + 0.2).toFixed(2)), end_s: Number((at + diagDur - 0.2).toFixed(2)), text: `Explanation: ${s.diagram.heading}`, role: 'context' })
-          steps.push({
-            step_id: `exp-${steps.length + 1}`,
-            timestamp_label: `${at.toFixed(0)}s`,
-            timestamp_s: at,
-            actor: 'Explanation',
-            action: 'Explanation',
-            observation: `${s.diagram.heading}: ${s.diagram.boxes.map(b => b.label).join(' -> ')}`,
-            decisive: false,
-            source_evidence_id: null,
-            media_url: null,
-            poster_url: null,
-            media_caption: null,
-          })
-          at = Number((at + diagDur).toFixed(2))
-        }
       }
 
-      durationS = at
-      if (stills.length === 0 || durationS <= 0) {
-        return {
-          ok: false,
-          noProof: true,
-          kind: verified.kind,
-          durationS: null,
-          fallbackLine: verified.fallbackLine ?? 'There is no recording or picture showing this change.',
-          model: plannerModel,
-          tokens: totalTokens,
-          error: 'no_renderable_stills',
-        }
+      // Point 6: show Explanation diagram while its sentence is spoken (when voiceOnDiagramOnly, or carry explanation caption).
+      if (hasDiag && s.diagram) {
+        hasExplanation = true
+        const diagPath = join(workDir, `diag-${++slideIdx}.png`)
+        await renderWalkthroughDiagramPng(s.diagram, diagPath, input.clipJobs)
+        const diagDur = voiceOnDiagramOnly
+          ? Number(Math.max(3.5, lineDur + 0.5).toFixed(2))
+          : 3.5
+        segments.push({
+          kind: 'still',
+          path: diagPath,
+          durationS: diagDur,
+          ...(voiceOnDiagramOnly ? { voicePath: voiceTrack.path, voiceDurS: lineDur } : {}),
+          label: 'Explanation',
+        })
+        captions.push({
+          start_s: Number((at + 0.15).toFixed(2)),
+          end_s: Number((at + (voiceOnDiagramOnly ? lineDur + 0.15 : diagDur - 0.15)).toFixed(2)),
+          text: voiceOnDiagramOnly ? s.text : `Explanation: ${s.diagram.heading}`,
+          role: voiceOnDiagramOnly ? 'takeaway' : 'context',
+        })
+        steps.push({
+          step_id: `exp-${steps.length + 1}`,
+          timestamp_label: `${at.toFixed(0)}s`,
+          timestamp_s: at,
+          actor: 'Explanation',
+          action: 'Explanation',
+          observation: `${s.diagram.heading}: ${s.diagram.boxes.map(b => b.label).join(' -> ')}`,
+          decisive: false,
+          source_evidence_id: null,
+          media_url: null,
+          poster_url: null,
+          media_caption: null,
+        })
+        at = Number((at + diagDur).toFixed(2))
       }
-      spec = {
-        frame: { width: 1280, height: 720 },
-        hold_before_s: 0,
-        hold_after_s: 0,
-        has_video: true,
-        has_audio: false,
-        mono_audio: false,
-        voice,
-        labels,
-      }
-      await makeNarratedClip({ spec, source: null, stills, outputPath: clipOutPath, ...input.clipJobs })
-      await extractPosterFrame({ sourcePath: clipOutPath, timeS: Math.min(durationS * 0.5, 0.5), outputPath: posterOutPath, ...input.clipJobs })
     }
 
-    const proofMedia = [...new Map(verified.kept.flatMap(s => s.media ? [[s.media.media_id, s.media]] : [])).values()]
+    if (segments.length === 0 || at <= 0) {
+      return {
+        ok: false,
+        noProof: true,
+        kind: effectiveKind,
+        durationS: null,
+        fallbackLine: chooseFallbackLine(effectiveKind, media, dropReasons),
+        model: plannerModel,
+        tokens: totalTokens,
+        error: 'no_renderable_stills',
+      }
+    }
+
+    const { durationS } = await makeSegmentedClip({
+      frame: clipDimensions,
+      segments,
+      outputPath: clipOutPath,
+      ...input.clipJobs,
+    })
+    await extractPosterFrame({ sourcePath: clipOutPath, timeS: Math.min(durationS * 0.5, 0.3), outputPath: posterOutPath, ...input.clipJobs })
+
+    // Point 12: compare review round, packet version, and result version again right before saving the finished clip.
+    if (input.isStillCurrent && !(await input.isStillCurrent())) {
+      rmSync(clipOutPath, { force: true })
+      rmSync(posterOutPath, { force: true })
+      return {
+        ok: false,
+        superseded: true,
+        kind: effectiveKind,
+        durationS: null,
+        fallbackLine: null,
+        model: plannerModel,
+        tokens: totalTokens,
+        error: 'superseded',
+      }
+    }
+
+    const recordings = finalKept.filter(s => s.proofKind === 'recording' && s.media)
+    const proofMedia = [...new Map(finalKept.flatMap(s => s.media ? [[s.media.media_id, s.media]] : [])).values()]
     const firstProof = proofMedia[0] ?? null
+    const singleRec = recordings.length === 1 && finalKept.length === 1
     const cues = captions.map((c, i) => ({
       cue_id: `cue-${i + 1}`,
       start_s: c.start_s,
@@ -809,10 +1433,10 @@ export async function runClipJobForCard(input: {
       block_id: `blk-${clipId}`,
       format: 'sequence',
       title: hasExplanation ? 'Explanation & proof' : verified.title,
-      summary: verified.kept.map(s => s.text).join(' '),
+      summary: finalKept.map(s => s.text).join(' '),
       source_evidence_ids: proofMedia.map(m => m.media_id),
       criterion_ids: packet.plan.map(p => p.criterion_id),
-      original_time_range: useSingleRecording && recordings[0] ? { start_s: recordings[0].startS!, end_s: recordings[0].endS! } : null,
+      original_time_range: singleRec && recordings[0] ? { start_s: recordings[0].startS!, end_s: recordings[0].endS! } : null,
       timed_captions: captions,
       narration_cues: cues,
       silent_stretches: [],
@@ -829,10 +1453,10 @@ export async function runClipJobForCard(input: {
       open_question: typeof verdict?.open_question === 'string' ? verdict.open_question : packet.recommendation.remaining_question,
       proposed_action: proposedAction,
       request: packet.card_title,
-      decisive_moment: verified.kept.map(s => s.text).join(' '),
+      decisive_moment: finalKept.map(s => s.text).join(' '),
       decisive_origin: 'inspector',
       decisive_source: firstProof?.filename ?? null,
-      decisive_s: useSingleRecording ? recordings[0]!.startS : null,
+      decisive_s: singleRec ? recordings[0]!.startS : null,
       source_media_id: firstProof?.media_id ?? null,
       source_media_ids: proofMedia.map(m => m.media_id),
       source_card_key: firstProof?.card_key ?? packet.card_key,
@@ -849,13 +1473,13 @@ export async function runClipJobForCard(input: {
       media_url: `/api/tinsnips/media/${encodeURIComponent(packet.card_key)}/${encodeURIComponent(clipId)}`,
       poster_url: `/api/tinsnips/media/${encodeURIComponent(packet.card_key)}/${encodeURIComponent(`${clipId}-poster`)}`,
       original_url: firstProof?.media_url ?? null,
-      original_start_s: useSingleRecording ? recordings[0]!.startS : null,
-      original_end_s: useSingleRecording ? recordings[0]!.endS : null,
-      original_offset_s: spec.hold_before_s,
+      original_start_s: singleRec ? recordings[0]!.startS : null,
+      original_end_s: singleRec ? recordings[0]!.endS : null,
+      original_offset_s: 0,
       captions,
       narration_cues: cues.map(({ cue_id, start_s, end_s, text }) => ({ cue_id, start_s, end_s, text })),
       silent_stretches: [],
-      voice_available: allVoiced,
+      voice_available: true,
       current: true,
       fallback_reason: null,
       fallback_text: null,
@@ -872,12 +1496,12 @@ export async function runClipJobForCard(input: {
       chapter,
       clipPath: clipOutPath,
       posterPath: posterOutPath,
-      notes: verified.droppedReasons,
+      notes: dropReasons,
     })
 
     return {
       ok: true,
-      kind: verified.kind,
+      kind: effectiveKind,
       durationS,
       fallbackLine: null,
       model: plannerModel,
@@ -885,14 +1509,17 @@ export async function runClipJobForCard(input: {
       error: null,
     }
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    const quota = error instanceof QuotaRefusalError || isQuotaRefusalText(message)
     return {
       ok: false,
+      quotaRefused: quota,
       kind: cardKind === 'hard' ? 'walkthrough' : 'before_after',
       durationS: null,
       fallbackLine: 'A clip could not be made for this change.',
       model: model,
       tokens: totalTokens,
-      error: error instanceof Error ? error.message : String(error),
+      error: message,
     }
   } finally {
     rmSync(workDir, { recursive: true, force: true })

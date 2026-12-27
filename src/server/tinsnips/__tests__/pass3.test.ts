@@ -1,8 +1,10 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import ffmpegStatic from 'ffmpeg-static'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../../shared/reviewPacket'
 import type { TinsnipsQueueAnswer } from '../../../shared/tinsnipsApi'
@@ -13,7 +15,7 @@ import { MemoryCardSource, type CardSource } from '../source'
 import { TinsnipsStore, intakeVersionKey } from '../store'
 import { TinsnipsApi } from '../api'
 import { buildReviewerPrompt, runStructuredModelCommand, type ModelVerdictDraftInput } from '../../inspector/reviewer/runner'
-import type { SecondLookResult } from '../secondLook'
+import { openSecondLookProof, runSecondLook, type SecondLookResult } from '../secondLook'
 import type { JiraWork } from '../../reconciliation/jiraWork'
 
 const tempDirs: string[] = []
@@ -65,7 +67,7 @@ function makePacket(overrides: Partial<ReviewPacket> = {}): ReviewPacket {
         build_revision: 'rev-301',
         source: { kind: 'jira_attachment', id: 'att-1', url: null },
         access: { status: 'available', reason: null },
-        media: [{ kind: 'image', url: 'https://example.invalid/att-1.png', caption: 'Sorted after reload' }],
+        media: [{ kind: 'image', url: 'https://example.invalid/att-1.png', caption: 'sorted-after-reload.png' }],
       },
     ],
     findings: [
@@ -1048,4 +1050,139 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     api.intake!.stop()
     store.close()
   })
+
+  it('repairs 13 & 14: samples multi-frame recordings with time_s, marks unsupported/unreadable files per criterion, and re-reviews changed versions after Make Snip', async () => {
+    const dir = makeRoot({ ask: { ownerLogins: ['owner@example.ts.net'] }, tinsnips: { intake: true, liveActions: true, live_action_cards: ['DEMO-390'] } })
+    const ffmpeg = typeof ffmpegStatic === 'string' && ffmpegStatic.length > 0 ? ffmpegStatic : 'ffmpeg'
+    const mp4Path = join(dir, 'flow.mp4')
+    execFileSync(ffmpeg, [
+      '-hide_banner', '-nostats', '-f', 'lavfi', '-i', 'color=c=0x112233:s=320x240:r=10:d=3',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-y', mp4Path,
+    ], { stdio: 'ignore' })
+    const mp4Bytes = readFileSync(mp4Path)
+
+    const pkt13 = makePacket({
+      card_key: 'DEMO-390',
+      plan: [
+        { ...makePacket().plan[0]!, criterion_id: 'AC-01' },
+        { ...makePacket().plan[0]!, criterion_id: 'AC-02', proof_required: 'PDF sheet' },
+        { ...makePacket().plan[0]!, criterion_id: 'AC-03', proof_required: 'Missing archive' },
+      ],
+      evidence: [
+        {
+          evidence_id: 'ev-rec',
+          criterion_ids: ['AC-01'],
+          role: 'inspector',
+          environment: 'isolated',
+          reported_by: 'inspector:gpt-6.3-astra',
+          captured_at: '2026-12-26T10:05:00Z',
+          build_revision: 'rev-301',
+          source: { kind: 'jira_attachment', id: 'att-rec', url: null },
+          access: { status: 'available', reason: null },
+          media: [{ kind: 'video', url: 'https://example.invalid/flow.mp4', caption: 'flow.mp4' }],
+        },
+        {
+          evidence_id: 'ev-pdf',
+          criterion_ids: ['AC-02'],
+          role: 'inspector',
+          environment: 'isolated',
+          reported_by: 'inspector:gpt-6.3-astra',
+          captured_at: '2026-12-26T10:05:00Z',
+          build_revision: 'rev-301',
+          source: { kind: 'jira_attachment', id: 'att-pdf', url: null },
+          access: { status: 'available', reason: null },
+          media: [{ kind: 'file', url: 'https://example.invalid/spec.pdf', caption: 'spec.pdf' }],
+        },
+        {
+          evidence_id: 'ev-zip',
+          criterion_ids: ['AC-03'],
+          role: 'inspector',
+          environment: 'isolated',
+          reported_by: 'inspector:gpt-6.3-astra',
+          captured_at: '2026-12-26T10:05:00Z',
+          build_revision: 'rev-301',
+          source: { kind: 'jira_attachment', id: 'att-zip', url: null },
+          access: { status: 'available', reason: null },
+          media: [{ kind: 'file', url: 'https://example.invalid/trace.zip', caption: 'trace.zip' }],
+        },
+      ],
+      findings: [
+        { criterion_id: 'AC-01', state: 'pass', basis: 'independent', verifier: 'inspector:gpt-6.3-astra', checked_at: '2026-12-26T10:06:00Z', evidence_ids: ['ev-rec'], note: 'ok' },
+        { criterion_id: 'AC-02', state: 'pass', basis: 'independent', verifier: 'inspector:gpt-6.3-astra', checked_at: '2026-12-26T10:06:00Z', evidence_ids: ['ev-pdf'], note: 'ok' },
+        { criterion_id: 'AC-03', state: 'pass', basis: 'independent', verifier: 'inspector:gpt-6.3-astra', checked_at: '2026-12-26T10:06:00Z', evidence_ids: ['ev-zip'], note: 'ok' },
+      ],
+    })
+    const src13 = new MemoryCardSource('live', [pkt13])
+    src13.listMedia = async () => [
+      { media_id: 'att-rec', card_key: 'DEMO-390', kind: 'attachment', filename: 'flow.mp4', mime_type: 'video/mp4', access: 'available', access_reason: null, poster_url: null, media_url: '/m/rec', duration_s: 3, size_bytes: mp4Bytes.length, captured_at: '2026-12-26T10:05:00Z', current: true },
+      { media_id: 'att-pdf', card_key: 'DEMO-390', kind: 'attachment', filename: 'spec.pdf', mime_type: 'application/pdf', access: 'available', access_reason: null, poster_url: null, media_url: '/m/pdf', duration_s: null, size_bytes: 20, captured_at: '2026-12-26T10:05:00Z', current: true },
+      { media_id: 'att-zip', card_key: 'DEMO-390', kind: 'attachment', filename: 'trace.zip', mime_type: 'application/zip', access: 'available', access_reason: null, poster_url: null, media_url: '/m/zip', duration_s: null, size_bytes: 20, captured_at: '2026-12-26T10:05:00Z', current: true },
+    ]
+    src13.openMedia = async (_t, id) => {
+      if (id === 'att-rec') return { status: 200, headers: { 'Content-Type': 'video/mp4' }, body: mp4Bytes, closedReason: null }
+      return { status: 200, headers: { 'Content-Type': 'application/octet-stream' }, body: Buffer.from('raw-binary'), closedReason: null }
+    }
+    const proof = await openSecondLookProof(src13, { id: 'p-390', key: 'DEMO-390', title: pkt13.card_title }, pkt13, { lockFilePath: join(dir, 'sl.lock') })
+    try {
+      expect(proof.images.length).toBeGreaterThanOrEqual(3)
+      expect(proof.images[0]?.timeS).toBe(0)
+      expect(proof.images.at(-1)?.timeS).toBeGreaterThan(2)
+      expect(proof.unopenedProof.map(u => u.filename)).toEqual(['spec.pdf', 'trace.zip'])
+
+      let promptSeen = ''
+      const sl = await runSecondLook(
+        { packet: pkt13, verdict: makeVerdict(pkt13), images: proof.images, unopenedProof: proof.unopenedProof },
+        {
+          invokeModel: async ({ prompt }) => {
+            promptSeen = prompt
+            return {
+              criteria: [
+                { criterion_id: 'AC-01', confirmed: true, note: 'Checked recording' },
+                { criterion_id: 'AC-02', confirmed: true, note: 'Claimed' },
+                { criterion_id: 'AC-03', confirmed: true, note: 'Claimed' },
+              ],
+              line_supported: true,
+              line_concern: null,
+              concerns: [],
+              summary: 'Partial',
+            }
+          },
+        },
+      )
+      expect(promptSeen).toContain('"time_s": 0')
+      expect(sl.criteria.find(c => c.criterion_id === 'AC-01')?.confirmed).toBe(true)
+      expect(sl.criteria.find(c => c.criterion_id === 'AC-02')?.note).toContain('spec.pdf')
+      expect(sl.criteria.find(c => c.criterion_id === 'AC-03')?.note).toContain('trace.zip')
+      expect(sl.criteria.find(c => c.criterion_id === 'AC-03')?.note).not.toContain('spec.pdf')
+    } finally {
+      proof.cleanup()
+    }
+
+    // Missing openMedia marks listed proof descriptors unopened
+    const srcNoReader: CardSource = {
+      kind: 'live',
+      label: null,
+      listReviewCards: src13.listReviewCards.bind(src13),
+      readPacket: src13.readPacket.bind(src13),
+      listMedia: src13.listMedia,
+    }
+    const closedProof = await openSecondLookProof(srcNoReader, { id: 'p-390', key: 'DEMO-390', title: pkt13.card_title }, pkt13)
+    expect(closedProof.unopenedProof).toHaveLength(3)
+    closedProof.cleanup()
+
+    // Point 14: Make Snip silences only its own packet_version; editing card triggers fresh review
+    const store14 = new TinsnipsStore(join(dir, 'pt14.sqlite'))
+    store14.saveSnipRequest({
+      card_key: 'DEMO-391',
+      review_cycle_id: 'rc-391-1',
+      result_version: 'rv-391-1',
+      packet_version: 'pkt-391-1',
+      operation_id: 'op-391-1',
+      requested_at: '2026-12-26T10:00:00Z',
+      state: 'preparing',
+    })
+    expect(store14.hasOwnActionOnPacket('DEMO-391', 'rc-391-1', 'pkt-391-1')).toBe(true)
+    expect(store14.hasOwnActionOnPacket('DEMO-391', 'rc-391-1', 'pkt-391-2')).toBe(false)
+    store14.close()
+  }, 60_000)
 })

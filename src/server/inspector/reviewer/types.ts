@@ -403,6 +403,7 @@ export interface OpenedImageAttachment {
   bytes: number
   path: string
   evidenceId: string
+  timeS?: number | null
 }
 
 export interface OpenedTextAttachment {
