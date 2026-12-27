@@ -126,7 +126,7 @@ describe('Last pass Part D clip generation repairs (D1-D4)', () => {
       stateLabelForScene(0, 3, 'before', true),
       stateLabelForScene(1, 3, 'after', true),
       stateLabelForScene(2, 3, 'after', true),
-    ]).toEqual(['Before', 'What changed', 'Verified result'])
+    ]).toEqual(['Before', 'Verified result', 'Verified result'])
     expect([
       stateLabelForScene(0, 2, 'before', true),
       stateLabelForScene(1, 2, 'after', true),

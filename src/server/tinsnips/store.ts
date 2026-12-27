@@ -663,7 +663,7 @@ export class TinsnipsStore {
       line: row.line,
       card_kind: row.card_kind,
       inspector_tokens: row.inspector_tokens_json ? JSON.parse(row.inspector_tokens_json) : null,
-      verdict: JSON.parse(row.verdict_json) as ReviewerVerdictRef,
+      verdict: JSON.parse(rewriteVerdictAttachmentLinksJson(row.card_key, row.verdict_json)) as ReviewerVerdictRef,
       second_look: row.second_look_json ? JSON.parse(row.second_look_json) as SecondLookResult : null,
     }
   }

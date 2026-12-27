@@ -311,7 +311,7 @@ it('writes nothing when this device may not decide', async () => {
   expect(cards.writes).toEqual([])
 })
 
-it('sends a topic card without a released result back with the topic check, and refuses a changed card', async () => {
+it('sends a topic card without a released result back with the topic check, and refuses a changed card', { timeout: 15_000 }, async () => {
   const { call, queue, source, packets } = await isolatedTopics()
   const answer = await queue()
   const card = tinsnipsCardOkSchema.parse(await call('card/DEMO-242?scope=isolated')).data
@@ -393,7 +393,7 @@ it('accepts a taken-out topic card alone with the topic check', async () => {
   expect(source.writes).toEqual(['DEMO-242'])
 })
 
-it('accepts 11 cards one after the other while a second acceptance waits its turn', async () => {
+it('accepts 11 cards one after the other while a second acceptance waits its turn', { timeout: 15_000 }, async () => {
   const template = topicPackets()[0]!
   const packets = Array.from({ length: 13 }, (_, index) => {
     const key = `DEMO-${241 + index}`

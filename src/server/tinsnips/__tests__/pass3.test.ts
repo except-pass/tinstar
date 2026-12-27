@@ -319,7 +319,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
       kind: 'inspector',
       cardKey: 'DEMO-301',
     })
-    expect(res.tokens).toEqual({ input: 321, output: 123, total: 444 })
+    expect(res.tokens).toEqual({ input: 321, output: 123, total: 444, measured: true })
     expect((res.output as ModelVerdictDraftInput).topic).toBe('Queue sorting')
   })
 
