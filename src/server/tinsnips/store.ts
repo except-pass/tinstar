@@ -339,6 +339,16 @@ export class TinsnipsStore {
     return Number(res.changes)
   }
 
+  hasNextDayFollowUps(): boolean {
+    const row = this.db.prepare(`
+      SELECT 1 AS found FROM intake_jobs
+      WHERE state = 'follow_up'
+        AND version_key IN (SELECT version_key FROM follow_ups WHERE kind = 'run_failed' AND resolved_at IS NULL)
+      LIMIT 1
+    `).get()
+    return Boolean(row)
+  }
+
   getIntakeSeen(cardKey: string): { card_key: string; last_edited: string | null; version_key: string; updated_at: string } | null {
     const row = this.db.prepare('SELECT card_key, last_edited, version_key, updated_at FROM intake_seen WHERE card_key = ?').get(cardKey) as
       | { card_key: string; last_edited: string | null; version_key: string; updated_at: string }
@@ -1125,6 +1135,11 @@ export class TinsnipsStore {
       ORDER BY next_retry_at ASC LIMIT 1
     `).get() as { next_retry_at: string } | undefined
     return row?.next_retry_at ?? null
+  }
+
+  hasWaitingQuotaClips(): boolean {
+    const row = this.db.prepare(`SELECT 1 AS found FROM clip_jobs WHERE state = 'waiting_quota' LIMIT 1`).get()
+    return Boolean(row)
   }
 
   markClipJobRunning(jobKey: string, nowIso = new Date().toISOString()) {

@@ -210,6 +210,14 @@ export class IntakeWorker {
       const clipGate = Math.max(clipRetryMs, globalPauseMs ?? nowMs)
       candidates.push(Math.max(clipGate, nowMs + 10))
     }
+    const d = new Date(nowMs)
+    const nextUtcDayMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1)
+    if (this.store.hasWaitingQuotaClips()) {
+      candidates.push(Math.max(nextUtcDayMs, globalPauseMs ?? nowMs, nowMs + 10))
+    }
+    if (this.options.reviewsEnabled !== false && this.store.hasNextDayFollowUps()) {
+      candidates.push(Math.max(nextUtcDayMs, globalPauseMs ?? nowMs, nowMs + 10))
+    }
     for (const fail of this.initialReadFailures.values()) {
       candidates.push(Math.max(fail.nextRetryAt, nowMs + 10))
     }
@@ -233,7 +241,11 @@ export class IntakeWorker {
       const cached = this.cachedPackets.get(cardKey)
       this.cachedPackets.delete(cardKey)
       const seen = this.store.getIntakeSeen(cardKey)
-      const seenTracked = Boolean(seen?.version_key && (this.store.intakeJob(seen.version_key) || this.store.intakeVerdict(seen.version_key)))
+      const seenJob = seen?.version_key ? this.store.intakeJob(seen.version_key) : null
+      const seenTracked = Boolean(
+        seen?.version_key
+        && ((seenJob && seenJob.state !== 'superseded') || this.store.intakeVerdict(seen.version_key)),
+      )
       if (!cached && seen && seenTracked && target.lastEdited && seen.last_edited === target.lastEdited) {
         continue
       }
@@ -257,7 +269,11 @@ export class IntakeWorker {
       this.initialReadFailures.delete(cardKey)
       const versionKey = intakeVersionKey(freshPacket)
       const sameVersionAsSeen = seen?.version_key === versionKey
-      const versionTracked = Boolean(this.store.intakeJob(versionKey) || this.store.intakeVerdict(versionKey))
+      const versionJob = this.store.intakeJob(versionKey)
+      const versionTracked = Boolean(
+        (versionJob && versionJob.state !== 'superseded')
+        || this.store.intakeVerdict(versionKey),
+      )
       this.store.saveIntakeSeen({
         cardKey,
         lastEdited: target.lastEdited ?? null,
@@ -620,6 +636,30 @@ export class IntakeWorker {
     this.options.onResult?.(job.card_key)
   }
 
+  private recordSupersedingPacket(
+    packet: ReviewPacket,
+    versionKey: string,
+    listedTarget: CardListResult['targets'][number],
+    nowIso: string,
+  ) {
+    this.store.saveIntakeSeen({
+      cardKey: packet.card_key,
+      lastEdited: listedTarget.lastEdited ?? null,
+      versionKey,
+      nowIso,
+    })
+    this.store.enqueueIntakeJob({
+      version_key: versionKey,
+      card_key: packet.card_key,
+      review_cycle_id: packet.review_cycle_id,
+      packet_version: packet.packet_version,
+      text_version: textVersion(packet),
+      comments_hash: commentsMarksHash(packet),
+      last_edited: listedTarget.lastEdited ?? null,
+      nowIso,
+    })
+  }
+
   private async processJob(job: IntakeJobRecord): Promise<void> {
     const listedTarget = this.latestTargets.get(job.card_key)
     if (!listedTarget) {
@@ -638,16 +678,7 @@ export class IntakeWorker {
       const packet = await this.source.readPacket(target)
       const latestVersion = intakeVersionKey(packet)
       if (latestVersion !== job.version_key) {
-        this.store.enqueueIntakeJob({
-          version_key: latestVersion,
-          card_key: packet.card_key,
-          review_cycle_id: packet.review_cycle_id,
-          packet_version: packet.packet_version,
-          text_version: textVersion(packet),
-          comments_hash: commentsMarksHash(packet),
-          last_edited: listedTarget?.lastEdited ?? null,
-          nowIso: new Date(this.nowMs()).toISOString(),
-        })
+        this.recordSupersedingPacket(packet, latestVersion, listedTarget, new Date(this.nowMs()).toISOString())
         return
       }
 
@@ -737,19 +768,11 @@ export class IntakeWorker {
         const afterFirst = await this.source.readPacket(target)
         const afterFirstKey = intakeVersionKey(afterFirst)
         if (afterFirstKey !== job.version_key) {
-          this.store.enqueueIntakeJob({
-            version_key: afterFirstKey,
-            card_key: afterFirst.card_key,
-            review_cycle_id: afterFirst.review_cycle_id,
-            packet_version: afterFirst.packet_version,
-            text_version: textVersion(afterFirst),
-            comments_hash: commentsMarksHash(afterFirst),
-            last_edited: listedTarget.lastEdited ?? null,
-            nowIso: new Date(this.nowMs()).toISOString(),
-          })
+          this.recordSupersedingPacket(afterFirst, afterFirstKey, listedTarget, new Date(this.nowMs()).toISOString())
           changedMidRun = true
         } else {
           // Run independent second look in fresh context reusing the opened proof files and comments.
+          let slUsageRecorded = false
           const secondOptions: RunSecondLookOptions = {
             modelCommand: this.options.modelCommand,
             invokeModel: this.options.invokeSecondLook,
@@ -757,6 +780,17 @@ export class IntakeWorker {
             topic: verdictWithTokens.topic ?? null,
             line: verdictWithTokens.line ?? null,
             recentComments: reviewerInput?.record?.comments,
+            onUsage: usage => {
+              slUsageRecorded = true
+              const recAt = new Date(this.nowMs()).toISOString()
+              this.store.recordAiUsage({
+                day: recAt.slice(0, 10),
+                cardKey: job.card_key,
+                kind: 'second_look',
+                tokens: usage,
+                recordedAt: recAt,
+              })
+            },
           }
           const facts = await readFactsSafe(this.source, target)
           secondLook = await runSecondLook({
@@ -770,28 +804,21 @@ export class IntakeWorker {
             images: slProof.images,
             unopenedProof: slProof.unopenedProof,
           }, secondOptions)
-          this.store.recordAiUsage({
-            day: secondLook.checked_at.slice(0, 10),
-            cardKey: job.card_key,
-            kind: 'second_look',
-            tokens: secondLook.tokens,
-            recordedAt: secondLook.checked_at,
-          })
+          if (!slUsageRecorded) {
+            this.store.recordAiUsage({
+              day: secondLook.checked_at.slice(0, 10),
+              cardKey: job.card_key,
+              kind: 'second_look',
+              tokens: secondLook.tokens,
+              recordedAt: secondLook.checked_at,
+            })
+          }
 
           // Check again whether the card changed while the second look ran.
           afterSecond = await this.source.readPacket(target)
           const afterSecondKey = intakeVersionKey(afterSecond)
           if (afterSecondKey !== job.version_key) {
-            this.store.enqueueIntakeJob({
-              version_key: afterSecondKey,
-              card_key: afterSecond.card_key,
-              review_cycle_id: afterSecond.review_cycle_id,
-              packet_version: afterSecond.packet_version,
-              text_version: textVersion(afterSecond),
-              comments_hash: commentsMarksHash(afterSecond),
-              last_edited: listedTarget.lastEdited ?? null,
-              nowIso: new Date(this.nowMs()).toISOString(),
-            })
+            this.recordSupersedingPacket(afterSecond, afterSecondKey, listedTarget, new Date(this.nowMs()).toISOString())
             changedMidRun = true
           }
         }

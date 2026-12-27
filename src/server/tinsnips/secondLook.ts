@@ -81,6 +81,7 @@ export interface RunSecondLookOptions {
   recentComments?: RawWorkComment[]
   topic?: string | null
   line?: string | null
+  onUsage?: (usage: TokenUsage) => void
 }
 
 const IMAGE_MIME = /^image\/(png|jpe?g|webp|gif)$/i
@@ -359,7 +360,15 @@ export async function runSecondLook(input: {
     total: Math.max(2, Math.ceil(prompt.length / 4) + 1),
     measured: false,
   }
-  const onUsage = (usage: TokenUsage) => { recordedTokens = usage }
+  let emittedUsage = false
+  const emitUsage = (usage: TokenUsage) => {
+    recordedTokens = usage
+    if (!emittedUsage) {
+      emittedUsage = true
+      options.onUsage?.(usage)
+    }
+  }
+  const onUsage = (usage: TokenUsage) => { emitUsage(usage) }
 
   const slImages = input.images ?? options.images
   const raw = options.invokeModel
@@ -385,8 +394,8 @@ export async function runSecondLook(input: {
       cardKey: input.packet.card_key,
       onUsage,
     }).then(res => {
-      if (recordedTokens.output <= 1) {
-        recordedTokens = res.tokens
+      if (!emittedUsage) {
+        emitUsage(res.tokens)
       }
       return res.output
     })

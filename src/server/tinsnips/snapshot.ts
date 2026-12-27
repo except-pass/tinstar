@@ -393,6 +393,7 @@ export class SnapshotKeeper {
     }).finally(finishInflight)
     this.inflight.set(scope, pending)
     this.early.set(scope, earlyPromise)
+    if (allowPartial) void pending.catch(() => {})
     return allowPartial ? earlyPromise : pending
   }
 

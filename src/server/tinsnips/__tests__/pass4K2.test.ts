@@ -466,6 +466,7 @@ describe('Part K2 server fixes', () => {
     const packets: ReviewPacket[] = []
     for (let i = 1; i <= 20; i++) {
       const key = `DEMO-K${210 + i}`
+      const base = makePacket(key, `Cold card ${i}`)
       const pkt = makePacket(key, `Cold card ${i}`, {
         evidence: [{
           evidence_id: `ev-${i}`,
@@ -479,6 +480,7 @@ describe('Part K2 server fixes', () => {
           access: { status: 'available', reason: null },
           media: [{ kind: 'image', url: `https://example.invalid/${i}.png`, caption: `shot-${i}.png` }],
         }],
+        findings: base.findings.map(f => ({ ...f, evidence_ids: [`ev-${i}`] })),
       })
       packets.push(pkt)
       if (i <= 16) {
