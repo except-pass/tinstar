@@ -981,6 +981,7 @@ function buildClipPlannerPrompt(input: {
     'Rules:',
     '1. Total spoken words across ALL sentences MUST be at most 40 words. Plain everyday English, no ticket IDs or URLs.',
     '2. Set side per sentence ("before", "after", or "none") ONLY when the image or card notes genuinely identify that file/time as before vs after. Never guess a before state.',
+    '   Every sentence MUST stand alone and name its version/side itself (for example "Before, ..." / "Now, ..." or "The earlier version ..." / "The new version ..."), because any surrounding sentence may be dropped. Never use a pronoun such as "It" alone as the subject referring back to another sentence.',
     '3. Every sentence MUST cite real proof on this card:',
     '   - For before_after: ONLY cite recordings (media_id + finite start_s & end_s inside duration) or pictures (media_id). No diagrams.',
     '   - For walkthrough: cite pictures (media_id), recordings (media_id + start_s/end_s), verbatim whole-line quotes from attached text or card text (quote), and optionally a simple explanation diagram (heading, 2-4 boxes, exact arrows between existing boxes). For a sequence of steps or a flow, prefer an Explanation diagram over a text quote.',
@@ -1021,8 +1022,8 @@ function buildClipVerifyPrompt(input: {
   return [
     'You are an independent verifier checking a proposed clip plan against the attached pictures, recording frames, and quotes.',
     'Rules:',
-    '1. For each sentence in sentences_to_check: set confirmed=true ONLY if every claim in text is directly visible in the cited picture/frame or stated in the cited quote without exaggeration or contradiction. Otherwise confirmed=false.',
-    '   If a "before" sentence adds an unverified detail not stated in its quote/visual, but a shorter plain sentence IS directly proven by that exact quote/visual, set confirmed=true, side_confirmed=true, and return that shorter proven sentence in verified_text (at most 20 words). Otherwise set verified_text=null. Never invent a claim outside the quote/visual.',
+    '1. For each sentence in sentences_to_check (in spoken order): set confirmed=true ONLY if every claim in text is directly visible in the cited picture/frame or stated in the cited quote without exaggeration or contradiction. Otherwise confirmed=false.',
+    '   When a sentence adds an unverified detail not stated in its quote/visual, OR when a proven sentence could be mistaken by a listener for the wrong version (such as starting with "It..." without naming the version), if the core claim IS directly proven by that exact quote/visual, set confirmed=true, side_confirmed=true, and return the proven claim with its version/side explicitly named in verified_text (at most 20 words). Otherwise set verified_text=null. Never invent a claim outside the quote/visual.',
     '2. If claimed_side is "before" or "after": set side_confirmed=true ONLY if the cited visual or the card words about that file confirm it actually shows before vs after. Otherwise side_confirmed=false.',
     '3. Inspect EVERY cited picture/frame for customer private data (customer names, street/postal addresses, email addresses, phone numbers, or hardware serial numbers). Put any media_id showing such private data in private_data_media_ids.',
     '',
@@ -1287,14 +1288,14 @@ export async function runClipJobForCard(input: {
           continue
         }
         let nextText = s.text
-        if (s.side === 'before' && check.side_confirmed && typeof check.verified_text === 'string' && check.verified_text.trim()) {
-          const shortened = cleanSentence(check.verified_text)
-          const wc = wordCount(shortened)
+        if ((s.side === 'none' || check.side_confirmed) && typeof check.verified_text === 'string' && check.verified_text.trim()) {
+          const rewritten = cleanSentence(check.verified_text)
+          const wc = wordCount(rewritten)
           if (wc < 3 || wc > 22 || keptWords + wc > MAX_SPOKEN_WORDS) {
-            dropReasons.push(check.note ?? 'Shortened before sentence exceeded length limits.')
+            dropReasons.push(check.note ?? 'Verified sentence exceeded length limits.')
             continue
           }
-          nextText = shortened
+          nextText = rewritten
         }
         keptWords += wordCount(nextText)
         finalKept.push({
