@@ -507,9 +507,67 @@ export async function buildQueueAnswer(input: {
     const skip = packet && input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
     const skipped = Boolean(skip)
     const rv = resultVersion(verdict, input.open?.[target.key])
-    const snipReq = packet && ranked.verdict_currency !== 'stale'
+    const intakeJob = !intakeRecord && !topicEntry && !releasedResult
+      ? input.store.latestIntakeJob(target.key)
+      : null
+    let snipReq = packet && ranked.verdict_currency !== 'stale'
       ? input.store.snipRequest(target.key, packet.review_cycle_id, rv)
       : null
+    const preparingInCycle = packet && !snipReq && !topicEntry && !releasedResult && !topicCopy
+      ? input.store.preparingSnipInCycle(target.key, packet.review_cycle_id)
+      : null
+    if (packet && preparingInCycle && intakeRecord && ranked.verdict_currency === 'current') {
+      const preRule = evaluateBulkRule({
+        packet,
+        readStatus,
+        readComplete: !failed && readComplete(packet, hold, facts, input.source),
+        hold,
+        verdict,
+        secondLook: intakeRecord.second_look,
+        skip: skip || null,
+        snipState: null,
+        priorSnipRequested: input.store.hasSnipInCycle(target.key, packet.review_cycle_id),
+        openPointDecision: input.open?.[target.key]
+          ? openDecision(packet, verdict, input.open[target.key], hold?.text ?? null, intakeRecord.second_look)
+          : null,
+      })
+      if (preRule.bucket !== 'follow_up' && preRule.bucket !== 'in_work') {
+        const carried = input.store.carryForwardPreparingSnip({
+          card_key: target.key,
+          review_cycle_id: packet.review_cycle_id,
+          new_result_version: rv,
+          packet_version: packet.packet_version,
+        })
+        if (carried && !cardHasClip) {
+          const existingJob = input.store.clipJob(input.store.clipJobKey(target.key, packet.review_cycle_id, packet.packet_version, rv))
+          if (!existingJob || existingJob.state === 'written_fallback') {
+            input.store.enqueueClipJob({
+              card_key: target.key,
+              review_cycle_id: packet.review_cycle_id,
+              packet_version: packet.packet_version,
+              result_version: rv,
+              priority: 1,
+            })
+          }
+        }
+        snipReq = input.store.snipRequest(target.key, packet.review_cycle_id, rv)
+      }
+    }
+    const latestIntakeForCard = preparingInCycle && !intakeRecord
+      ? input.store.latestIntakeVerdictForCard(target.key)
+      : null
+    const openFollowUp = latestIntakeForCard
+      ? input.store.hasOpenFollowUpForVersion(target.key, latestIntakeForCard.version_key)
+      : false
+    const notes = packet?.coverage_notes as { attachments_status?: string; comments_complete?: boolean } | undefined
+    const showPendingPreparing = Boolean(
+      preparingInCycle && !snipReq && !intakeRecord
+      && !failed && packet && !packet.read_failed
+      && readComplete(packet, hold, facts, input.source)
+      && notes?.comments_complete !== false
+      && (notes?.attachments_status === undefined || notes.attachments_status === 'available')
+      && intakeJob?.state !== 'follow_up' && !openFollowUp,
+    )
     if (snipReq && snipReq.state === 'preparing' && cardHasClip) {
       input.store.markSnipReady(target.key, snipReq.review_cycle_id, rv)
     }
@@ -521,17 +579,17 @@ export async function buildQueueAnswer(input: {
         || (!cardHasClip && queueChapters.some(item => item.fallback_reason === 'stale_build'))),
     )
     const effectiveSnipReq = staleSnip ? null : snipReq
-    const snipState = effectiveSnipReq ? (cardHasClip ? 'ready' : effectiveSnipReq.state) : null
+    const snipState = showPendingPreparing ? 'preparing' : effectiveSnipReq ? (cardHasClip ? 'ready' : effectiveSnipReq.state) : null
     const priorSnip = Boolean(packet && ranked.verdict_currency === 'current' && input.store.hasSnipInCycle(target.key, packet.review_cycle_id))
     const clipJob = packet ? input.store.clipJobForVersion(target.key, packet.review_cycle_id, rv) : null
-    const fallbackPrev = packet && effectiveSnipReq?.state !== 'fallback' && !staleSnip
+    const fallbackPrev = packet && effectiveSnipReq?.state !== 'fallback' && !staleSnip && effectiveSnipReq?.state !== 'preparing' && !showPendingPreparing
       ? input.store.latestFallbackClip(target.key, packet.review_cycle_id)
       : null
     const changedAfterFallback = Boolean(
       packet && fallbackPrev && (!intakeRecord || ranked.verdict_currency !== 'current')
       && (ranked.verdict_currency === 'stale' || fallbackPrev.packet_version !== packet.packet_version),
     )
-    const fallbackLine = staleSnip
+    const fallbackLine = staleSnip || showPendingPreparing
       ? null
       : effectiveSnipReq?.state === 'fallback'
         ? (effectiveSnipReq.fallback_line ?? clipJob?.fallback_line ?? null)
@@ -542,9 +600,6 @@ export async function buildQueueAnswer(input: {
             : null
     const savedLine = (latest as (ReviewerVerdictRef & { line?: string }) | null)?.line ?? null
     const plainFallbackTitle = changedAfterFallback ? (topicEntry?.line ?? savedLine ?? null) : null
-    const intakeJob = !intakeRecord && !topicEntry && !releasedResult
-      ? input.store.latestIntakeJob(target.key)
-      : null
     const intakeRule = intakeRecord
       ? evaluateBulkRule({
         packet,

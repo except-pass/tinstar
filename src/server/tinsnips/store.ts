@@ -617,24 +617,22 @@ export class TinsnipsStore {
     return true
   }
 
-  intakeVerdict(versionKey: string): IntakeVerdictRecord | null {
-    const row = this.db.prepare('SELECT * FROM intake_verdicts WHERE version_key = ?').get(versionKey) as {
-      version_key: string
-      card_key: string
-      review_cycle_id: string
-      packet_version: string
-      text_version: string
-      comments_hash: string
-      logged_at: string
-      model: string
-      topic: string | null
-      line: string | null
-      card_kind: 'visual' | 'hard' | 'simple' | null
-      inspector_tokens_json: string | null
-      verdict_json: string
-      second_look_json: string | null
-    } | undefined
-    if (!row) return null
+  private parseIntakeVerdictRow(row: {
+    version_key: string
+    card_key: string
+    review_cycle_id: string
+    packet_version: string
+    text_version: string
+    comments_hash: string
+    logged_at: string
+    model: string
+    topic: string | null
+    line: string | null
+    card_kind: 'visual' | 'hard' | 'simple' | null
+    inspector_tokens_json: string | null
+    verdict_json: string
+    second_look_json: string | null
+  }): IntakeVerdictRecord {
     return {
       version_key: row.version_key,
       card_key: row.card_key,
@@ -651,6 +649,32 @@ export class TinsnipsStore {
       verdict: JSON.parse(row.verdict_json) as ReviewerVerdictRef,
       second_look: row.second_look_json ? JSON.parse(row.second_look_json) as SecondLookResult : null,
     }
+  }
+
+  intakeVerdict(versionKey: string): IntakeVerdictRecord | null {
+    const row = this.db.prepare('SELECT * FROM intake_verdicts WHERE version_key = ?').get(versionKey) as Parameters<TinsnipsStore['parseIntakeVerdictRow']>[0] | undefined
+    return row ? this.parseIntakeVerdictRow(row) : null
+  }
+
+  latestIntakeVerdictForCard(cardKey: string): IntakeVerdictRecord | null {
+    const row = this.db.prepare(`
+      SELECT * FROM intake_verdicts WHERE card_key = ? ORDER BY logged_at DESC, rowid DESC LIMIT 1
+    `).get(cardKey) as Parameters<TinsnipsStore['parseIntakeVerdictRow']>[0] | undefined
+    return row ? this.parseIntakeVerdictRow(row) : null
+  }
+
+  hasOpenFollowUpForVersion(cardKey: string, versionKey: string): boolean {
+    const row = this.db.prepare(`
+      SELECT 1 AS found FROM follow_ups WHERE card_key = ? AND version_key = ? AND resolved_at IS NULL LIMIT 1
+    `).get(cardKey, versionKey) as { found: number } | undefined
+    return Boolean(row?.found)
+  }
+
+  hasActiveIntakeJob(cardKey: string): boolean {
+    const row = this.db.prepare(`
+      SELECT 1 AS found FROM intake_jobs WHERE card_key = ? AND state IN ('queued', 'running', 'retry_wait') LIMIT 1
+    `).get(cardKey) as { found: number } | undefined
+    return Boolean(row?.found)
   }
 
   intakeVerdictForPacket(packet: ReviewPacket): IntakeVerdictRecord | null {
@@ -798,6 +822,87 @@ export class TinsnipsStore {
   closeSnipRequest(cardKey: string, reviewCycleId: string) {
     this.db.prepare(`
       DELETE FROM snip_requests WHERE card_key = ? AND review_cycle_id = ? AND state = 'preparing'
+    `).run(cardKey, reviewCycleId)
+  }
+
+  private reconcileFulfilledPreparingSnip(row: TinsnipsSnipAnswer & { packet_version?: string | null; fallback_line?: string | null }): boolean {
+    const job = this.clipJobForVersion(row.card_key, row.review_cycle_id, row.result_version)
+    if (job?.state === 'completed') {
+      this.markSnipReady(row.card_key, row.review_cycle_id, row.result_version, 'ready')
+      return true
+    }
+    if (job?.state === 'written_fallback') {
+      this.markSnipFallback(row.card_key, row.review_cycle_id, row.result_version, job.fallback_line ?? 'A clip could not be made for this change.')
+      return true
+    }
+    if (row.packet_version) {
+      const hasClipChapter = this.chapters(row.card_key, row.packet_version)
+        .some(ch => Boolean((ch as { media_url?: string | null }).media_url))
+      if (hasClipChapter) {
+        this.markSnipReady(row.card_key, row.review_cycle_id, row.result_version, 'ready')
+        return true
+      }
+    }
+    return false
+  }
+
+  preparingSnipInCycle(cardKey: string, reviewCycleId: string): (TinsnipsSnipAnswer & { packet_version?: string | null; fallback_line?: string | null }) | null {
+    const row = this.db.prepare(`
+      SELECT card_key, review_cycle_id, result_version, packet_version, operation_id, requested_at, state, fallback_line
+      FROM snip_requests WHERE card_key = ? AND review_cycle_id = ? AND state = 'preparing'
+      ORDER BY requested_at DESC, rowid DESC LIMIT 1
+    `).get(cardKey, reviewCycleId) as (TinsnipsSnipAnswer & { packet_version?: string | null; fallback_line?: string | null }) | undefined
+    if (!row) return null
+    if (this.reconcileFulfilledPreparingSnip(row)) return null
+    return row
+  }
+
+  listPreparingSnips(): Array<TinsnipsSnipAnswer & { packet_version?: string | null; fallback_line?: string | null }> {
+    const rows = this.db.prepare(`
+      SELECT card_key, review_cycle_id, result_version, packet_version, operation_id, requested_at, state, fallback_line
+      FROM snip_requests WHERE state = 'preparing' ORDER BY requested_at ASC, rowid ASC
+    `).all() as Array<TinsnipsSnipAnswer & { packet_version?: string | null; fallback_line?: string | null }>
+    return rows.filter(row => !this.reconcileFulfilledPreparingSnip(row))
+  }
+
+  /** Moves an unfulfilled Make Snip request in the same cycle to the new result version without duplicating it. */
+  carryForwardPreparingSnip(input: {
+    card_key: string
+    review_cycle_id: string
+    new_result_version: string
+    packet_version: string
+  }): TinsnipsSnipAnswer | null {
+    const prep = this.preparingSnipInCycle(input.card_key, input.review_cycle_id)
+    if (!prep) return null
+    this.db.prepare(`
+      DELETE FROM clip_jobs
+      WHERE card_key = ? AND review_cycle_id = ? AND state IN ('queued', 'waiting_quota')
+        AND NOT (packet_version = ? AND result_version = ?)
+    `).run(input.card_key, input.review_cycle_id, input.packet_version, input.new_result_version)
+    const existingNew = this.snipRequest(input.card_key, input.review_cycle_id, input.new_result_version)
+    if (!existingNew) {
+      this.db.prepare(`
+        UPDATE snip_requests
+        SET result_version = ?, packet_version = ?, fallback_line = NULL
+        WHERE card_key = ? AND review_cycle_id = ? AND result_version = ? AND state = 'preparing'
+      `).run(input.new_result_version, input.packet_version, input.card_key, input.review_cycle_id, prep.result_version)
+      return this.snipRequest(input.card_key, input.review_cycle_id, input.new_result_version)
+    }
+    if (existingNew.state === 'preparing') {
+      this.db.prepare(`
+        UPDATE snip_requests
+        SET packet_version = ?, fallback_line = NULL
+        WHERE card_key = ? AND review_cycle_id = ? AND result_version = ? AND state = 'preparing'
+      `).run(input.packet_version, input.card_key, input.review_cycle_id, input.new_result_version)
+      return this.snipRequest(input.card_key, input.review_cycle_id, input.new_result_version)
+    }
+    return null
+  }
+
+  dropPendingClipJobsInCycle(cardKey: string, reviewCycleId: string) {
+    this.db.prepare(`
+      DELETE FROM clip_jobs
+      WHERE card_key = ? AND review_cycle_id = ? AND state IN ('queued', 'waiting_quota')
     `).run(cardKey, reviewCycleId)
   }
 

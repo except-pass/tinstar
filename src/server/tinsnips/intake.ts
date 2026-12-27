@@ -89,6 +89,7 @@ export class IntakeWorker {
     const nowIso = new Date(this.nowMs()).toISOString()
     this.store.resetRunningIntakeJobs(nowIso)
     this.store.resetRunningClipJobs(nowIso)
+    this.recoverPreparingSnips(nowIso)
     const root = options.root ?? getConfigRoot()
     this.chapters = options.chapters ?? new ChapterService({ dir: `${root}/tinsnips/chapters`, speak: options.speak, clipJobs: options.clipJobs })
   }
@@ -230,7 +231,66 @@ export class IntakeWorker {
       })
       if (inserted) enqueued++
     }
+    this.recoverPreparingSnips(nowIso)
     return enqueued
+  }
+
+  /** Reconciles still-preparing Make Snip requests that already have a completed showable intake verdict without a clip job. */
+  recoverPreparingSnips(nowIso = new Date(this.nowMs()).toISOString()): number {
+    if (this.options.reviewsEnabled === false) return 0
+    const root = this.options.root ?? getConfigRoot()
+    const openReleases = this.source.kind === 'live' ? readReleases(root).open : undefined
+    let recovered = 0
+    for (const prep of this.store.listPreparingSnips()) {
+      if (this.store.hasActiveIntakeJob(prep.card_key)) continue
+      const intakeV = this.store.latestIntakeVerdictForCard(prep.card_key)
+      if (!intakeV) continue
+      if (intakeV.review_cycle_id !== prep.review_cycle_id) {
+        this.store.closeSnipRequest(prep.card_key, prep.review_cycle_id)
+        continue
+      }
+      const latestJob = this.store.latestIntakeJob(prep.card_key)
+      if (
+        latestJob?.state === 'follow_up'
+        || this.store.hasOpenFollowUpForVersion(prep.card_key, intakeV.version_key)
+        || !intakeV.second_look
+      ) {
+        this.store.dropPendingClipJobsInCycle(prep.card_key, prep.review_cycle_id)
+        continue
+      }
+      const targetRv = resultVersion(intakeV.verdict, openReleases?.[prep.card_key])
+      const existingKey = this.store.clipJobKey(prep.card_key, prep.review_cycle_id, intakeV.packet_version, targetRv)
+      const existingJob = this.store.clipJob(existingKey)
+      const moved = this.store.carryForwardPreparingSnip({
+        card_key: prep.card_key,
+        review_cycle_id: prep.review_cycle_id,
+        new_result_version: targetRv,
+        packet_version: intakeV.packet_version,
+      })
+      if (!moved) continue
+      if (existingJob?.state === 'completed') {
+        this.store.markSnipReady(prep.card_key, prep.review_cycle_id, targetRv, 'ready')
+        recovered++
+        continue
+      }
+      if (existingJob?.state === 'written_fallback') {
+        this.store.markSnipFallback(prep.card_key, prep.review_cycle_id, targetRv, existingJob.fallback_line ?? 'A clip could not be made for this change.')
+        recovered++
+        continue
+      }
+      if (prep.result_version !== targetRv || !existingJob) {
+        this.store.enqueueClipJob({
+          card_key: prep.card_key,
+          review_cycle_id: prep.review_cycle_id,
+          packet_version: intakeV.packet_version,
+          result_version: targetRv,
+          priority: 1,
+          nowIso,
+        })
+        recovered++
+      }
+    }
+    return recovered
   }
 
   private reviewsPerHourLimit(): number {
@@ -355,6 +415,16 @@ export class IntakeWorker {
     const initialVerdict = intakeRec?.verdict ?? this.store.latestVerdict(packet.card_key, target.id)
     const initialOpen = this.source.kind === 'live' ? readReleases(root).open[target.key] : undefined
     const initialRv = resultVersion(initialVerdict, initialOpen)
+    const initialVersionKey = intakeVersionKey(packet)
+    const initialIsIntake = Boolean(initialVerdict && this.store.isIntakeVerdict(job.card_key, initialVerdict.logged_at))
+    const staleForIntake = this.options.reviewsEnabled !== false
+      && !intakeRec
+      && (initialIsIntake || this.store.hasActiveIntakeJob(job.card_key))
+    const followUpForPacket = Boolean(
+      intakeRec
+      && this.store.hasOpenFollowUpForVersion(job.card_key, intakeRec.version_key)
+      && this.store.preparingSnipInCycle(job.card_key, job.review_cycle_id),
+    )
     const enforceExactJobRv = job.result_version === initialRv
     let lastCheckReadFailed = false
     let latestObservedPacket: ReviewPacket | null = null
@@ -365,6 +435,9 @@ export class IntakeWorker {
         lastCheckReadFailed = false
         latestObservedPacket = curPacket
         if (curPacket.review_cycle_id !== job.review_cycle_id || curPacket.packet_version !== job.packet_version) {
+          return false
+        }
+        if (this.options.reviewsEnabled !== false && intakeVersionKey(curPacket) !== initialVersionKey) {
           return false
         }
         const curIntake = this.store.intakeVerdictForPacket(curPacket)
@@ -378,11 +451,11 @@ export class IntakeWorker {
       }
     }
 
-    if (packet.review_cycle_id !== job.review_cycle_id || packet.packet_version !== job.packet_version) {
+    if (packet.review_cycle_id !== job.review_cycle_id || packet.packet_version !== job.packet_version || staleForIntake || followUpForPacket) {
       this.store.dropClipJob(job.job_key)
       if (packet.review_cycle_id !== job.review_cycle_id) {
         this.store.closeSnipRequest(job.card_key, job.review_cycle_id)
-      } else {
+      } else if (this.options.reviewsEnabled === false || intakeRec) {
         requeueForSameRoundChange(packet)
       }
       this.options.onResult?.(job.card_key)
@@ -436,8 +509,10 @@ export class IntakeWorker {
       const cur = latestObservedPacket ?? await this.source.readPacket(target).catch(() => null)
       if (cur && cur.review_cycle_id !== job.review_cycle_id) {
         this.store.closeSnipRequest(job.card_key, job.review_cycle_id)
-      } else if (cur && cur.review_cycle_id === job.review_cycle_id && cur.packet_version !== job.packet_version) {
-        requeueForSameRoundChange(cur)
+      } else if (cur && cur.review_cycle_id === job.review_cycle_id && (cur.packet_version !== job.packet_version || (this.options.reviewsEnabled !== false && intakeVersionKey(cur) !== initialVersionKey))) {
+        if (this.options.reviewsEnabled === false || Boolean(this.store.intakeVerdictForPacket(cur))) {
+          requeueForSameRoundChange(cur)
+        }
       }
       this.options.onResult?.(job.card_key)
       return
@@ -540,6 +615,7 @@ export class IntakeWorker {
           followUp: { kind: 'unreadable', reason: 'The card could not be read completely.' },
           nowIso: new Date(this.nowMs()).toISOString(),
         })
+        this.store.dropPendingClipJobsInCycle(packet.card_key, packet.review_cycle_id)
         this.options.onResult?.(job.card_key)
         return
       }
@@ -692,16 +768,31 @@ export class IntakeWorker {
         nowIso: new Date(this.nowMs()).toISOString(),
       })
       if (saved) {
+        const nowIso = new Date(this.nowMs()).toISOString()
+        const root = this.options.root ?? getConfigRoot()
+        const openRelease = this.source.kind === 'live' ? readReleases(root).open[afterSecond.card_key] : undefined
+        const rv = resultVersion(rawVerdict, openRelease)
+        const showable = classification.bucket !== 'follow_up' && classification.bucket !== 'in_work'
+        const carriedSnip = showable
+          ? this.store.carryForwardPreparingSnip({
+            card_key: afterSecond.card_key,
+            review_cycle_id: afterSecond.review_cycle_id,
+            new_result_version: rv,
+            packet_version: afterSecond.packet_version,
+          })
+          : null
+        if (!showable && this.store.preparingSnipInCycle(afterSecond.card_key, afterSecond.review_cycle_id)) {
+          this.store.dropPendingClipJobsInCycle(afterSecond.card_key, afterSecond.review_cycle_id)
+        }
         const verdictKind = (rawVerdict as ReviewerVerdictRef & { card_kind?: 'visual' | 'hard' | 'simple' }).card_kind
-        if (classification.bucket !== 'follow_up' && (verdictKind === 'visual' || verdictKind === 'hard')) {
-          const rv = resultVersion(rawVerdict, undefined)
+        if (showable && (carriedSnip || verdictKind === 'visual' || verdictKind === 'hard')) {
           this.store.enqueueClipJob({
             card_key: afterSecond.card_key,
             review_cycle_id: afterSecond.review_cycle_id,
             packet_version: afterSecond.packet_version,
             result_version: rv,
-            priority: 0,
-            nowIso: new Date(this.nowMs()).toISOString(),
+            priority: carriedSnip ? 1 : 0,
+            nowIso,
           })
         }
         this.options.onResult?.(job.card_key)

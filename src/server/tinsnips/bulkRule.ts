@@ -136,12 +136,6 @@ export function secondLookPassed(
 export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
   const { packet, hold, verdict, secondLook, skip, snipState } = input
 
-  if (snipState === 'preparing') {
-    return { bucket: 'preparing', eligible: false, destination: null, followUp: null }
-  }
-  if (skip?.path === 'later') {
-    return { bucket: 'skipped', eligible: false, destination: null, followUp: null }
-  }
   if (input.intakeFailedReason) {
     return {
       bucket: 'follow_up',
@@ -149,6 +143,12 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
       destination: null,
       followUp: { kind: 'run_failed', reason: oneSentence(input.intakeFailedReason, 'Review did not finish after three retries.') },
     }
+  }
+  if (snipState === 'preparing') {
+    return { bucket: 'preparing', eligible: false, destination: null, followUp: null }
+  }
+  if (skip?.path === 'later') {
+    return { bucket: 'skipped', eligible: false, destination: null, followUp: null }
   }
   if (input.inWork && !verdict) {
     return { bucket: 'in_work', eligible: false, destination: null, followUp: null }
@@ -202,19 +202,6 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
         kind: 'missing_proof',
         reason: 'The card changed after review and needs a current check.',
       },
-    }
-  }
-
-  // Snip ready, written fallback, or prior Snip in cycle -> stays out of Bulk and in Individual until decided
-  if (snipState === 'ready' || snipState === 'fallback' || input.priorSnipRequested) {
-    return {
-      bucket: 'individual',
-      eligible: false,
-      destination: approvalDestination(verdict.recommendation.destination) as 'Done' | 'Waiting for Prod Release' | null,
-      ownerQuestion: verdict.recommendation.remaining_question ?? null,
-      openText: null,
-      reason: null,
-      followUp: null,
     }
   }
 
@@ -292,7 +279,7 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
     }
   }
 
-  // Blocker/waiting hold without owner decision -> follow-up, never Bulk.
+  // Hold/blocker without owner decision -> follow-up, never Bulk or Individual.
   if (holdBlocking) {
     return {
       bucket: 'follow_up',
@@ -302,6 +289,19 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
         kind: 'hold',
         reason: withQuestionSuffix(oneSentence(hold?.text, 'The card is on hold and cannot move yet.')),
       },
+    }
+  }
+
+  // Snip ready, written fallback, or prior Snip in cycle -> stays out of Bulk and in Individual until decided
+  if (snipState === 'ready' || snipState === 'fallback' || input.priorSnipRequested) {
+    return {
+      bucket: 'individual',
+      eligible: false,
+      destination: approvalDestination(verdict.recommendation.destination) as 'Done' | 'Waiting for Prod Release' | null,
+      ownerQuestion: verdict.recommendation.remaining_question ?? null,
+      openText: null,
+      reason: null,
+      followUp: null,
     }
   }
 
