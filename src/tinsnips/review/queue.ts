@@ -23,55 +23,17 @@ export function topicVisual(name: string): { icon: ProtoIconId; color: string } 
   return { icon: 'shield', color: '#abb4c2' }
 }
 
-/** Bulk = server topics AND ready, eligible recommended cards that carry a topic. */
+/** Bulk = authoritative topic groups returned by the server. */
 export function bulkGroups(answer: QueueAnswer): TopicGroup[] {
-  const seen = new Set<string>()
   const groups: TopicGroup[] = []
-  const byName = new Map<string, TopicGroup>()
-
   for (const group of answer.topics ?? []) {
-    const cards: TopicCard[] = group.cards.map(card => {
-      seen.add(card.id)
-      return { ...card, purpose: card.purpose ?? 'topic' }
-    })
+    const cards: TopicCard[] = group.cards
+      .filter(card => !answer.cards.some(row => row.id === card.id && row.snipState))
+      .map(card => ({ ...card, purpose: card.purpose ?? 'topic' }))
     if (!cards.length) continue
-    const next: TopicGroup = { name: group.name, cards, ...(group.reading ? { reading: group.reading } : {}) }
-    byName.set(group.name, next)
-    groups.push(next)
+    groups.push({ name: group.name, cards, ...(group.reading ? { reading: group.reading } : {}) })
   }
-
-  for (const card of answer.cards) {
-    if (seen.has(card.id)) continue
-    if (card.snipState) continue
-    if (card.group !== 'recommended' || !card.batchEligible || !card.topic) continue
-    if (card.destination !== 'Done' && card.destination !== 'Waiting for Prod Release') continue
-    seen.add(card.id)
-    const entry: TopicCard = {
-      id: card.id,
-      title: card.title,
-      line: card.preparedTitle ?? card.title,
-      destination: card.destination,
-      cardUrl: card.cardUrl,
-      liveActionAllowed: card.liveActionAllowed,
-      reviewCycleId: card.reviewCycleId,
-      packetVersion: card.packetVersion,
-      textVersion: card.textVersion,
-      resultVersion: card.resultVersion,
-      commentMarks: card.commentMarks,
-      verdictAt: card.verdictAt ?? null,
-      ownerQuestion: card.ownerQuestion ?? null,
-      purpose: 'batch',
-    }
-    const existing = byName.get(card.topic)
-    if (existing) existing.cards.push(entry)
-    else {
-      const created: TopicGroup = { name: card.topic, cards: [entry] }
-      byName.set(card.topic, created)
-      groups.push(created)
-    }
-  }
-
-  return groups.filter(group => group.cards.length > 0)
+  return groups
 }
 
 /** Individual = taken-out cards, finished Snips, non-bulk single cards, then skipped cards at the end. */
@@ -110,11 +72,12 @@ export function preparingCards(answer: QueueAnswer): QueueCard[] {
 
 export function reviewFlow(answer: QueueAnswer, id: string): QueueCard[] {
   if (answer.takenOut?.some(card => card.id === id)) return answer.takenOut
-  const row = answer.cards.find(card => card.id === id && (!card.topic || card.snipState === 'ready' || card.snipState === 'fallback'))
+  const bulkIds = new Set(bulkGroups(answer).flatMap(group => group.cards.map(card => card.id)))
+  const row = answer.cards.find(card => card.id === id && (!bulkIds.has(card.id) || card.snipState === 'ready' || card.snipState === 'fallback'))
   if (!row) return []
   if (row.group === 'skipped') return [row]
   if (row.group === 'gathering') return [row]
-  const singles = answer.cards.filter(card => !card.topic && card.snipState !== 'preparing')
+  const singles = answer.cards.filter(card => !bulkIds.has(card.id) && card.snipState !== 'preparing')
   if (row.group === 'needs_input') return needsInput(singles)
   return row.batchEligible ? recommended(singles) : [row]
 }

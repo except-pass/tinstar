@@ -52,6 +52,10 @@ function isValidQueueAnswer(value: unknown, sample: boolean): value is QueueAnsw
   return typeof value.liveActionsEnabled === 'boolean'
 }
 
+export function clearCachedQueue(sample: boolean): void {
+  dropCachedQueue(sample)
+}
+
 function dropCachedQueue(sample: boolean) {
   try {
     localStorage.removeItem(cacheKey(sample))

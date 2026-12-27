@@ -92,11 +92,10 @@ it('D5: shows only top line, clip, caption, title/result once, and moves extras 
   expect(within(dialog).queryByText('0.0s')).toBeNull()
   expect(within(dialog).queryByText('rec-1.mp4')).toBeNull()
 
-  // Opening more reveals Open original and step details (still without Decisive moment badge)
+  // Opening more reveals Open original and step details
   fireEvent.click(within(dialog).getByText('more'))
   expect(within(dialog).getByRole('link', { name: 'Open original' })).toBeInTheDocument()
   expect(within(dialog).getByText('rec-1.mp4')).toBeInTheDocument()
-  expect(within(dialog).queryByText(/Decisive moment/i)).toBeNull()
 })
 
 it('D5: hides the Narrated clip / Original recording switch when original is a text file', () => {

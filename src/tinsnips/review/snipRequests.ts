@@ -13,6 +13,7 @@ export interface SnipRequestEntry {
   liveActionAllowed: boolean
   area: string
   topic?: string | null
+  confirmed?: boolean
 }
 
 const storeKey = (sample: boolean) => sample ? 'tinsnips.snipRequests.sample' : 'tinsnips.snipRequests'

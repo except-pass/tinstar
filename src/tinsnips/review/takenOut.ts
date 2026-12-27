@@ -30,9 +30,7 @@ export const topicCard = (answer: QueueAnswer | null, id: string | undefined): T
 export function stillTakenOut(taken: TakenOut, answer: QueueAnswer): TakenOut {
   return Object.fromEntries(Object.entries(taken).filter(([id, saved]) => {
     const card = topicCard(answer, id)
-    if (card) return same(card, saved)
-    const row = answer.cards.find(item => item.id === id && item.topic && item.group === 'recommended' && item.batchEligible)
-    return Boolean(row && same({ textVersion: row.textVersion, line: row.preparedTitle ?? row.title, destination: row.destination }, saved))
+    return Boolean(card && same(card, saved))
   }))
 }
 
@@ -55,22 +53,16 @@ export function withTakenOut(answer: QueueAnswer, taken: TakenOut): QueueAnswer 
     return false
   }) })).filter(group => group.cards.length || group.reading)
   const cards = answer.cards.map(card => {
-    if (!taken[card.id]) return card
-    if (!takenIds.has(card.id) && card.topic && card.group === 'recommended' && card.batchEligible
-      && same({ textVersion: card.textVersion, line: card.preparedTitle ?? card.title, destination: card.destination }, taken[card.id])) {
-      takenIds.add(card.id)
-      takenOut.push({
-        ...card,
-        title: taken[card.id]!.line,
-        line: taken[card.id]!.line,
-        group: 'needs_input',
-        batchEligible: false,
-        topic: null,
-        topicName: card.topicName ?? card.topic ?? undefined,
-      })
-      return { ...card, title: taken[card.id]!.line, topic: null, batchEligible: false }
+    if (!takenIds.has(card.id)) return card
+    return {
+      ...card,
+      title: taken[card.id]!.line,
+      line: taken[card.id]!.line,
+      group: 'needs_input' as const,
+      batchEligible: false,
+      topic: null,
+      topicName: card.topicName ?? card.topic ?? undefined,
     }
-    return { ...card, title: taken[card.id]!.line }
   })
   return { ...answer, cards, topics, takenOut }
 }

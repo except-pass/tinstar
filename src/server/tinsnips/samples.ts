@@ -7,7 +7,8 @@ import type { TinsnipsChapter } from '../../shared/tinsnipsApi'
 import type { PresentationBlock } from '../../tinsnips/presentation'
 import { createMemoryLimitedFfmpegExecutor } from '../inspector/producer/ffmpegRunner'
 import { IsolatedSource } from './isolated'
-import type { TinsnipsStore } from './store'
+import { textVersion } from './savedInput'
+import { intakeVersionKey, type TinsnipsStore } from './store'
 
 async function sampleFiles(root: string) {
   const dir = join(root, 'tinsnips', 'isolated', 'media')
@@ -142,7 +143,7 @@ export function createSamples(root: string, store: TinsnipsStore) {
     ['DEMO-243', 'Keep the sample export clock running', 'Export', 'The export clock keeps running.', 'Waiting for Prod Release'],
     ['DEMO-244', 'Keep the sample export summary readable', 'Export', 'The export summary stays readable.', 'Waiting for Prod Release'],
   ] as const
-  const sampleTopics: Record<string, { topic: string; line: string; destination: 'Done' | 'Waiting for Prod Release'; text_version: string; comment_marks: [] }> = {}
+  const topicPackets: ReviewPacket[] = []
   for (const [key, title, topic, line, destination] of topicCards) {
     const packet = structuredClone(templates[1]!.packet)
     packet.card_key = key
@@ -150,17 +151,77 @@ export function createSamples(root: string, store: TinsnipsStore) {
     packet.review_cycle_id = 'review-' + key
     packet.packet_version = 'version-' + key
     packet.comment_marks = []
-    packet.recommendation.remaining_question = null
+    packet.coverage_notes = { comments_complete: true, attachments_status: 'available' }
+    packet.recommendation = { action: 'accept', destination, eligible: true, blockers: [], remaining_question: null, intent: line, unmet_criterion_ids: [] }
     packet.owner_choice = null
-    for (const evidence of packet.evidence) {
-      evidence.source.url = null
-      evidence.media = []
-    }
+    packet.plan = packet.plan.slice(0, 1).map(c => ({ ...c, owner_reserved: null }))
+    packet.evidence = packet.evidence.slice(0, 1).map(ev => ({
+      ...ev,
+      criterion_ids: [packet.plan[0]!.criterion_id],
+      reported_by: 'inspector:gpt-6.3-astra',
+      build_revision: packet.build.revision,
+      access: { status: 'available', reason: null },
+      source: { ...ev.source, url: null },
+      media: [],
+    }))
+    packet.findings = [{
+      criterion_id: packet.plan[0]!.criterion_id,
+      state: 'pass',
+      basis: 'independent',
+      verifier: 'inspector:gpt-6.3-astra',
+      checked_at: '2026-12-26T10:00:00Z',
+      evidence_ids: [packet.evidence[0]!.evidence_id],
+      note: 'Sample check confirmed.',
+    }]
     packets.push(packet)
-    sampleTopics[key] = { topic, line, destination, text_version: title, comment_marks: [] }
+    topicPackets.push(packet)
+    const loggedAt = '2026-12-26T10:05:00Z'
+    const versionKey = intakeVersionKey(packet)
+    store.enqueueIntakeJob({
+      version_key: versionKey,
+      card_key: key,
+      review_cycle_id: packet.review_cycle_id,
+      packet_version: packet.packet_version,
+      text_version: textVersion(packet),
+      comments_hash: '[]',
+      nowIso: loggedAt,
+    })
+    store.completeIntakeResult({
+      versionKey,
+      packet,
+      verdict: Object.assign({
+        schema: 'tinstar.inspector-verdict.v1',
+        card_key: key,
+        review_cycle_id: packet.review_cycle_id,
+        packet_version: packet.packet_version,
+        comments_read: [],
+        plan: packet.plan,
+        findings: packet.findings,
+        recommendation: packet.recommendation,
+        logged_at: loggedAt,
+        model: 'gpt-6.3-astra',
+        sandbox: 'read-only',
+      }, { topic, line, card_kind: 'simple' as const }),
+      secondLook: {
+        card_key: key,
+        review_cycle_id: packet.review_cycle_id,
+        packet_version: packet.packet_version,
+        verdict_logged_at: loggedAt,
+        checked_at: '2026-12-26T10:06:00Z',
+        model: 'gpt-6.3-astra',
+        sandbox: 'read-only',
+        tokens: { input: 1, output: 1, total: 2 },
+        criteria: [{ criterion_id: packet.plan[0]!.criterion_id, confirmed: true, note: 'Confirmed.' }],
+        line_supported: true,
+        line_concern: null,
+        concerns: [],
+        summary: 'Confirmed.',
+      },
+      inspectorTokens: null,
+      nowIso: loggedAt,
+    })
   }
   const source = new IsolatedSource(root, store, packets, bytes, types)
-  source.sampleTopics = sampleTopics
   let ready: Promise<void> | undefined
   const prepare = () => ready ??= sampleFiles(root).then(media => {
     for (const [key, index] of indices) bytes[key] = media[index]!

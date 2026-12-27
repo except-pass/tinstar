@@ -22,14 +22,13 @@ import { textVersion } from './savedInput'
 import { cardReady } from './ready'
 import { Reviews, type Reviewer } from './review'
 import { readReleases } from './openPoints'
-import { belongsToTopic, hasAllComments, sameComments, sameTopicEntry, topicsForScope, type TopicEntry } from './topics'
+import { hasAllComments, sameComments, sameTopicEntry, type TopicEntry } from './topics'
 import { evaluateBulkRule } from './bulkRule'
 import { IsolatedSource } from './isolated'
 import type { InspectorCardTarget } from '../inspector/reader'
 import type { CardSource } from './source'
 import type { TinsnipsStore } from './store'
 import { TinsnipsNotFoundError } from './errors'
-import { getConfigRoot } from '../configRoot'
 
 export class Conflict extends Error {}
 export class Refused extends Error {}
@@ -280,15 +279,8 @@ export class Actions {
     return next
   }
 
-  private topicFile(scope: Scope) {
-    return topicsForScope(scope.source.kind, this.root ?? getConfigRoot(),
-      scope.source instanceof IsolatedSource ? scope.source.sampleTopics : undefined)
-  }
-
   private async resolveLiveTopicEntry(scope: Scope, target: InspectorCardTarget, raw: ReviewPacket, hold: ReturnType<typeof cardHold>,
-    verdict: ReviewerVerdictRef | null, skip: TinsnipsSkipRequest | null): Promise<{ entry: TopicEntry; fromIntake: boolean } | null> {
-    const fileEntry = this.topicFile(scope)[target.key]
-    if (fileEntry) return { entry: fileEntry, fromIntake: false }
+    verdict: ReviewerVerdictRef | null, skip: TinsnipsSkipRequest | null): Promise<TopicEntry | null> {
     const intakeRecord = scope.store.intakeVerdictForPacket(raw)
     if (!intakeRecord) return null
     const live = scope.source.kind === 'live'
@@ -309,14 +301,11 @@ export class Actions {
     })
     if (rule.bucket !== 'bulk') return null
     return {
-      entry: {
-        topic: rule.topic,
-        line: rule.line,
-        destination: rule.destination,
-        text_version: textVersion(packet),
-        comment_marks: packet.comment_marks ?? [],
-      },
-      fromIntake: true,
+      topic: rule.topic,
+      line: rule.line,
+      destination: rule.destination,
+      text_version: textVersion(packet),
+      comment_marks: packet.comment_marks ?? [],
     }
   }
 
@@ -411,63 +400,13 @@ export class Actions {
     return { ok: false, unread: true, check: lastCheck, reason: lastReason }
   }
 
-  private topicMembershipDefect(input: {
-    hold: ReturnType<typeof cardHold>
-    skip: TinsnipsSkipRequest | null
-    ownerQuestion: string | null
-    ownerChoice: unknown
-    released: boolean
-    packet: ReviewPacket
-    entry: TopicEntry
-  }): string {
-    if (input.hold) return 'hold_active'
-    if (input.skip) return 'skipped'
-    if (input.ownerQuestion) return 'owner_question'
-    if (input.ownerChoice !== null) return 'owner_choice_set'
-    if (input.released) return 'released_from_topic'
-    if (textVersion(input.packet) !== input.entry.text_version) return 'topic_entry_text_changed'
-    if (!sameComments(input.packet.comment_marks, input.entry.comment_marks)) return 'topic_entry_comments_changed'
-    return 'not_in_topic'
-  }
-
   private async checkTopicApproval(scope: Scope, frozen: Selection['items'][number], checkAttachments = false) {
-    const file = this.topicFile(scope)
-    const fileEntry = file[frozen.card_key]
-    if (fileEntry && !sameTopicEntry(fileEntry, frozen as { topic?: string; line?: string; destination?: string; text_version?: string; comment_marks?: typeof fileEntry.comment_marks })) {
-      this.logRefusal('topic_line_changed', frozen.card_key)
-      throw new Conflict(topicLineChanged)
-    }
     const expectedTargetId = frozen.target_id == null ? undefined : String(frozen.target_id)
-    const read = await this.readTargetAndPacketOnce(scope, frozen.card_key, expectedTargetId, fileEntry ? topicChanged : topicMissing, checkAttachments ? 'full' : 'topic')
+    const read = await this.readTargetAndPacketOnce(scope, frozen.card_key, expectedTargetId, topicMissing, checkAttachments ? 'full' : 'topic')
     if (!read.ok) {
       throw read.unread ? new Refused(read.reason) : new Conflict(read.reason)
     }
     const { target, raw, hold } = read
-    const live = scope.source.kind === 'live'
-    const released = live ? releasedResults(this.root) : undefined
-    const skip = scope.store.skip(target.key, raw.review_cycle_id, raw.packet_version)
-    const verdict = scope.store.latestVerdict(target.key, target.id, released)
-    const release = live ? readReleases(this.root).open[target.key] : undefined
-    const resolved = await this.resolveLiveTopicEntry(scope, target, raw, hold, verdict, skip)
-    if (!resolved) {
-      this.logRefusal('topic_entry_missing', frozen.card_key)
-      throw new Conflict(topicMissing)
-    }
-    const { entry, fromIntake } = resolved
-    if (!sameTopicEntry(entry, frozen as { topic?: string; line?: string; destination?: string; text_version?: string; comment_marks?: typeof entry.comment_marks })) {
-      this.logRefusal('topic_line_changed', frozen.card_key)
-      throw new Conflict(topicLineChanged)
-    }
-    const intakeRec = scope.store.intakeVerdictForPacket(raw)
-    const packetForTopic = intakeRec ? reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id), intakeRec.second_look) : raw
-    const rank = rankCard({
-      packet: packetForTopic,
-      verdict,
-      readStatus: 'found',
-      hold: hold?.text,
-      release,
-      secondLook: intakeRec?.second_look,
-    })
     if (textVersion(raw) !== frozen.text_version) {
       this.logRefusal('text_version_changed', frozen.card_key)
       throw new Conflict(topicChanged)
@@ -480,21 +419,23 @@ export class Actions {
       this.logRefusal('packet_version_changed', frozen.card_key)
       throw new Conflict(topicChanged)
     }
-    const releasedFromTopic = !fromIntake && Boolean(live && released?.[target.key])
-    if (!belongsToTopic({
-      packet: packetForTopic, readStatus: 'found', hold, skipped: Boolean(skip), ownerQuestion: rank.decision?.question ?? null,
-      released: releasedFromTopic, entry,
-    })) {
-      this.logRefusal(this.topicMembershipDefect({
-        hold,
-        skip,
-        ownerQuestion: rank.decision?.question ?? null,
-        ownerChoice: packetForTopic.owner_choice,
-        released: releasedFromTopic,
-        packet: packetForTopic,
-        entry,
-      }), frozen.card_key)
-      throw new Conflict(topicChanged)
+    const live = scope.source.kind === 'live'
+    const released = live ? releasedResults(this.root) : undefined
+    const skip = scope.store.skip(target.key, raw.review_cycle_id, raw.packet_version)
+    const verdict = scope.store.latestVerdict(target.key, target.id, released)
+    const entry = await this.resolveLiveTopicEntry(scope, target, raw, hold, verdict, skip)
+    if (!entry) {
+      const rv = resultVersion(verdict, live ? readReleases(this.root).open[target.key] : undefined)
+      if (this.snipBatchBlocked(scope, frozen.card_key, raw.review_cycle_id, rv)) {
+        this.logRefusal('snip_requested', frozen.card_key)
+        throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
+      }
+      this.logRefusal('topic_entry_missing', frozen.card_key)
+      throw new Conflict(hold || skip ? topicChanged : topicMissing)
+    }
+    if (!sameTopicEntry(entry, frozen as { topic?: string; line?: string; destination?: string; text_version?: string; comment_marks?: typeof entry.comment_marks })) {
+      this.logRefusal('topic_line_changed', frozen.card_key)
+      throw new Conflict(topicLineChanged)
     }
     return raw
   }
@@ -526,16 +467,10 @@ export class Actions {
     const release = live ? readReleases(this.root).open[target.key] : undefined
     const rv = resultVersion(verdict, release)
     const snipRec = raw.review_cycle_id ? scope.store.snipRequest(target.key, raw.review_cycle_id, rv) : null
-    const snip = Boolean(snipRec)
     const batchSnip = this.snipBatchBlocked(scope, target.key, raw.review_cycle_id, rv)
     if (purpose === 'batch' && batchSnip) {
       this.logRefusal('snip_requested', frozen.card_key)
       throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
-    }
-    const file = this.topicFile(scope)
-    if (purpose === 'single' && !verdict && snip && file[frozen.card_key]) {
-      await this.checkTopicApproval(scope, frozen)
-      return
     }
     if (!cardReady(target.key, verdict, released, live, isIntake)) {
       this.logRefusal('not_ready', frozen.card_key)
@@ -858,31 +793,20 @@ export class Actions {
     const target = await resolveCardTarget(scope.source, request.card_key)
     if (!target) throw new Conflict(changed)
     const live = scope.source.kind === 'live'
-    const entryNow = this.topicFile(scope)[request.card_key]
-    const topicEntry = live && releasedResults(this.root)[request.card_key] ? undefined : entryNow
-    if (request.path === 'more_evidence' && topicEntry) throw new Conflict('This card is on a finished list.')
     const check = async () => {
-      // A finished card has no Inspector result. The rules of its acceptance also apply when it is sent back.
-      const fromTopic = request.path === 'request_changes' && topicEntry
-      const packet = fromTopic ? await this.checkTopicApproval(scope, { ...request, ...topicEntry, target_id: target.id,
-        text_version: request.text_version, comment_marks: request.comment_marks } as unknown as Selection['items'][number])
-        : await scope.source.readPacket(target).catch(() => { throw new Refused(notChecked) })
+      const packet = await scope.source.readPacket(target).catch(() => { throw new Refused(notChecked) })
       if (packet.packet_version !== request.packet_version || packet.review_cycle_id !== request.review_cycle_id
         || packet.card_key !== request.card_key || (request.text_version !== undefined && textVersion(packet) !== request.text_version)) throw new Conflict(changed)
-      if (request.path !== 'later' && !fromTopic) {
+      if (request.path !== 'later') {
         if (packet.read_failed) throw new Conflict(unread)
         if (!sameComments(packet.comment_marks, request.comment_marks)) throw new Conflict(changed)
-        const allowFallbackChange = request.path === 'request_changes'
-          && Boolean(scope.store.latestFallbackClip(target.key, packet.review_cycle_id))
-        if (!allowFallbackChange) {
-          const release = live ? readReleases(this.root) : undefined
-          const verdict = scope.store.latestVerdict(target.key, target.id, release?.results)
-          const isIntake = Boolean(verdict && scope.store.isIntakeVerdict(target.key, verdict.logged_at))
-          if (!verdict || !cardReady(target.key, verdict, release?.results, live, isIntake)
-            || clipResult(packet, verdict) === 'stale' || verdict.logged_at !== request.verdict_at
-            || resultVersion(verdict, release?.open[target.key]) !== request.result_version
-            || request.text_version === undefined) throw new Conflict(changed)
-        }
+        const release = live ? readReleases(this.root) : undefined
+        const verdict = scope.store.latestVerdict(target.key, target.id, release?.results)
+        const isIntake = Boolean(verdict && scope.store.isIntakeVerdict(target.key, verdict.logged_at))
+        if (!verdict || !cardReady(target.key, verdict, release?.results, live, isIntake)
+          || clipResult(packet, verdict) === 'stale' || verdict.logged_at !== request.verdict_at
+          || resultVersion(verdict, release?.open[target.key]) !== request.result_version
+          || request.text_version === undefined) throw new Conflict(changed)
       }
       await this.authorize(scope, req, entry.login)
       await this.assertLiveCard(scope, request.card_key)

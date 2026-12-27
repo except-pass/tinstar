@@ -8,14 +8,46 @@ import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 import type { CardAnswer, CardDetail, CardReceipt, QueueAnswer, QueueCard } from '../../src/tinsnips/review/types'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 
+function toTopicCard(card: QueueCard): QueueAnswer['topics'][number]['cards'][number] {
+  return {
+    id: card.id,
+    title: card.title,
+    line: card.line ?? card.title,
+    destination: (card.destination === 'Waiting for Prod Release' ? 'Waiting for Prod Release' : 'Done'),
+    cardUrl: card.cardUrl,
+    liveActionAllowed: card.liveActionAllowed,
+    reviewCycleId: card.reviewCycleId,
+    packetVersion: card.packetVersion,
+    textVersion: card.textVersion,
+    resultVersion: card.resultVersion,
+    commentMarks: card.commentMarks,
+    verdictAt: card.verdictAt ?? null,
+    ownerQuestion: card.ownerQuestion ?? null,
+    purpose: 'topic',
+  }
+}
+
 function liveQueue(overrides: Partial<QueueAnswer> = {}): QueueAnswer {
+  const cards = overrides.cards ?? SAMPLE_QUEUE.cards.map((card) => ({ ...card }))
+  let topics = overrides.topics
+  if (!topics) {
+    const byName = new Map<string, QueueAnswer['topics'][number]['cards']>()
+    for (const card of cards) {
+      if (!card.topic || !card.batchEligible || card.group !== 'recommended') continue
+      const list = byName.get(card.topic) ?? []
+      list.push(toTopicCard(card))
+      byName.set(card.topic, list)
+    }
+    topics = [...byName.entries()].map(([name, groupCards]) => ({ name, cards: groupCards }))
+  }
   return {
     ...SAMPLE_QUEUE,
     sample: false,
     liveActionsEnabled: true,
     liveActionsNotice: null,
     ...overrides,
-    cards: overrides.cards ?? SAMPLE_QUEUE.cards.map((card) => ({ ...card })),
+    cards,
+    topics,
   }
 }
 
@@ -418,7 +450,7 @@ describe('TinSnips action honesty', () => {
     expect(screen.getByText('DEMO-203 didn’t save')).toBeInTheDocument()
     client.approveImpl = async (items, _snapshot, _intent, purpose) => {
       expect(items.map(item => item.id)).toEqual(['DEMO-203'])
-      expect(purpose).toBe('batch')
+      expect(purpose).toBe('topic')
       return [receipt('DEMO-203', 'accepted')]
     }
     fireEvent.click(screen.getAllByRole('button', { name: 'Retry' })[1]!)
@@ -586,11 +618,12 @@ it('confirms the displayed topic selection when a refresh replaces a result with
   sessionStorage.clear()
   localStorage.clear()
   const baseCards = SAMPLE_QUEUE.cards.map(card =>
-    card.id === 'DEMO-202' || card.id === 'DEMO-203' ? { ...card, topic: 'Export' } : { ...card },
+    card.id === 'DEMO-202' || card.id === 'DEMO-203'
+      ? { ...card, topic: 'Export', ...(card.id === 'DEMO-202' ? { resultVersion: 'original-result' } : {}) }
+      : { ...card },
   )
   const queue = liveQueue({ snapshotId: 'original', refreshing: true, cards: baseCards })
   const card = queue.cards.find(item => item.id === 'DEMO-202')!
-  card.resultVersion = 'original-result'
   const client = new FakeClient(queue, detailsFromQueue(queue))
   let refresh!: (value: QueueAnswer) => void
   const pending = new Promise<QueueAnswer>(resolve => { refresh = resolve })
@@ -598,12 +631,20 @@ it('confirms the displayed topic selection when a refresh replaces a result with
   const approve = vi.spyOn(client, 'approve').mockRejectedValue(new SelectionChanged())
   render(<TinSnipsApp client={client} />)
   fireEvent.click(await screen.findByRole('button', { name: 'Accept 2 cards' }))
-  await act(async () => refresh({ ...queue, snapshotId: 'replacement', refreshing: false,
-    cards: queue.cards.map(row => row === card ? { ...row, resultVersion: 'replacement-result' } : row) }))
+  await act(async () => refresh({
+    ...queue,
+    snapshotId: 'replacement',
+    refreshing: false,
+    cards: queue.cards.map(row => row === card ? { ...row, resultVersion: 'replacement-result' } : row),
+    topics: queue.topics.map(group => ({
+      ...group,
+      cards: group.cards.map(item => item.id === card.id ? { ...item, resultVersion: 'replacement-result' } : item),
+    })),
+  }))
   expect(await screen.findByText('DEMO-202 changed')).toBeInTheDocument()
   expect(approve).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({
     id: card.id, resultVersion: 'original-result',
-  })]), 'original', expect.anything(), 'batch', expect.any(Function))
+  })]), 'original', expect.anything(), 'topic', expect.any(Function))
 })
 
 it('keeps skipped cards last in Individual and restores the displayed skip on open', async () => {

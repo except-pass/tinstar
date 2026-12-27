@@ -9,10 +9,8 @@ import { seedOriginAllowlist } from '../../api/originAllowlist'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
 import { MemoryCardSource } from '../source'
-import { textVersion } from '../savedInput'
 import { SnapshotKeeper } from '../snapshot'
-import { TinsnipsStore } from '../store'
-import type { TopicEntry } from '../topics'
+import { intakeVersionKey, TinsnipsStore } from '../store'
 
 const roots: string[] = []
 const servers: Server[] = []
@@ -39,26 +37,75 @@ it('answers cold start under 2s with actionable topic cards first even when 100 
     packet.card_title = `Sample card ${index + 1}`
     packet.review_cycle_id = `rc-${packet.card_key}`
     packet.packet_version = `pkt-${packet.card_key}`
+    packet.evidence = packet.evidence.map(ev => ({
+      ...ev,
+      reported_by: 'inspector:test-model',
+      build_revision: packet.build.revision,
+      access: { status: 'available', reason: null },
+    }))
+    packet.findings = packet.plan.map(c => ({
+      criterion_id: c.criterion_id,
+      state: 'pass',
+      basis: 'independent',
+      verifier: 'inspector:test-model',
+      checked_at: '2026-12-24T00:00:00Z',
+      evidence_ids: [packet.evidence[0]!.evidence_id],
+      note: 'Verified.',
+    }))
     return packet
   })
   const store = new TinsnipsStore(':memory:')
   stores.push(store)
-  const topics: Record<string, TopicEntry> = {}
   for (const [i, packet] of packets.entries()) {
-    const verdict = { ...template.verdict!, review_cycle_id: packet.review_cycle_id, packet_version: packet.packet_version }
-    store.saveVerdict(packet.card_key, verdict)
+    const verdict = {
+      schema: 'tinstar.inspector-verdict.v1',
+      card_key: packet.card_key,
+      review_cycle_id: packet.review_cycle_id,
+      packet_version: packet.packet_version,
+      logged_at: template.verdict!.logged_at,
+      comments_read: packet.comment_marks,
+      plan: packet.plan,
+      findings: packet.findings,
+      recommendation: {
+        ...template.verdict!.recommendation,
+        action: 'accept' as const,
+        eligible: true,
+        destination: 'Done' as const,
+        blockers: [],
+        remaining_question: null,
+        unmet_criterion_ids: [],
+      },
+      short_reason: 'Verified.',
+    }
     if (i >= 100 && i < 105) {
-      topics[packet.card_key] = {
-        topic: 'Fleet portal',
-        line: `Sample topic card ${i + 1}`,
-        destination: 'Done',
-        text_version: textVersion(packet),
-        comment_marks: packet.comment_marks ?? [],
-      }
+      Object.assign(verdict, { topic: 'Fleet portal', line: `Sample topic card ${i + 1}`, card_kind: 'simple' })
+      store.completeIntakeResult({
+        versionKey: intakeVersionKey(packet),
+        packet,
+        verdict,
+        secondLook: {
+          card_key: packet.card_key,
+          review_cycle_id: packet.review_cycle_id,
+          packet_version: packet.packet_version,
+          verdict_logged_at: verdict.logged_at,
+          model: 'test-model',
+          sandbox: 'read-only',
+          checked_at: verdict.logged_at,
+          tokens: { input: 1, output: 1, cached: 0, total: 2 },
+          criteria: packet.plan.map(c => ({ criterion_id: c.criterion_id, confirmed: true, note: 'Verified.' })),
+          line_supported: true,
+          line_concern: null,
+          concerns: [],
+          summary: 'Verified.',
+        },
+        inspectorTokens: null,
+        nowIso: verdict.logged_at,
+      })
+    } else {
+      store.saveVerdict(packet.card_key, verdict)
     }
   }
   const source = new IsolatedSource(root, store, packets)
-  source.sampleTopics = topics
   const read = source.readPacket.bind(source)
   const abort = new AbortController()
   source.readPacket = async target => {

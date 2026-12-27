@@ -465,6 +465,7 @@ export interface ReviewerPacketContext {
   attachedTextFiles?: OpenedTextAttachment[]
   unopenedProof?: Array<{ evidenceId: string; filename: string; reason: string }>
   recordingFramesSupplied?: boolean
+  allowUnstatedBuildProof?: boolean
   videoRecordingCount?: number
   pictureSelectionSummary?: string | null
   unopenedLinkedCards?: string[]

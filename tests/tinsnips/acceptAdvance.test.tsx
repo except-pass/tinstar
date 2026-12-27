@@ -411,8 +411,21 @@ describe('accept and immediate advance', () => {
       verdictAt: null,
       ownerQuestion: null,
     }
+    const exportCard = {
+      id: 'DEMO-303',
+      title: c.row.title,
+      line: 'The export line stays clear.',
+      destination: 'Done' as const,
+      cardUrl: c.row.cardUrl,
+      liveActionAllowed: true,
+      packetVersion: c.row.packetVersion,
+      textVersion: c.row.textVersion,
+      commentMarks: [],
+      verdictAt: c.row.verdictAt ?? null,
+      ownerQuestion: null,
+    }
     const queue = makeQueue([a.row, b.row, { ...c.row, topic: 'Export' }], {
-      topics: [{ name: 'Checkout', cards: [topicCard] }],
+      topics: [{ name: 'Checkout', cards: [topicCard] }, { name: 'Export', cards: [exportCard] }],
     })
     const client = new ControlledClient(queue, details)
     render(<TinSnipsApp client={client} />)
@@ -426,7 +439,9 @@ describe('accept and immediate advance', () => {
 
     // Send back B while A is still pending.
     client.skipImpl = async input => {
-      client.queue = makeQueue([a.row, { ...c.row, topic: 'Export' }], { topics: [{ name: 'Checkout', cards: [topicCard] }] })
+      client.queue = makeQueue([a.row, { ...c.row, topic: 'Export' }], {
+        topics: [{ name: 'Checkout', cards: [topicCard] }, { name: 'Export', cards: [exportCard] }],
+      })
       return receipt(input.cardId, 'skipped')
     }
     fireEvent.click(screen.getByRole('button', { name: 'Send Back' }))
@@ -442,17 +457,17 @@ describe('accept and immediate advance', () => {
     try {
       await act(async () => { await vi.advanceTimersByTimeAsync(0) })
       fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
-      const topicCall = client.approveCalls.find(call => call.purpose === 'topic')!
-      expect(topicCall.items.map(item => item.id)).toEqual(['DEMO-401'])
+      const topicCalls = client.approveCalls.filter(call => call.purpose === 'topic')
+      expect(topicCalls[0]!.items.map(item => item.id)).toEqual(['DEMO-401'])
       await act(async () => {
-        topicCall.resolve([receipt('DEMO-401', 'accepted')])
+        topicCalls[0]!.resolve([receipt('DEMO-401', 'accepted')])
       })
 
-      // Next topic (Export, purpose 'batch') opens and accepts after the 650ms double-tap lock.
+      // Next topic (Export, purpose 'topic') opens and accepts after the 650ms double-tap lock.
       await act(async () => { await vi.advanceTimersByTimeAsync(700) })
       fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
-      const batchCall = client.approveCalls.find(call => call.purpose === 'batch')!
-      expect(batchCall.items.map(item => item.id)).toEqual(['DEMO-303'])
+      const secondTopicCall = client.approveCalls.filter(call => call.purpose === 'topic')[1]!
+      expect(secondTopicCall.items.map(item => item.id)).toEqual(['DEMO-303'])
     } finally {
       vi.useRealTimers()
     }
@@ -560,13 +575,17 @@ describe('accept and immediate advance', () => {
 
   it('keeps uncertain cards out of single, topic and batch selection', async () => {
     const { a, b, details } = threeCards()
-    const client = new ControlledClient(makeQueue([a.row, { ...b.row, topic: 'Export' }]), details)
+    const exportTopic = { name: 'Export', cards: [{ ...b.row, line: b.row.title, destination: 'Done' as const }] }
+    const client = new ControlledClient(makeQueue([a.row, { ...b.row, topic: 'Export' }], { topics: [exportTopic] }), details)
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
     client.queue = makeQueue([a.row, { ...b.row, topic: 'Export' }], {
-      topics: [{ name: 'Checkout', cards: [{ ...a.row, line: 'Unsettled topic card', destination: 'Done' }] }],
+      topics: [
+        { name: 'Checkout', cards: [{ ...a.row, line: 'Unsettled topic card', destination: 'Done' }] },
+        { name: 'Export', cards: [{ ...b.row, line: b.row.title, destination: 'Done' }] },
+      ],
     })
     await act(async () => client.approveCalls[0]!.resolve([receipt(a.row.id, 'uncertain')]))
     fireEvent.click(await screen.findByRole('button', { name: 'Back to queue' }))

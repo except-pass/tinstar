@@ -13,8 +13,7 @@ import {
 } from '../../../shared/tinsnipsApi'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
-import { TinsnipsStore } from '../store'
-import { type TopicEntry } from '../topics'
+import { intakeVersionKey, TinsnipsStore } from '../store'
 import { log } from '../../logger'
 
 const keys = ['DEMO-701', 'DEMO-702', 'DEMO-703'] as const
@@ -29,27 +28,83 @@ function topicPackets() {
     packet.comment_marks = []
     packet.coverage_notes = { comments_complete: true, attachments_status: 'available' }
     packet.recommendation.remaining_question = null
+    packet.evidence = packet.evidence.map(ev => ({
+      ...ev,
+      reported_by: 'inspector:test-model',
+      build_revision: packet.build.revision,
+      access: { status: 'available', reason: null },
+    }))
+    packet.findings = packet.plan.map(c => ({
+      criterion_id: c.criterion_id,
+      state: 'pass',
+      basis: 'independent',
+      verifier: 'inspector:test-model',
+      checked_at: '2026-12-24T00:00:00Z',
+      evidence_ids: [packet.evidence[0]!.evidence_id],
+      note: 'Verified.',
+    }))
     return packet
   })
 }
 
-function topicEntries(packets: ReturnType<typeof topicPackets>): Record<string, TopicEntry> {
-  return Object.fromEntries(packets.map(packet => [packet.card_key, {
-    topic: 'Checkout',
+function seedConfirmedTopic(store: TinsnipsStore, packet: ReturnType<typeof topicPackets>[number], topic = 'Checkout') {
+  const verdict = {
+    schema: 'tinstar.inspector-verdict.v1',
+    card_key: packet.card_key,
+    review_cycle_id: packet.review_cycle_id,
+    packet_version: packet.packet_version,
+    logged_at: fixture.cards[1]!.verdict!.logged_at,
+    comments_read: packet.comment_marks,
+    plan: packet.plan,
+    findings: packet.findings,
+    recommendation: {
+      ...fixture.cards[1]!.verdict!.recommendation,
+      action: 'accept' as const,
+      destination: 'Done' as const,
+      eligible: true,
+      blockers: [],
+      remaining_question: null,
+      unmet_criterion_ids: [],
+      intent: `${packet.card_title} line`,
+    },
+    short_reason: 'Verified.',
+    topic,
     line: `${packet.card_title} line`,
-    destination: 'Done' as const,
-    text_version: packet.card_title,
-    comment_marks: [],
-  }]))
+    card_kind: 'simple' as const,
+  }
+  store.completeIntakeResult({
+    versionKey: intakeVersionKey(packet),
+    packet,
+    verdict,
+    secondLook: {
+      card_key: packet.card_key,
+      review_cycle_id: packet.review_cycle_id,
+      packet_version: packet.packet_version,
+      verdict_logged_at: verdict.logged_at,
+      model: 'test-model',
+      sandbox: 'read-only',
+      checked_at: verdict.logged_at,
+      tokens: { input: 1, output: 1, cached: 0, total: 2 },
+      criteria: packet.plan.map(c => ({ criterion_id: c.criterion_id, confirmed: true, note: 'Verified.' })),
+      line_supported: true,
+      line_concern: null,
+      concerns: [],
+      summary: 'Verified.',
+    },
+    inspectorTokens: null,
+    nowIso: verdict.logged_at,
+  })
 }
 
-async function setupServer(packets = topicPackets()) {
+async function setupServer(packets = topicPackets(), { seedTopics = true }: { seedTopics?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'tinsnips-partg-'))
   await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) } }))
   const live = new TinsnipsStore(join(root, 'live.sqlite'))
   const store = new TinsnipsStore(join(root, 'isolated.sqlite'))
   const source = new IsolatedSource(root, store, packets)
-  source.sampleTopics = topicEntries(packets)
+  if (seedTopics) {
+    for (const packet of packets) seedConfirmedTopic(store, packet)
+  }
   const other = new IsolatedSource(join(root, 'control'), live, packets)
   const api = new TinsnipsApi(
     {
@@ -202,7 +257,7 @@ describe('Part G server refusal classification and retry-once read', () => {
       p.coverage_notes = { comments_complete: true, attachments_status: fail ? 'unavailable' : 'available' }
     }],
     ['unreadable build', 'build_revision_missing', (p: ReturnType<typeof topicPackets>[number], fail: boolean) => {
-      p.build = { ...p.build, revision: fail ? '' : 'rev-restored' }
+      p.build = { ...p.build, revision: fail ? '' : 'rev-202' }
     }],
   ])('retries once when %s, refuses as unread (never changed) with log, then Retry saves once', async (_label, expectedCheck, toggle) => {
     const ctx = await setupServer()
@@ -284,9 +339,8 @@ describe('Part G server refusal classification and retry-once read', () => {
     const packet = structuredClone(fixture.cards.find(c => c.packet.card_key === 'DEMO-202')!.packet)
     const verdict = structuredClone(fixture.cards.find(c => c.packet.card_key === 'DEMO-202')!.verdict!)
     packet.coverage_notes = { comments_complete: false, comments_reason: 'Comment pagination cap reached', attachments_status: 'available' }
-    const ctx = await setupServer([packet])
+    const ctx = await setupServer([packet], { seedTopics: false })
     try {
-      ctx.source.sampleTopics = {}
       ctx.store.saveVerdict(packet.card_key, verdict)
       const q = await ctx.queue()
       const row = q.cards.find(c => c.card_key === packet.card_key)!
@@ -329,12 +383,6 @@ describe('Part G server refusal classification and retry-once read', () => {
     const ctx = await setupServer()
     try {
       const warnSpy = vi.spyOn(log, 'warn')
-      const verdict703 = structuredClone(fixture.cards.find(c => c.packet.card_key === 'DEMO-202')!.verdict!)
-      verdict703.packet_version = ctx.packets[2]!.packet_version
-      verdict703.review_cycle_id = ctx.packets[2]!.review_cycle_id
-      verdict703.recommendation.destination = 'Done'
-      verdict703.recommendation.eligible = true
-      ctx.store.saveVerdict('DEMO-703', verdict703)
       const qBefore = await ctx.queue()
       const topicCards = qBefore.topics!.flatMap(g => g.cards)
       const topicRow702 = topicCards.find(c => c.card_key === 'DEMO-702')!
@@ -401,7 +449,7 @@ describe('Part G server refusal classification and retry-once read', () => {
       expect(selTopicAfter.items).toEqual([])
       expect(selTopicAfter.refused?.[0]?.reason).toBe('DEMO-703: A Snip was requested for this card.')
 
-      // (a) Send Back with a written reason works on DEMO-702 (topics.json, no verdict) despite the Snip request.
+      // (a) Send Back with a written reason works on DEMO-702 despite the Snip request.
       const skipRes = await ctx.post('skip', {
         scope: 'isolated',
         operation_id: 'sendback-702',
@@ -463,9 +511,8 @@ describe('Part G server refusal classification and retry-once read', () => {
     verdictV1.recommendation = { ...verdictV1.recommendation, action: 'accept', destination: 'Done', eligible: true }
     Object.assign(verdictV1, { topic: 'Checkout', line: 'Written result summary for DEMO-704.' })
 
-    const ctx = await setupServer([packet])
+    const ctx = await setupServer([packet], { seedTopics: false })
     try {
-      ctx.source.sampleTopics = {}
       const makeSecondLook = (pkt: typeof packet, v: typeof verdictV1) => ({
         card_key: pkt.card_key,
         review_cycle_id: pkt.review_cycle_id,

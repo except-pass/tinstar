@@ -50,8 +50,7 @@ import { getConfigRoot } from '../configRoot'
 import { cardReady, releasedNote } from './ready'
 import { loadTinsnipsConfigSync, liveActionAllowed } from './config'
 import { preparedChapter, preparedClip } from './prepared'
-import { belongsToTopic, groupTopics, topicsForScope, type TopicEntry } from './topics'
-import { IsolatedSource } from './isolated'
+import { groupTopics, type TopicEntry } from './topics'
 import { evaluateBulkRule } from './bulkRule'
 
 interface Waiting { key: string; go: () => void }
@@ -91,9 +90,9 @@ function fileBits(path: string): string {
   }
 }
 
-export type LocalFiles = Partial<ReturnType<typeof readReleases>> & { topics: Record<string, TopicEntry> }
+export type LocalFiles = Partial<ReturnType<typeof readReleases>>
 export const localFiles = (live: boolean, root: string): LocalFiles | undefined =>
-  live ? { ...readReleases(root), topics: topicsForScope('live', root) } : undefined
+  live ? readReleases(root) : undefined
 
 /** Local things that shape one card. A build may rename packet_version and review_cycle_id, so those stay out. */
 export function localInputs(cardKey: string, store: TinsnipsStore, files: LocalFiles | undefined, root: string): string {
@@ -105,7 +104,7 @@ export function localInputs(cardKey: string, store: TinsnipsStore, files: LocalF
     const parsed = JSON.parse(readFileSync(meta, 'utf8')) as { video?: string; captions?: string; poster?: string }
     named = [parsed.video, parsed.captions, parsed.poster].filter(Boolean).map(name => `${name}:${fileBits(join(prepared, String(name)))}`)
   } catch { /* No prepared clip. */ }
-  return JSON.stringify([files?.results?.[cardKey], files?.open?.[cardKey], files?.topics[cardKey], verdict, store.latestSnipRequest(cardKey), fileBits(meta), named,
+  return JSON.stringify([files?.results?.[cardKey], files?.open?.[cardKey], verdict, store.latestSnipRequest(cardKey), fileBits(meta), named,
     fileBits(join(root, 'tinsnips', 'chapters', 'cards', `${encodeURIComponent(cardKey)}.json`))])
 }
 
@@ -327,10 +326,6 @@ export const listCards = (source: CardSource): Promise<CardListResult> => source
   targets: [], complete: false, expected: null, reason: 'Queue search failed',
 }))
 
-/** A live card that is on the page only because topics.json names it. Its copy comes from the topic reader. */
-export const onlyInTopic = (source: CardSource, key: string, topics: Record<string, TopicEntry>, released?: Record<string, string>) =>
-  source.kind === 'live' && Boolean(topics[key]) && !released?.[key]
-
 /** Test cards are left out quietly unless they are named in live_action_cards. */
 export const hiddenTestCard = (title: string, key: string, liveActionCards?: string[] | null) =>
   title.startsWith('TEST CARD') && !liveActionCards?.includes(key)
@@ -355,14 +350,11 @@ export async function buildQueueAnswer(input: {
   packets?: Map<string, ReviewPacket>
   root?: string
   liveActionCards?: string[] | null
-  topics?: Record<string, TopicEntry>
-  /** The kept copy of a card that is only in a topic. Such a card is never read here. */
-  topicCopy?: (target: CardListResult['targets'][number]) => QueueCopy | undefined
   /** The board as it was listed before. Without it the board is listed now. */
   listed?: CardListResult
   /** Cards that an incomplete listing did not return. They stay on the page. */
   carried?: CardListResult['targets']
-  /** Rows of an earlier answer for the same listing. Only cards in topics are built again. */
+  /** Rows of an earlier answer for the same listing. */
   keptRows?: Map<string, TinsnipsQueueCard>
   rows?: Map<string, TinsnipsQueueCard>
   /** When true for a target, emits a gathering placeholder without reading the card source yet. */
@@ -370,14 +362,12 @@ export async function buildQueueAnswer(input: {
   /** When true, puts the target's source read in the priority lane ahead of queued background reads. */
   priorityTarget?: (target: CardListResult['targets'][number]) => boolean
   /** Invoked as each non-placeholder target settles, before the full queue finishes building. */
-  onTargetRow?: (target: CardListResult['targets'][number], row: TinsnipsQueueCard) => void
+  onTargetRow?: (target: CardListResult['targets'][number], row: TinsnipsQueueCard, topicEntry?: TopicEntry) => void
   /** When true, intake mode hides pending/unreviewed gathering cards and follow-ups from the page. */
   intakeEnabled?: boolean
 }): Promise<TinsnipsQueueAnswer> {
   const root = input.root ?? getConfigRoot()
   const released = input.source.kind === 'live' ? input.released ?? releasedResults(root) : undefined
-  const topicFile = input.topics ?? topicsForScope(input.source.kind, root,
-    input.source instanceof IsolatedSource ? input.source.sampleTopics : undefined)
   const intakeEnabled = input.intakeEnabled ?? (input.source.kind === 'live' && loadTinsnipsConfigSync(root).intake)
   const intakeTopics = new Map<string, TopicEntry>()
   const hiddenIntakeKeys = new Set<string>()
@@ -385,8 +375,7 @@ export async function buildQueueAnswer(input: {
   const listed = input.listed ?? await listCards(input.source)
   input.onListed?.(listed.targets.length)
   const cards = await runWithConcurrency([...listed.targets, ...input.carried ?? []], 6, async (target): Promise<TinsnipsQueueCard> => {
-    const topicOnly = onlyInTopic(input.source, target.key, topicFile, released)
-    const kept = topicOnly ? undefined : input.keptRows?.get(target.key)
+    const kept = input.keptRows?.get(target.key)
     if (kept) return kept
     const live = input.source.kind === 'live'
     const saved = input.store.latestVerdict(target.key, target.id, released)
@@ -395,11 +384,9 @@ export async function buildQueueAnswer(input: {
     const allowed = input.source.kind === 'isolated' || (input.liveActionCards == null
       ? input.liveActions
       : input.liveActions && input.liveActionCards.includes(target.key))
-    const topicEntry = topicFile[target.key]
     const releasedResult = Boolean(live && released?.[target.key])
-    const topicCopy = topicOnly ? input.topicCopy?.(target) : undefined
-    if ((!ready && !topicCopy) || input.deferTarget?.(target)) {
-      if (intakeEnabled && !topicEntry && !releasedResult) {
+    if (!ready || input.deferTarget?.(target)) {
+      if (intakeEnabled && !releasedResult) {
         hiddenIntakeKeys.add(target.key)
       }
       return {
@@ -438,15 +425,11 @@ export async function buildQueueAnswer(input: {
     let readReason: string | null = null
     let facts: CardFacts | null = null
     const previous = input.previous?.get(target.id)
-    const inputs = topicCopy ? '' : localInputs(target.key, input.store,
-      live ? { results: released, open: input.open, topics: topicFile } : undefined, root)
+    const inputs = localInputs(target.key, input.store,
+      live ? { results: released, open: input.open } : undefined, root)
     let failed = false
     try {
-      if (topicCopy) {
-        packet = topicCopy.packet
-        facts = topicCopy.facts
-        hold = topicCopy.hold
-      } else if (listed.complete && target.lastEdited && previous?.lastEdited === target.lastEdited && previous.packet.card_key === target.key) {
+      if (listed.complete && target.lastEdited && previous?.lastEdited === target.lastEdited && previous.packet.card_key === target.key) {
         packet = previous.packet
         facts = previous.facts
         hold = previous.hold
@@ -456,8 +439,8 @@ export async function buildQueueAnswer(input: {
           return [read, cardHold(read, await input.source.readHold?.(target)), await input.source.readFacts?.(target).catch(() => null) ?? null] as const
         }, Boolean(input.priorityTarget?.(target)))
       }
-      failed = !topicCopy && !readComplete(packet, hold, facts, input.source)
-      if (!topicCopy && !failed && target.lastEdited && reusable(packet, hold, facts, Boolean(input.source.readFacts)))
+      failed = !readComplete(packet, hold, facts, input.source)
+      if (!failed && target.lastEdited && reusable(packet, hold, facts, Boolean(input.source.readFacts)))
         input.copies?.set(target.id, { lastEdited: target.lastEdited, packet, facts, hold })
     } catch {
       failed = true
@@ -467,13 +450,13 @@ export async function buildQueueAnswer(input: {
     const shownRow = () => input.previousInputs?.get(target.key) === inputs
       ? input.previousAnswer?.cards.find(card => card.card_key === target.key && card.read_status === 'found') : undefined
     const previousRow = failed ? shownRow() : undefined
-    if (!topicCopy && (!failed || previousRow)) input.inputs?.set(target.key, inputs)
+    if (!failed || previousRow) input.inputs?.set(target.key, inputs)
     // Opening the card may have renamed its result since.
     if (previousRow) return { ...previousRow, result_version: resultVersion(saved, input.open?.[target.key]) }
     const latest = input.store.latestVerdict(target.key, target.id, released)
     const match = () => matchSavedInput(input.source, input.store, target, packet!, latest)
     // Only a result with another version can need the source here.
-    const verdict = !packet || !latest ? latest : topicCopy || (latest.packet_version === packet.packet_version && latest.review_cycle_id === packet.review_cycle_id)
+    const verdict = !packet || !latest ? latest : (latest.packet_version === packet.packet_version && latest.review_cycle_id === packet.review_cycle_id)
       ? await match() : await withSourceRead(target.key, match)
     const hidden = released && !verdict
     const revision = packet?.build.revision
@@ -499,7 +482,7 @@ export async function buildQueueAnswer(input: {
       ? `/api/tinsnips/media/${encodeURIComponent(target.key)}/${encodeURIComponent(picture.source.id)}?poster=1`
       : queueChapters.find(item => item.current && item.poster_url)?.poster_url
     const cardHasClip = Boolean(prepared) || queueChapters.some(item => item.current && Boolean(item.media_url))
-    const intakeRecord = packet && !topicEntry && !releasedResult
+    const intakeRecord = packet && !releasedResult
       ? input.store.intakeVerdictForPacket(packet)
       : null
     if (packet) packet = reviewedPacket(packet, verdict, input.store.requests(target.key, packet.review_cycle_id), intakeRecord?.second_look)
@@ -507,13 +490,13 @@ export async function buildQueueAnswer(input: {
     const skip = packet && input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
     const skipped = Boolean(skip)
     const rv = resultVersion(verdict, input.open?.[target.key])
-    const intakeJob = !intakeRecord && !topicEntry && !releasedResult
+    const intakeJob = !intakeRecord && !releasedResult
       ? input.store.latestIntakeJob(target.key)
       : null
     let snipReq = packet && ranked.verdict_currency !== 'stale'
       ? input.store.snipRequest(target.key, packet.review_cycle_id, rv)
       : null
-    const preparingInCycle = packet && !snipReq && !topicEntry && !releasedResult && !topicCopy
+    const preparingInCycle = packet && !snipReq && !releasedResult
       ? input.store.preparingSnipInCycle(target.key, packet.review_cycle_id)
       : null
     if (packet && preparingInCycle && intakeRecord && ranked.verdict_currency === 'current') {
@@ -599,7 +582,7 @@ export async function buildQueueAnswer(input: {
             ? fallbackPrev?.fallback_line ?? null
             : null
     const savedLine = (latest as (ReviewerVerdictRef & { line?: string }) | null)?.line ?? null
-    const plainFallbackTitle = changedAfterFallback ? (topicEntry?.line ?? savedLine ?? null) : null
+    const plainFallbackTitle = changedAfterFallback ? savedLine : null
     const intakeRule = intakeRecord
       ? evaluateBulkRule({
         packet,
@@ -615,7 +598,7 @@ export async function buildQueueAnswer(input: {
           ? openDecision(packet, verdict, input.open[target.key], hold?.text ?? null, intakeRecord.second_look)
           : null,
       })
-      : intakeEnabled && !topicEntry && !releasedResult && !topicCopy && !changedAfterFallback
+      : intakeEnabled && !releasedResult && !changedAfterFallback
         ? evaluateBulkRule({
           packet,
           readStatus,
@@ -642,14 +625,9 @@ export async function buildQueueAnswer(input: {
       hiddenIntakeKeys.add(target.key)
     }
 
-    const inTopic = intakeRule
-      ? intakeRule.bucket === 'bulk'
-      : belongsToTopic({
-        packet, readStatus, hold, skipped, ownerQuestion: ranked.decision?.question ?? null,
-        released: releasedResult, snipRequested: Boolean(snipState) || priorSnip, entry: topicEntry,
-      })
-    const effectiveTopicLabel = topicEntry?.topic ?? intakeRecord?.topic ?? verdict?.topic ?? undefined
-    const effectiveReviewLine = topicEntry?.line ?? intakeRecord?.line ?? (verdict as { line?: string | null } | null)?.line ?? undefined
+    const inTopic = intakeRule?.bucket === 'bulk'
+    const effectiveTopicLabel = intakeRecord?.topic ?? verdict?.topic ?? undefined
+    const effectiveReviewLine = intakeRecord?.line ?? (verdict as { line?: string | null } | null)?.line ?? undefined
     const keepFallbackCardVisible = changedAfterFallback && !intakeRule
     const builtRow: TinsnipsQueueCard = {
       card_key: target.key,
@@ -657,7 +635,7 @@ export async function buildQueueAnswer(input: {
       comment_marks: packet?.comment_marks ?? [],
       skip_id: skip?.path === 'later' ? skip.operation_id : undefined,
       text_version: packet ? textVersion(packet) : undefined,
-      topic: intakeRule?.bucket === 'bulk' ? intakeRule.topic : inTopic ? topicEntry!.topic : null,
+      topic: inTopic ? intakeTopics.get(target.key)!.topic : null,
       ...(effectiveTopicLabel ? { topic_label: effectiveTopicLabel } : {}),
       ...(effectiveReviewLine ? { line: effectiveReviewLine } : {}),
       contract_version: packet?.contract_version ?? null,
@@ -679,7 +657,6 @@ export async function buildQueueAnswer(input: {
           : intakeRule.bucket === 'bulk' ? 'recommended'
           : intakeRule.bucket === 'individual' ? 'needs_input'
           : 'gathering')
-        : topicCopy && skip?.path === 'later' ? 'skipped'
         : keepFallbackCardVisible ? (skip?.path === 'later' ? 'skipped' : 'needs_input')
         : hidden ? 'gathering'
         : skip?.path === 'later' ? 'skipped'
@@ -710,7 +687,7 @@ export async function buildQueueAnswer(input: {
       read_status: readStatus,
       live_action_allowed: allowed,
     }
-    input.onTargetRow?.(target, builtRow)
+    input.onTargetRow?.(target, builtRow, intakeTopics.get(target.key))
     return builtRow
   })
 
@@ -721,7 +698,7 @@ export async function buildQueueAnswer(input: {
     if (hiddenIntakeKeys.has(card.card_key)) return false
     return true
   })
-  const mergedTopics = intakeTopics.size ? { ...topicFile, ...Object.fromEntries(intakeTopics) } : topicFile
+  const topicsMap = Object.fromEntries(intakeTopics)
   const dropped = cards.length - visible.length
   const expected = listed.expected === null ? null : Math.max(0, listed.expected - dropped)
   const carried = new Set(input.carried?.map(target => target.key))
@@ -746,7 +723,7 @@ export async function buildQueueAnswer(input: {
       recommended: visible.filter(card => !card.topic && card.bucket === 'recommended').length,
       gathering: visible.filter(card => !card.topic && card.bucket === 'gathering').length,
     },
-    topics: topicAnswer(mergedTopics, visible),
+    topics: topicAnswer(topicsMap, visible),
     live_actions_enabled: input.source.kind === 'isolated' ? input.liveActions
       : input.liveActions && Boolean(input.liveActionCards?.length),
     live_actions_notice: (input.source.kind === 'isolated' ? input.liveActions
@@ -803,11 +780,7 @@ export async function buildCardAnswer(input: {
   const note = releasedNote(target.key, saved, released, live)
   const intakeRecord = input.store.intakeVerdictForPacket(raw)
   const verdict = live && !note && !intakeRecord ? null : saved
-  const root = input.root ?? getConfigRoot()
-  const topicEntry = live && released?.[target.key] ? undefined : topicsForScope(input.source.kind, root,
-    input.source instanceof IsolatedSource ? input.source.sampleTopics : undefined)[target.key]
-  const holdNow = live && !note && !topicEntry && !intakeRecord ? null : cardHold(raw, sourceHold)
-  const skipNow = input.store.skip(target.key, raw.review_cycle_id, raw.packet_version)
+  const holdNow = live && !note && !intakeRecord ? null : cardHold(raw, sourceHold)
   const rankedNow = rankCard({
     packet: raw, readStatus: 'found', verdict, hold: holdNow?.text ?? null, release: input.open?.[target.key], secondLook: intakeRecord?.second_look,
   })
@@ -824,14 +797,9 @@ export async function buildCardAnswer(input: {
     && (rankedNow.verdict_currency === 'stale' || fallbackPrev.packet_version !== raw.packet_version),
   )
   const priorSnip = Boolean(rankedNow.verdict_currency === 'current' && input.store.hasSnipInCycle(target.key, raw.review_cycle_id))
-  const topicMatches = belongsToTopic({
-    packet: raw, readStatus: 'found', hold: holdNow, skipped: Boolean(skipNow),
-    ownerQuestion: rankedNow.decision?.question ?? null,
-    released: false, snipRequested: Boolean(snipReq) || priorSnip, entry: topicEntry,
-  })
-  const hidden = live && !note && !topicMatches && !intakeRecord && !changedAfterFallback
+  const hidden = live && !note && !intakeRecord && !changedAfterFallback
   const staleVerdictForFallback = changedAfterFallback && !verdict ? latestStored : verdict
-  const savedPlainLine = topicEntry?.line ?? (staleVerdictForFallback as (ReviewerVerdictRef & { line?: string }) | null)?.line ?? null
+  const savedPlainLine = (staleVerdictForFallback as (ReviewerVerdictRef & { line?: string }) | null)?.line ?? null
   const rawOrNamed = changedAfterFallback && savedPlainLine ? { ...raw, card_title: savedPlainLine, text_version: textVersion(raw) } : raw
   const packet: ReviewPacket = hidden ? { ...rawOrNamed, recommendation: { ...raw.recommendation, action: 'gathering',
     eligible: false, destination: null, remaining_question: null, intent: 'Still gathering evidence.', blockers: [] } }
@@ -903,7 +871,7 @@ export async function buildCardAnswer(input: {
         : changedAfterFallback
           ? fallbackPrev?.fallback_line ?? null
           : null
-  const intakeRule = !note && !topicEntry && intakeRecord
+  const intakeRule = !note && intakeRecord
     ? evaluateBulkRule({
       packet,
       readStatus: 'found',
@@ -917,8 +885,8 @@ export async function buildCardAnswer(input: {
       openPointDecision: input.open?.[target.key] ? openDecision(packet, verdict, input.open[target.key], hold?.text ?? null, intakeRecord.second_look) : null,
     })
     : null
-  const effectiveTopicLabel = topicEntry?.topic ?? intakeRecord?.topic ?? verdict?.topic
-  const effectiveReviewLine = topicEntry?.line ?? intakeRecord?.line ?? (verdict as { line?: string | null } | null)?.line ?? null
+  const effectiveTopicLabel = intakeRecord?.topic ?? verdict?.topic
+  const effectiveReviewLine = intakeRecord?.line ?? (verdict as { line?: string | null } | null)?.line ?? null
   const answer = tinsnipsCardAnswerSchema.parse({
     schema: TINSNIPS_API_SCHEMA,
     snapshot_id: input.snapshotId,
@@ -957,7 +925,7 @@ export async function buildCardAnswer(input: {
     eligible: changedAfterFallback ? false : intakeRule ? intakeRule.eligible : !hidden && !skipped && !snipState && !priorSnip && ranked.eligible,
     destination: changedAfterFallback ? null : intakeRule
       ? (intakeRule.bucket === 'bulk' || intakeRule.bucket === 'individual' ? approvalDestination(intakeRule.destination) : null)
-      : skip?.path === 'later' ? null : topicMatches ? topicEntry!.destination : approvalDestination(ranked.destination),
+      : skip?.path === 'later' ? null : approvalDestination(ranked.destination),
     hold,
     decision: ranked.decision,
     owner_note: ranked.verdict_currency === 'current' ? note : null,

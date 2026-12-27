@@ -412,17 +412,51 @@ it('lets a selection proceed after live actions are switched on', async () => {
   expect(selection).toMatchObject({ ok: true })
 })
 
-it('waits for a fresh read after the entry of the card in topics.json changes', async () => {
-  const { source, call, root } = await startLive({ released: false })
-  const entry = (line: string) => writeFile(join(root, 'topics.json'), JSON.stringify({
-    'DEMO-202': { topic: 'Checkout', line, destination: 'Done', text_version: 'Sample', comment_marks: [] } }))
-  await entry('The sample result is complete.')
+it('ignores topics.json and waits for a fresh read after the intake verdict changes', async () => {
+  const { source, call, root, live } = await startLive({ released: false })
+  await writeFile(join(root, 'topics.json'), JSON.stringify({
+    'DEMO-202': { topic: 'Checkout', line: 'Hand-made line', destination: 'Done', text_version: 'Sample', comment_marks: [] } }))
+  const baseCard = tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live')).data
+  const packet = baseCard.packet
+  const baseVerdict = structuredClone(fixture.cards.find(r => r.packet.card_key === 'DEMO-202')!.verdict!)
+  const seed = (loggedAt: string, intent: string) => {
+    const verdict = {
+      ...baseVerdict,
+      review_cycle_id: packet.review_cycle_id,
+      packet_version: packet.packet_version,
+      logged_at: loggedAt,
+      recommendation: { ...baseVerdict.recommendation, action: 'accept' as const, eligible: true, destination: 'Done' as const, intent },
+    }
+    live.completeIntakeResult({
+      versionKey: `vk-${loggedAt}`,
+      packet,
+      verdict,
+      secondLook: {
+        card_key: 'DEMO-202',
+        review_cycle_id: packet.review_cycle_id,
+        packet_version: packet.packet_version,
+        verdict_logged_at: loggedAt,
+        model: 'test-model',
+        sandbox: 'read-only',
+        checked_at: loggedAt,
+        tokens: { input: 1, output: 1, cached: 0, total: 2 },
+        criteria: packet.plan.map(c => ({ criterion_id: c.criterion_id, confirmed: true, note: 'Verified.' })),
+        line_supported: true,
+        line_concern: null,
+        concerns: [],
+        summary: 'Verified.',
+      },
+      inspectorTokens: null,
+      nowIso: loggedAt,
+    })
+  }
+  seed('2026-12-27T01:00:00Z', 'First intake line.')
   tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live'))
   source.delayMs = 250
   let started = Date.now()
   await call('card/DEMO-202?scope=live')
   expect(Date.now() - started).toBeLessThan(200)
-  await entry('The sample result is complete now.')
+  seed('2026-12-27T02:00:00Z', 'Second intake line.')
   started = Date.now()
   await call('card/DEMO-202?scope=live')
   expect(Date.now() - started).toBeGreaterThanOrEqual(200)

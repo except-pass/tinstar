@@ -5,6 +5,10 @@ import {
 } from '../../shared/reviewPacket'
 import { ownerDecision } from '../../shared/ownerDecision'
 import { approvalDestination } from './hold'
+import { buildRelation } from './chapters/plan'
+
+const UNKNOWN_BUILD = new Set(['', 'unreported', 'unidentified', 'unknown', 'unspecified'])
+const isUnstatedBuild = (rev: string | null | undefined) => UNKNOWN_BUILD.has((rev ?? '').trim().toLowerCase())
 
 export interface SecondLookCriterionConfirmation {
   review_cycle_id: string
@@ -123,12 +127,43 @@ export function inspectorProvedAll(
   const { recommendation } = verdict
   const plan = inspectorPlan(packet, verdict, secondLook)
   const packetFindings = effectivePacketFindings(packet, verdict, secondLook)
+  const maybeOpened = (verdict as { opened_evidence?: ReviewPacket['evidence'] }).opened_evidence
+  const openedEvidence = Array.isArray(maybeOpened) ? maybeOpened : []
+  const evById = new Map([...packet.evidence, ...openedEvidence].map(item => [item.evidence_id, item]))
+  const secondLookMatches = Boolean(
+    secondLook
+    && secondLook.review_cycle_id === packet.review_cycle_id
+    && secondLook.packet_version === packet.packet_version
+    && secondLook.verdict_logged_at === verdict.logged_at,
+  )
+  const evidenceSupportsCriterion = (finding: ReviewFinding): boolean => {
+    let hasUsable = finding.evidence_ids.length > 0 && !finding.evidence_ids.some(id => evById.has(id))
+    for (const id of finding.evidence_ids) {
+      const ev = evById.get(id)
+      if (!ev) continue
+      const relation = buildRelation(ev.build_revision, packet.build.revision)
+      // A proof known to be from an older/different build never counts as current proof.
+      if (relation === 'different') return false
+      if (ev.access.status !== 'available') continue
+      if (relation === 'same') {
+        hasUsable = true
+      } else if (
+        isUnstatedBuild(ev.build_revision)
+        && secondLookMatches
+        && secondLook!.criteria.some(c => c.criterion_id === finding.criterion_id && c.confirmed === true)
+      ) {
+        hasUsable = true
+      }
+    }
+    return hasUsable
+  }
   return recommendation.action === 'accept' && recommendation.eligible === true && Boolean(approvalDestination(recommendation.destination))
     && !recommendation.blockers.length && !recommendation.unmet_criterion_ids.length
     && !verdict.doubt && !ownerDecision(verdict)
     && plan !== null && plan.plan.length === packet.plan.length && plan.plan.every(item => item.owner_reserved === null)
     && [...plan.findings, ...packetFindings, ...(verdict.findings as ReviewFinding[])].every(item =>
-      item?.state === 'pass' && item.basis === 'independent' && Array.isArray(item.evidence_ids) && item.evidence_ids.length > 0)
+      item?.state === 'pass' && item.basis === 'independent' && Array.isArray(item.evidence_ids) && item.evidence_ids.length > 0
+      && evidenceSupportsCriterion(item))
     && packet.evidence_requests.every(item => item.state === 'answered')
     && (packet.owner_choice === null || (packet.owner_choice.kind === 'ship' && packet.owner_choice.destination === recommendation.destination))
 }

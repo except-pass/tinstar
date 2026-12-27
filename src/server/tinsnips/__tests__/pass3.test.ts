@@ -459,7 +459,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
         }),
       },
     })
-    await invokeApi(apiRestarted, 'GET', '/api/tinsnips/queue?scope=live')
+    await invokeApi(apiRestarted, 'GET', '/api/tinsnips/queue?scope=live&wait=1')
     await apiRestarted.intake!.waitForIdle()
     expect(store2.intakeJob(crashVersionKey)?.state).toBe('completed')
 
@@ -1057,6 +1057,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     void sbRow
 
     api.intake!.stop()
+    await api.intake!.waitForIdle()
     store.close()
   })
 

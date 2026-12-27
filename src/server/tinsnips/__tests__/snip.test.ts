@@ -13,7 +13,7 @@ import {
 } from '../../../shared/tinsnipsApi'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
-import { TinsnipsStore } from '../store'
+import { intakeVersionKey, TinsnipsStore } from '../store'
 import type { Whois } from '../writeGate'
 
 const phone = '192.0.2.10'
@@ -46,24 +46,70 @@ async function setupLiveAndIsolated(withTopics = false) {
     }
   }
   if (withTopics) {
-    const p202 = packets.find(p => p.card_key === 'DEMO-202')!
-    const p203 = packets.find(p => p.card_key === 'DEMO-203')!
-    await writeFile(join(root, 'topics.json'), JSON.stringify({
-      'DEMO-202': {
+    for (const key of ['DEMO-202', 'DEMO-203'] as const) {
+      const row = fixture.cards.find(r => r.packet.card_key === key)!
+      const pkt = packets.find(p => p.card_key === key)!
+      pkt.evidence = pkt.evidence.map(ev => ({
+        ...ev,
+        reported_by: 'inspector:test-model',
+        build_revision: pkt.build.revision,
+        access: { status: 'available', reason: null },
+      }))
+      pkt.findings = pkt.plan.map(c => ({
+        criterion_id: c.criterion_id,
+        state: 'pass',
+        basis: 'independent',
+        verifier: 'inspector:test-model',
+        checked_at: '2026-12-24T00:00:00Z',
+        evidence_ids: [pkt.evidence[0]!.evidence_id],
+        note: 'Verified.',
+      }))
+      const verdict = {
+        schema: 'tinstar.inspector-verdict.v1',
+        card_key: pkt.card_key,
+        review_cycle_id: pkt.review_cycle_id,
+        packet_version: pkt.packet_version,
+        logged_at: row.verdict!.logged_at,
+        comments_read: pkt.comment_marks,
+        plan: pkt.plan,
+        findings: pkt.findings,
+        recommendation: {
+          ...row.verdict!.recommendation,
+          action: 'accept' as const,
+          eligible: true,
+          blockers: [],
+          remaining_question: null,
+          unmet_criterion_ids: [],
+          intent: pkt.card_title,
+        },
+        short_reason: 'Verified.',
         topic: 'Fleet portal',
-        line: p202.card_title,
-        destination: 'Done',
-        text_version: p202.card_title,
-        comment_marks: p202.comment_marks ?? [],
-      },
-      'DEMO-203': {
-        topic: 'Fleet portal',
-        line: p203.card_title,
-        destination: 'Waiting for Prod Release',
-        text_version: p203.card_title,
-        comment_marks: p203.comment_marks ?? [],
-      },
-    }))
+        line: pkt.card_title,
+        card_kind: 'simple' as const,
+      }
+      liveStore.completeIntakeResult({
+        versionKey: intakeVersionKey(pkt),
+        packet: pkt,
+        verdict,
+        secondLook: {
+          card_key: pkt.card_key,
+          review_cycle_id: pkt.review_cycle_id,
+          packet_version: pkt.packet_version,
+          verdict_logged_at: verdict.logged_at,
+          model: 'test-model',
+          sandbox: 'read-only',
+          checked_at: verdict.logged_at,
+          tokens: { input: 1, output: 1, cached: 0, total: 2 },
+          criteria: pkt.plan.map(c => ({ criterion_id: c.criterion_id, confirmed: true, note: 'Verified.' })),
+          line_supported: true,
+          line_concern: null,
+          concerns: [],
+          summary: 'Verified.',
+        },
+        inspectorTokens: null,
+        nowIso: verdict.logged_at,
+      })
+    }
   }
   const api = new TinsnipsApi(
     {
@@ -195,6 +241,7 @@ it('is idempotent per result version, excludes cards from topics/batch selection
   // Server refuses DEMO-202 by name in selection with purpose='batch'.
   const batchAttempt = await call('selection', {
     ...fixture.requests.selection,
+    items: [fixture.requests.selection.items[0]!],
     scope: 'live',
     operation_id: 'op-sel-batch-after',
     snapshot_id: initial.snapshot_id,

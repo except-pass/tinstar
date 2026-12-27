@@ -71,5 +71,5 @@ export async function liveApi(options: { tinsnips?: object; whois?: Whois; test?
   }
   /** The Jira notes of one card, as plain JSON. */
   const notes = (key: string) => JSON.stringify((cards as unknown as { notes: Map<string, unknown[]> }).notes.get(key) ?? [])
-  return { root, cards, call, queue, select, approve, skip, notes }
+  return { root, live, cards, call, queue, select, approve, skip, notes }
 }

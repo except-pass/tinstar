@@ -11,7 +11,6 @@ import { inspect, type InspectOptions } from './review'
 import { openSecondLookProof, runSecondLook, type RunSecondLookOptions, type SecondLookInvoker } from './secondLook'
 import { evaluateBulkRule } from './bulkRule'
 import { cardHold, hiddenTestCard, isCardReadComplete, resultVersion, reviewedPacket, withSourceRead } from './queue'
-import { readTopics } from './topics'
 import type { CardFacts, CardListResult, CardSource } from './source'
 import { commentsMarksHash, intakeVersionKey, type ClipJobRecord, type IntakeJobRecord, type TinsnipsStore } from './store'
 import { textVersion } from './savedInput'
@@ -76,6 +75,7 @@ export class IntakeWorker {
   private readonly nowMs: () => number
   private lastJobKind: 'review' | 'clip' | null = null
   private hasObservedBoard = false
+  private hasCompleteBoardObservation = false
   private readonly chapters: ChapterService
 
   constructor(
@@ -104,16 +104,23 @@ export class IntakeWorker {
   }
 
   /** Accepts targets already listed by the queue reader without polling the board again. */
-  observeListed(targets: CardListResult['targets'], packets?: Map<string, ReviewPacket>) {
+  observeListed(targets: CardListResult['targets'], packets?: Map<string, ReviewPacket>, complete = true) {
     if (this.stopped) return
     this.hasObservedBoard = true
-    const next = new Map<string, CardListResult['targets'][number]>()
-    for (const target of this.scopeTargets(targets)) {
-      next.set(target.key, target)
+    const scoped = this.scopeTargets(targets)
+    if (complete) {
+      this.hasCompleteBoardObservation = true
+      const next = new Map<string, CardListResult['targets'][number]>()
+      for (const target of scoped) next.set(target.key, target)
+      this.latestTargets = next
+    } else {
+      this.hasCompleteBoardObservation = false
+      for (const target of scoped) this.latestTargets.set(target.key, target)
+    }
+    for (const target of scoped) {
       const pkt = packets?.get(target.key)
       if (pkt) this.cachedPackets.set(target.key, pkt)
     }
-    this.latestTargets = next
     this.wake()
   }
 
@@ -299,11 +306,7 @@ export class IntakeWorker {
   }
 
   private existingTopicNames(): string[] {
-    const root = this.options.root ?? getConfigRoot()
-    const legacyTopics = this.source.kind === 'live'
-      ? Object.values(readTopics(root)).map(entry => entry.topic)
-      : []
-    return [...new Set([...legacyTopics, ...this.store.completedIntakeTopics()])]
+    return [...new Set(this.store.completedIntakeTopics())]
   }
 
   private snipsPerDayLimit(): number {
@@ -353,23 +356,34 @@ export class IntakeWorker {
 
   private async processClipJob(job: ClipJobRecord): Promise<void> {
     const nowIso = () => new Date(this.nowMs()).toISOString()
-    if (this.hasObservedBoard && !this.latestTargets.has(job.card_key)) {
-      this.store.dropClipJob(job.job_key)
-      this.store.closeSnipRequest(job.card_key, job.review_cycle_id)
-      this.options.onResult?.(job.card_key)
-      return
-    }
-    const target = this.latestTargets.get(job.card_key) ?? await this.source.resolveCard?.(job.card_key) ?? null
-    if (!target) {
-      this.store.dropClipJob(job.job_key)
-      this.store.closeSnipRequest(job.card_key, job.review_cycle_id)
-      this.options.onResult?.(job.card_key)
-      return
-    }
-
     const retryAtIso = (attempt: number) => {
       const idx = Math.min(Math.max(0, attempt - 1), this.retryDelaysMs.length - 1)
       return new Date(this.nowMs() + this.retryDelaysMs[idx]!).toISOString()
+    }
+    let target = this.latestTargets.get(job.card_key) ?? null
+    if (!target && this.source.resolveCard) {
+      try {
+        target = await this.source.resolveCard(job.card_key)
+      } catch {
+        const latest = this.store.clipJob(job.job_key)
+        const attempt = latest?.attempts ?? job.attempts
+        this.store.requeueClipJob(job.job_key, 'Card read failed before clip creation', undefined, nowIso(), retryAtIso(attempt))
+        return
+      }
+    }
+    if (!target) {
+      if (this.hasObservedBoard && !this.hasCompleteBoardObservation && !this.source.resolveCard) {
+        const latest = this.store.clipJob(job.job_key)
+        const attempt = latest?.attempts ?? job.attempts
+        this.store.requeueClipJob(job.job_key, 'Waiting for complete board listing', undefined, nowIso(), retryAtIso(attempt))
+        return
+      }
+      if (this.source.resolveCard || (this.hasObservedBoard && this.hasCompleteBoardObservation)) {
+        this.store.dropClipJob(job.job_key)
+        this.store.closeSnipRequest(job.card_key, job.review_cycle_id)
+        this.options.onResult?.(job.card_key)
+      }
+      return
     }
     const requeueForSameRoundChange = (freshPacket: ReviewPacket) => {
       const freshIntake = this.store.intakeVerdictForPacket(freshPacket)
@@ -567,6 +581,11 @@ export class IntakeWorker {
   private async processJob(job: IntakeJobRecord): Promise<void> {
     const listedTarget = this.latestTargets.get(job.card_key)
     if (!listedTarget) {
+      if (this.hasObservedBoard && !this.hasCompleteBoardObservation) {
+        const retryAt = new Date(this.nowMs() + this.retryDelaysMs[0]!).toISOString()
+        this.store.rescheduleIntakeJob(job.version_key, retryAt, 'Waiting for complete board listing', new Date(this.nowMs()).toISOString())
+        return
+      }
       this.store.cancelIntakeJob(job.version_key, new Date(this.nowMs()).toISOString())
       return
     }

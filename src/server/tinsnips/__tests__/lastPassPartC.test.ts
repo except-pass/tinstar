@@ -360,7 +360,7 @@ describe('Last pass Part C server guarantees', () => {
     expect(cardRes.verdict_currency).toBe('stale')
     expect(cardRes.packet.card_title).toBe('Queue stays intact after refresh.')
 
-    // Accept is refused while Send Back works cleanly on the changed card!
+    // Accept and Send Back require a current check on pktV2 (R10), while Skip ('later') still works on the stale edited card.
     const selRes = await srv.call('selection', {
       operation_id: 'sel-stale-910',
       scope: 'live',
@@ -371,8 +371,8 @@ describe('Last pass Part C server guarantees', () => {
     })
     expect(selRes.status).not.toBe(200)
 
-    const sendBackRes = tinsnipsOperationOkSchema.parse((await srv.call('skip', {
-      operation_id: 'op-sb-910',
+    const sendBackRefused = await srv.call('skip', {
+      operation_id: 'op-sb-910-stale',
       scope: 'live',
       card_key: 'DEMO-910',
       path: 'request_changes',
@@ -382,9 +382,23 @@ describe('Last pass Part C server guarantees', () => {
       text_version: cardRes.text_version,
       verdict_at: cardRes.verdict?.logged_at ?? null,
       comment_marks: [],
+    })
+    expect(sendBackRefused.status).toBe(409)
+
+    const skipRes = tinsnipsOperationOkSchema.parse((await srv.call('skip', {
+      operation_id: 'op-sb-910',
+      scope: 'live',
+      card_key: 'DEMO-910',
+      path: 'later',
+      reason: null,
+      review_cycle_id: pktV2.review_cycle_id,
+      packet_version: pktV2.packet_version,
+      text_version: cardRes.text_version,
+      verdict_at: cardRes.verdict?.logged_at ?? null,
+      comment_marks: [],
     })).json).data
-    expect(sendBackRes.skip?.destination).toBe('Queued')
-    expect(transitions).toEqual(['Reject Review'])
+    expect(skipRes.skip?.result).toBe('skipped')
+    expect(transitions).toEqual([])
   })
 
   it('019 regression: intake and queue share the same prepared packet for raw stale/missing/unknown/inaccessible/reported states', async () => {

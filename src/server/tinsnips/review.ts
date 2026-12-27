@@ -61,6 +61,7 @@ export const inspect: Reviewer = async (source, target, packet, options = {}) =>
     attachedTextFiles: proof?.textFiles,
     unopenedProof: proof?.unopenedProof,
     recordingFramesSupplied,
+    allowUnstatedBuildProof: Boolean(proof),
     existingTopics: options.existingTopics,
     playbookLessons: retrievePlaybookLessons(seedDefaultPlaybook(), {
       productScope: card?.area ?? target.key.split('-')[0]!, text: packet.card_title + ' ' + (card?.description ?? ''),

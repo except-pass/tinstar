@@ -741,11 +741,101 @@ export function latestAvailableProofTime(packet: ReviewPacket, submittedAt?: str
   return times.sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null
 }
 
+const UNKNOWN_EVIDENCE_BUILD = new Set(['', 'unreported', 'unidentified', 'unknown', 'unspecified'])
+
+function isUnstatedBuildRevision(value: string | null | undefined): boolean {
+  return UNKNOWN_EVIDENCE_BUILD.has((value ?? '').trim().toLowerCase())
+}
+
+function evidenceBuildRelation(
+  evidenceBuild: string | null | undefined,
+  packetBuild: string | null | undefined,
+): 'same' | 'different' | 'unknown' {
+  const left = (evidenceBuild ?? '').trim()
+  const right = (packetBuild ?? '').trim()
+  if (isUnstatedBuildRevision(left) || isUnstatedBuildRevision(right)) return 'unknown'
+  const a = left.toLowerCase()
+  const b = right.toLowerCase()
+  if (a === b) return 'same'
+  const kind = (value: string) => /^https?:/.test(value) ? 'link' : /^[0-9a-f]{7,40}$/.test(value) ? 'commit' : 'label'
+  if (kind(a) !== kind(b)) return 'unknown'
+  if (kind(a) === 'commit' && (a.startsWith(b) || b.startsWith(a))) return 'same'
+  return 'different'
+}
+
+function stripFrameSuffix(filename: string): string {
+  return filename.replace(/\s*\(frame @ [^)]+\)\s*$/i, '').trim()
+}
+
+function extractCommitOrBuildFromText(text: string): string | null {
+  const labeled = /\b(?:build(?:_revision)?|revision|commit|sha)\s*[:=#@]?\s*([A-Za-z0-9._/-]{4,64})\b/i.exec(text)
+  if (labeled?.[1] && !isUnstatedBuildRevision(labeled[1]) && !/^(?:is|was|are|were|the|unknown|none|null)$/i.test(labeled[1])) {
+    return labeled[1]
+  }
+  const commit = /\b(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-f])[0-9a-f]{7,40}\b/i.exec(text)
+  return commit?.[0] ?? null
+}
+
+function resolveAttachmentBuildRevision(input: {
+  orig?: EvidenceItem
+  filename: string
+  textContent?: string | null
+  packet: ReviewPacket
+  context: ReviewerPacketContext
+}): string {
+  if (!isUnstatedBuildRevision(input.orig?.build_revision)) {
+    return input.orig!.build_revision.trim()
+  }
+  const baseName = stripFrameSuffix(input.filename)
+  const nameTokens = baseName.toLowerCase().replace(/\.\w+$/, '').split(/[^a-z0-9]+/).filter(Boolean)
+  const nameCommit = nameTokens.find(token => /^(?=.*\d)(?=.*[a-f])[0-9a-f]{7,40}$/.test(token))
+  if (nameCommit) return nameCommit
+  if (input.textContent) {
+    const textBuild = extractCommitOrBuildFromText(input.textContent)
+    if (textBuild) return textBuild
+  }
+  if (input.orig?.observation) {
+    const obsBuild = extractCommitOrBuildFromText(input.orig.observation)
+    if (obsBuild) return obsBuild
+  }
+  const needle = baseName.toLowerCase()
+  const candidateNotes = [
+    ...(input.context.cardDescription ? [input.context.cardDescription] : []),
+    ...(input.context.recentComments ?? []).flatMap(c => c.body ? [c.body] : []),
+  ]
+  for (const noteText of candidateNotes) {
+    if (!needle || !noteText.toLowerCase().includes(needle)) continue
+    for (const line of noteText.split(/\r?\n+/)) {
+      if (!line.toLowerCase().includes(needle)) continue
+      const found = extractCommitOrBuildFromText(line)
+      if (found) return found
+    }
+    const found = extractCommitOrBuildFromText(noteText)
+    if (found) return found
+  }
+  for (const item of input.packet.evidence) {
+    if (isUnstatedBuildRevision(item.build_revision) || !item.observation || !needle) continue
+    if (item.observation.toLowerCase().includes(needle)) return item.build_revision.trim()
+  }
+  return 'unreported'
+}
+
+function isVisualProofItem(
+  item: (EvidenceItem & { opened_scope?: string }) | undefined,
+  suppliedVisualIds: Set<string>,
+): boolean {
+  if (!item) return false
+  if (item.opened_scope === 'image_attachment_readback') return true
+  if (suppliedVisualIds.has(item.evidence_id)) return true
+  return item.media.some(m => m.kind === 'image' || m.kind === 'video')
+}
+
 function openedInspectorEvidenceIds(
   packet: ReviewPacket,
   criterionId: string,
   evidenceIds: string[],
   forPass: boolean,
+  allowUnstatedBuild = false,
 ): string[] {
   const byId = new Map(packet.evidence.map(e => [e.evidence_id, e]))
   return evidenceIds.filter(id => {
@@ -754,7 +844,15 @@ function openedInspectorEvidenceIds(
     if (!item.reported_by.startsWith('inspector:')) return false
     if (item.access.status !== 'available') return false
     if (!item.criterion_ids.includes(criterionId)) return false
-    if (isEvidenceStaleForBuild(item, packet.build.revision)) return false
+    const relation = evidenceBuildRelation(item.build_revision, packet.build.revision)
+    if (relation === 'different') return false
+    if (isUnstatedBuildRevision(item.build_revision)) {
+      const attachmentScope = item.opened_scope === 'image_attachment_readback' || item.opened_scope === 'text_attachment_readback'
+      if (!allowUnstatedBuild || !attachmentScope) return false
+      if (isUnstatedBuildRevision(packet.build.revision)) return false
+    } else if (isEvidenceStaleForBuild(item, packet.build.revision) && relation !== 'same') {
+      return false
+    }
     if (forPass && (item.opened_scope === 'pr_metadata_only' || item.proves_behavior === false)) {
       return false
     }
@@ -1033,12 +1131,12 @@ export async function reviewSinglePacket(
       return [...existing, ...added.filter(tf => !seen.has(`${tf.attachmentId}:${tf.filename}`))]
     }
     const prefetchedAliasIds = new Map<string, string>()
+    const prefetchedUnscopedIds = new Set<string>()
     const ensurePrefetchedEvidence = () => {
-      const allCriterionIds = packet.plan.map(c => c.criterion_id)
       const byOriginalId = new Map(packet.evidence.map(e => [e.evidence_id, e]))
       const additions: EvidenceItem[] = []
       const nowStamp = nowIso
-      const ensureFor = (evId: string, filename: string, kind: 'image' | 'text', attachmentId: string) => {
+      const ensureFor = (evId: string, filename: string, kind: 'image' | 'text', attachmentId: string, textContent?: string | null) => {
         const orig = byOriginalId.get(evId)
         if (orig && orig.reported_by.startsWith('inspector:') && orig.access.status === 'available') {
           openedThisRun.add(orig.evidence_id)
@@ -1047,21 +1145,21 @@ export async function reviewSinglePacket(
         const syntheticId = `opened-${attachmentId}`
         if (orig) prefetchedAliasIds.set(orig.evidence_id, syntheticId)
         if (!byOriginalId.has(syntheticId) && !additions.some(a => a.evidence_id === syntheticId)) {
-          const criterionIds = orig?.criterion_ids.length ? orig.criterion_ids : allCriterionIds
+          const explicitCriteria = orig?.criterion_ids.length ? [...orig.criterion_ids] : []
+          if (explicitCriteria.length === 0) prefetchedUnscopedIds.add(syntheticId)
           additions.push({
             evidence_id: syntheticId,
-            criterion_ids: criterionIds,
+            criterion_ids: explicitCriteria,
             role: 'inspector',
             environment: 'isolated',
             reported_by: `inspector:${model}`,
             captured_at: nowStamp,
-            build_revision: packet.build.revision,
+            build_revision: resolveAttachmentBuildRevision({ orig, filename, textContent, packet, context }),
             source: { kind: orig?.source.kind ?? 'jira_attachment', id: attachmentId, url: orig?.source.url ?? null },
             access: { status: 'available', reason: null },
             media: [{ kind: kind === 'image' ? 'image' : 'file', url: null, caption: filename }],
             opened_scope: kind === 'image' ? 'image_attachment_readback' : 'text_attachment_readback',
-            card_wide: true,
-          } as EvidenceItem & { opened_scope: string; card_wide: boolean })
+          } as EvidenceItem & { opened_scope: string })
           openedThisRun.add(syntheticId)
           if (orig) {
             openedThisRun.add(orig.evidence_id)
@@ -1075,7 +1173,7 @@ export async function reviewSinglePacket(
       }))
       attachedTextFiles = attachedTextFiles.map(tf => ({
         ...tf,
-        evidenceId: ensureFor(tf.evidenceId, tf.filename, 'text', tf.attachmentId),
+        evidenceId: ensureFor(tf.evidenceId, tf.filename, 'text', tf.attachmentId, tf.content),
       }))
       if (additions.length > 0) {
         packet = { ...packet, evidence: [...packet.evidence, ...additions] }
@@ -1140,7 +1238,7 @@ export async function reviewSinglePacket(
         }
         if (attempt.unavailableSources?.length) {
           const filtered = context.recordingFramesSupplied
-            ? attempt.unavailableSources.filter(s => !/cannot watch recordings|no browser allowed/i.test(s.reason))
+            ? attempt.unavailableSources.filter(s => !/cannot watch recordings/i.test(s.reason))
             : attempt.unavailableSources
           unavailableSources.push(...filtered)
         }
@@ -1418,6 +1516,33 @@ export async function reviewSinglePacket(
       outcome: { given: '', when: '', expect: description, fails_if: finding.note ?? description },
     })
   }
+  if (prefetchedUnscopedIds.size > 0) {
+    const citedCriteriaByItem = new Map<string, Set<string>>()
+    for (const criterion of [...packet.plan, ...omittedFailures]) {
+      const modelFinding = draftFindingByCriterion.get(criterion.criterion_id)
+      for (const rawId of modelFinding?.evidence_ids ?? []) {
+        const mappedId = prefetchedAliasIds.get(rawId) ?? rawId
+        if (!prefetchedUnscopedIds.has(mappedId)) continue
+        let set = citedCriteriaByItem.get(mappedId)
+        if (!set) {
+          set = new Set()
+          citedCriteriaByItem.set(mappedId, set)
+        }
+        set.add(criterion.criterion_id)
+      }
+    }
+    packet = {
+      ...packet,
+      evidence: packet.evidence.map(item => {
+        const cited = citedCriteriaByItem.get(item.evidence_id)
+        if (!cited || cited.size === 0 || !prefetchedUnscopedIds.has(item.evidence_id)) return item
+        return { ...item, criterion_ids: [...new Set([...item.criterion_ids, ...cited])] }
+      }),
+    }
+  }
+  const suppliedVisualEvidenceIds = new Set(attachedImages.map(img => img.evidenceId))
+  const evidenceMapForChecks = new Map(packet.evidence.map(e => [e.evidence_id, e as EvidenceItem & { opened_scope?: string }]))
+  const visualProofCriteria = new Set<string>()
   const trackedFailures = new Set<string>()
   for (const criterion of [...packet.plan, ...omittedFailures]) {
     const existingFinding = packetFindingByCriterion.get(criterion.criterion_id)
@@ -1429,11 +1554,6 @@ export async function reviewSinglePacket(
         const alias = prefetchedAliasIds.get(id)
         return alias ? [id, alias] : [id]
       }))]
-    const browserUnavailable = Boolean(
-      modelFinding?.needs_browser
-      && !sourceAvailability.browserAllowedToday
-      && !context.recordingFramesSupplied,
-    )
     const rawState = modelFinding?.state ?? 'unknown'
     const followUpCard = normalizeCardKey((modelFinding as { follow_up_card?: string | null } | undefined)?.follow_up_card)
     const followUpStatus = (modelFinding as { follow_up_status?: 'unfixed' | 'reported_fixed' | 'unclear' | null } | undefined)?.follow_up_status ?? null
@@ -1444,6 +1564,16 @@ export async function reviewSinglePacket(
       criterion.criterion_id,
       candidateEvidenceIds,
       rawState === 'pass',
+      Boolean(context.allowUnstatedBuildProof),
+    )
+    const criterionHasSuppliedVisualProof = openedIds.some(
+      id => suppliedVisualEvidenceIds.has(id) && isVisualProofItem(evidenceMapForChecks.get(id), suppliedVisualEvidenceIds),
+    )
+    if (criterionHasSuppliedVisualProof) visualProofCriteria.add(criterion.criterion_id)
+    const browserUnavailable = Boolean(
+      modelFinding?.needs_browser
+      && !sourceAvailability.browserAllowedToday
+      && !criterionHasSuppliedVisualProof,
     )
     const openedBacked = openedIds.length > 0
     const rawNote = [modelFinding?.note, modelFinding?.opened_proof ? `proof: ${modelFinding.opened_proof}` : '']
@@ -1725,7 +1855,7 @@ export async function reviewSinglePacket(
       }
     }
 
-    if (browserUnavailable && !context.recordingFramesSupplied && (disclosed === 'untested' || rawState === 'waived' || state === 'substitute' || state === 'fail' || state === 'inaccessible')) {
+    if (browserUnavailable && (disclosed === 'untested' || rawState === 'waived' || state === 'substitute' || state === 'fail' || state === 'inaccessible')) {
       browserUnavailableHit = true
       if (!/not checked:\s*no browser allowed on this machine today/i.test(note)) {
         note = note ? `${note} (not checked: no browser allowed on this machine today)` : 'not checked: no browser allowed on this machine today'
@@ -1835,7 +1965,7 @@ export async function reviewSinglePacket(
     const canSettle = (finding.state === 'waived' || finding.state === 'substitute')
       && !finding.remaining_gap
       && rawDisclosed === 'none'
-      && !(modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday)
+      && !(modelFinding?.needs_browser && !sourceAvailability.browserAllowedToday && !visualProofCriteria.has(finding.criterion_id))
     const directDecision = matchRecordedDecision(modelFinding?.owner_decision_ref)
     const relayedMatch = matchedRelayedByCriterion.get(finding.criterion_id)
     const replacedDecision = !directDecision && relayedMatch?.evaluation.status === 'replaced'

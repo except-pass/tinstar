@@ -25,18 +25,28 @@ describe('TinSnips queue derivation', () => {
     expect(SAMPLE_QUEUE.counts.gathering).toBeGreaterThan(0)
   })
 
-  it('puts only ready, eligible recommended cards with a topic in Bulk alongside server topics', () => {
-    const queue = {
+  it('uses server topics as the single authoritative Bulk source and ignores topic fields on cards alone', () => {
+    const base = SAMPLE_QUEUE.cards.find(c => c.id === 'DEMO-202')!
+    const fromTopics = {
       ...SAMPLE_QUEUE,
+      topics: [{ name: 'Export', eligible: true, cards: [{ ...base, topic: 'Export' }] }],
       cards: SAMPLE_QUEUE.cards.map(card =>
         card.id === 'DEMO-202' ? { ...card, topic: 'Export' }
           : card.id === 'DEMO-201' ? { ...card, topic: 'Export' }
           : card,
       ),
     }
-    expect(bulkGroups(queue).map(g => [g.name, g.cards.map(c => c.id)])).toEqual([['Export', ['DEMO-202']]])
-    expect(individualCards(queue).map(c => c.id)).not.toContain('DEMO-202')
-    expect(individualCards(queue).map(c => c.id)).toContain('DEMO-201')
+    expect(bulkGroups(fromTopics).map(g => [g.name, g.cards.map(c => c.id)])).toEqual([['Export', ['DEMO-202']]])
+    expect(individualCards(fromTopics).map(c => c.id)).not.toContain('DEMO-202')
+    expect(individualCards(fromTopics).map(c => c.id)).toContain('DEMO-201')
+
+    const staleCardsOnly = {
+      ...SAMPLE_QUEUE,
+      topics: [],
+      cards: SAMPLE_QUEUE.cards.map(card => (card.id === 'DEMO-202' ? { ...card, topic: 'Export' } : card)),
+    }
+    expect(bulkGroups(staleCardsOnly)).toEqual([])
+    expect(individualCards(staleCardsOnly).map(c => c.id)).toContain('DEMO-202')
   })
 
   it('uses only invented DEMO keys', () => {
