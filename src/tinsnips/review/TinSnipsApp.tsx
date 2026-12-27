@@ -82,6 +82,9 @@ function versionsDiffer(queueCard: QueueCard | null, detail: CardDetail | null):
   return selectionVersion(detail) !== selectionVersion({ ...queueCard, reviewCycleId: queueCard.reviewCycleId ?? detail.reviewCycleId })
 }
 
+const isUnreadFailureReason = (reason?: string | null) =>
+  Boolean(reason && /^The card could not be (?:read|checked)\b/.test(reason))
+
 function cardMissing(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && 'status' in err && (err as { status?: number }).status === 404)
 }
@@ -640,7 +643,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       if (item.result === 'accepted') return []
       const card = run.cards.find(entry => entry.id === item.id)
       if (!card) return []
-      const kind: PendingDecision['failureKind'] = item.result === 'skipped' ? 'changed' : item.result === 'uncertain' ? 'uncertain' : 'retryable'
+      const kind: PendingDecision['failureKind'] = item.result === 'skipped'
+        ? (isUnreadFailureReason(item.reason) ? 'retryable' : 'changed')
+        : item.result === 'uncertain' ? 'uncertain' : 'retryable'
       return toFailedPending([card], purpose, snapshotId, intent, kind, item.reason ?? undefined)
     })
     const settled = [...savedEntries, ...unresolved]
@@ -1347,7 +1352,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
               if (sibReceipt) replacePendingEntry(sib, { ...sib, state: 'saved' })
               continue
             }
-            const sibChanged = !isSkip && sibReceipt.result === 'skipped'
+            const sibChanged = !isSkip && sibReceipt.result === 'skipped' && !isUnreadFailureReason(sibReceipt.reason)
             const sibUncertain = sibReceipt.result === 'uncertain'
             replacePendingEntry(sib, {
               ...sib,
@@ -1360,7 +1365,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           const matched = nextReceipts.find(receipt => receipt.id === decision.cardId)
           const doneResult = isSkip ? 'skipped' : 'accepted'
           if (matched && matched.result !== doneResult && mode === 'check') {
-            if (!isSkip && matched.result === 'skipped') {
+            if (!isSkip && matched.result === 'skipped' && !isUnreadFailureReason(matched.reason)) {
               forgetCard(decision.cardId)
               replacePendingEntry(decision, {
                 ...decision,
@@ -1470,7 +1475,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         void refreshQueue()
         return
       }
-      const changed = !isSkip && item?.result === 'skipped'
+      const changed = !isSkip && item?.result === 'skipped' && !isUnreadFailureReason(item?.reason)
       const uncertain = !item || item.result === 'uncertain'
       const reason = item?.reason ?? (isSkip ? 'Skip was refused.' : `Approval result: ${item?.result ?? 'uncertain'}.`)
       if (!uncertain && !isSkip) forgetCard(decision.cardId)

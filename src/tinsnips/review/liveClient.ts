@@ -352,6 +352,9 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       const kept = items.filter(item => !refused.has(item.id))
       if (kept.length === 0) {
         const reasons = frozen.refused?.map(item => item.reason).filter(Boolean).join(' ')
+        if (frozen.refused?.length && frozen.refused.every(item => /^The card could not be (?:read|checked)\b/.test(item.reason ?? ''))) {
+          throw new Error(reasons || 'The card could not be read. It stays on the list.')
+        }
         throw new SelectionChanged(reasons || undefined)
       }
       if (frozen.scope !== this.scope || frozen.snapshot_id !== snapshotId ||

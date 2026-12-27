@@ -15,6 +15,7 @@ import { releasedResults, loadTinsnipsConfig, loadTinsnipsConfigSync, liveAction
 import type { TestIdentity } from './config'
 import { testActor, writeAs } from './testIdentity'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed } from './identity'
+import { log } from '../logger'
 import { approvalDestination } from './hold'
 import { cardHold, clipResult, isCardReadComplete, rankCard, resultVersion, resolveCardTarget, reviewedPacket, staleReason } from './queue'
 import { textVersion } from './savedInput'
@@ -60,6 +61,7 @@ const topicChanged = 'The card changed. It stays on the list.'
 const topicLineChanged = 'The line changed. It stays on the list.'
 const topicMissing = 'This card is not on the list.'
 const reasonMissing = 'The card was returned, but your reason is not on it yet. Try again to add it.'
+const isUnreadReason = (reason?: string | null) => reason === unread || reason === notChecked
 /** These errors are written for the owner. Any other error comes from a read, and keeps its text out of the answer. */
 const refusal = (error: unknown) => error instanceof Conflict || error instanceof Refused ? error.message : unread
 /** The Jira note the owner reads after a decision on the review page. */
@@ -109,9 +111,14 @@ export class Actions {
   private async assertLiveCard(scope: Scope, cardKey: string) {
     if (scope.source.kind !== 'live') return
     const config = await loadTinsnipsConfig(this.root)
-    if (!liveActionAllowed(config, cardKey) || !scope.target) throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
-    if (scope.test && (config.testIdentity?.name !== scope.test.name || !config.testIdentity.cards.includes(cardKey)))
+    if (!liveActionAllowed(config, cardKey) || !scope.target) {
+      this.logRefusal('live_card_not_allowed', cardKey)
       throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
+    }
+    if (scope.test && (config.testIdentity?.name !== scope.test.name || !config.testIdentity.cards.includes(cardKey))) {
+      this.logRefusal('live_test_card_not_allowed', cardKey)
+      throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
+    }
   }
 
   /** Puts a card that the owner skipped back on the list. The same rules as for the skip itself. */
@@ -305,25 +312,168 @@ export class Actions {
     }
   }
 
-  private async checkTopicApproval(scope: Scope, frozen: Selection['items'][number]) {
+  private logRefusal(check: string, cardKey: string) {
+    log.warn('tinsnips', `Refused ${cardKey}: ${check}`)
+  }
+
+  private packetReadDefect(
+    raw: ReviewPacket,
+    hold: ReturnType<typeof cardHold>,
+    requireAttachmentsReady: boolean,
+  ): string | null {
+    if (raw.read_failed) return 'read_failed'
+    if (hold?.kind === 'unreadable') return 'hold_unreadable'
+    if (!hasAllComments(raw)) return 'comments_incomplete'
+    const notes = raw.coverage_notes as { attachments_status?: string } | undefined
+    if (notes?.attachments_status && notes.attachments_status !== 'available') return 'attachments_unavailable'
+    if (requireAttachmentsReady && raw.evidence.some(item => item.source.kind === 'jira_attachment' && item.access.status === 'inaccessible')) {
+      return 'attachment_inaccessible'
+    }
+    if (!raw.packet_version || !raw.review_cycle_id) return 'packet_incomplete'
+    if (!raw.build?.revision) return 'build_revision_missing'
+    return null
+  }
+
+  /**
+   * Resolves a card target and reads its packet + hold, retrying once when the source returns
+   * an incomplete or failing read. Refuses as unread rather than "changed" if retry still fails.
+   */
+  private async readTargetAndPacketOnce(
+    scope: Scope,
+    cardKey: string,
+    expectedTargetId: string | undefined,
+    missingMessage: string,
+    requireAttachmentsReady: boolean,
+  ): Promise<
+    | { ok: true; target: InspectorCardTarget; raw: ReviewPacket; hold: ReturnType<typeof cardHold> }
+    | { ok: false; unread: boolean; check: string; reason: string }
+  > {
+    let target = await resolveCardTarget(scope.source, cardKey).catch(() => undefined)
+    if (!target) {
+      const listed = await scope.source.listReviewCards().catch(() => null)
+      if (!listed) {
+        this.logRefusal('list_read_failed', cardKey)
+        return { ok: false, unread: true, check: 'list_read_failed', reason: unread }
+      }
+      target = listed.targets.find(item => item.key === cardKey) ?? null
+      if (!target) {
+        const check = listed.complete ? 'card_missing' : 'list_incomplete'
+        this.logRefusal(check, cardKey)
+        return { ok: false, unread: !listed.complete, check, reason: listed.complete ? missingMessage : unread }
+      }
+    }
+    if (expectedTargetId !== undefined && target.id !== expectedTargetId) {
+      const listed = await scope.source.listReviewCards().catch(() => null)
+      const retried = listed?.targets.find(item => item.key === cardKey)
+      if (retried && retried.id === expectedTargetId) {
+        target = retried
+      } else {
+        this.logRefusal('target_id_changed', cardKey)
+        return { ok: false, unread: false, check: 'target_id_changed', reason: missingMessage }
+      }
+    }
+    let lastCheck = 'packet_read_failed'
+    let lastReason = notChecked
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let raw: ReviewPacket
+      try {
+        raw = await scope.source.readPacket(target)
+      } catch {
+        lastCheck = 'packet_read_failed'
+        lastReason = notChecked
+        continue
+      }
+      let ownHold: Awaited<ReturnType<NonNullable<CardSource['readHold']>>> | undefined
+      try {
+        ownHold = await scope.source.readHold?.(target)
+      } catch {
+        lastCheck = 'hold_read_failed'
+        lastReason = unread
+        continue
+      }
+      const hold = cardHold(raw, ownHold)
+      const defect = this.packetReadDefect(raw, hold, requireAttachmentsReady)
+      if (!defect) return { ok: true, target, raw, hold }
+      lastCheck = defect
+      lastReason = unread
+    }
+    this.logRefusal(lastCheck, cardKey)
+    return { ok: false, unread: true, check: lastCheck, reason: lastReason }
+  }
+
+  private topicMembershipDefect(input: {
+    hold: ReturnType<typeof cardHold>
+    skip: TinsnipsSkipRequest | null
+    ownerQuestion: string | null
+    ownerChoice: unknown
+    released: boolean
+    packet: ReviewPacket
+    entry: TopicEntry
+  }): string {
+    if (input.hold) return 'hold_active'
+    if (input.skip) return 'skipped'
+    if (input.ownerQuestion) return 'owner_question'
+    if (input.ownerChoice !== null) return 'owner_choice_set'
+    if (input.released) return 'released_from_topic'
+    if (textVersion(input.packet) !== input.entry.text_version) return 'topic_entry_text_changed'
+    if (!sameComments(input.packet.comment_marks, input.entry.comment_marks)) return 'topic_entry_comments_changed'
+    return 'not_in_topic'
+  }
+
+  private async verifyTopicCard(
+    scope: Scope,
+    frozen: {
+      card_key: string
+      target_id?: unknown
+      packet_version?: string | null
+      result_version?: string | null
+      text_version?: string
+      comment_marks?: unknown
+      topic?: string
+      line?: string
+      destination?: string
+    },
+    requireTopicIdentity: boolean,
+  ): Promise<{
+    target: InspectorCardTarget
+    raw: ReviewPacket
+    hold: ReturnType<typeof cardHold>
+    entry: TopicEntry
+    verdict: ReviewerVerdictRef | null
+    skip: TinsnipsSkipRequest | null
+    release: ReturnType<typeof readReleases>['open'][string] | undefined
+  }> {
     const file = this.topicFile(scope)
     const fileEntry = file[frozen.card_key]
-    if (fileEntry && !sameTopicEntry(fileEntry, frozen as { topic?: string; line?: string; destination?: string; text_version?: string; comment_marks?: typeof fileEntry.comment_marks }))
+    if (requireTopicIdentity && fileEntry && !sameTopicEntry(fileEntry, frozen as { topic?: string; line?: string; destination?: string; text_version?: string; comment_marks?: typeof fileEntry.comment_marks })) {
+      this.logRefusal('topic_line_changed', frozen.card_key)
       throw new Conflict(topicLineChanged)
-    const target = await resolveCardTarget(scope.source, frozen.card_key)
-    if (!target || target.id !== frozen.target_id) throw new Conflict(fileEntry ? topicChanged : topicMissing)
-    const raw = await scope.source.readPacket(target)
-    const hold = cardHold(raw, await scope.source.readHold?.(target))
-    if (raw.read_failed || hold?.kind === 'unreadable' || !hasAllComments(raw)) throw new Conflict(unread)
+    }
+    const expectedTargetId = frozen.target_id == null ? undefined : String(frozen.target_id)
+    const read = await this.readTargetAndPacketOnce(scope, frozen.card_key, expectedTargetId, fileEntry ? topicChanged : topicMissing, true)
+    if (!read.ok) {
+      throw read.unread ? new Refused(read.reason) : new Conflict(read.reason)
+    }
+    const { target, raw, hold } = read
     const live = scope.source.kind === 'live'
     const released = live ? releasedResults(this.root) : undefined
     const skip = scope.store.skip(target.key, raw.review_cycle_id, raw.packet_version)
     const verdict = scope.store.latestVerdict(target.key, target.id, released)
+    const release = live ? readReleases(this.root).open[target.key] : undefined
+    if (this.snipActive(scope, frozen.card_key, raw.review_cycle_id, resultVersion(verdict, release))) {
+      this.logRefusal('snip_requested', frozen.card_key)
+      throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
+    }
     const resolved = await this.resolveLiveTopicEntry(scope, target, raw, hold, verdict, skip)
-    if (!resolved) throw new Conflict(topicMissing)
+    if (!resolved) {
+      this.logRefusal('topic_entry_missing', frozen.card_key)
+      throw new Conflict(topicMissing)
+    }
     const { entry, fromIntake } = resolved
-    if (!sameTopicEntry(entry, frozen as { topic?: string; line?: string; destination?: string; text_version?: string; comment_marks?: typeof entry.comment_marks }))
+    if (requireTopicIdentity && !sameTopicEntry(entry, frozen as { topic?: string; line?: string; destination?: string; text_version?: string; comment_marks?: typeof entry.comment_marks })) {
+      this.logRefusal('topic_line_changed', frozen.card_key)
       throw new Conflict(topicLineChanged)
+    }
     const intakeRec = scope.store.intakeVerdictForPacket(raw)
     const packetForTopic = intakeRec ? reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id), intakeRec.second_look) : raw
     const rank = rankCard({
@@ -331,34 +481,60 @@ export class Actions {
       verdict,
       readStatus: 'found',
       hold: hold?.text,
-      release: live ? readReleases(this.root).open[target.key] : undefined,
+      release,
       secondLook: intakeRec?.second_look,
     })
-    if (textVersion(raw) !== frozen.text_version || !sameComments(raw.comment_marks, frozen.comment_marks)
-      || raw.packet_version !== frozen.packet_version || !belongsToTopic({
-        packet: packetForTopic, readStatus: 'found', hold, skipped: Boolean(skip), ownerQuestion: rank.decision?.question ?? null,
-        released: !fromIntake && Boolean(live && released?.[target.key]), entry,
-      })) throw new Conflict(topicChanged)
-    return raw
+    if (frozen.text_version !== undefined && textVersion(raw) !== frozen.text_version) {
+      this.logRefusal('text_version_changed', frozen.card_key)
+      throw new Conflict(topicChanged)
+    }
+    if (frozen.comment_marks !== undefined && !sameComments(raw.comment_marks, frozen.comment_marks)) {
+      this.logRefusal('comment_marks_changed', frozen.card_key)
+      throw new Conflict(topicChanged)
+    }
+    if (frozen.packet_version && raw.packet_version !== frozen.packet_version) {
+      this.logRefusal('packet_version_changed', frozen.card_key)
+      throw new Conflict(topicChanged)
+    }
+    if (frozen.result_version !== undefined && frozen.result_version !== null && resultVersion(verdict, release) !== frozen.result_version) {
+      this.logRefusal('result_version_changed', frozen.card_key)
+      throw new Conflict(topicChanged)
+    }
+    const releasedFromTopic = !fromIntake && Boolean(live && released?.[target.key])
+    if (!belongsToTopic({
+      packet: packetForTopic, readStatus: 'found', hold, skipped: Boolean(skip), ownerQuestion: rank.decision?.question ?? null,
+      released: releasedFromTopic, entry,
+    })) {
+      this.logRefusal(this.topicMembershipDefect({
+        hold,
+        skip,
+        ownerQuestion: rank.decision?.question ?? null,
+        ownerChoice: packetForTopic.owner_choice,
+        released: releasedFromTopic,
+        packet: packetForTopic,
+        entry,
+      }), frozen.card_key)
+      throw new Conflict(topicChanged)
+    }
+    return { target, raw, hold, entry, verdict, skip, release }
+  }
+
+  private async checkTopicApproval(scope: Scope, frozen: Selection['items'][number]) {
+    const verified = await this.verifyTopicCard(scope, frozen, true)
+    return verified.raw
   }
 
   private async checkApproval(scope: Scope, frozen: Selection['items'][number], purpose: Selection['purpose']) {
     if (purpose === 'topic') {
-      const raw = await this.checkTopicApproval(scope, frozen)
-      const live = scope.source.kind === 'live'
-      const released = live ? releasedResults(this.root) : undefined
-      const verdict = scope.store.latestVerdict(frozen.card_key, frozen.target_id ? String(frozen.target_id) : undefined, released)
-      const release = live ? readReleases(this.root).open[frozen.card_key] : undefined
-      if (this.snipActive(scope, frozen.card_key, raw.review_cycle_id, resultVersion(verdict, release))) {
-        throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
-      }
+      await this.checkTopicApproval(scope, frozen)
       return
     }
-    const target = await resolveCardTarget(scope.source, frozen.card_key)
-    if (!target || target.id !== frozen.target_id) throw new Conflict(changed)
-    const raw = await scope.source.readPacket(target).catch(() => { throw new Refused(notChecked) })
-    const hold = cardHold(raw, await scope.source.readHold?.(target))
-    if (raw.read_failed || hold?.kind === 'unreadable') throw new Conflict(unread)
+    const expectedTargetId = frozen.target_id == null ? undefined : String(frozen.target_id)
+    const read = await this.readTargetAndPacketOnce(scope, frozen.card_key, expectedTargetId, changed, purpose === 'batch')
+    if (!read.ok) {
+      throw read.unread ? new Refused(read.reason) : new Conflict(changed)
+    }
+    const { target, raw, hold } = read
     const live = scope.source.kind === 'live'
     const released = live ? releasedResults(this.root) : undefined
     const verdict = scope.store.latestVerdict(target.key, target.id, released)
@@ -368,6 +544,7 @@ export class Actions {
     const rv = resultVersion(verdict, release)
     const snip = this.snipActive(scope, target.key, raw.review_cycle_id, rv)
     if (purpose === 'batch' && snip) {
+      this.logRefusal('snip_requested', frozen.card_key)
       throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
     }
     const file = this.topicFile(scope)
@@ -375,15 +552,30 @@ export class Actions {
       await this.checkTopicApproval(scope, frozen)
       return
     }
-    if (!cardReady(target.key, verdict, released, live, isIntake)) throw new Conflict(changed)
+    if (!cardReady(target.key, verdict, released, live, isIntake)) {
+      this.logRefusal('not_ready', frozen.card_key)
+      throw new Conflict(changed)
+    }
     // A result that was current when the owner chose the card must still be current.
     const stale = staleReason(raw, verdict)
-    if (textVersion(raw) !== frozen.text_version) throw new Conflict(changed)
-    if (stale && frozen.verdict_currency === 'current') throw new Conflict(stale)
-    if (!Array.isArray(frozen.comment_marks) || !sameComments(raw.comment_marks, frozen.comment_marks)) throw new Conflict(changed)
+    if (textVersion(raw) !== frozen.text_version) {
+      this.logRefusal('text_version_changed', frozen.card_key)
+      throw new Conflict(changed)
+    }
+    if (stale && frozen.verdict_currency === 'current') {
+      this.logRefusal('stale_verdict', frozen.card_key)
+      throw new Conflict(stale)
+    }
+    if (!Array.isArray(frozen.comment_marks) || !sameComments(raw.comment_marks, frozen.comment_marks)) {
+      this.logRefusal('comment_marks_changed', frozen.card_key)
+      throw new Conflict(changed)
+    }
     const packet = reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id), intakeRecord?.second_look)
     const rank = rankCard({ packet, verdict, readStatus: 'found', hold: hold?.text, release, secondLook: intakeRecord?.second_look })
-    if (rank.decision?.answerable === false) throw new Conflict(QUESTION_INCOMPLETE)
+    if (rank.decision?.answerable === false) {
+      this.logRefusal('question_incomplete', frozen.card_key)
+      throw new Conflict(QUESTION_INCOMPLETE)
+    }
     const skip = scope.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
     if (isIntake && intakeRecord) {
       const rule = evaluateBulkRule({
@@ -397,25 +589,49 @@ export class Actions {
         snipState: snip ? 'preparing' : null,
         openPointDecision: release ? { text: rank.openText ?? '', destination: rank.destination ?? 'Done', approvalText: rank.approvalText ?? '' } : null,
       })
-      if (purpose === 'batch' && rule.bucket !== 'bulk') throw new Conflict(changed)
+      if (purpose === 'batch' && rule.bucket !== 'bulk') {
+        this.logRefusal(`bucket_${rule.bucket}`, frozen.card_key)
+        throw new Conflict(changed)
+      }
       if (purpose === 'single' && (rule.bucket === 'follow_up' || rule.bucket === 'in_work' || rule.bucket === 'preparing')) {
+        this.logRefusal(`bucket_${rule.bucket}`, frozen.card_key)
         throw new Conflict(changed)
       }
       if (rule.bucket === 'bulk' || rule.bucket === 'individual') {
-        if (rv !== frozen.result_version || packet.card_key !== frozen.card_key || packet.review_cycle_id !== frozen.review_cycle_id
-          || packet.contract_version !== frozen.contract_version || packet.packet_version !== frozen.packet_version
-          || packet.build.revision !== frozen.build_revision || (verdict?.logged_at ?? null) !== frozen.verdict_at
-          || rule.destination !== frozen.destination) throw new Conflict(changed)
+        const diff = rv !== frozen.result_version ? 'result_version_changed'
+          : packet.card_key !== frozen.card_key ? 'card_key_changed'
+          : packet.review_cycle_id !== frozen.review_cycle_id ? 'review_cycle_id_changed'
+          : packet.contract_version !== frozen.contract_version ? 'contract_version_changed'
+          : packet.packet_version !== frozen.packet_version ? 'packet_version_changed'
+          : packet.build.revision !== frozen.build_revision ? 'build_revision_changed'
+          : (verdict?.logged_at ?? null) !== frozen.verdict_at ? 'verdict_at_changed'
+          : rule.destination !== frozen.destination ? 'destination_changed'
+          : null
+        if (diff) {
+          this.logRefusal(diff, frozen.card_key)
+          throw new Conflict(changed)
+        }
         return
       }
     }
-    if (rv !== frozen.result_version || packet.card_key !== frozen.card_key || packet.review_cycle_id !== frozen.review_cycle_id
-      || packet.contract_version !== frozen.contract_version || packet.packet_version !== frozen.packet_version
-      || packet.build.revision !== frozen.build_revision || (verdict?.logged_at ?? null) !== frozen.verdict_at
-      || (rank.decision?.question ?? null) !== (frozen.question ?? null)
-      || (rank.approvalText ?? null) !== (frozen.approval_text ?? null) || (rank.openText ?? null) !== (frozen.open_text ?? null)
-      || hold || rank.destination !== frozen.destination || (skip?.path ?? null) !== frozen.skip_path
-      || (purpose === 'batch' ? !rank.eligible || skip : rank.bucket === 'gathering')) throw new Conflict(changed)
+    const diff = rv !== frozen.result_version ? 'result_version_changed'
+      : packet.card_key !== frozen.card_key ? 'card_key_changed'
+      : packet.review_cycle_id !== frozen.review_cycle_id ? 'review_cycle_id_changed'
+      : packet.contract_version !== frozen.contract_version ? 'contract_version_changed'
+      : packet.packet_version !== frozen.packet_version ? 'packet_version_changed'
+      : packet.build.revision !== frozen.build_revision ? 'build_revision_changed'
+      : (verdict?.logged_at ?? null) !== frozen.verdict_at ? 'verdict_at_changed'
+      : (rank.decision?.question ?? null) !== (frozen.question ?? null) ? 'question_changed'
+      : (rank.approvalText ?? null) !== (frozen.approval_text ?? null) ? 'approval_text_changed'
+      : (rank.openText ?? null) !== (frozen.open_text ?? null) ? 'open_text_changed'
+      : hold ? 'hold_active'
+      : rank.destination !== frozen.destination ? 'destination_changed'
+      : (skip?.path ?? null) !== frozen.skip_path ? 'skip_path_changed'
+      : (purpose === 'batch' ? (!rank.eligible || skip ? 'not_eligible' : null) : (rank.bucket === 'gathering' ? 'gathering' : null))
+    if (diff) {
+      this.logRefusal(diff, frozen.card_key)
+      throw new Conflict(changed)
+    }
   }
 
   private async execute(kind: Operation['kind'], input: { operation_id: string }, login: string, req: IncomingMessage) {
@@ -447,22 +663,67 @@ export class Actions {
       if (!snapshot.success || snapshot.data.scope !== request.scope) throw new Conflict('Reload the queue before selecting cards.')
       const items = []
       const refused: NonNullable<TinsnipsSelectionAnswer['refused']> = []
+      const unreadKeys = new Set<string>()
       if (request.purpose === 'topic') {
         for (const ref of request.items) {
           const listed = snapshot.data.topics?.flatMap(group => group.cards).find(card => card.card_key === ref.card_key)
           const row = snapshot.data.cards.find(card => card.card_key === ref.card_key)
           if (row && (Boolean(row.snip_state) || this.snipActive(scope, ref.card_key, row.review_cycle_id, ref.result_version ?? row.result_version))) {
+            this.logRefusal('snip_requested', ref.card_key)
             refused.push({ card_key: ref.card_key, card_title: row.card_title, reason: `${ref.card_key}: A Snip was requested for this card.` })
             continue
           }
-          // One card that is gone or changed is named in the result. The others go on.
-          if (!listed || !row || !row.topic) {
-            refused.push({ card_key: ref.card_key, card_title: row?.card_title ?? ref.card_key, reason: topicMissing })
+          const rowIncomplete = !listed || !row || !row.topic || row.read_status !== 'found' || !row.packet_version
+            || !row.review_cycle_id || !row.build_revision
+          if (rowIncomplete) {
+            try {
+              const verified = await this.verifyTopicCard(scope, {
+                card_key: ref.card_key,
+                packet_version: ref.packet_version,
+                result_version: ref.result_version,
+                text_version: ref.text_version,
+                comment_marks: ref.comment_marks,
+              }, false)
+              const destination = verified.entry.destination
+              const rv = resultVersion(verified.verdict, verified.release)
+              const currency = verified.verdict ? staleReason(verified.raw, verified.verdict) ? 'stale' : 'current' : null
+              items.push({
+                comment_marks: verified.entry.comment_marks ?? verified.raw.comment_marks,
+                text_version: verified.entry.text_version ?? textVersion(verified.raw),
+                result_version: rv,
+                card_key: verified.raw.card_key,
+                card_title: verified.raw.title,
+                target_id: verified.target.id,
+                verdict_at: verified.verdict?.logged_at ?? null,
+                approval_text: null,
+                open_text: null,
+                question: row?.owner_question ?? null,
+                review_cycle_id: verified.raw.review_cycle_id,
+                packet_version: verified.raw.packet_version,
+                contract_version: verified.raw.contract_version ?? null,
+                build_revision: verified.raw.build.revision,
+                verdict_currency: currency,
+                destination,
+                skip_path: verified.skip?.path ?? null,
+                verb: destination === 'Done' ? 'Accept Final' : 'Accept Review',
+                topic: verified.entry.topic,
+                line: verified.entry.line,
+              })
+            } catch (err) {
+              const reason = refusal(err)
+              if (isUnreadReason(reason)) unreadKeys.add(ref.card_key)
+              refused.push({ card_key: ref.card_key, card_title: row?.card_title ?? ref.card_key, reason })
+            }
             continue
           }
-          if (ref.packet_version !== row.packet_version || (ref.text_version !== undefined && ref.text_version !== listed.text_version)
-            || (ref.result_version !== undefined && ref.result_version !== row.result_version)
-            || (ref.comment_marks && !sameComments(listed.comment_marks, ref.comment_marks))) {
+          // One card that is gone or changed is named in the result. The others go on.
+          const snapshotDiff = ref.packet_version !== row.packet_version ? 'snapshot_packet_version_changed'
+            : (ref.text_version !== undefined && ref.text_version !== listed.text_version) ? 'snapshot_text_version_changed'
+            : (ref.result_version !== undefined && ref.result_version !== row.result_version) ? 'snapshot_result_version_changed'
+            : (ref.comment_marks && !sameComments(listed.comment_marks, ref.comment_marks)) ? 'snapshot_comment_marks_changed'
+            : null
+          if (snapshotDiff) {
+            this.logRefusal(snapshotDiff, ref.card_key)
             refused.push({ card_key: ref.card_key, card_title: row.card_title, reason: topicChanged })
             continue
           }
@@ -472,17 +733,25 @@ export class Actions {
             build_revision: row.build_revision, verdict_currency: row.verdict_currency, destination, skip_path: row.skip_path,
             verb: destination === 'Done' ? 'Accept Final' : 'Accept Review', topic: row.topic, line: listed.line })
         }
+        if (items.length === 0 && unreadKeys.size > 0 && refused.every(item => isUnreadReason(item.reason))) {
+          throw new Refused(refused[0]!.reason)
+        }
       } else {
         for (const ref of request.items) {
           const row = snapshot.data.cards.find(row => row.card_key === ref.card_key)
           const destination = approvalDestination(row?.destination)
-          if (row?.question_incomplete) throw new Conflict(QUESTION_INCOMPLETE)
-          const rejectBatchItem = (reason: string) => {
+          if (row?.question_incomplete) {
+            this.logRefusal('question_incomplete', ref.card_key)
+            throw new Conflict(QUESTION_INCOMPLETE)
+          }
+          const rejectBatchItem = (reason: string, isUnread = false) => {
+            if (isUnread) unreadKeys.add(ref.card_key)
             refused.push({ card_key: ref.card_key, card_title: row?.card_title ?? ref.card_key, reason })
           }
           try {
             if (row) await this.assertLiveCard(scope, row.card_key)
           } catch (err) {
+            this.logRefusal('live_card_gate', ref.card_key)
             if (request.purpose === 'batch') {
               rejectBatchItem(`${ref.card_key}: ${err instanceof Error ? err.message : changed}`)
               continue
@@ -491,16 +760,100 @@ export class Actions {
           }
           if (request.purpose === 'batch' && row && (Boolean(row.snip_state)
             || this.snipActive(scope, ref.card_key, row.review_cycle_id, ref.result_version ?? row.result_version))) {
+            this.logRefusal('snip_requested', ref.card_key)
             rejectBatchItem(`${ref.card_key}: A Snip was requested for this card.`)
             continue
           }
-          if (!row || !row.comment_marks || typeof row.build_revision !== 'string' || typeof row.review_cycle_id !== 'string'
-            || (ref.result_version !== undefined && ref.result_version !== row.result_version)
-            || (ref.text_version !== undefined && ref.text_version !== row.text_version)
-            || (ref.comment_marks && !sameComments(row.comment_marks, ref.comment_marks))
-            || row.verdict_at !== ref.verdict_at || (row.owner_question ?? null) !== ref.question || row.packet_version !== ref.packet_version || !destination
-            || (row.hold && (request.purpose === 'batch' || row.hold.kind !== 'decision')) || row.read_status !== 'found'
-            || (!row.eligible && (request.purpose === 'batch' || row.bucket !== 'needs_input'))) {
+          if (!row || row.read_status !== 'found' || !row.packet_version || typeof row.review_cycle_id !== 'string'
+            || typeof row.build_revision !== 'string' || !row.build_revision) {
+            const fresh = await this.readTargetAndPacketOnce(scope, ref.card_key, undefined, changed, request.purpose === 'batch')
+            if (!fresh.ok) {
+              if (request.purpose === 'batch') {
+                rejectBatchItem(`${ref.card_key}: ${fresh.unread ? fresh.reason : changed}`, fresh.unread)
+                continue
+              }
+              throw fresh.unread ? new Refused(fresh.reason) : new Conflict(changed)
+            }
+            const { target, raw, hold } = fresh
+            const live = scope.source.kind === 'live'
+            const released = live ? releasedResults(this.root) : undefined
+            const verdict = scope.store.latestVerdict(target.key, target.id, released)
+            const intakeRecord = scope.store.intakeVerdictForPacket(raw)
+            const release = live ? readReleases(this.root).open[target.key] : undefined
+            const rv = resultVersion(verdict, release)
+            const packet = reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id), intakeRecord?.second_look)
+            const rank = rankCard({ packet, verdict, readStatus: 'found', hold: hold?.text, release, secondLook: intakeRecord?.second_look })
+            const freshDest = approvalDestination(rank.destination)
+            const skip = scope.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
+            const currency = verdict ? (staleReason(raw, verdict) ? 'stale' : 'current') : null
+            const tv = textVersion(raw)
+            const cm = raw.comment_marks ?? []
+            const diff = !freshDest ? 'destination_missing'
+              : (ref.result_version !== undefined && ref.result_version !== rv) ? 'result_version_changed'
+              : (ref.text_version !== undefined && ref.text_version !== tv) ? 'text_version_changed'
+              : (ref.comment_marks && !sameComments(cm, ref.comment_marks)) ? 'comment_marks_changed'
+              : (verdict?.logged_at ?? null) !== ref.verdict_at ? 'verdict_at_changed'
+              : (rank.decision?.question ?? null) !== ref.question ? 'question_changed'
+              : raw.packet_version !== ref.packet_version ? 'packet_version_changed'
+              : (hold && (request.purpose === 'batch' || hold.kind !== 'decision')) ? 'hold_active'
+              : (!rank.eligible && (request.purpose === 'batch' || rank.bucket !== 'needs_input')) ? 'not_eligible'
+              : null
+            if (diff) {
+              this.logRefusal(diff, ref.card_key)
+              if (request.purpose === 'batch') {
+                rejectBatchItem(`${ref.card_key}: ${changed}`)
+                continue
+              }
+              throw new Conflict(changed)
+            }
+            const candidate = {
+              comment_marks: cm,
+              text_version: tv,
+              result_version: rv,
+              card_key: raw.card_key,
+              card_title: raw.title,
+              target_id: target.id,
+              verdict_at: verdict?.logged_at ?? null,
+              approval_text: rank.approvalText,
+              open_text: rank.openText ?? null,
+              question: rank.decision?.question ?? null,
+              review_cycle_id: raw.review_cycle_id,
+              packet_version: raw.packet_version,
+              contract_version: raw.contract_version ?? null,
+              build_revision: raw.build.revision,
+              verdict_currency: currency,
+              destination: freshDest!,
+              skip_path: skip?.path ?? null,
+              verb: (freshDest === 'Done' ? 'Accept Final' : 'Accept Review') as 'Accept Final' | 'Accept Review',
+            }
+            try {
+              await this.assertLiveCard(scope, candidate.card_key)
+              await this.checkApproval(scope, candidate, request.purpose)
+            } catch (err) {
+              if (err instanceof Conflict && err.message === QUESTION_INCOMPLETE) throw err
+              const reason = refusal(err)
+              if (request.purpose === 'batch') {
+                rejectBatchItem(`${ref.card_key}: ${reason}`, isUnreadReason(reason))
+                continue
+              }
+              throw err
+            }
+            items.push(candidate)
+            continue
+          }
+          const snapshotMismatch = !row.comment_marks ? 'snapshot_comments_missing'
+            : (ref.result_version !== undefined && ref.result_version !== row.result_version) ? 'snapshot_result_version_changed'
+            : (ref.text_version !== undefined && ref.text_version !== row.text_version) ? 'snapshot_text_version_changed'
+            : (ref.comment_marks && !sameComments(row.comment_marks, ref.comment_marks)) ? 'snapshot_comment_marks_changed'
+            : row.verdict_at !== ref.verdict_at ? 'snapshot_verdict_at_changed'
+            : (row.owner_question ?? null) !== ref.question ? 'snapshot_question_changed'
+            : row.packet_version !== ref.packet_version ? 'snapshot_packet_version_changed'
+            : !destination ? 'snapshot_destination_missing'
+            : (row.hold && (request.purpose === 'batch' || row.hold.kind !== 'decision')) ? 'snapshot_hold_active'
+            : (!row.eligible && (request.purpose === 'batch' || row.bucket !== 'needs_input')) ? 'snapshot_not_eligible'
+            : null
+          if (snapshotMismatch) {
+            this.logRefusal(snapshotMismatch, ref.card_key)
             if (request.purpose === 'batch') {
               rejectBatchItem(`${ref.card_key}: ${changed}`)
               continue
@@ -510,20 +863,24 @@ export class Actions {
           const candidate = { comment_marks: row.comment_marks, text_version: row.text_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at,
             approval_text: row.approval_text, open_text: row.open_text ?? null, question: row.owner_question ?? null, review_cycle_id: row.review_cycle_id, packet_version: row.packet_version,
             contract_version: row.contract_version === null || typeof row.contract_version === 'string' ? row.contract_version : null,
-            build_revision: row.build_revision, verdict_currency: row.verdict_currency, destination, skip_path: row.skip_path,
+            build_revision: row.build_revision, verdict_currency: row.verdict_currency, destination: destination!, skip_path: row.skip_path,
             verb: (destination === 'Done' ? 'Accept Final' : 'Accept Review') as 'Accept Final' | 'Accept Review' }
           if (request.purpose === 'batch') {
             try {
               await this.checkApproval(scope, candidate, request.purpose)
             } catch (err) {
               if (err instanceof Conflict && err.message === QUESTION_INCOMPLETE) throw err
-              rejectBatchItem(`${ref.card_key}: ${err instanceof Error ? err.message : changed}`)
+              const reason = refusal(err)
+              rejectBatchItem(`${ref.card_key}: ${reason}`, isUnreadReason(reason))
               continue
             }
           }
           items.push(candidate)
         }
         if (request.purpose === 'batch' && items.length === 0) {
+          if (unreadKeys.size > 0 && refused.every(item => isUnreadReason(item.reason.replace(`${item.card_key}: `, '')))) {
+            throw new Refused(unread)
+          }
           throw new Conflict(refused.map(item => item.reason).filter(Boolean).join('; ') || changed)
         }
       }
@@ -688,7 +1045,10 @@ export class Actions {
     try {
       const result = returned ? { outcome: 'saved', message: reasonMissing } : await this.inTurn(scope, async () => scope.target!.transition(write, actor, async current => {
         try {
-          if (current.key !== item.card_key || current.status !== 'Ready for Review') throw new Conflict(changed)
+          if (current.key !== item.card_key || current.status !== 'Ready for Review') {
+            this.logRefusal('jira_status_changed', item.card_key)
+            throw new Conflict(changed)
+          }
           await check()
         } catch (error) { stale = refusal(error); throw error }
       }, false, undefined, undefined, { ...options, beforeAudit }))
