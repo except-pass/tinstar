@@ -281,10 +281,11 @@ export class Actions {
     const live = scope.source.kind === 'live'
     const rv = resultVersion(verdict, live ? readReleases(this.root).open[target.key] : undefined)
     const snipState = this.snipActive(scope, target.key, raw.review_cycle_id, rv) ? 'preparing' : null
+    const packet = reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id), intakeRecord.second_look)
     const rule = evaluateBulkRule({
-      packet: raw,
+      packet,
       readStatus: 'found',
-      readComplete: isCardReadComplete(raw, hold),
+      readComplete: isCardReadComplete(packet, hold),
       hold,
       verdict,
       secondLook: intakeRecord.second_look,
@@ -297,8 +298,8 @@ export class Actions {
         topic: rule.topic,
         line: rule.line,
         destination: rule.destination,
-        text_version: textVersion(raw),
-        comment_marks: raw.comment_marks ?? [],
+        text_version: textVersion(packet),
+        comment_marks: packet.comment_marks ?? [],
       },
       fromIntake: true,
     }
@@ -615,14 +616,18 @@ export class Actions {
         || packet.card_key !== request.card_key || (request.text_version !== undefined && textVersion(packet) !== request.text_version)) throw new Conflict(changed)
       if (request.path !== 'later' && !fromTopic) {
         if (packet.read_failed) throw new Conflict(unread)
-        const release = live ? readReleases(this.root) : undefined
-        const verdict = scope.store.latestVerdict(target.key, target.id, release?.results)
-        const isIntake = Boolean(verdict && scope.store.isIntakeVerdict(target.key, verdict.logged_at))
-        if (!verdict || !cardReady(target.key, verdict, release?.results, live, isIntake)
-          || clipResult(packet, verdict) === 'stale' || verdict.logged_at !== request.verdict_at
-          || resultVersion(verdict, release?.open[target.key]) !== request.result_version
-          || request.text_version === undefined
-          || !sameComments(packet.comment_marks, request.comment_marks)) throw new Conflict(changed)
+        if (!sameComments(packet.comment_marks, request.comment_marks)) throw new Conflict(changed)
+        const allowFallbackChange = request.path === 'request_changes'
+          && Boolean(scope.store.latestFallbackClip(target.key, packet.review_cycle_id))
+        if (!allowFallbackChange) {
+          const release = live ? readReleases(this.root) : undefined
+          const verdict = scope.store.latestVerdict(target.key, target.id, release?.results)
+          const isIntake = Boolean(verdict && scope.store.isIntakeVerdict(target.key, verdict.logged_at))
+          if (!verdict || !cardReady(target.key, verdict, release?.results, live, isIntake)
+            || clipResult(packet, verdict) === 'stale' || verdict.logged_at !== request.verdict_at
+            || resultVersion(verdict, release?.open[target.key]) !== request.result_version
+            || request.text_version === undefined) throw new Conflict(changed)
+        }
       }
       await this.authorize(scope, req, entry.login)
       await this.assertLiveCard(scope, request.card_key)

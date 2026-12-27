@@ -88,6 +88,8 @@ export function configuredSource(config: Pick<LoadedTinsnipsConfig, 'source' | '
 }
 
 export class MemoryCardSource implements CardSource {
+  jiraTarget?: JiraWork
+
   constructor(
     readonly kind: 'live' | 'isolated',
     private packets: ReviewPacket[],

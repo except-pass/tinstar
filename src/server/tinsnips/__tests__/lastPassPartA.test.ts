@@ -567,8 +567,9 @@ describe('Last pass Part A: good cards reach Bulk and proof is shared cleanly', 
 
     const saved = store.intakeVerdictForPacket(pkt)
     expect(saved?.verdict.recommendation.action).toBe('accept')
-    expect(saved?.verdict.findings?.every(f => f.state === 'pass' && f.basis === 'independent')).toBe(true)
-    expect(saved?.verdict.findings?.some(f => f.note.includes('no browser allowed'))).toBe(false)
+    const findingsList = (saved?.verdict.findings ?? []) as Array<{ state?: string; basis?: string; note?: string }>
+    expect(findingsList.every(f => f.state === 'pass' && f.basis === 'independent')).toBe(true)
+    expect(findingsList.some(f => String(f.note ?? '').includes('no browser allowed'))).toBe(false)
     expect(store.followUps().filter(f => !f.resolved_at)).toEqual([])
     store.close()
   }, 60_000)

@@ -181,6 +181,71 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
 
     api.intake!.stop()
     store.close()
+
+    // Restart with no lastEdited in the list: changed text creates 1 new job; unchanged creates 0
+    const restartDir = makeRoot({ tinsnips: { intake: true, reviews_per_hour: 50 } })
+    const restartDb = join(restartDir, 'restart.sqlite')
+    const basePkt = makePacket({ card_key: 'DEMO-805', packet_version: 'pkt-805-1' })
+    const unchangedSrc = new MemoryCardSource('live', [basePkt], null)
+    const runStore1 = new TinsnipsStore(restartDb)
+    const ranRestart: string[] = []
+    const worker1 = new IntakeWorker(unchangedSrc, runStore1, {
+      root: restartDir,
+      runInspector: async (_s, _t, p) => {
+        ranRestart.push(p.card_title)
+        return makeVerdict(p)
+      },
+      invokeSecondLook: async () => ({ criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }),
+    })
+    worker1.observeListed([{ id: '805', key: 'DEMO-805', title: basePkt.card_title }])
+    await worker1.waitForIdle()
+    expect(ranRestart).toEqual(['Verify board arrival and clip retry'])
+    expect(runStore1.allIntakeJobs()).toHaveLength(1)
+    worker1.stop()
+    await worker1.waitForIdle()
+    runStore1.close()
+
+    // Restart 2: no lastEdited, same card text -> 0 new jobs
+    const runStore2 = new TinsnipsStore(restartDb)
+    const worker2 = new IntakeWorker(unchangedSrc, runStore2, {
+      root: restartDir,
+      runInspector: async (_s, _t, p) => {
+        ranRestart.push(p.card_title)
+        return makeVerdict(p)
+      },
+      invokeSecondLook: async () => ({ criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }),
+    })
+    worker2.observeListed([{ id: '805', key: 'DEMO-805', title: basePkt.card_title }])
+    await worker2.waitForIdle()
+    expect(ranRestart).toEqual(['Verify board arrival and clip retry'])
+    expect(runStore2.allIntakeJobs()).toHaveLength(1)
+    worker2.stop()
+    await worker2.waitForIdle()
+    runStore2.close()
+
+    // Restart 3: no lastEdited, text changed -> exactly 1 new job
+    const editedPkt = makePacket({
+      card_key: 'DEMO-805',
+      card_title: 'Updated card wording after restart.',
+      packet_version: 'pkt-805-1',
+    })
+    unchangedSrc.replace([editedPkt])
+    const runStore3 = new TinsnipsStore(restartDb)
+    const worker3 = new IntakeWorker(unchangedSrc, runStore3, {
+      root: restartDir,
+      runInspector: async (_s, _t, p) => {
+        ranRestart.push(p.card_title)
+        return makeVerdict(p)
+      },
+      invokeSecondLook: async () => ({ criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }),
+    })
+    worker3.observeListed([{ id: '805', key: 'DEMO-805', title: editedPkt.card_title }])
+    await worker3.waitForIdle()
+    expect(ranRestart).toEqual(['Verify board arrival and clip retry', 'Updated card wording after restart.'])
+    expect(runStore3.allIntakeJobs()).toHaveLength(2)
+    worker3.stop()
+    await worker3.waitForIdle()
+    runStore3.close()
   })
 
   it('Point 6: trims long histories cleanly without duplicating notes/plan and enforces persistent reviews_per_hour with changed & new first', async () => {
@@ -213,8 +278,8 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
       build_revision: 'rev-801-old',
       source: { kind: 'jira_comment', id: note.id, url: null },
       access: { status: 'available' as const, reason: null },
-      observation: note.body,
-      media: [{ kind: 'file', url: null, caption: note.body.slice(0, 200) }],
+      observation: note.body ?? '',
+      media: [{ kind: 'file', url: null, caption: (note.body ?? '').slice(0, 200) }],
     }))
     const longPkt = makePacket({
       card_key: 'DEMO-802',

@@ -10,7 +10,7 @@ import { readReleases } from './openPoints'
 import { inspect, type InspectOptions } from './review'
 import { openSecondLookProof, runSecondLook, type RunSecondLookOptions, type SecondLookInvoker } from './secondLook'
 import { evaluateBulkRule } from './bulkRule'
-import { cardHold, hiddenTestCard, isCardReadComplete, resultVersion, withSourceRead } from './queue'
+import { cardHold, hiddenTestCard, isCardReadComplete, resultVersion, reviewedPacket, withSourceRead } from './queue'
 import { readTopics } from './topics'
 import type { CardFacts, CardListResult, CardSource } from './source'
 import { commentsMarksHash, intakeVersionKey, type ClipJobRecord, type IntakeJobRecord, type TinsnipsStore } from './store'
@@ -194,19 +194,23 @@ export class IntakeWorker {
       const cached = this.cachedPackets.get(cardKey)
       this.cachedPackets.delete(cardKey)
       const seen = this.store.getIntakeSeen(cardKey)
-      if (!cached && seen && (!target.lastEdited || seen.last_edited === target.lastEdited)) {
+      if (!cached && seen && target.lastEdited && seen.last_edited === target.lastEdited) {
         continue
       }
       const freshPacket = cached
         ?? await withSourceRead(cardKey, () => this.source.readPacket(target), false).catch(() => null)
       if (!freshPacket) continue
       const versionKey = intakeVersionKey(freshPacket)
+      const sameVersionAsSeen = seen?.version_key === versionKey
       this.store.saveIntakeSeen({
         cardKey,
         lastEdited: target.lastEdited ?? null,
         versionKey,
         nowIso,
       })
+      if (sameVersionAsSeen) {
+        continue
+      }
       if (this.store.hasOwnActionOnPacket(freshPacket.card_key, freshPacket.review_cycle_id, freshPacket.packet_version)) {
         continue
       }
@@ -657,8 +661,14 @@ export class IntakeWorker {
       const hold = cardHold(afterSecond, ownHold)
       const readComplete = isCardReadComplete(afterSecond, hold)
       const skip = this.store.skip(job.card_key, afterSecond.review_cycle_id, afterSecond.packet_version)
+      const rulePacket = reviewedPacket(
+        afterSecond,
+        rawVerdict,
+        this.store.requests(afterSecond.card_key, afterSecond.review_cycle_id),
+        secondLook,
+      )
       const classification = evaluateBulkRule({
-        packet: afterSecond,
+        packet: rulePacket,
         readStatus: 'found',
         readComplete,
         hold,

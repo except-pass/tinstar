@@ -107,12 +107,14 @@ export function DetailView({
   soundMuted = false,
   onSoundChange,
 }: DetailViewProps) {
-  const actionsEnabled = enabled && !gathering && !card.stale
+  const stalePreparedClip = Boolean(card.stale && card.chapters.some(ch => ch.id === 'prepared' || sameOriginMediaUrl(ch.clipSrc)?.includes('/prepared')))
+  const actionsEnabled = enabled && !stalePreparedClip
+  const showStillPreparing = gathering && !fromTopic && !card.stale && !card.fallbackLine && card.snipState !== 'fallback'
   const showArea = card.area && card.area !== 'Not recorded' &&
     card.area.trim().toLowerCase() !== card.workItem?.label.trim().toLowerCase()
   const showProblem = card.problem && card.problem !== 'Not recorded'
   const showRequest = card.askedFor && card.askedFor !== 'Not recorded'
-  const canApprove = actionsEnabled && !card.hold && Boolean(card.destination) && !busy
+  const canApprove = actionsEnabled && !gathering && !card.stale && !card.hold && Boolean(card.destination) && !busy
   const dialogRef = useRef<HTMLDialogElement>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
   const swipeStart = useRef<{ x: number; y: number } | null>(null)
@@ -537,10 +539,10 @@ export function DetailView({
             {card.ownerNote.notPerfect ? <div><strong>Still open</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
             {card.ownerNote.question && card.ownerNote.question.trim() !== 'Accept this?' ? <p className="owner-question">{card.ownerNote.question}</p> : null}
           </div>
-        ) : gathering && !fromTopic ? <p className="notice">This card is still being prepared.</p> : null}
-        {actionsEnabled && ((!hasAnyClip && !gathering && onMakeSnip) || onSendBack) ? (
+        ) : showStillPreparing ? <p className="notice">This card is still being prepared.</p> : null}
+        {actionsEnabled && ((!hasAnyClip && !gathering && !card.stale && onMakeSnip) || onSendBack) ? (
           <div className="detail-actions">
-            {!hasAnyClip && !gathering && onMakeSnip ? (
+            {!hasAnyClip && !gathering && !card.stale && onMakeSnip ? (
               <button
                 type="button"
                 className="mint"
@@ -820,7 +822,7 @@ export function DetailView({
       <footer>
         <div className="wrap">
           <div className="transit">
-            {gathering && !fromTopic ? 'This card is still being prepared.' : !enabled ? (actionsNotice ? null : 'Live actions are switched off.') : card.destination ? (
+            {showStillPreparing ? 'This card is still being prepared.' : !enabled ? (actionsNotice ? null : 'Live actions are switched off.') : card.stale ? 'Accept card waits until the new check finishes.' : card.destination ? (
               card.approvalText ?? <>Accepting moves this card to <b>{card.destination}</b></>
             ) : (
               fromTopic ? 'No destination recorded.' : card.approvalBlocker ?? (card.finding.questionIncomplete ? 'Accept card is off until Inspector asks again.' : 'No destination recorded.')
@@ -833,7 +835,7 @@ export function DetailView({
                 Skip
               </button>
             ) : null}
-            {actionsEnabled && !card.hold && (Boolean(card.destination) || busy) ? (
+            {canApprove || (actionsEnabled && !card.hold && Boolean(card.destination) && busy) ? (
               <button className="btn green" type="button" onClick={onApprove} disabled={!canApprove}>
                 Accept card
               </button>

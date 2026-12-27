@@ -9,7 +9,7 @@ import { faultLine, TinsnipsNotFoundError, TinsnipsReadError } from './errors'
 import { cardHasReadyClip, clipResult, resolveCardTarget } from './queue'
 import type { CardSource } from './source'
 import { IsolatedSource } from './isolated'
-import { CardKeeper, SnapshotKeeper } from './snapshot'
+import { CardKeeper, SnapshotKeeper, prioritizeWarmCards } from './snapshot'
 import { TinsnipsStore } from './store'
 import { loadTinsnipsConfig, loadTinsnipsConfigSync, liveActionAllowed, releasedResults } from './config'
 import type { TestIdentity } from './config'
@@ -137,7 +137,10 @@ export class TinsnipsApi {
       while (this.toWarm) {
         const { cards, snapshot_id } = this.toWarm
         this.toWarm = undefined
-        const ordered = [...cards].sort((a, b) => first(b) - first(a) || rank(a) - rank(b))
+        const withLiveOrder = cards.map(card => ({ ...card, live_action_allowed: first(card) === 1 }))
+        const sorted = withLiveOrder.sort((a, b) => Number(b.live_action_allowed) - Number(a.live_action_allowed) || rank(a) - rank(b))
+        const { firstIndividual, rest } = prioritizeWarmCards(sorted)
+        const ordered = [...firstIndividual, ...rest]
         await this.cards.live.warm(ordered, snapshot_id, () => Boolean(this.toWarm))
       }
     } finally { this.warming = false }
@@ -147,7 +150,7 @@ export class TinsnipsApi {
     const card = await this.cards[scope].answer(cardKey, snapshotId, fresh)
     // These depend on the visitor and on the settings of this moment, so they are never kept.
     const allowed = Boolean(this.sourceFor(scope).jiraTarget) && liveActionAllowed(await loadTinsnipsConfig(this.root), cardKey, scope === 'isolated')
-      && card.verdict_currency !== 'stale' && card.packet.read_failed !== true
+      && card.packet.read_failed !== true
     return { ...card, live_actions_enabled: allowed && !(scope === 'live' && await this.refuseWrite(req)) }
   }
 

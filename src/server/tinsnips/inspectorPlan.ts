@@ -59,11 +59,22 @@ export function effectivePacketFindings(
   verdict: ReviewerVerdictRef | null,
   secondLook?: SecondLookCriterionConfirmation | null,
 ): ReviewFinding[] {
+  const current = Boolean(verdict && reviewerVerdictCurrency(packet, verdict) === 'current')
   const given = Array.isArray(verdict?.findings) ? (verdict.findings as Array<{ criterion_id?: unknown } | null>) : []
   return packet.findings.map(original => {
-    if (reportedFailClearedByBothLooks(packet, verdict, secondLook, original.criterion_id)) {
-      const replacement = reviewFindingSchema.safeParse(given.find(item => item?.criterion_id === original.criterion_id))
-      if (replacement.success) return replacement.data
+    const parsed = reviewFindingSchema.safeParse(given.find(item => item?.criterion_id === original.criterion_id))
+    if (reportedFailClearedByBothLooks(packet, verdict, secondLook, original.criterion_id) && parsed.success) {
+      return parsed.data
+    }
+    if (
+      current
+      && !closed.includes(original.state)
+      && parsed.success
+      && parsed.data.state === 'pass'
+      && parsed.data.basis === 'independent'
+      && parsed.data.evidence_ids.length > 0
+    ) {
+      return parsed.data
     }
     return original
   })

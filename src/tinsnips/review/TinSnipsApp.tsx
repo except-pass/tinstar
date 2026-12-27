@@ -159,6 +159,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const [failedSnips, setFailedSnips] = useState<Record<string, SnipRequestEntry>>({})
   const [acceptedToday, setAcceptedToday] = useState<string[]>(() => readAcceptedToday(client.sample))
   const acceptedRef = useRef(acceptedToday)
+  const [acceptedThisVisit, setAcceptedThisVisit] = useState(false)
   const [readingCount, setReadingCount] = useState<number | null>(null)
   const initialRead = useRef<TinSnipsClient | null>(null)
   const [queueError, setQueueError] = useState<string | null>(null)
@@ -251,6 +252,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     const next = recordAcceptedToday(client.sample, acceptedRef.current, keys)
     acceptedRef.current = next
     setAcceptedToday(next)
+    setAcceptedThisVisit(true)
   }
 
   const updateSnips = (change: (current: Record<string, SnipRequestEntry>) => Record<string, SnipRequestEntry>) => {
@@ -710,6 +712,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
 
     lockedUntilRef.current = Date.now() + ACCEPT_LOCK_MS
     setAcceptLocked(true)
+    setAcceptedThisVisit(true)
     if (lockTimerRef.current) clearTimeout(lockTimerRef.current)
     lockTimerRef.current = setTimeout(() => setAcceptLocked(false), ACCEPT_LOCK_MS)
 
@@ -1473,12 +1476,13 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
 
   const runApprove = () => {
     if (!liveQueue || !detail || !current || !detailReady || detail.id !== current.id) return
-    if (!actionsEnabled || detail.stale || detail.hold) return
+    if (!actionsEnabled || detail.gathering || detail.stale || detail.hold) return
     if (!detail.destination) {
       setCardError(detail.finding.questionIncomplete ? QUESTION_INCOMPLETE : 'No destination is recorded.')
       return
     }
     if (!guardSend()) return
+    setAcceptedThisVisit(true)
     const frozen: PendingDecision = {
       cardId: detail.id,
       cardTitle: savedLine ?? detail.preparedTitle ?? detail.title,
@@ -1565,7 +1569,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }
 
   const runSkip = (path: 'later' | 'request_changes', note: string | null) => {
-    if (!liveQueue || !actionsEnabled || modalBusy || !detail || detail.stale || !current) return
+    if (!liveQueue || !actionsEnabled || modalBusy || !detail || !current) return
     if (!guardSend()) return
     navigation.current++
     const action: PendingAction = path === 'request_changes' ? 'send_back' : 'skip'
@@ -1727,15 +1731,22 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     </div>
   ) : null
 
-  const detailPendingBanner = (savingDecisions(pending).length > 0 || failedDecisions(pending).length > 0) ? (
+  const singlePending = pending.filter(entry => entry.purpose === 'single')
+  const detailPendingBanner = (savingDecisions(singlePending).length > 0 || failedDecisions(singlePending).length > 0) ? (
     <div className="pending-strip">
       <div className="wrap">
         <PendingStatus
           persisted={persisted}
-          pending={pending}
+          pending={singlePending}
           onTryAgain={entry => retryPending(entry, false)}
           onLookAgain={lookAgainPending}
         />
+      </div>
+    </div>
+  ) : savingDecisions(pending).length > 0 ? (
+    <div className="pending-strip">
+      <div className="wrap" aria-live="polite">
+        <p className="pending-line">{savingSummary(savingDecisions(pending), persisted)}</p>
       </div>
     </div>
   ) : null
@@ -1807,6 +1818,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           onAcceptTopic={group => acceptTopicGroup(group)}
           acceptLocked={acceptLocked}
           onMakeSnip={card => requestMakeSnip(snipEntryFromTopic(card, newOperationId(), queue?.topics.find(g => g.cards.some(c => c.id === card.id))?.name ?? null), false)}
+          onRetrySnip={card => requestMakeSnip(snipEntryFromCard(card, newOperationId()), false)}
           onOpenCard={card => {
             if (!behindListTap.counts()) return
             if (card.group === 'skipped' && card.skipId) {
@@ -1820,6 +1832,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           queueError={queueError}
           onRetryQueue={() => void refreshQueue()}
           restoring={restoring}
+          acceptedThisVisit={acceptedThisVisit}
         />
       ) : null}
       {current && !detailReady ? (

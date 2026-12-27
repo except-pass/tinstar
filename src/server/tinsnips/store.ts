@@ -728,6 +728,21 @@ export class TinsnipsStore {
     return row ?? null
   }
 
+  latestFallbackClip(cardKey: string, reviewCycleId: string): { packet_version: string | null; fallback_line: string | null } | null {
+    const req = this.db.prepare(`
+      SELECT packet_version, fallback_line
+      FROM snip_requests WHERE card_key = ? AND review_cycle_id = ? AND state = 'fallback'
+      ORDER BY requested_at DESC LIMIT 1
+    `).get(cardKey, reviewCycleId) as { packet_version: string | null; fallback_line: string | null } | undefined
+    if (req) return req
+    const job = this.db.prepare(`
+      SELECT packet_version, fallback_line
+      FROM clip_jobs WHERE card_key = ? AND review_cycle_id = ? AND state = 'written_fallback'
+      ORDER BY updated_at DESC, rowid DESC LIMIT 1
+    `).get(cardKey, reviewCycleId) as { packet_version: string | null; fallback_line: string | null } | undefined
+    return job ?? null
+  }
+
   /** Saves one Snip request per card result version; retrying a fallback resets it to preparing cleanly. */
   saveSnipRequest(record: TinsnipsSnipAnswer & { packet_version?: string | null }): TinsnipsSnipAnswer {
     const existing = this.snipRequest(record.card_key, record.review_cycle_id, record.result_version)

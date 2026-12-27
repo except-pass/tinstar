@@ -28,10 +28,12 @@ interface QueueViewProps {
   onAcceptTopic: (group: TopicGroup) => void
   acceptLocked: boolean
   onMakeSnip: (card: TopicCard, topicName: string) => void
+  onRetrySnip?: (card: QueueCard) => void
   onOpenCard: (card: QueueCard) => void
   queueError?: string | null
   onRetryQueue?: () => void
   restoring?: string[]
+  acceptedThisVisit?: boolean
 }
 
 export function QueueView({
@@ -51,10 +53,12 @@ export function QueueView({
   onAcceptTopic,
   acceptLocked,
   onMakeSnip,
+  onRetrySnip,
   onOpenCard,
   queueError = null,
   onRetryQueue,
   restoring = [],
+  acceptedThisVisit = false,
 }: QueueViewProps) {
   const bulkList = bulkGroups(answer)
   const bulkCount = bulkList.reduce((sum, group) => sum + group.cards.length, 0)
@@ -99,10 +103,11 @@ export function QueueView({
   const emptyMessage = tab === 'prep'
     ? 'No Snips in progress'
     : tab === 'bulk'
-      ? 'Bulk review complete'
+      ? (acceptedThisVisit ? 'Bulk review complete' : 'Nothing to accept right now')
       : 'No individual reviews waiting'
   const emptyTarget: QueueTab = tab !== 'single' && individualList.length > 0 ? 'single' : 'bulk'
   const emptyActionLabel = tab !== 'single' && individualList.length > 0 ? 'Review individual cards' : 'Back to bulk'
+  const showEmptyAction = tab !== 'bulk' || individualList.length > 0
 
   return (
     <main>
@@ -242,7 +247,7 @@ export function QueueView({
             const title = card.preparedTitle ?? card.title
             const hasClip = Boolean(card.hasClip || card.snipState === 'ready')
             const busy = Boolean(card.skipId && restoring.includes(card.skipId))
-            const fallbackRetryBar = Boolean(card.snipState === 'fallback' && card.fallbackLine && onMakeSnip)
+            const fallbackRetryBar = Boolean(card.snipState === 'fallback' && card.fallbackLine && onRetrySnip)
             return (
               <article key={card.id}>
                 <button type="button" className="top" disabled={busy} onClick={() => onOpenCard(card)}>
@@ -264,7 +269,7 @@ export function QueueView({
                 {fallbackRetryBar ? (
                   <div className="base">
                     <small>{card.fallbackLine}</small>
-                    <button type="button" className="snip" onClick={() => onMakeSnip!(card)}>
+                    <button type="button" className="snip" onClick={() => onRetrySnip!(card)}>
                       Retry
                     </button>
                   </div>
@@ -290,10 +295,14 @@ export function QueueView({
         ) : (
           <article className="empty">
             {emptyMessage}
-            <br />
-            <button type="button" className="mint" onClick={() => onTab(emptyTarget)}>
-              {emptyActionLabel}
-            </button>
+            {showEmptyAction ? (
+              <>
+                <br />
+                <button type="button" className="mint" onClick={() => onTab(emptyTarget)}>
+                  {emptyActionLabel}
+                </button>
+              </>
+            ) : null}
           </article>
         )}
       </section>

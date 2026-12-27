@@ -970,8 +970,8 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     ])
 
     // 1) Delisted DEMO-442 -> dropped quietly without writing fallback line
-    store16.saveSnipRequest({ card_key: 'DEMO-442', review_cycle_id: 'rc-442-1', result_version: 'rv-442', packet_version: 'pkt-442-1', operation_id: 'op-442', requested_at: new Date(nowMs16).toISOString(), state: 'preparing' })
-    const job442 = store16.enqueueClipJob({ card_key: 'DEMO-442', review_cycle_id: 'rc-442-1', packet_version: 'pkt-442-1', result_version: 'rv-442', priority: 1, nowIso: new Date(nowMs16).toISOString() })
+    store16.saveSnipRequest({ card_key: pDelisted.card_key, review_cycle_id: pDelisted.review_cycle_id, result_version: 'rv-442', packet_version: pDelisted.packet_version, operation_id: 'op-442', requested_at: new Date(nowMs16).toISOString(), state: 'preparing' })
+    const job442 = store16.enqueueClipJob({ card_key: pDelisted.card_key, review_cycle_id: pDelisted.review_cycle_id, packet_version: pDelisted.packet_version, result_version: 'rv-442', priority: 1, nowIso: new Date(nowMs16).toISOString() })
     // 2) Flaky DEMO-443 -> retried once on transient read error, then completes
     store16.saveSnipRequest({ card_key: 'DEMO-443', review_cycle_id: 'rc-443-1', result_version: 'rv-443', packet_version: 'pkt-443-1', operation_id: 'op-443', requested_at: new Date(nowMs16).toISOString(), state: 'preparing' })
     const job443 = store16.enqueueClipJob({ card_key: 'DEMO-443', review_cycle_id: 'rc-443-1', packet_version: 'pkt-443-1', result_version: 'rv-443', priority: 1, nowIso: new Date(nowMs16).toISOString() })

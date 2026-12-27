@@ -62,12 +62,14 @@ const otherWait: Waiting[] = []
  * Decision checks and clips read the source outside this limit. So does the topic reader, which has its own places.
  */
 export async function withSourceRead<T>(key: string, read: () => Promise<T>, opening = false): Promise<T> {
-  if (sourceReads >= 2) await new Promise<void>(go => (opening ? openingWait : otherWait).push({ key, go }))
+  // Interactive card openings get extra concurrency so background warming or queue reads never stall a tap.
+  const limit = opening ? 4 : 2
+  if (sourceReads >= limit) await new Promise<void>(go => (opening ? openingWait : otherWait).push({ key, go }))
   else sourceReads++
   try {
     return await read()
   } finally {
-    const next = openingWait.shift() ?? otherWait.shift()
+    const next = openingWait.shift() ?? (sourceReads <= 2 ? otherWait.shift() : undefined)
     if (next) next.go()
     else sourceReads--
   }
@@ -227,7 +229,7 @@ export function reviewedPacket(
   const findings = found?.findings ?? raw.findings.map(original => {
     const result = reviewFindingSchema.safeParse((verdict.findings as ReviewPacket['findings']).find(item => item.criterion_id === original.criterion_id))
     const cleared = reportedFailClearedByBothLooks(raw, verdict, secondLook, original.criterion_id)
-    if (!result.success || (!cleared && (original.state === 'fail' || original.state === 'waived'))) return original
+    if (!result.success || (!cleared && (original.state === 'fail' || original.state === 'waived' || original.state === 'substitute'))) return original
     return result.data
   })
   const evidence = new Map(raw.evidence.map(item => [item.evidence_id, item]))
@@ -472,11 +474,21 @@ export async function buildQueueAnswer(input: {
     }
     const snipState = snipReq ? (cardHasClip ? 'ready' : snipReq.state) : null
     const clipJob = packet ? input.store.clipJobForVersion(target.key, packet.review_cycle_id, rv) : null
+    const fallbackPrev = packet && snipReq?.state !== 'fallback'
+      ? input.store.latestFallbackClip(target.key, packet.review_cycle_id)
+      : null
+    const changedAfterFallback = Boolean(
+      packet && fallbackPrev && (!intakeRecord || ranked.verdict_currency === 'stale' || fallbackPrev.packet_version !== packet.packet_version),
+    )
     const fallbackLine = snipReq?.state === 'fallback'
       ? (snipReq.fallback_line ?? clipJob?.fallback_line ?? null)
       : clipJob?.state === 'written_fallback' && !cardHasClip
         ? clipJob.fallback_line
-        : null
+        : changedAfterFallback
+          ? fallbackPrev?.fallback_line ?? null
+          : null
+    const savedLine = (latest as (ReviewerVerdictRef & { line?: string }) | null)?.line ?? null
+    const plainFallbackTitle = changedAfterFallback ? (topicEntry?.line ?? savedLine ?? null) : null
     const intakeJob = !intakeRecord && !topicEntry && !releasedResult
       ? input.store.latestIntakeJob(target.key)
       : null
@@ -494,7 +506,7 @@ export async function buildQueueAnswer(input: {
           ? openDecision(packet, verdict, input.open[target.key], hold?.text ?? null, intakeRecord.second_look)
           : null,
       })
-      : intakeEnabled && !topicEntry && !releasedResult && !topicCopy
+      : intakeEnabled && !topicEntry && !releasedResult && !topicCopy && !changedAfterFallback
         ? evaluateBulkRule({
           packet,
           readStatus,
@@ -528,9 +540,10 @@ export async function buildQueueAnswer(input: {
         released: releasedResult, snipRequested: Boolean(snipState), entry: topicEntry,
       })
     const effectiveTopicLabel = topicEntry?.topic ?? intakeRecord?.topic ?? verdict?.topic ?? undefined
+    const keepFallbackCardVisible = changedAfterFallback && !intakeRule
     const builtRow: TinsnipsQueueCard = {
       card_key: target.key,
-      card_title: packet?.card_title ?? target.title,
+      card_title: plainFallbackTitle ?? packet?.card_title ?? target.title,
       comment_marks: packet?.comment_marks ?? [],
       skip_id: skip?.path === 'later' ? skip.operation_id : undefined,
       text_version: packet ? textVersion(packet) : undefined,
@@ -556,32 +569,33 @@ export async function buildQueueAnswer(input: {
           : intakeRule.bucket === 'individual' ? 'needs_input'
           : 'gathering')
         : topicCopy && skip?.path === 'later' ? 'skipped'
+        : keepFallbackCardVisible ? (skip?.path === 'later' ? 'skipped' : 'needs_input')
         : hidden ? 'gathering'
         : skip?.path === 'later' ? 'skipped'
         : snipState === 'preparing' ? 'gathering'
         : snipState === 'ready' || snipState === 'fallback' || skipped ? 'needs_input'
         : ranked.bucket,
-      eligible: intakeRule ? intakeRule.eligible : !hidden && !skipped && !snipState && ranked.eligible,
+      eligible: keepFallbackCardVisible ? false : intakeRule ? intakeRule.eligible : !hidden && !skipped && !snipState && ranked.eligible,
       snip_state: snipState,
       has_clip: cardHasClip,
-      destination: intakeRule
+      destination: keepFallbackCardVisible ? null : intakeRule
         ? (intakeRule.bucket === 'bulk' || intakeRule.bucket === 'individual' ? approvalDestination(intakeRule.destination) : null)
         : skip?.path === 'later' ? null : approvalDestination(ranked.destination),
-      remaining_question: intakeRule
+      remaining_question: keepFallbackCardVisible ? null : intakeRule
         ? (intakeRule.bucket === 'individual' ? (intakeRule.ownerQuestion ?? intakeRule.reason ?? null) : null)
         : hidden || ranked.openText ? null : ranked.decision?.answerable === false ? QUESTION_INCOMPLETE
         : ranked.decision?.question ?? packet?.recommendation.remaining_question ?? readReason,
-      approval_text: ranked.approvalText,
+      approval_text: keepFallbackCardVisible ? null : ranked.approvalText,
       open_text: fallbackLine ?? (intakeRule?.bucket === 'individual' ? intakeRule.openText : ranked.openText),
-      owner_question: intakeRule?.bucket === 'individual' ? intakeRule.ownerQuestion : ranked.decision?.question ?? null,
+      owner_question: keepFallbackCardVisible ? null : (intakeRule?.bucket === 'individual' ? intakeRule.ownerQuestion : ranked.decision?.question ?? null),
       question_incomplete: ranked.decision?.answerable === false,
-      hold: hidden ? null : hold,
-      skip_path: hidden ? null : skip?.path ?? null,
+      hold: hidden && !keepFallbackCardVisible ? null : hold,
+      skip_path: hidden && !keepFallbackCardVisible ? null : skip?.path ?? null,
       media_status: packet ? mediaStatus(packet) : 'missing',
       record_kind: input.source.kind,
       record_label: input.source.label,
-      verdict_currency: ranked.verdict_currency,
-      verdict_stale_reason: staleReason(packet, verdict),
+      verdict_currency: keepFallbackCardVisible && latest ? 'stale' : ranked.verdict_currency,
+      verdict_stale_reason: staleReason(packet, verdict ?? (keepFallbackCardVisible ? latest : null)),
       read_status: readStatus,
       live_action_allowed: allowed,
     }
@@ -666,16 +680,22 @@ export async function buildCardAnswer(input: {
 }): Promise<{ answer: TinsnipsCardAnswer; complete: boolean }> {
   const released = input.source.kind === 'live' ? input.released ?? releasedResults(input.root ?? getConfigRoot()) : undefined
   const target = await listedCard(input.source, input.cardKey)
+  const latestStored = input.store.latestVerdict(target.key, target.id, released)
   const raw = await input.source.readPacket(target)
   const live = input.source.kind === 'live'
-  const saved = await matchSavedInput(input.source, input.store, target, raw, input.store.latestVerdict(target.key, target.id, released))
+  const [sourceHold, facts, saved, listedMedia] = await Promise.all([
+    input.source.readHold?.(target) ?? Promise.resolve(null),
+    input.source.readFacts ? input.source.readFacts(target) : Promise.resolve(null),
+    matchSavedInput(input.source, input.store, target, raw, latestStored),
+    input.source.listMedia ? input.source.listMedia(target, raw).catch(() => null) : Promise.resolve(packetMediaFallback(raw)),
+  ])
   const note = releasedNote(target.key, saved, released, live)
   const intakeRecord = input.store.intakeVerdictForPacket(raw)
   const verdict = live && !note && !intakeRecord ? null : saved
   const root = input.root ?? getConfigRoot()
   const topicEntry = live && released?.[target.key] ? undefined : topicsForScope(input.source.kind, root,
     input.source instanceof IsolatedSource ? input.source.sampleTopics : undefined)[target.key]
-  const holdNow = live && !note && !topicEntry && !intakeRecord ? null : cardHold(raw, await input.source.readHold?.(target))
+  const holdNow = live && !note && !topicEntry && !intakeRecord ? null : cardHold(raw, sourceHold)
   const skipNow = input.store.skip(target.key, raw.review_cycle_id, raw.packet_version)
   const rankedNow = rankCard({
     packet: raw, readStatus: 'found', verdict, hold: holdNow?.text ?? null, release: input.open?.[target.key], secondLook: intakeRecord?.second_look,
@@ -684,17 +704,27 @@ export async function buildCardAnswer(input: {
   const snipReq = rankedNow.verdict_currency !== 'stale'
     ? input.store.snipRequest(target.key, raw.review_cycle_id, rv)
     : null
+  const fallbackPrev = snipReq?.state !== 'fallback'
+    ? input.store.latestFallbackClip(target.key, raw.review_cycle_id)
+    : null
+  const changedAfterFallback = Boolean(
+    fallbackPrev && (!intakeRecord || rankedNow.verdict_currency === 'stale' || fallbackPrev.packet_version !== raw.packet_version),
+  )
   const topicMatches = belongsToTopic({
     packet: raw, readStatus: 'found', hold: holdNow, skipped: Boolean(skipNow),
     ownerQuestion: rankedNow.decision?.question ?? null,
     released: false, entry: topicEntry,
   })
-  const hidden = live && !note && !topicMatches && !intakeRecord
-  const packet: ReviewPacket = hidden ? { ...raw, recommendation: { ...raw.recommendation, action: 'gathering',
+  const hidden = live && !note && !topicMatches && !intakeRecord && !changedAfterFallback
+  const staleVerdictForFallback = changedAfterFallback && !verdict ? latestStored : verdict
+  const savedPlainLine = topicEntry?.line ?? (staleVerdictForFallback as (ReviewerVerdictRef & { line?: string }) | null)?.line ?? null
+  const rawOrNamed = changedAfterFallback && savedPlainLine ? { ...raw, card_title: savedPlainLine, text_version: textVersion(raw) } : raw
+  const packet: ReviewPacket = hidden ? { ...rawOrNamed, recommendation: { ...raw.recommendation, action: 'gathering',
     eligible: false, destination: null, remaining_question: null, intent: 'Still gathering evidence.', blockers: [] } }
-    : reviewedPacket(raw, verdict, input.store.requests(target.key, raw.review_cycle_id), intakeRecord?.second_look)
+    : changedAfterFallback && !intakeRecord ? { ...rawOrNamed, recommendation: { ...raw.recommendation, action: 'needs_owner',
+      eligible: false, destination: null, remaining_question: null, intent: raw.recommendation.intent, blockers: [] } }
+    : reviewedPacket(rawOrNamed, verdict, input.store.requests(target.key, raw.review_cycle_id), intakeRecord?.second_look)
   const hold = hidden ? null : holdNow
-  const facts = input.source.readFacts ? await input.source.readFacts(target) : null
   const ranked = rankCard({
     packet,
     readStatus: 'found',
@@ -705,9 +735,6 @@ export async function buildCardAnswer(input: {
   })
   const skip = input.store.skip(target.key, packet.review_cycle_id, packet.packet_version)
   const skipped = Boolean(skip)
-  const listedMedia = input.source.listMedia
-    ? await input.source.listMedia(target, packet).catch(() => null)
-    : packetMediaFallback(packet)
   const media = listedMedia ?? []
   const run = input.store.reviewRun(target.key)
   const clips = readClips(target.key, () => {
@@ -745,7 +772,9 @@ export async function buildCardAnswer(input: {
     ? (snipReq.fallback_line ?? clipJob?.fallback_line ?? null)
     : clipJob?.state === 'written_fallback' && !cardHasClip
       ? clipJob.fallback_line
-      : null
+      : changedAfterFallback
+        ? fallbackPrev?.fallback_line ?? null
+        : null
   const intakeRule = !note && !topicEntry && intakeRecord
     ? evaluateBulkRule({
       packet,
@@ -780,21 +809,22 @@ export async function buildCardAnswer(input: {
       parent: facts?.parent ?? null,
     }),
     verdict,
-    verdict_currency: ranked.verdict_currency,
-    verdict_stale_reason: staleReason(packet, verdict),
+    verdict_currency: changedAfterFallback && staleVerdictForFallback ? 'stale' : ranked.verdict_currency,
+    verdict_stale_reason: staleReason(packet, verdict ?? (changedAfterFallback ? staleVerdictForFallback : null)),
     bucket: intakeRule
       ? (intakeRule.bucket === 'skipped' ? 'skipped'
         : intakeRule.bucket === 'preparing' ? 'gathering'
         : intakeRule.bucket === 'bulk' ? 'recommended'
         : intakeRule.bucket === 'individual' ? 'needs_input'
         : 'gathering')
+      : changedAfterFallback ? (skip?.path === 'later' ? 'skipped' : 'needs_input')
       : hidden ? 'gathering'
       : skip?.path === 'later' ? 'skipped'
       : snipState === 'preparing' ? 'gathering'
       : snipState === 'ready' || snipState === 'fallback' || skipped ? 'needs_input'
       : ranked.bucket,
-    eligible: intakeRule ? intakeRule.eligible : !hidden && !skipped && !snipState && ranked.eligible,
-    destination: intakeRule
+    eligible: changedAfterFallback ? false : intakeRule ? intakeRule.eligible : !hidden && !skipped && !snipState && ranked.eligible,
+    destination: changedAfterFallback ? null : intakeRule
       ? (intakeRule.bucket === 'bulk' || intakeRule.bucket === 'individual' ? approvalDestination(intakeRule.destination) : null)
       : skip?.path === 'later' ? null : topicMatches ? topicEntry!.destination : approvalDestination(ranked.destination),
     hold,
@@ -824,8 +854,8 @@ export async function buildCardAnswer(input: {
       kind: 'reviewed', summary: run.message ?? 'Review finished.' }] : [])],
     review_run: run?.packet_version === packet.packet_version ? run : idleRun(target.key, packet.packet_version),
     evidence_requests: packet.evidence_requests,
-    skip_path: hidden ? null : skip?.path ?? null,
-    live_actions_enabled: ranked.verdict_currency !== 'stale' && !raw.read_failed && input.liveActions && (input.source.kind === 'isolated'
+    skip_path: hidden && !changedAfterFallback ? null : skip?.path ?? null,
+    live_actions_enabled: !raw.read_failed && input.liveActions && (input.source.kind === 'isolated'
       || liveActionAllowed(loadTinsnipsConfigSync(input.root ?? getConfigRoot()), target.key)),
     voice_available: voice.voice_available,
     voice_notice: voice.voice_notice,

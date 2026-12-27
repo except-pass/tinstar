@@ -458,6 +458,23 @@ export class SnapshotKeeper {
   }
 }
 
+export function prioritizeWarmCards(cards: TinsnipsQueueAnswer['cards']): {
+  firstIndividual: TinsnipsQueueAnswer['cards']
+  rest: TinsnipsQueueAnswer['cards']
+} {
+  const isActiveIndividual = (card: TinsnipsQueueAnswer['cards'][number]) =>
+    !card.topic && card.snip_state !== 'preparing' && card.bucket !== 'skipped'
+    && (card.bucket !== 'gathering' || card.snip_state === 'ready' || card.snip_state === 'fallback')
+  const live = cards.filter(card => card.live_action_allowed !== false)
+  const pool = live.length > 0 ? live : cards
+  const firstIndividual = pool.filter(isActiveIndividual).slice(0, 5)
+  const firstSet = new Set(firstIndividual.map(card => card.card_key))
+  return {
+    firstIndividual,
+    rest: cards.filter(card => !firstSet.has(card.card_key)),
+  }
+}
+
 /** The last built card answers, only for showing: every decision reads its card again. Memory only. */
 export class CardKeeper {
   private readonly memory = new Map<string, { answer: TinsnipsCardAnswer; inputs: string }>()
@@ -502,10 +519,10 @@ export class CardKeeper {
     }
   }
 
-  /** Builds the cards that are not kept yet or that changed. A finished card of a topic only when it was opened before. */
+  /** Builds the cards that are not kept yet or that changed, starting with the first five Individual cards. */
   async warm(cards: TinsnipsQueueAnswer['cards'], snapshotId: string, stopped: () => boolean) {
     const files = localFiles(this.source.kind === 'live', this.root)
-    await runWithConcurrency(cards, 2, async card => {
+    const warmOne = async (card: TinsnipsQueueAnswer['cards'][number]) => {
       if (stopped()) return
       const kept = this.memory.get(card.card_key)
       if (kept ? kept.inputs === this.inputs(card.card_key, files)
@@ -514,7 +531,11 @@ export class CardKeeper {
         && (card.comment_marks == null || sameComments(kept.answer.comment_marks, card.comment_marks))
         : onlyInTopic(this.source, card.card_key, files?.topics ?? {}, files?.results)) return
       await this.build(card.card_key, snapshotId, false).catch(() => {})
-    })
+    }
+    const { firstIndividual, rest } = prioritizeWarmCards(cards)
+    if (firstIndividual.length) await runWithConcurrency(firstIndividual, 2, warmOne)
+    if (stopped() || !rest.length) return
+    await runWithConcurrency(rest, 2, warmOne)
   }
 
   private build(cardKey: string, snapshotId: string, opening: boolean): Promise<TinsnipsCardAnswer> {
