@@ -241,10 +241,10 @@ describe('Part K2 server fixes', () => {
       packet,
       readStatus: 'found',
       readComplete: true,
-      hold: { kind: 'return', text: 'Returned by testing.' },
+      hold: { kind: 'blocker', text: 'Returned by testing.' },
       verdict,
       secondLook: makeSecondLook(packet, verdict),
-      skip: { operation_id: 'op-skip', scope: 'live', card_key: packet.card_key, review_cycle_id: packet.review_cycle_id, packet_version: packet.packet_version, path: 'later' },
+      skip: { operation_id: 'op-skip', scope: 'live', card_key: packet.card_key, review_cycle_id: packet.review_cycle_id, packet_version: packet.packet_version, path: 'later', reason: null },
       snipState: null,
     })
     expect(skipReturnHold.bucket).toBe('follow_up')
@@ -269,7 +269,7 @@ describe('Part K2 server fixes', () => {
       hold: null,
       verdict: null,
       secondLook: null,
-      skip: { operation_id: 'op-skip', scope: 'live', card_key: packet.card_key, review_cycle_id: packet.review_cycle_id, packet_version: packet.packet_version, path: 'later' },
+      skip: { operation_id: 'op-skip', scope: 'live', card_key: packet.card_key, review_cycle_id: packet.review_cycle_id, packet_version: packet.packet_version, path: 'later', reason: null },
       snipState: null,
     })
     expect(skipUnreadable.bucket).toBe('skipped')
@@ -351,7 +351,7 @@ describe('Part K2 server fixes', () => {
       intake: { reviewsPerHour: 10 },
     })
     const q = tinsnipsQueueOkSchema.parse((await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')).json).data
-    const topicCard = q.topics[0]!.cards[0]!
+    const topicCard = q.topics![0]!.cards[0]!
     const selectFrom = async (snapshotId: string, card: typeof topicCard, opId: string) => {
       const selRes = await invokeApi(api, 'POST', '/api/tinsnips/selection', {
         scope: 'live',
@@ -401,7 +401,7 @@ describe('Part K2 server fixes', () => {
 
     // Case 2: verdict_at changes (with identical result_version) before topic accept
     const q2 = tinsnipsQueueOkSchema.parse((await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')).json).data
-    const tc2 = q2.topics[0]!.cards[0]!
+    const tc2 = q2.topics![0]!.cards[0]!
     const selVa = await selectFrom(q2.snapshot_id, tc2, 'op-sel-k203-2')
     const sameResultLaterVerdict = makeVerdict(packet, {
       line: tc2.line,
@@ -429,7 +429,7 @@ describe('Part K2 server fixes', () => {
 
     // Case 3: review_cycle_id changes before topic accept
     const q3 = tinsnipsQueueOkSchema.parse((await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')).json).data
-    const tc3 = q3.topics[0]!.cards[0]!
+    const tc3 = q3.topics![0]!.cards[0]!
     const selRc = await selectFrom(q3.snapshot_id, tc3, 'op-sel-k203-3')
     const newCyclePacket = makePacket('DEMO-K203', 'Topic drift guard', { review_cycle_id: 'rc-DEMO-K203-2' })
     const newCycleVerdict = makeVerdict(newCyclePacket, { logged_at: '2026-12-27T02:05:00Z' })
@@ -513,11 +513,11 @@ describe('Part K2 server fixes', () => {
     const keeper = new SnapshotKeeper(store, () => true, clips, dir)
     const twoPhase = await keeper.queue(source, { wait: true })
     expect(listMediaCalls).toBeGreaterThan(0)
-    expect(twoPhase.answer.topics.length).toBeGreaterThan(0)
+    expect(twoPhase.answer.topics?.length).toBeGreaterThan(0)
     expect(twoPhase.answer.cards.length).toBe(14)
     const onePass = await buildQueueAnswer({ source, store, liveActions: true, clips, root: dir, intakeEnabled: true })
-    expect(twoPhase.answer.topics.map(t => ({ name: t.name, cards: t.cards.map(c => c.card_key).sort() })))
-      .toEqual(onePass.topics.map(t => ({ name: t.name, cards: t.cards.map(c => c.card_key).sort() })))
+    expect((twoPhase.answer.topics ?? []).map(t => ({ name: t.name, cards: t.cards.map(c => c.card_key).sort() })))
+      .toEqual((onePass.topics ?? []).map(t => ({ name: t.name, cards: t.cards.map(c => c.card_key).sort() })))
     expect(twoPhase.answer.counts).toEqual(onePass.counts)
     expect(twoPhase.answer.cards.map(c => c.card_key).sort()).toEqual(onePass.cards.map(c => c.card_key).sort())
 

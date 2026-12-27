@@ -751,7 +751,7 @@ export class IntakeWorker {
             },
           }) as IntakeVerdictShape
           if (seenCallbacks === 0 && raw.tokens) {
-            inspectOpts.onModelUsage?.(raw.tokens)
+            inspectOpts.onModelUsage?.({ ...raw.tokens, call: 'inspector' })
           }
           return raw
         }

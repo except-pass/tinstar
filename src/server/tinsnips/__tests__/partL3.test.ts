@@ -250,7 +250,7 @@ describe('Part L3 server fixes and R7 test', () => {
     const source = new MemoryCardSource('live', [p1, p2], null)
     const previousInputs = new Map<string, string>()
     const prevAnswer = await buildQueueAnswer({ source, store, liveActions: true, root: dir, intakeEnabled: true, inputs: previousInputs })
-    expect(prevAnswer.topics[0]?.cards.map(c => c.card_key)).toEqual(['DEMO-SL14A', 'DEMO-SL14B'])
+    expect(prevAnswer.topics?.[0]?.cards.map(c => c.card_key)).toEqual(['DEMO-SL14A', 'DEMO-SL14B'])
 
     // Transient failure on p1 packet read reuses previous row -> must keep DEMO-SL14A in topic Checkout flow at index 0
     const prevRead = source.readPacket.bind(source)
@@ -269,7 +269,7 @@ describe('Part L3 server fixes and R7 test', () => {
       previousInputs,
       inputs,
     })
-    expect(nextAnswer.topics[0]?.cards.map(c => c.card_key)).toEqual(['DEMO-SL14A', 'DEMO-SL14B'])
+    expect(nextAnswer.topics?.[0]?.cards.map(c => c.card_key)).toEqual(['DEMO-SL14A', 'DEMO-SL14B'])
     expect(nextAnswer.counts.needs_input).toBe(0)
     store.close()
   })

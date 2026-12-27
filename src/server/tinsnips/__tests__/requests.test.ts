@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { expect, it, onTestFinished } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
 import { COMMENT_ADDED_MESSAGE, type ReviewPacket } from '../../../shared/reviewPacket'
-import { tinsnipsCardOkSchema, tinsnipsOperationAnswerSchema, tinsnipsOperationOkSchema, tinsnipsQueueOkSchema, tinsnipsSelectionOkSchema, type TinsnipsScope } from '../../../shared/tinsnipsApi'
+import { tinsnipsOperationAnswerSchema, tinsnipsOperationOkSchema, tinsnipsQueueOkSchema, tinsnipsSelectionOkSchema, type TinsnipsScope } from '../../../shared/tinsnipsApi'
 import { displayed, seedAutomaticResult } from './liveApi'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
@@ -56,7 +56,6 @@ async function setup(liveActions = false) {
   return { start, switchLive, source, other, store, packets }
 }
 type Call = Awaited<ReturnType<Awaited<ReturnType<typeof setup>>['start']>>
-const cardOf = async (call: Call, key: string) => tinsnipsCardOkSchema.parse(await call('card/' + key + '?scope=isolated')).data
 async function select(call: Call, scope: TinsnipsScope, key: string) {
   const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=' + scope)).data
   return tinsnipsSelectionOkSchema.parse(await call('selection', { operation_id: 'select', scope, snapshot_id: queue.snapshot_id, purpose: 'batch',

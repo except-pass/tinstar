@@ -357,7 +357,7 @@ it('leaves TEST CARD titles out of the live list and its counts', async () => {
   })
   expect(live.cards.some(card => card.card_title.startsWith('TEST CARD'))).toBe(false)
   expect(live.cards).toHaveLength(packets.length - 1)
-  const topicCardsCount = live.topics.reduce((sum, topic) => sum + topic.cards.length, 0)
+  const topicCardsCount = (live.topics ?? []).reduce((sum, topic) => sum + topic.cards.length, 0)
   expect(live.counts.needs_input + live.counts.recommended + live.counts.gathering + topicCardsCount).toBe(live.cards.length)
   const liveOff = await buildQueueAnswer({
     source: new MemoryCardSource('live', packets), store, liveActions: false, root, intakeEnabled: false,

@@ -1394,8 +1394,6 @@ export class TinsnipsStore {
   skip(cardKey: string, cycle: string, version: string): TinsnipsSkipRequest | null {
     const row = this.db.prepare('SELECT payload FROM skips WHERE card_key = ?').get(cardKey) as { payload: string } | undefined
     const skip = row ? JSON.parse(row.payload) as TinsnipsSkipRequest : null
-    if (skip?.path === 'more_evidence' && this.requests(cardKey, cycle).some(item =>
-      item.request_id === skip.operation_id && item.state === 'answered')) return null
     return skip?.review_cycle_id === cycle && skip.packet_version === version ? skip : null
   }
 
@@ -1452,7 +1450,10 @@ export class TinsnipsStore {
     return row ? JSON.parse(row.payload) : null
   }
 
-  saveOperation(operationId: string, payload: { answer: TinsnipsOperationAnswer }) {
+  saveOperation(
+    operationId: string,
+    payload: { answer: TinsnipsOperationAnswer; login?: string; writes?: Record<string, unknown>; request?: unknown },
+  ) {
     const { answer } = payload
     answer.reconciled = answer.items.every(item => item.result !== 'uncertain')
     if (answer.approval) answer.approval.items = answer.approval.items.map((base, i) => ({ ...base, ...answer.items[i], destination: base.destination }))

@@ -1,4 +1,3 @@
-import { textVersion } from './savedInput'
 import { reviewSinglePacket, type ReviewerRunnerOptions, type TokenUsage } from '../inspector/reviewer/runner'
 import { createReadOnlyEvidenceOpener, type EvidenceOpenerDeps } from '../inspector/reviewer/opener'
 import { cardProjects } from '../inspector/reviewer/history'

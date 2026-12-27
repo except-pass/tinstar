@@ -1,8 +1,7 @@
 import { expect, it } from 'vitest'
 import { importVerdicts } from '../import'
-import { checkedAt, importedCard } from './importedCard'
+import { importedCard } from './importedCard'
 
-const outdated = { verdict_currency: 'stale', eligible: false }
 const later = '2026-01-03T00:00:00.000Z'
 
 it('keeps an imported result current on a server that reads the same card in another way', async () => {
