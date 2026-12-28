@@ -399,8 +399,11 @@ it('does not treat a persisted draft as memory-only when reads fail', async () =
   } finally { stop() }
 })
 
-it('uses the last confirmation for a remake when two tabs edit with full storage', async () => {
-  const store = memory(() => true)
+it.each([true, false])('uses the last confirmation for a remake (storage still full: %s)', async staysFull => {
+  let full = true
+  const store = memory(() => full)
+  const now = Date.now()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
   await store.put({ id: Date.now() + '-' + crypto.randomUUID(), subject: first, draft: 'Original' })
   const server = new TinsnipsStore(':memory:')
   const a = new FeedbackQueue(false)
@@ -421,6 +424,8 @@ it('uses the last confirmation for a remake when two tabs edit with full storage
     fireEvent.click(screen.getByText('Confirm transcript'))
     await waitFor(() => expect(a.view(first).seq).toBe(1))
     view.rerender(<VoiceInbox queue={b} />)
+    full = staysFull
+    clock.mockReturnValue(now + 1)
     change('Last correction')
     fireEvent.click(screen.getByText('Confirm transcript'))
     await waitFor(() => expect(b.view(first).seq).toBe(2))

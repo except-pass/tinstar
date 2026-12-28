@@ -125,7 +125,7 @@ function ShortenTranscript({ queue, subject, transcript }: Props & {
     <textarea rows={3} value={text} onChange={event => setText(event.target.value)} />
     <button type="button" disabled={!text.trim() || text.length > feedbackTextLimit}
       onClick={() => queue.add(subject, { kind: 'transcript', payload: {
-        ...transcript, text: text.trim(), revision: (transcript.revision ?? 0) + 1,
+        ...transcript, text: text.trim(), revision: Date.now(),
       } })}>
       Confirm transcript
     </button>

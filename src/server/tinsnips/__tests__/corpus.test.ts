@@ -425,6 +425,30 @@ it('counts a placed writing attempt once before and after display', async () => 
   expect(read()).toMatchObject({ generated: 1, shown: 1, rated: 1 })
 })
 
+it('counts a placement without a writer once alongside a rated version', async () => {
+  const { store, corpus, root } = await setup()
+  saveFeedback(store.db, { ...display, version: { ...display.version, result_version: 'other' } },
+    [{ kind: 'rating', event_id: 'vote', payload: { value: 'up' } }])
+  await corpus.ingest({ schema: 1, kind: 'event', id: 'placement', card: attempt.card,
+    stage: 'placement', outcome: 'placed', version: display.version.result_version, at, payload: {} })
+  const read = () => quality(qualityRows(store.db, root), new URLSearchParams('days=0&type=summary'))
+  expect(read()).toMatchObject({ generated: 2, shown: 1, rated: 1 })
+  saveFeedback(store.db, display, [])
+  expect(read()).toMatchObject({ generated: 2, shown: 2, rated: 1 })
+})
+
+it('uses placement time until display when the writer date is invalid', async () => {
+  const { store, corpus, root } = await setup()
+  await corpus.ingest({ ...attempt, at: 'invalid', version: 'unknown' })
+  await corpus.ingest({ schema: 1, kind: 'event', id: 'placement', parent: attempt.id, card: attempt.card,
+    stage: 'placement', outcome: 'placed', version: display.version.result_version, at, payload: {} })
+  const read = () => quality(qualityRows(store.db, root), new URLSearchParams('days=7&type=summary&model=test'), Date.parse(at))
+  expect(read().generated).toBe(1)
+  saveFeedback(store.db, display, [])
+  store.db.prepare('UPDATE snip_versions SET shown=?').run('2026-01-10T00:00:00Z')
+  expect(read().generated).toBe(0)
+})
+
 it('uses display time for an invalid writing date in both quality views', async () => {
   const { store, corpus, root } = await setup()
   await corpus.ingest({ ...attempt, version: snipVersionId(display.version), at: 'invalid' })
