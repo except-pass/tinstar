@@ -145,7 +145,7 @@ function placementRecord(packet: ReviewPacket, facts: CardFacts | undefined, ver
     payload: { partial: true, revision: packet.packet_version, cycle: packet.review_cycle_id,
       final: { topic, line, owner_note, recommendation, placement }, request, facts,
       evidence: packet.evidence, related: packet.related_cards?.map(card => card.key) },
-  }))
+  }, false))
 }
 
 export class TinsnipsStore {

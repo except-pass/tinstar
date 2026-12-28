@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, closeSync, createReadStream, createWriteStream, mkdirSync, openSync, statSync } from 'node:fs'
+import { chmodSync, closeSync, createReadStream, createWriteStream, mkdirSync, openSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { fork } from 'node:child_process'
 import { Writable } from 'node:stream'
@@ -29,7 +29,29 @@ export type Entry = z.output<typeof recordSchema>
 export type Capture = z.input<typeof recordSchema>
 export class ContentConflict extends Error {}
 
-function clean(value: string) {
+function privateWords(root = getConfigRoot()) {
+  let text: string
+  try { text = readFileSync(join(root, 'tinsnips/private-words.txt'), 'utf8') }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+  const phrases = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+    .sort((a, b) => b.length - a.length).map(line => line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  return phrases.length ? new RegExp('(?<![\\p{L}\\p{N}])(?:' + phrases.join('|') + ')(?![\\p{L}\\p{N}])', 'gu') : null
+}
+
+const streetName = /\b\d+(?:\s+(?:\p{L}[\p{L}\p{M}'’-]*|\d+(?:[Ss][Tt]|[Nn][Dd]|[Rr][Dd]|[Tt][Hh]))){1,3}\s+/u
+const address = new RegExp(streetName.source + /(?:street|avenue|road|boulevard|highway|parkway)\b/.source, 'giu')
+const capitalizedAddress = new RegExp(streetName.source + /(?:Drive|DRIVE|Lane|LANE|Court|COURT|Way|WAY|Place|PLACE|St|ST|Ave|AVE|Rd|RD|Blvd|BLVD|Dr|DR|Ln|LN|Ct|CT|Pl|PL|Hwy|HWY|Pkwy|PKWY)\b/.source, 'gu')
+
+function clean(value: string, words: RegExp | null | false) {
+  if (words === false) return redact(value)
+  const text = redact(value).replace(address, '[omitted]').replace(capitalizedAddress, '[omitted]')
+  return words ? text.split('[omitted]').map(part => part.replace(words, '[omitted]')).join('[omitted]') : text
+}
+
+function redact(value: string) {
   return redactJiraText(value)
     .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/:@?#]*:[^\s/@?#]+@/gi, '$1')
     .replace(/\b[\w.-]*(?:token|secret|password|passwd|key|authorization|cookie)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\r\n,}]+)/gi, '[omitted]')
@@ -76,13 +98,14 @@ function relatedCards(payload: Entry['payload']) {
   return [...new Set(related.filter((key): key is string => typeof key === 'string' && !!key.trim() && key !== '[omitted]').map(key => key.trim()))]
 }
 
-export function sanitize(input: Capture): Entry {
+export function sanitize(input: Capture, words: RegExp | null | false = privateWords()): Entry {
   const entry = recordSchema.parse(input)
   const missing = new Set<string>()
   function walk(value: unknown, path: string): unknown {
     if (typeof value === 'string') {
-      const safe = clean(value)
-      if (safe !== value || /\[(?:credential )?omitted\]|\[redacted/i.test(value)) missing.add(path)
+      const identifier = path === '/id' || path === '/parent' || /^\/assets\/\d+\/hash$/.test(path)
+      const safe = identifier ? redact(value) : clean(value, words)
+      if (safe !== value || (!path.startsWith('/omissions/') && /\[(?:credential )?omitted\]|\[redacted/i.test(value))) missing.add(path)
       return safe
     }
     if (Array.isArray(value)) return value.map((v, i) => walk(v, path + '/' + i))
@@ -96,7 +119,7 @@ export function sanitize(input: Capture): Entry {
       return { omitted: true, hash: sha(Buffer.from(String(value.data), 'base64')) }
     }
     return Object.fromEntries(Object.entries(value).map(([k, v]) => {
-      const key = clean(k)
+      const key = path.startsWith('/payload') ? clean(k, words) : k
       const field = path + '/' + key
       if (key !== k || /(?:credential|password|passwd|secret|cookie|authorization|api[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|token$|key$|^env$|^signature$|^encrypted_content$)/i.test(k)) {
         missing.add(field)
@@ -139,10 +162,10 @@ function media(bytes: Buffer) {
   return /^(89504e470d0a1a0a|ffd8ff|474946383[79]61|1a45dfa3|4f676753|664c6143|494433|fff[23b]|52494646.{8}(57415645|57454250|41564920)|0000.{4}66747970)/.test(head)
 }
 
-function safeObject(bytes: Buffer) {
+function safeObject(bytes: Buffer, words: RegExp | null) {
   if (media(bytes)) return bytes
   if (!isUtf8(bytes) || bytes.includes(0)) return null
-  return Buffer.from(clean(bytes.toString()))
+  return Buffer.from(clean(bytes.toString(), words))
 }
 
 export async function fileHash(path: string) {
@@ -151,7 +174,10 @@ export async function fileHash(path: string) {
   return hash.digest('hex')
 }
 
-export async function copyAsset(file: string, dir?: string, expected?: string, fd?: number, filename?: string) {
+export async function copyAsset(file: string, dir?: string, expected?: string, options: {
+  fd?: number, filename?: string, words?: RegExp | null, reclean?: boolean
+} = {}) {
+  const { fd, filename, words = privateWords(), reclean } = options
   const stream = createReadStream(file, { fd })
   const hash = createHash('sha256')
   const tmp = dir && join(dir, randomUUID() + '.tmp')
@@ -166,7 +192,8 @@ export async function copyAsset(file: string, dir?: string, expected?: string, f
     }
     if (!binary) {
       const bytes = Buffer.concat(text)
-      const safe = safeObject(bytes)
+      if (expected && sha(bytes) !== expected) throw new ContentConflict('Invalid asset')
+      const safe = safeObject(bytes, words)
       if (!safe) throw new ContentConflict('Unrecognized binary asset')
       omitted = !safe.equals(bytes)
       hash.update(safe)
@@ -177,7 +204,7 @@ export async function copyAsset(file: string, dir?: string, expected?: string, f
     if (tmp) await pipeline(chunks(), createWriteStream(tmp, { mode: 0o600, flush: true }))
     else await pipeline(chunks(), new Writable({ write(_chunk, _encoding, done) { done() } }))
     const digest = hash.digest('hex')
-    if (expected && (digest !== expected || omitted)) throw new ContentConflict('Invalid asset')
+    if (expected && (omitted ? !reclean : digest !== expected)) throw new ContentConflict('Invalid asset')
     if (tmp && dir) await rename(tmp, join(dir, filename ?? digest))
     return { hash: digest, omitted }
   } finally {
@@ -208,7 +235,9 @@ export class Corpus {
     const db = new DatabaseSync(path)
     try {
       chmodSync(path, 0o600)
-      db.exec(`CREATE TABLE IF NOT EXISTS records (
+      db.exec(`PRAGMA busy_timeout=5000;
+        CREATE TABLE IF NOT EXISTS replay (id TEXT, hash TEXT, PRIMARY KEY(id, hash));
+        CREATE TABLE IF NOT EXISTS records (
         id TEXT PRIMARY KEY, kind TEXT, stage TEXT, parent TEXT, card TEXT, version TEXT,
         at TEXT, schema INTEGER, payload TEXT, hash TEXT);
         CREATE TABLE IF NOT EXISTS pending (pos INTEGER PRIMARY KEY);
@@ -218,12 +247,12 @@ export class Corpus {
   }
 
   async object(hash: string, bytes: Buffer) {
-    if (sha(bytes) !== hash || !safeObject(bytes)?.equals(bytes)) throw new ContentConflict('Object digest mismatch')
+    if (sha(bytes) !== hash || !safeObject(bytes, privateWords(this.root))?.equals(bytes)) throw new ContentConflict('Object digest mismatch')
     await publish(this.objects, hash, bytes)
   }
 
-  async ingest(input: Capture) {
-    const entry = sanitize(input)
+  private prepare(input: Capture, words: RegExp | null | false) {
+    const entry = sanitize(input, words)
     // A writer may only know the result version after placement. Keep the two
     // identifiers separate so a rating can never attach to a different clip.
     const shown = entry.payload
@@ -233,14 +262,32 @@ export class Corpus {
         packet_version: typeof shown.revision === 'string' ? shown.revision : null, result_version: shown.resultVersion,
         text: shown.displayedText, clip_sha256: entry.assets.find(a => a.role === 'clip')?.hash })
     }
-    for (const a of entry.assets) {
-      await copyAsset(join(this.objects, a.hash), undefined, a.hash)
-    }
+    return entry
+  }
+
+  async ingest(input: Capture) {
+    const words = privateWords(this.root)
+    const entry = this.prepare(input, words)
     const db = this.open()
-    try { return this.insert(db, entry) } finally { db.close() }
+    try {
+      // A replay can reference an object retired by reclean.
+      // Compare the pre-privacy form so a later list change cannot break replay.
+      const original = sha(canonical(this.prepare(input, false)))
+      const prior = db.prepare('SELECT records.hash FROM records JOIN replay USING(id) WHERE id=? AND replay.hash=?')
+        .get(entry.id, original)
+      if (prior) return { id: entry.id, hash: String(prior.hash) }
+      for (const a of entry.assets) await copyAsset(join(this.objects, a.hash), undefined, a.hash, { words })
+      db.exec('BEGIN IMMEDIATE')
+      const result = this.insert(db, entry)
+      if (original !== result.hash) db.prepare('INSERT OR IGNORE INTO replay VALUES (?,?)').run(entry.id, original)
+      db.exec('COMMIT')
+      return result
+    } finally { db.close() }
   }
 
   private insert(db: InstanceType<typeof DatabaseSync>, row: Entry) {
+    // Recheck under the write lock in case reclean retired an object during validation.
+    for (const a of row.assets) statSync(join(this.objects, a.hash))
     const payload = canonical(row)
     const hash = sha(payload)
     const inserted = db.prepare('INSERT OR IGNORE INTO records VALUES (?,?,?,?,?,?,?,?,?,?)')
@@ -249,6 +296,52 @@ export class Corpus {
       throw new ContentConflict('Attempt ID already used')
     }
     return { id: row.id, hash }
+  }
+
+  async reclean(dryRun = false) {
+    const words = privateWords(this.root)
+    const db = this.open()
+    const changed = new Set<string>()
+    let records = 0
+    try {
+      const ids = db.prepare('SELECT id FROM records').all()
+      for (const { id } of ids) {
+        const old = db.prepare('SELECT payload,hash FROM records WHERE id=?').get(id!)!
+        if (sha(String(old.payload)) !== old.hash) throw new Error('Invalid record digest')
+        const row = sanitize(JSON.parse(String(old.payload)), words)
+        const retired = new Set<string>()
+        for (const asset of row.assets) {
+          const path = join(this.objects, asset.hash)
+          const options = { words, reclean: true }
+          const result = await copyAsset(path, undefined, asset.hash, options)
+          if (!result.omitted) continue
+          if (!dryRun && !changed.has(asset.hash)) await copyAsset(path, this.objects, asset.hash, options)
+          changed.add(asset.hash)
+          retired.add(asset.hash)
+          asset.hash = result.hash
+          row.omissions.push('omitted asset data ' + asset.role)
+          row.eligible = false
+        }
+        row.omissions = [...new Set(row.omissions)]
+        const payload = canonical(row)
+        if (payload === old.payload) continue
+        records++
+        if (dryRun) continue
+        db.exec('BEGIN IMMEDIATE')
+        const update = db.prepare('UPDATE records SET payload=?,hash=?,stage=?,card=?,version=?,at=? WHERE id=? AND hash=?')
+          .run(payload, sha(payload), row.stage, row.card, row.version, row.at, id!, old.hash!)
+        if (update.changes) db.prepare('INSERT OR IGNORE INTO replay VALUES (?,?)').run(id!, old.hash!)
+        db.exec('COMMIT')
+        // Commit references first. Serialize deletion with writers so no new reference can race it.
+        if (retired.size) {
+          db.exec('BEGIN IMMEDIATE')
+          const used = db.prepare("SELECT 1 FROM records, json_each(records.payload,'$.assets') a WHERE json_extract(a.value,'$.hash')=? LIMIT 1")
+          for (const hash of retired) if (!used.get(hash)) unlinkSync(join(this.objects, hash))
+          db.exec('COMMIT')
+        }
+      }
+      return { scanned: ids.length, records, objects: changed.size }
+    } finally { db.close() }
   }
 
   failure(error: unknown) {
@@ -261,13 +354,16 @@ export class Corpus {
     const task = (async () => {
       const dir = join(this.queue, randomUUID() + '.tmp')
       const ready = mkdir(dir, { recursive: true, mode: 0o700 })
+      let words: RegExp | null = null
+      // Keep the private outbox retryable. Sweep requires a readable list before publishing.
+      try { words = privateWords(this.root) } catch (error) { this.failure(error) }
       const pinned = Object.entries(files).map(async ([key, path], index) => {
-        const role = clean(key)
+        const role = clean(key, words)
         let fd: number | undefined
         try {
           fd = openSync(path, 'r')
           await ready
-          const copy = copyAsset(path, dir, undefined, fd, String(index))
+          const copy = copyAsset(path, dir, undefined, { fd, filename: String(index), words })
           fd = undefined
           return { role, ...await copy }
         } catch (e) {
@@ -277,14 +373,14 @@ export class Corpus {
         }
       })
       await ready
-      const entry = sanitize(input)
+      const entry = sanitize(input, words)
       for (const [index, { role, hash, omitted }] of (await Promise.all(pinned)).entries()) {
         if (omitted) entry.omissions.push('omitted asset data ' + role)
         if (!hash) continue
         if (index !== entry.assets.length) await rename(join(dir, String(index)), join(dir, String(entry.assets.length)))
         entry.assets.push({ role, hash, restricted: true })
       }
-      await publish(dir, 'record.json', canonical(sanitize(entry)))
+      await publish(dir, 'record.json', canonical(sanitize(entry, words)))
       await rename(dir, dir.slice(0, -4))
       this.health.outbox++
     })().catch(e => this.failure(e))
@@ -347,12 +443,13 @@ export class Corpus {
         const stamps = await Promise.all(Object.values(files).map(async path => (await stat(path)).ctimeMs))
         const fingerprint = canonical([at, files, stamps])
         if (this.prepared.get(card) === fingerprint) continue
+        const words = privateWords(this.root)
         const assets = []
         const omissions = ['storyboard', 'transcript', 'source proof']
         await mkdir(this.objects, { recursive: true, mode: 0o700 })
         for (const [role, file] of Object.entries(files)) {
           try {
-            const { hash, omitted } = await copyAsset(file, this.objects)
+            const { hash, omitted } = await copyAsset(file, this.objects, undefined, { words })
             if (omitted) omissions.push('omitted asset data ' + role)
             assets.push({ role, hash, restricted: true })
           } catch (error) {
@@ -362,7 +459,7 @@ export class Corpus {
         }
         this.insert(db, sanitize({ schema: 1, id: 'prepared:' + sha(canonical([placement.id, assets])),
           kind: 'event', stage: 'prepared', parent: String(placement.id), version: String(placement.version),
-          at, card, assets, omissions, outcome: 'ready', payload: { partial: true, deterministic: true, timestamp: 'placement' } }))
+          at, card, assets, omissions, outcome: 'ready', payload: { partial: true, deterministic: true, timestamp: 'placement' } }, words))
         this.prepared.set(card, fingerprint)
       } catch (error) { this.failure(error) }
     }
@@ -385,7 +482,12 @@ export class Corpus {
         try {
           const row = recordSchema.parse(JSON.parse(await readFile(join(dir, 'record.json'), 'utf8')))
           await mkdir(this.objects, { recursive: true, mode: 0o700 })
-          for (const [i, a] of row.assets.entries()) await copyAsset(join(dir, String(i)), this.objects, a.hash)
+          const words = privateWords(this.root)
+          for (const [i, a] of row.assets.entries()) {
+            const result = await copyAsset(join(dir, String(i)), this.objects, a.hash, { words, reclean: true })
+            if (result.omitted) row.omissions.push('omitted asset data ' + a.role)
+            a.hash = result.hash
+          }
           await this.ingest(row)
           await rm(dir, { recursive: true })
           this.health.outbox--
@@ -394,8 +496,9 @@ export class Corpus {
       const db = this.open()
       try {
         if (store) {
-          db.exec('BEGIN')
-          sweepActions(db, store, row => this.insert(db, sanitize(row)))
+          const words = privateWords(this.root)
+          db.exec('BEGIN IMMEDIATE')
+          sweepActions(db, store, row => this.insert(db, sanitize(row, words)))
           db.exec('COMMIT')
           await this.preparedMedia(db)
         }
