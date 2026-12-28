@@ -13,6 +13,7 @@ import {
   tinsnipsPlaceRequestSchema,
   tinsnipsQueueOkSchema,
   tinsnipsSelectionOkSchema,
+  tinsnipsSnipOkSchema,
 } from '../../../shared/tinsnipsApi'
 import { installToken } from '../../reconciliation/mcp'
 import { log } from '../../logger'
@@ -629,6 +630,75 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       })
       const queue = tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live&wait=1')).json).data
       expect(queue.coverage).toEqual({ complete: false, expected: 2, read: 1, reason: 'Board page repeated a card' })
+    } finally {
+      await env.close()
+    }
+  })
+
+  it.each([true, false])('keeps a manual Snip through restart until placement (clip %s)', async withClip => {
+    const packet = makeInventedPacket()
+    let env = await setupPlaceEnv([packet])
+    const queue = async () => tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live&wait=1')).json).data
+    try {
+      const placement = {
+        card_key: packet.card_key, read_at: '2026-12-27T10:10:00Z', place: 'bulk',
+        topic: 'Battery', line: 'Reserve shown', destination: 'Done',
+      }
+      expect((await env.placeCall(placement)).status).toBe(200)
+      const initial = await queue()
+      expect(initial.manual_snips).toBe(true)
+      const first = initial.cards[0]!
+      const body = {
+        scope: 'live', operation_id: 'manual-snip-901', card_key: packet.card_key,
+        review_cycle_id: packet.review_cycle_id, result_version: first.result_version, packet_version: packet.packet_version,
+      }
+      if (withClip) {
+        expect((await env.ownerCall('skip', {
+          ...body, operation_id: 'defer-901', path: 'later',
+        })).status).toBe(200)
+      }
+      const request = tinsnipsSnipOkSchema.parse((await env.ownerCall('snip', body)).json).data
+      const readyAt = new Date(Date.parse(request.requested_at) + 30 * 60_000).toISOString()
+      expect(request).toMatchObject({ state: 'preparing', snip_ready_at: readyAt })
+      const checkPending = async () => {
+        const pending = await queue()
+        expect(pending.topics).toEqual([])
+        expect(pending.cards[0]).toMatchObject({
+          card_key: packet.card_key, bucket: 'gathering', snip_state: 'preparing', snip_ready_at: readyAt, fallback_line: null,
+        })
+        expect(env.liveStore.clipJobForVersion(packet.card_key, packet.review_cycle_id, first.result_version!)).toBeNull()
+      }
+      await checkPending()
+      await env.close()
+      env = await setupPlaceEnv([packet], env.root)
+      await checkPending()
+      expect(tinsnipsSnipOkSchema.parse((await env.ownerCall('snip', body)).json).data).toEqual(request)
+
+      const placed = await env.placeCall({ ...placement, line: 'Reserve now shows percent' })
+      const resultAt = tinsnipsPlaceOkSchema.parse(placed.json).data.logged_at
+      if (withClip) {
+        const dir = join(env.root, 'prepared-clips')
+        mkdirSync(dir, { recursive: true })
+        await writeFile(join(dir, 'reserve.mp4'), 'mp4-bytes')
+        await writeFile(join(dir, 'reserve.vtt'), 'WEBVTT\n\n00:00.000 --> 00:02.000\nReserve.\n')
+        await writeFile(join(dir, 'DEMO-901.json'), JSON.stringify({
+          result_at: resultAt, video: 'reserve.mp4', captions: 'reserve.vtt',
+        }))
+      }
+      const finished = await queue()
+      expect(finished.topics).toEqual([])
+      expect(env.liveStore.listPreparingSnips()).toEqual([])
+      const detail = tinsnipsCardOkSchema.parse((await env.ownerCall('card/DEMO-901?scope=live')).json).data
+      expect(finished.cards[0]).toMatchObject({ has_clip: withClip, line: 'Reserve now shows percent' })
+      expect(detail.review_line).toBe('Reserve now shows percent')
+      for (const row of [finished.cards[0], detail]) {
+        expect(row).toMatchObject({
+          bucket: 'needs_input', eligible: false, snip_state: withClip ? 'ready' : null,
+          fallback_line: null,
+        })
+        expect(row).not.toHaveProperty('snip_ready_at')
+      }
+      if (withClip) expect(detail.chapters[0]?.media_url).toBe('/api/tinsnips/media/DEMO-901/prepared')
     } finally {
       await env.close()
     }

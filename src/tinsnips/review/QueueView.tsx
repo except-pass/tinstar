@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { ProtoIcon } from './icons'
 import { acceptedVersionKey } from './pendingDecisions'
 import { bulkGroups, cardDisplayTitle, individualCards, preparingCards, topicVisual } from './queue'
@@ -41,6 +41,18 @@ interface QueueViewProps {
   pendingNotice?: ReactNode
 }
 
+function SnipTime({ readyAt }: { readyAt: string }) {
+  const deadline = Date.parse(readyAt)
+  const [, refresh] = useState(0)
+  useEffect(() => {
+    const timer = window.setTimeout(() => refresh(n => n + 1), Math.max(0, deadline - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [deadline])
+  if (Date.now() >= deadline) return <>Snip is being made, a little later than planned</>
+  const time = new Date(deadline).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
+  return <>Snip is being made, ready about {time}</>
+}
+
 export function QueueView({
   answer,
   tab,
@@ -72,6 +84,8 @@ export function QueueView({
   const bulkCount = bulkList.reduce((sum, group) => sum + group.cards.length, 0)
   const individualList = individualCards(answer)
   const preparingList = preparingCards(answer)
+  const latestReadyAt = preparingList.reduce((latest, card) =>
+    card.snipReadyAt && card.snipReadyAt > latest ? card.snipReadyAt : latest, '')
   const savingSet = savingCardIds ?? new Set<string>()
   const acceptedIdSet = acceptedCardIds ?? new Set<string>()
   const acceptedVerSet = acceptedVersionKeys ?? new Set<string>()
@@ -169,7 +183,8 @@ export function QueueView({
         {tab !== 'prep' && preparingList.length > 0 ? (
           <div className="notice flex">
             <span className="grow">
-              Making {preparingList.length} {preparingList.length === 1 ? 'Snip' : 'Snips'}…
+              {latestReadyAt ? <SnipTime readyAt={latestReadyAt} />
+                : <>Making {preparingList.length} {preparingList.length === 1 ? 'Snip' : 'Snips'}…</>}
             </span>
             <button type="button" onClick={() => onTab('prep')}>View</button>
           </div>
@@ -307,14 +322,14 @@ export function QueueView({
         ) : tab === 'prep' && preparingList.length > 0 ? (
           preparingList.map(card => (
             <article key={card.id}>
-              <button type="button" className="top" disabled>
+              <button type="button" className={card.snipReadyAt ? 'top manual-snip' : 'top'} disabled>
                 <span className="tile" style={{ color: 'var(--m)' }}>
                   <ProtoIcon id="play" />
                 </span>
                 <span className="grow">
                   {cardDisplayTitle(card)}
                   <br />
-                  <small>{card.id} · Preparing…</small>
+                  <small>{card.id} · {card.snipReadyAt ? <SnipTime readyAt={card.snipReadyAt} /> : 'Preparing…'}</small>
                 </span>
               </button>
             </article>

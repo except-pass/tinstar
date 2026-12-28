@@ -359,7 +359,7 @@ export class IntakeWorker {
 
   /** Reconciles still-preparing Make Snip requests that already have a completed showable intake verdict without a clip job. */
   recoverPreparingSnips(nowIso = new Date(this.nowMs()).toISOString()): number {
-    if (this.options.reviewsEnabled === false) return 0
+    if (this.options.reviewsEnabled === false || this.store.manualSnips) return 0
     let recovered = 0
     for (const prep of this.store.listPreparingSnips()) {
       if (this.store.hasActiveIntakeJob(prep.card_key)) continue
@@ -518,7 +518,7 @@ export class IntakeWorker {
         card_key: freshPacket.card_key, review_cycle_id: freshPacket.review_cycle_id,
         new_result_version: freshRv, packet_version: freshPacket.packet_version,
       })
-      if (activeSnip || freshIntake.card_kind === 'visual' || freshIntake.card_kind === 'hard') {
+      if (!this.store.manualSnips && (activeSnip || freshIntake.card_kind === 'visual' || freshIntake.card_kind === 'hard')) {
         this.store.enqueueClipJob({
           card_key: freshPacket.card_key,
           review_cycle_id: freshPacket.review_cycle_id,
@@ -1008,7 +1008,7 @@ export class IntakeWorker {
           this.store.dropPendingClipJobsInCycle(afterSecond.card_key, afterSecond.review_cycle_id)
         }
         const verdictKind = (rawVerdict as ReviewerVerdictRef & { card_kind?: 'visual' | 'hard' | 'simple' }).card_kind
-        if (showable && (carriedSnip || verdictKind === 'visual' || verdictKind === 'hard')) {
+        if (!this.store.manualSnips && showable && (carriedSnip || verdictKind === 'visual' || verdictKind === 'hard')) {
           this.store.enqueueClipJob({
             card_key: afterSecond.card_key,
             review_cycle_id: afterSecond.review_cycle_id,

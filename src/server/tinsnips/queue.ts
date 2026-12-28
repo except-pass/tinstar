@@ -209,6 +209,11 @@ export function cardHold(packet: ReviewPacket, own?: TinsnipsHold | null): Tinsn
   return comment ? { kind: 'blocker', text: comment.text } : null
 }
 
+// Prepared files can arrive after the placement that supplies their result timestamp.
+function placedSnipReady(verdict: ReviewerVerdictRef | null, hasClip: boolean) {
+  return hasClip && (verdict as { placement?: { snip_requested?: boolean } } | null)?.placement?.snip_requested
+}
+
 export function resultVersion(verdict: ReviewerVerdictRef | null) {
   return createHash('sha256').update(JSON.stringify(canonicalVerdictForHash(verdict))).digest('hex')
 }
@@ -612,7 +617,7 @@ export async function buildQueueAnswer(input: {
           new_result_version: rv,
           packet_version: packet.packet_version,
         })
-        if (carried && !cardHasClip) {
+        if (carried && !cardHasClip && !input.store.manualSnips) {
           const existingJob = input.store.clipJob(input.store.clipJobKey(target.key, packet.review_cycle_id, packet.packet_version, rv))
           if (!existingJob || existingJob.state === 'written_fallback') {
             input.store.enqueueClipJob({
@@ -653,10 +658,12 @@ export async function buildQueueAnswer(input: {
         || (!cardHasClip && queueChapters.some(item => item.fallback_reason === 'stale_build'))),
     )
     const effectiveSnipReq = staleSnip ? null : snipReq
-    const snipState = showPendingPreparing ? 'preparing' : effectiveSnipReq ? (cardHasClip ? 'ready' : effectiveSnipReq.state) : null
+    const snipState = showPendingPreparing ? 'preparing' : effectiveSnipReq
+      ? (cardHasClip ? 'ready' : effectiveSnipReq.state)
+      : placedSnipReady(verdict, cardHasClip) ? 'ready' : null
     const priorSnip = Boolean(packet && ranked.verdict_currency === 'current' && input.store.hasSnipInCycle(target.key, packet.review_cycle_id))
     const clipJob = packet ? input.store.clipJobForVersion(target.key, packet.review_cycle_id, rv) : null
-    const fallbackLine = staleSnip || showPendingPreparing
+    const fallbackLine = staleSnip || showPendingPreparing || (input.store.manualSnips && snipState === 'preparing')
       ? null
       : effectiveSnipReq?.state === 'fallback'
         ? (effectiveSnipReq.fallback_line ?? clipJob?.fallback_line ?? null)
@@ -926,9 +933,11 @@ export async function buildCardAnswer(input: {
   if (effectiveSnipReq && effectiveSnipReq.state === 'preparing' && cardHasClip) {
     input.store.markSnipReady(target.key, raw.review_cycle_id, rv)
   }
-  const snipState = effectiveSnipReq ? (cardHasClip ? 'ready' : effectiveSnipReq.state) : null
+  const snipState = effectiveSnipReq
+    ? (cardHasClip ? 'ready' : effectiveSnipReq.state)
+    : placedSnipReady(verdict, cardHasClip) ? 'ready' : null
   const clipJob = input.store.clipJobForVersion(target.key, packet.review_cycle_id, rv)
-  const fallbackLine = staleSnip
+  const fallbackLine = staleSnip || (input.store.manualSnips && snipState === 'preparing')
     ? null
     : effectiveSnipReq?.state === 'fallback'
       ? (effectiveSnipReq.fallback_line ?? clipJob?.fallback_line ?? null)

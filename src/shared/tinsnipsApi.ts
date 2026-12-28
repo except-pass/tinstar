@@ -124,6 +124,7 @@ export const tinsnipsQueueCardSchema = z.object({
   live_action_allowed: z.boolean().optional(),
   /** The approved list this card is shown in, when it needs no look. */
   topic: shortLabel.nullable().optional(),
+  snip_ready_at: isoDateTime.optional(),
   snip_state: z.enum(['preparing', 'ready', 'fallback']).nullable().optional(),
   has_clip: z.boolean().optional(),
   short_reading: z.boolean().optional(),
@@ -219,6 +220,7 @@ export const tinsnipsQueueAnswerSchema = z.object({
   scope: tinsnipsScopeSchema,
   coverage: queueCoverageSchema,
   counts: tinsnipsQueueCountsSchema,
+  manual_snips: z.boolean().optional(),
   live_actions_enabled: z.boolean(),
   live_actions_notice: nullableText,
   cards: z.array(tinsnipsQueueCardSchema),
@@ -624,12 +626,16 @@ export const tinsnipsSnipRequestSchema = z.object({
 }).passthrough()
 export type TinsnipsSnipRequest = z.infer<typeof tinsnipsSnipRequestSchema>
 
+const MANUAL_SNIP_MS = 30 * 60 * 1000
+export const snipReadyAt = (requestedAt: string | number) => new Date(new Date(requestedAt).getTime() + MANUAL_SNIP_MS).toISOString()
+
 export const tinsnipsSnipAnswerSchema = z.object({
   card_key: shortLabel,
   review_cycle_id: shortLabel,
   result_version: shortLabel,
   operation_id: operationIdSchema,
   requested_at: isoDateTime,
+  snip_ready_at: isoDateTime.optional(),
   state: tinsnipsSnipStateSchema,
 }).passthrough()
 export type TinsnipsSnipAnswer = z.infer<typeof tinsnipsSnipAnswerSchema>

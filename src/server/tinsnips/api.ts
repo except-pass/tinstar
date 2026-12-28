@@ -3,7 +3,7 @@ import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { ZodError } from 'zod'
 import { ok, fail } from '../api/envelope'
-import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsPlaceAnswerSchema, tinsnipsPlaceRequestSchema, tinsnipsQueueQuerySchema, type TinsnipsHold, type TinsnipsMediaDescriptor, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
+import { LIVE_ACTIONS_OFF_MESSAGE, snipReadyAt, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsPlaceAnswerSchema, tinsnipsPlaceRequestSchema, tinsnipsQueueQuerySchema, type TinsnipsHold, type TinsnipsMediaDescriptor, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders } from './identity'
 import { authorizeMcpBearer, installToken } from '../reconciliation/mcp'
@@ -149,6 +149,7 @@ export class TinsnipsApi {
     const clipModelCommand = options.intake?.modelCommand ?? cfg.modelCommand ?? undefined
     const hasClipPlanner = Boolean(options.intake?.invokeClipPlanner || clipModelCommand)
     const reviewsEnabled = options.intake?.reviewsEnabled ?? Boolean(cfg.intake)
+    store.manualSnips = !(reviewsEnabled && hasClipPlanner)
     this.intake = reviewsEnabled
       ? new IntakeWorker(liveSource, store, {
         root: root ?? getConfigRoot(),
@@ -182,7 +183,7 @@ export class TinsnipsApi {
       live: { source: liveSource, store, test: options.test, refuseWrite: this.refuseWrite, target: liveSource.jiraTarget, invalidate: keys => this.forget('live', keys),
         onChangedRefusal: keys => { this.cards.live.drop(keys); this.snapshots.live.startFresh(liveSource, keys) },
         onSnipQueued: () => this.intake?.wake(),
-        hasClipPlanner: reviewsEnabled && hasClipPlanner,
+        hasClipPlanner: !store.manualSnips,
         hasClip: (target, packet, verdict) => cardHasReadyClip({ source: liveSource, target, packet, verdict, store, clips: this.clips.service, root: rootDir }) },
       isolated: { source: isolatedSource, store: isolatedStore, refuseWrite: async () => null, target: isolatedSource instanceof IsolatedSource ? isolatedSource.jiraTarget : undefined, invalidate: keys => this.forget('isolated', keys),
         onChangedRefusal: keys => { this.cards.isolated.drop(keys); this.snapshots.isolated.startFresh(isolatedSource, keys) },
@@ -348,11 +349,20 @@ export class TinsnipsApi {
         const source = this.sourceFor(query.scope)
         const isolated = query.scope === 'isolated'
         const liveOn = Boolean(source.jiraTarget) && (isolated || (config.liveActions && config.liveActionCards.length > 0))
+        const { store } = this.actions.scopes[query.scope]
         const cards = snapshot.answer.cards.filter(card => {
           if (query.filter !== 'all' && card.bucket !== query.filter) return false
           if (!search) return true
           return `${card.card_key} ${card.card_title}`.toLowerCase().includes(search)
-        }).map(card => ({ ...card, live_action_allowed: isolated || liveActionAllowed(config, card.card_key) }))
+        }).map(card => {
+          const request = store.manualSnips && card.snip_state === 'preparing' && card.review_cycle_id
+            ? store.preparingSnipInCycle(card.card_key, card.review_cycle_id) : null
+          return {
+            ...card,
+            ...(request ? { snip_ready_at: snipReadyAt(request.requested_at) } : {}),
+            live_action_allowed: isolated || liveActionAllowed(config, card.card_key),
+          }
+        })
         if (req.method === 'HEAD') {
           res.writeHead(200, { ...headers, 'Content-Type': 'application/json' })
           res.end()
@@ -361,6 +371,7 @@ export class TinsnipsApi {
         const refused = query.scope === 'live' && liveOn ? await this.refuseWrite(req) : null
         return ok(res, {
           ...snapshot.answer,
+          ...(store.manualSnips ? { manual_snips: true } : {}),
           live_actions_enabled: liveOn && !refused,
           live_actions_notice: refused ?? (liveOn ? null : isolated ? snapshot.answer.live_actions_notice : LIVE_ACTIONS_OFF_MESSAGE),
           cards,
@@ -582,6 +593,10 @@ export class TinsnipsApi {
       return fail(res, 'CONFLICT', newerComment ? 'The card has a comment newer than read_at.' : 'The card changed after read_at.', { headers })
     }
 
+    const { store } = this.actions.scopes.live
+    // Placement advances the cutoff for skips and requests. Capture the visible request first.
+    const requested = store.manualSnips && store.preparingSnipInCycle(target.key, packet.review_cycle_id)
+    const answeringSnip = requested && !store.skip(target.key, packet.review_cycle_id, packet.packet_version)
     const line = data.line
     const verdict: ReviewerVerdictRef & Record<string, unknown> = {
       review_cycle_id: packet.review_cycle_id,
@@ -611,9 +626,9 @@ export class TinsnipsApi {
       },
       plan: [],
       findings: [],
-      placement: { place: data.place, doubt: data.doubt ?? null },
+      placement: { place: data.place, doubt: data.doubt ?? null, ...(answeringSnip ? { snip_requested: true } : {}) },
     }
-    const saved = this.actions.scopes.live.store.completeIntakeResult({
+    const saved = store.completeIntakeResult({
       versionKey: intakeVersionKey(packet),
       presentation: { facts, media },
       packet,
@@ -625,6 +640,7 @@ export class TinsnipsApi {
     if (!saved) {
       return fail(res, 'CONFLICT', 'The card changed while placing it.', { headers })
     }
+    if (requested) store.closeSnipRequest(target.key, packet.review_cycle_id)
     this.cards.live.drop([data.card_key])
     this.snapshots.live.dropList('live', [data.card_key])
     log.info('tinsnips', 'placement', {

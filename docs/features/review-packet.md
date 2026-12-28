@@ -157,8 +157,11 @@ The owner reviews the saved version. Later holds, comments and attachments
 leave that version and its clip unchanged and do not block acceptance.
 The placement ends when the owner decides, the agent removes it or the card
 leaves Ready for Review. Read the card and proof again before placing a new version.
-A new placement supersedes earlier skips and clip requests. To remove a
-placement, send only `card_key` and `"place": "off"` to the same endpoint.
+A new placement supersedes earlier skips and clip requests. If it answers
+a pending manual Snip request, even a `bulk` placement goes to Individual.
+Use the new placement’s `logged_at` for any [prepared media](#prepared-media-and-owner-controls).
+
+To remove a placement, send only `card_key` and `"place": "off"` to the same endpoint.
 
 ### Automatic review
 
