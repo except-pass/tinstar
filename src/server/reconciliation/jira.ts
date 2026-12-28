@@ -26,8 +26,12 @@ const readyForReviewStatusId = '10078'
 const logicalStatus = (name: string, id?: unknown) => name === 'To Do' ? 'Todo' : name === 'In Review' ? 'In review' : name === 'Review' && String(id) === readyForReviewStatusId ? 'Ready for Review' : name
 const nativeStatus = (name: string) => name === 'Todo' ? 'To Do' : name === 'In review' ? 'In Review' : name === 'Ready for Review' ? 'Review' : name
 export class JiraWriteError extends Error {
+  reason?: string
   constructor(readonly status: number, readonly method: string, public partial = false) { super(`Jira HTTP ${status}`) }
+  get detail() { return `Jira returned HTTP ${this.status}${this.reason ? `: ${this.reason}` : ''}` }
 }
+export const isWriteRejection = (error: unknown): error is JiraWriteError =>
+  error instanceof JiraWriteError && error.method !== 'GET' && error.status >= 400 && error.status < 500 && error.status !== 408
 export class JiraAttachmentPreflightError extends Error {}
 export class JiraMappingError extends Error {}
 export class JiraConflictError extends Error {}
@@ -138,6 +142,21 @@ export function jiraTransitionBody(id: string, actor?: string) {
 /** Jira's bounded REST transport is shared by the pilot and the native work project. */
 export class JiraClient {
   constructor(private baseUrl: string, private authorization: string, protected fetcher: JiraFetcher = fetch) {}
+  protected readonly fieldNames = new Map([['summary', 'Title'], ['description', 'Description'], ['duedate', 'Due Date']])
+
+  private async refusalReason(response: Response) {
+    const body = record(await this.json(response, 8192))
+    const reasons: string[] = []
+    for (const [field, message] of Object.entries(record(body.errors))) {
+      if (typeof message === 'string' && message.trim()) reasons.push(`${this.fieldNames.get(field) ?? field}: ${message.trim()}`)
+    }
+    if (Array.isArray(body.errorMessages)) {
+      for (const message of body.errorMessages) if (typeof message === 'string' && message.trim()) reasons.push(message.trim())
+    }
+    return reasons.map(reason => redactJiraText(reason.replace(/\s+/g, ' '))
+      .replace(/https?:\/\/\S+|\S+@\S+/gi, '[address omitted]')).join('; ').slice(0, 300)
+  }
+
   protected async response(path: string, init: RequestInit = {}, fetcher = this.fetcher, timeoutMs = 20_000) {
     const deadline = AbortSignal.timeout(timeoutMs)
     const signal = init.signal ? AbortSignal.any([init.signal, deadline]) : deadline
@@ -153,7 +172,14 @@ export class JiraClient {
         'X-Force-Accept-Language': 'true',
         Authorization: this.authorization,
         ...(init.body && !(init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}), ...init.headers } })
-    if (!response.ok) { await response.body?.cancel(); throw new JiraWriteError(response.status, init.method ?? 'GET') }
+    if (!response.ok) {
+      const error = new JiraWriteError(response.status, init.method ?? 'GET')
+      if (isWriteRejection(error)) {
+        // A broken error body cannot change a known refusal into an uncertain write.
+        error.reason = await this.refusalReason(response).catch(() => undefined)
+      } else await response.body?.cancel()
+      throw error
+    }
     return response
   }
   protected async request(path: string, method = 'GET', body?: unknown, signal?: AbortSignal, fetcher = this.fetcher): Promise<Record<string, any>> {
@@ -196,7 +222,7 @@ export class JiraClient {
     )
     await response.body?.cancel()
   }
-  protected async json(response: Response): Promise<Record<string, any>> {
+  protected async json(response: Response, maxBytes = 4 * 1024 * 1024): Promise<Record<string, any>> {
     const reader = response.body?.getReader()
     if (!reader) throw new Error('Jira response missing')
     const chunks: Uint8Array[] = []; let bytes = 0
@@ -205,7 +231,7 @@ export class JiraClient {
         const { done, value } = await reader.read()
         if (done) break
         bytes += value.length
-        if (bytes > 4 * 1024 * 1024) throw new Error('Jira response too large')
+        if (bytes > maxBytes) throw new Error('Jira response too large')
         chunks.push(value)
       }
     } finally { await reader.cancel().catch(() => {}) }

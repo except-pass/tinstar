@@ -9,6 +9,7 @@ import { JiraAttachmentPreflightError, JiraWriteError } from './jira'
 
 export interface HandoffDependencies {
   reader: WorkReader; readCard(id: string): Promise<WorkCard>; native(id: string): boolean; receipts: CreationReceipts; contracts: ImplementationContracts
+  refusedCreate(actor: string, operationId: string): Promise<boolean>
   create(input: CreateWorkInput, actor: string, validateNative: () => void): Promise<StartWorkResult>
   update(input: UpdateWorkInput, actor: string): Promise<StartWorkResult>
   hasNote(cardId: string, actor: string, operationId: string): Promise<boolean>
@@ -17,6 +18,11 @@ export interface HandoffDependencies {
   notify(change: WorkflowChange): Promise<void>
   delivery(cardId: string, operationId: string): Promise<unknown>
   execution(card: WorkCard): Promise<unknown>
+}
+
+function externalCreation(reference: string) {
+  const externalKey = canonical(['handoff-external', reference])
+  return { externalKey, createId: `handoff-create-${digest(externalKey).slice(0, 48)}` }
 }
 
 /** One recording workflow composed over the existing writer/bridge. Not a
@@ -39,6 +45,7 @@ export class HandoffOperations {
       const key = canonical(['handoff', actor, input.submission_id, input.revision_id ?? 'initial'])
       const targetKey = canonical(['handoff-target', actor, input.submission_id])
       const signature = digest(canonical(input))
+      const destination = 'external_ref' in input.target ? { ...input.target, ...externalCreation(input.target.external_ref) } : input.target
       const operation = (step: string) => `handoff-${contract.manifest.version.slice(0, 48)}-${step}`
       const metadata = () => this.deps.native(card!.id) ? { Name: input.title } : { ...this.properties(input), Name: input.title, Area: input.area }
       const creationFields = () => ({ ...metadata(), Owner: input.owner, Status: 'Backlog' })
@@ -78,34 +85,39 @@ export class HandoffOperations {
           delivery,
           execution: current ? await this.deps.execution(current).catch(() => ({ state: 'unknown' })) : { state: 'unknown' },
           recovery: code ? { code, message, pending_batch_hashes: state.pending ?? [], pending_update: state.pending_update ? operation(state.pending_update) : null,
-            creation_operation_id: 'external_ref' in input.target ? `handoff-create-${digest(canonical(['handoff-external', input.target.external_ref])).slice(0, 48)}` : null,
+            creation_operation_id: 'createId' in destination ? destination.createId : null,
             retry: 'Retry identical submission_id, revision_id and payload. Never change the ID merely to bypass an uncertain create/append. For a changed approved contract use a new revision_id and expected_contract_hash; inspect concurrent edits before correction.' } : null }
       }
       try {
         const previous = await this.deps.receipts.get(key)
-        if (previous && previous.input !== signature) return response('submission-conflict', 'Same submission/revision ID has different input; declare an explicit new revision')
+        const target = await this.deps.receipts.get(targetKey)
+        const external = 'externalKey' in destination ? await this.deps.receipts.get(destination.externalKey) : undefined
+        if (previous && previous.input !== signature) {
+          // Empty legacy submissions also occur after lost replies. Require the
+          // matching Jira refusal before releasing an old signature.
+          const refused = 'createId' in destination && !previous.cardId && !target?.cardId && !external &&
+            previous.handoff && !Object.keys(previous.handoff).length && await this.deps.refusedCreate(actor, destination.createId)
+          if (!refused) return response('submission-conflict', 'Same submission/revision ID has different input; declare an explicit new revision')
+        }
         state = previous?.handoff ?? {}
         wasRecorded = state.notified === true
-        const target = await this.deps.receipts.get(targetKey)
-        if (!previous) await save()
-        if ('card_id' in input.target) {
-          if (previous?.cardId && previous.cardId !== input.target.card_id || target?.cardId && target.cardId !== input.target.card_id) return response('target-conflict', 'Submission is already bound to a different card')
-          card = await this.deps.readCard(input.target.card_id)
+        if (previous?.input !== signature) await this.deps.receipts.put(key, signature)
+        if ('card_id' in destination) {
+          if (previous?.cardId && previous.cardId !== destination.card_id || target?.cardId && target.cardId !== destination.card_id) return response('target-conflict', 'Submission is already bound to a different card')
+          card = await this.deps.readCard(destination.card_id)
         } else {
-          const externalKey = canonical(['handoff-external', input.target.external_ref])
-          const external = await this.deps.receipts.get(externalKey)
+          const { externalKey, createId } = destination
           const knownId = previous?.cardId ?? target?.cardId ?? external?.cardId
           if (knownId) card = await this.deps.readCard(knownId)
           else {
             if (input.revision_id || input.expected_contract_hash) return response('revision-conflict', 'A later revision needs the existing authoritative card ID or external reference receipt')
-            if (input.target.candidate_ids.length) {
-              const candidates = await Promise.all(input.target.candidate_ids.map(async id => {
+            if (destination.candidate_ids.length) {
+              const candidates = await Promise.all(destination.candidate_ids.map(async id => {
                 const candidate = await this.deps.reader.card(id, true)
                 return { card_id: candidate.id, url: candidate.url, title: candidate.properties.Name?.value, status: candidate.properties.Status?.value }
               }))
               return { ...await response('needs-target', 'Candidate cards require an explicit card_id; no title match or overwrite was attempted'), candidates }
             }
-            const createId = `handoff-create-${digest(externalKey).slice(0, 48)}`
             const create: CreateWorkInput = { operation_id: createId, name: input.title, owner: input.owner, area: input.area, status: 'Backlog',
               properties: this.properties(input), content: { brief: input.objective } }
             const externalIntent = canonical({ actor, create })
@@ -116,14 +128,17 @@ export class HandoffOperations {
             const created = await this.deps.create(create, actor, () => { implementationContract(input, actor, true) })
             attempted = created.outcome !== 'not-saved'
             if (!created.card) {
-              if (created.outcome === 'not-saved') await this.deps.receipts.remove(externalKey)
+              if (created.outcome === 'not-saved') {
+                await this.deps.receipts.remove(externalKey)
+                await this.deps.receipts.remove(key)
+              }
               return response(created.code, created.message)
             }
             card = await this.deps.readCard((created.card as WorkCard).id)
             state.created = true
             state.properties_done = this.deps.matches(card, creationFields())
             await save()
-            await this.deps.receipts.put(externalKey, input.target.external_ref, card.id)
+            await this.deps.receipts.put(externalKey, destination.external_ref, card.id)
             if (created.outcome !== 'saved') { await save(); return response(created.code, created.message) }
           }
         }
@@ -183,7 +198,7 @@ export class HandoffOperations {
           } catch (error) {
             if (error instanceof CardLeaseError) return response(error.lease ? 'card-held' : 'claim-lost', error.message)
             if (error instanceof JiraAttachmentPreflightError) return response('jira-preflight-unconfirmed', error.message)
-            if (error instanceof JiraWriteError) return response(`jira-http-${error.status}`, `Jira returned HTTP ${error.status} while saving the handoff. Retry with the same submission ID.`)
+            if (error instanceof JiraWriteError) return response(`jira-http-${error.status}`, `${error.detail} while saving the handoff. Retry with the same submission ID.`)
             if (card) card = await this.deps.readCard(card.id).catch(() => card!)
             return response(error instanceof ContractError ? error.code : error instanceof NotionWriteError ? `notion-http-${error.status}` : 'save-unconfirmed',
               error instanceof ContractError ? error.message : 'Only listed readbacks are confirmed. The same-ID retry reconciles the source before any further write; no offline work is queued.')

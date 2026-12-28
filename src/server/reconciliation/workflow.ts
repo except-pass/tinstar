@@ -210,6 +210,7 @@ export class WorkflowOperations {
       native: id => this.jiraWork?.owns(id) ?? false,
       receipts: this.creations, contracts: new ImplementationContracts(this.content),
       exclusive: (id, perform) => this.exclusive(id, perform),
+      refusedCreate: async (caller, operationId) => this.jiraWork?.refusedCreate(caller, operationId) ?? false,
       create: (create, caller, validateNative) => this.createHandoffTicket(create, caller, validateNative),
       update: (update, caller) => this.jiraWork?.owns(update.card_id) ? this.updateHandoffTicket(update, caller, this.jiraWork) : this.performUpdate(update, caller),
       hasNote: async (id, caller, operationId) => (await this.content.notes(id)).some(note => note.text.split('\n').includes(receiptMarker(caller, operationId))),

@@ -16,6 +16,7 @@ import { ReconciliationSources, handleReconciliationRequest } from '..'
 import { installToken, ReconciliationMcp } from '../mcp'
 import { buildQueue } from '../queue'
 import { editJiraDecisions, formatJiraDecisions, jiraEditSchema, jiraTransitions, jiraVerbs, readJiraDecisions } from '../jiraWorkRules'
+import { CreationReceipts } from '../workflowReceipts'
 import { JiraWork } from '../jiraWork'
 import { InspectorReader } from '../../inspector/reader'
 import { packetFromCopy } from '../../tinsnips/source'
@@ -161,6 +162,7 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
   const decisionHistory = { moveOnForbidden: '', deleteBeforeHistory: '', deleteOnForbidden: '', deleteAfterHistory: '',
     timeoutAfterForbidden: '', firstPageTotal: undefined as number | undefined }
   let pendingScopeTimeout = ''
+  const refusal = { body: JSON.stringify({ errors: { [config.fields.owner]: 'Choose a valid option' } }), status: 400 }
   const controls = { moveAfterHistoryHead: '', reassignDuringCommentRead: false, supersedeOwnerEdit: false, manualDecisionExit: false, slowDecisionHistory: '', delayedDecisionHistory: '', loseDecisionConfirmation: false, decisionHistoryUnavailable: false, decisionHistoryForbidden: false, trackDecisionChanges: false, loseCreate: false, loseEdit: false, loseStagingRead: false, refuseTransition: false, refuseTransitionFor: '', omitComment: false, commentResponse: undefined as 'lost' | 'unreadable' | 'rejected' | 'unavailable' | 'wrong-id' | undefined, directCommentOverrides: {} as Record<string, unknown>, statusDuringCommentRead: '', changeDecisionsOnCommentReadback: '', loseBaselineTime: false, newerCommentsAfterPost: false, rejectSearch: false, staleSearch: false, wrongCreate: false, beforeWrite: '', loseLink: false, loseAttachment: false, attachmentStatus: 0, moveDuringComments: false, delayedComment: '', delayedCommentAuthor: 'fixture-service', delayedCommentTime: '', transitionList: undefined as Array<{ id: string; name: string; to: { id?: string; name: string }; isAvailable?: boolean }> | undefined, lastTransitionId: '' }
   type FixtureIssue = { id: string; key: string; fields: Record<string, any>; properties: Record<string, unknown>; comments: any[] }
   const issues = new Map<string, FixtureIssue>()
@@ -274,7 +276,7 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
     }
     if (path === 'issue' && method === 'POST') {
       if (search.rateLimit === 'creation') return response({}, 429)
-      if (body.fields[config.fields.owner] && !['Avery', 'Taylor', 'Clawson', 'Firstmate'].includes(body.fields[config.fields.owner].value)) return response({}, 400)
+      if (body.fields[config.fields.owner] && !['Avery', 'Taylor', 'Clawson', 'Firstmate'].includes(body.fields[config.fields.owner].value)) return new Response(refusal.body, { status: refusal.status })
       const id = String(nextIssue++)
       const issue = make(id, `${projectId === '10639' ? 'TSW' : 'WORK'}-${Number(id) - 60000}`, projectId, body.fields)
       if (controls.wrongCreate) issue.fields.summary = 'Unexpected Jira summary'
@@ -561,7 +563,7 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
   }
   const jira = () => new JiraWork(parsed.jiraWork!, root, fetcher)
   const mutations = () => requests.filter(request => request.method !== 'GET' && request.path !== 'search/jql')
-  return { root, connect, make, requests, mutations, historyPages, controls, issues, links, attachments, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access, decisionHistory, propertyWrite,
+  return { root, refusal, connect, make, requests, mutations, historyPages, controls, issues, links, attachments, historicalKeys, search, notionCard, history, appendHistory, assignees, jira, access, decisionHistory, propertyWrite,
     holdIssueRead: (hold: typeof holdIssueRead) => { holdIssueRead = hold },
     dropCompletionOnRead: () => { dropCompletionAfterRead = true } }
 }
@@ -3831,6 +3833,74 @@ it('creates Jira work by default through the advertised MCP tool', async () => {
   expect(f.requests.filter(({ method, path }) => method === 'POST' && path === 'issue')).toHaveLength(1)
 })
 
+const refusalMessage = 'Jira returned HTTP 400: Owner: Choose a valid option'
+
+it('retries a refused create with corrected fields exactly once', async () => {
+  const f = await fixture()
+  const { call } = await f.connect()
+  const input = { operation_id: 'correct-owner', name: 'Retry creation', owner: 'Firstmate' }
+  const refused = await call('create_work', { ...input, owner: 'Unknown option' })
+  expect(refused).toMatchObject({ outcome: 'not-saved', code: 'jira-unavailable' })
+  expect(await call('create_work', input)).toMatchObject({ outcome: 'saved' })
+  expect(await call('create_work', input)).toMatchObject({ code: 'already-saved' })
+  expect(f.mutations()).toHaveLength(2)
+  expect(refused.message).toBe(refusalMessage)
+})
+
+it.each(['', 'not JSON', '{}', JSON.stringify({ errorMessages: ['x'.repeat(9000)] })])('keeps the status alone for unusable refusal body %#', async body => {
+  const f = await fixture()
+  f.refusal.body = body
+  const { call } = await f.connect()
+  expect(await call('create_work', { operation_id: 'no-reason', name: 'Retry', owner: 'Unknown option' }))
+    .toMatchObject({ outcome: 'not-saved', message: 'Jira returned HTTP 400' })
+})
+
+it('limits and redacts field and general refusal messages before displaying them', async () => {
+  const f = await fixture()
+  f.refusal.body = JSON.stringify({
+    errors: { summary: 'Missing\nvalue', description: 'Invalid token=very-private' },
+    errorMessages: ['Check https://example.invalid/private', 'x'.repeat(1000)],
+  })
+  const { call } = await f.connect()
+  const { message } = await call('create_work', { operation_id: 'redact', name: 'Retry', owner: 'Unknown option' })
+  expect(message).toContain('Title: Missing value; Description: Invalid token=[credential omitted]; Check [address omitted]')
+  expect(message).toHaveLength('Jira returned HTTP 400: '.length + 300)
+})
+
+it.each([408, 503])('never repeats an uncertain HTTP %i create', async status => {
+  const f = await fixture()
+  f.refusal.status = status
+  const { call } = await f.connect()
+  const input = { operation_id: 'uncertain', name: 'Retry' }
+  expect(await call('create_work', { ...input, owner: 'Unknown option' })).toMatchObject({ code: 'unconfirmed' })
+  expect(await call('create_work', input)).toMatchObject({ code: 'unconfirmed' })
+  expect(f.mutations()).toHaveLength(1)
+})
+
+it.each([false, true])('retries a refused handoff with the same submission and external reference (legacy: %s)', async legacy => {
+  const f = await fixture()
+  const { call } = await f.connect()
+  const input = {
+    submission_id: 'retry', target: { external_ref: 'fixture:retry' }, title: 'Verify handoff', area: 'Engineering', owner: 'Firstmate',
+    objective: 'Verify native handoff', spec_markdown: 'Approved spec',
+    acceptance_criteria: ['Read back the contract'], decisions: [], forbidden_approaches: [], references: [],
+  }
+  const refused = await call('submit_handoff', { ...input, owner: 'Unknown option' })
+  expect(refused.outcome).toBe('not-saved')
+  if (legacy) {
+    const store = new CreationReceipts(f.root)
+    const operation_id = refused.recovery.creation_operation_id
+    const actor = 'Fixture agent'
+    await store.put(JSON.stringify(['handoff', actor, input.submission_id, 'initial']), 'old signature', undefined, {})
+    await store.putJiraWork(JSON.stringify(['jira-work', cloudId, config.projectId, actor, operation_id]), 'create', true,
+      { operation_id, outcome: 'not-saved', code: 'jira-unavailable', message: 'Jira returned HTTP 400' })
+  }
+  expect(await call('submit_handoff', input)).toMatchObject({ outcome: 'saved' })
+  expect(await call('submit_handoff', { ...input, title: 'Changed' })).toMatchObject({ recovery: { code: 'submission-conflict' } })
+  expect(f.mutations().filter(request => request.path === 'issue')).toHaveLength(2)
+  expect(refused.recovery.message).toBe(refusalMessage)
+})
+
 it.each([false, true])('records and queues a verified Jira handoff after create (lost reply: %s)', async loseCreate => {
   const f = await fixture()
   f.controls.loseCreate = loseCreate
@@ -3867,8 +3937,10 @@ it.each([false, true])('records and queues a verified Jira handoff after create 
   }
   expect(f.requests.filter(({ method, path }) => method === 'POST' && path === 'issue')).toHaveLength(0)
   const firstAttempt = await first.call('submit_handoff', input)
-  if (loseCreate) expect(firstAttempt).toMatchObject({ outcome: 'partially-saved' })
-  else {
+  if (loseCreate) {
+    expect(firstAttempt).toMatchObject({ outcome: 'partially-saved' })
+    expect(await first.call('submit_handoff', { ...input, title: 'Changed' })).toMatchObject({ recovery: { code: 'submission-conflict' } })
+  } else {
     expect(firstAttempt).toMatchObject({ outcome: 'saved', record: { state: 'created' } })
     expect(f.requests.filter(({ path }) => path.startsWith('attachment/content/'))).toHaveLength(
       f.requests.filter(({ method, path }) => method === 'POST' && path.endsWith('/attachments')).length)
