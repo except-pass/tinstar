@@ -11,7 +11,7 @@ import { buildRelation, sourceBuild } from './chapters/plan'
 import { holdFromCard, holdFromText } from './hold'
 import { InspectorReader, parseContractReadback, type InspectorCardTarget, type InspectorContractReader } from '../inspector/reader'
 import type { JiraAttachmentSummary, JiraWork } from '../reconciliation/jiraWork'
-import { jiraAttachmentMaxBytes, tinsnipsMediaMaxBytes } from '../reconciliation/jiraWorkRules'
+import { jiraAttachmentMaxBytes, ownerReservationSchema, tinsnipsMediaMaxBytes } from '../reconciliation/jiraWorkRules'
 import type { LoadedTinsnipsConfig } from './config'
 
 export interface OpenedMedia {
@@ -485,6 +485,7 @@ export function packetFromCopy(copy: Record<string, unknown>) {
   const input: AssembleReviewPacketInput = {
     card: { id: card.id, key: card.key, title: card.name ?? card.key, status: card.status, url: card.url,
       updated_at: updated, owner: card.owner, description: card.description,
+      owner_reservations: ownerReservationSchema.array().optional().parse(card.owner_reservations),
       epic: card.epic as AssembleReviewPacketInput['card']['epic'],
       initiative: card.initiative as AssembleReviewPacketInput['card']['initiative'],
       links: card.links as AssembleReviewPacketInput['card']['links'] },
@@ -493,6 +494,9 @@ export function packetFromCopy(copy: Record<string, unknown>) {
       complete: Boolean(record.comments) && !record.more_comments, truncated_reason: record.more_comments ? 'Comment history truncated' : null },
     attachments: attachments ? { status: 'available', items: attachments.map(item => ({ ...item, access: 'available' })) }
       : { status: 'unavailable', reason: 'Attachment list unavailable' },
+    description_history: record.changelog?.filter(item => item.field === 'description').map(item => ({
+      occurred_at: item.created_at, description: item.to,
+    })),
     status_history: record.changelog?.filter(item => item.field === 'status').map(item => ({
       entry_id: item.id, from: item.from, to: item.to, occurred_at: item.created_at,
     })),

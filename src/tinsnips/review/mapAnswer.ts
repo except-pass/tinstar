@@ -1,3 +1,4 @@
+import { ownerOnlyCriterion } from '../../shared/ownerReservation'
 import type { FindingState, ReviewFinding, ReviewPacket } from '../../shared/reviewPacket'
 import type {
   TinsnipsCardAnswer,
@@ -62,6 +63,7 @@ function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     resultVersion: card.result_version,
     verdictAt: card.verdict_at ?? null,
     ownerQuestion: card.owner_question ?? null,
+    ownerReserved: card.owner_reserved,
     liveActionAllowed: card.live_action_allowed !== false,
     topic: card.topic ?? null,
     topicName: (card as { topic_label?: string | null }).topic_label ?? card.topic ?? null,
@@ -389,6 +391,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
         ? supplied(answer.verdict_stale_reason) ?? 'Checked before the card changed.'
         : reason ?? 'Not checked yet.',
       remainingQuestion: question,
+      reservedQuestion: ownerOnlyCriterion(verdict, packet.plan, asked) ? question : null,
       toFix: supplied(asked?.to_fix),
       questionDetails: asked?.details ?? [],
       whatWasDone: asked?.what_was_done ?? null,

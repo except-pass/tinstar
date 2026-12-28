@@ -1,5 +1,5 @@
 import { JiraAttachmentNotFoundError, JiraAttachmentTooLargeError, type JiraWork } from './jiraWork'
-import { JiraWorkInputError, answerDecisionToolSchema, isOwnerReviewActor, jiraAttachSchema, jiraAttachmentMaxBytes, jiraCreateSchema, jiraEditDateOnlySchema, jiraEditSchema, jiraLinkSchema, jiraTransitionDateOnlySchema, jiraTransitionSchema, jiraWaitSchema, jiraWorkIdSchema, mcpDefaultActor, nextDecisionSchema, ownerCallerActor, ownerOnlyAcceptRefusal, returnToMateSchema, uiCallerActor, type JiraEdit } from './jiraWorkRules'
+import { JiraWorkInputError, reserveForOwnerSchema, answerDecisionToolSchema, isOwnerReviewActor, jiraAttachSchema, jiraAttachmentMaxBytes, jiraCreateSchema, jiraEditDateOnlySchema, jiraEditSchema, jiraLinkSchema, jiraTransitionDateOnlySchema, jiraTransitionSchema, jiraWaitSchema, jiraWorkIdSchema, mcpDefaultActor, nextDecisionSchema, ownerCallerActor, ownerOnlyAcceptRefusal, returnToMateSchema, uiCallerActor, type JiraEdit } from './jiraWorkRules'
 import { jiraWorkReadback } from './workReadback'
 import { preparedRecoveryInput, preparedSubmitInput, type PreparedSubmissions } from './preparedSubmissions'
 import { preparedClaimInput, preparedReleaseInput, reviewSessionInput, type PreparedReviews } from './preparedReviews'
@@ -115,9 +115,9 @@ const result = (value: unknown) => ({ content: [{ type: 'text' as const, text: J
 const callerLabel = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,99}$/)
 const mateWorkRead = getWorkSchema.pick({ details: true }).extend({ card_id: jiraWorkIdSchema }).strict()
 const mateWorkEdit = jiraEditSchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true, next_check_in: true, manual_exception: true })
-  .extend({ blocker: jiraWaitSchema.shape.blocker.optional() })
+  .extend({ blocker: jiraWaitSchema.shape.blocker.optional(), reserve_for_owner: reserveForOwnerSchema.optional() })
 const mateWorkDateOnlyEdit = jiraEditDateOnlySchema.pick({ kind: true, card_id: true, operation_id: true, add_questions: true, note: true, next_check_in: true, manual_exception: true })
-  .extend({ blocker: jiraWaitSchema.shape.blocker.optional() })
+  .extend({ blocker: jiraWaitSchema.shape.blocker.optional(), reserve_for_owner: reserveForOwnerSchema.optional() })
 const renderedSchema = renderedObservationSchema
 const ackSchema = z.object({ command_id: z.string().max(128), scene_id: z.string().uuid(), outcome: z.enum(['applied', 'unknown-id', 'stale-revision', 'expired', 'queue-source-unavailable']), revision: z.number().int().nonnegative().optional(), applied_at: z.number().optional(), delivery: deliverySchema.optional(), state: stateSchema.optional() }).strict()
 const publishStateSchema = {
@@ -385,7 +385,7 @@ export class ReconciliationMcp {
       }, async input => result(jiraWorkReadback(await jira.get(input.card_id, input.details))))
       this.registerCheckWriteAccess(catalog, actor, jira)
       catalog.registerTool('update_work', {
-        description: `Record a note on a Task or Epic through Tin Star, attributed to the supplied mate label. On a card you own, you can set an external blocker when none exists, submit Decision Questions for Will, or set next_check_in (${allowDateTime ? 'YYYY-MM-DD, today or later; or ISO 8601 date-time with offset, in the future' : 'YYYY-MM-DD, today or later'}) while it is in Waiting For. Notes are optional for these edits. Use kind:jira_edit. Retry with the same operation_id and inputs.`,
+        description: `Record a note on a Task or Epic through Tin Star, attributed to the supplied mate label. On a card you own, you can set an external blocker when none exists, submit Decision Questions for Will, or set next_check_in (${allowDateTime ? 'YYYY-MM-DD, today or later; or ISO 8601 date-time with offset, in the future' : 'YYYY-MM-DD, today or later'}) while it is in Waiting For. Notes are optional for these edits. In Ready for Review, use reserve_for_owner alone with criterion_id and question on a card you own. Reserve only one existing criterion in the review plan. Use only when the owner’s word alone can settle it, never for missing proof. Use kind:jira_edit. Retry with the same operation_id and inputs.`,
         inputSchema: mateWorkEdit,
         ...(allowDateTime ? {} : { discoverySchema: mateWorkDateOnlyEdit }),
         annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
@@ -395,7 +395,8 @@ export class ReconciliationMcp {
         const note = input.note?.split('\n').map(line => `> ${line}`).join('\n')
         const conflict = this.eventer?.store.manualWaitConflict(input, actor)
         if (conflict) return result(conflict)
-        const saved = await jira.editAsMate({ ...input, note }, actor)
+        const contracts = this.readers.readImplementationContract?.bind(this.readers)
+        const saved = await jira.editAsMate({ ...input, note }, actor, contracts && { readImplementationContract: contracts })
         return result(jiraWorkReadback(await this.recordEditManualException(saved, input, actor)))
       })
       this.registerAttachWork(catalog, actor, jira, true)

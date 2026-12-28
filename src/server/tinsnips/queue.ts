@@ -1,3 +1,4 @@
+import { ownerOnlyCriterion } from '../../shared/ownerReservation'
 import {
   rankReviewQueueCard, reviewFindingSchema, reviewerVerdictCurrency, evidenceItemSchema,
   commentAddedSince, COMMENT_ADDED_MESSAGE,
@@ -21,7 +22,7 @@ import {
   type TinsnipsTopic,
   type TinsnipsTopicCard,
 } from '../../shared/tinsnipsApi'
-import { ownerDecision, QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
+import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { runWithConcurrency, type InspectorCardTarget } from '../inspector/reader'
 import { findHold } from './chapters/written'
 import { buildRelation, evidenceFor, proofBuildProvenance, sourceBuild } from './chapters/plan'
@@ -30,6 +31,7 @@ import { inspectorChecks } from './findings'
 import {
   inspectorPlan,
   inspectorProvedAll,
+  reviewDecision,
   reportedFailClearedByBothLooks,
   type SecondLookCriterionConfirmation,
 } from './inspectorPlan'
@@ -226,7 +228,7 @@ export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0] & {
     rank.eligible = false
   }
   const verdict = rank.verdict_currency === 'current' ? input.verdict : null
-  const decision = ownerDecision(verdict)
+  const decision = reviewDecision(verdict, input.packet?.plan)
   const blocker = input.hold || (decision?.answerable === false ? QUESTION_INCOMPLETE
     : decision ? 'A choice is needed.' : null)
   const destination = rank.eligible && !blocker && !verdict?.doubt && rank.destination === verdict?.recommendation.destination
@@ -711,6 +713,8 @@ export async function buildQueueAnswer(input: {
       approval_text: ranked.approvalText,
       open_text: fallbackLine ?? (intakeRule?.bucket === 'individual' ? intakeRule.openText : ranked.openText),
       owner_question: intakeRule?.bucket === 'individual' ? intakeRule.ownerQuestion : ranked.decision?.question ?? null,
+      ...(packet && ownerOnlyCriterion(verdict, packet.plan, ranked.decision)
+        ? { owner_reserved: true } : {}),
       question_incomplete: ranked.decision?.answerable === false,
       hold: hidden ? null : hold,
       skip_path: hidden ? null : skip?.path ?? null,

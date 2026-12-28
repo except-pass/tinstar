@@ -26,6 +26,7 @@ export interface QueueCard {
   resultVersion?: string
   verdictAt?: string | null
   ownerQuestion?: string | null
+  ownerReserved?: boolean
   reviewCycleId?: string | null
   packetVersion: string | null
   liveActionAllowed: boolean
@@ -153,6 +154,7 @@ export interface FindingView {
   observation: string
   unverifiedNote: string | null
   remainingQuestion: string | null
+  reservedQuestion?: string | null
   /** On a card that goes back: what the worker has to do. Not a question to the owner. */
   toFix: string | null
   /** What the question is about. Empty when the question says it all. */

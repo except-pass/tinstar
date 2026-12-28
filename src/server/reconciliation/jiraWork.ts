@@ -4,6 +4,9 @@ import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
+import { InspectorReader, type InspectorContractReader } from '../inspector/reader'
+import { requestsProof } from '../../shared/ownerReservation'
+import { ownerDecision } from '../../shared/ownerDecision'
 import { checkInCalendarDate, checkInTime, effectiveCheckIn } from '../../shared/checkIn'
 import { pullUrlPattern, releasePull } from '../../shared/pullIdentity'
 import type { HierarchyRef } from '../../shared/designContext'
@@ -22,7 +25,7 @@ import {
   hasLeadingDecisionFormatChars, isOwnerReviewActor, leadingDecisionFormatChars, jiraAttachmentMaxBytes, tinsnipsMediaMaxBytes, jiraTransitionDestination, jiraTransitions, jiraWaitSchema,
   jiraWorkIdentity, JiraWorkInputError, ownerOnlyAcceptRefusal, planDecisionOpenMarkerRepair, readJiraDecisions, unmonitoredEventWaitNotice, validateEventBlockerEditInput, verifyDecisionOpenMarkerRepair,
   type AnswerDecisionToolInput, type JiraAttach, type JiraCreate, type JiraEdit, type JiraExternalBlocker, type JiraLink, type JiraTransition,
-  type JiraWaitManualException, type ReturnToMateInput,
+  ownerReservationSchema, reserveForOwnerSchema, type OwnerReservation, type JiraWaitManualException, type ReturnToMateInput,
 } from './jiraWorkRules'
 import { CreationReceipts, type AttachmentReceiptState, type DecisionToolReceiptState } from './workflowReceipts'
 import { tswKey, tswProjectId } from './tswSnapshot'
@@ -33,6 +36,7 @@ import { parseWaitCondition, sameWaitComparison, type JiraEventWait } from './wa
 import { followOnActor, followOnHistoryType, followOnProperty, followOnReceipt, type FollowOnQueueResult, type FollowOnReceipt, type JiraPrerequisite } from './jiraFollowOn'
 import type { CardWaitBlocker, CardWaitIntent, CardWaitWriteResult, PreWaitCardSnapshot } from '../eventer/types'
 
+const ownerReservationsProperty = 'tinstar.work.owner-reservations'
 const createProperty = 'tinstar.work.create'
 const jiraCommentMaxChars = 32_767
 const workCardProperties = [jiraPropertyKey(FIRST_MATE_TASKS), jiraPropertyKey('Delegated To'), jiraPropertyKey('Last touched by')] as const
@@ -206,6 +210,7 @@ type Issue = {
   assignee: string | null; assignee_id: string | null;
   externalBlocker: { type: string | null; target: string; unblocks_when: string };
   followOn?: FollowOnReceipt;
+  owner_reservations?: OwnerReservation[];
 }
 type BlockerFields = Pick<Issue, 'externalBlocker' | 'blockerConditionText'>
 const validExternalBlocker = ({ externalBlocker, blockerConditionText }: BlockerFields) =>
@@ -791,7 +796,7 @@ export class JiraWork extends JiraClient {
   private async readWorkIssue(id: string, signal?: AbortSignal, request = this.observationRequest) {
     await this.checkProject(id, signal, request)
     const fields = [...this.boardFields(), 'assignee', 'description', 'issuelinks', 'parent']
-    const raw = await this.readExactIssue(id, fields.join(','), signal, { request, properties: [followOnProperty, ...workCardProperties].join(',') })
+    const raw = await this.readExactIssue(id, fields.join(','), signal, { request, properties: [followOnProperty, ownerReservationsProperty, ...workCardProperties].join(',') })
     const f = raw.fields
     if (this.evictIfProjectMoved(id, raw) || raw.id !== id || f?.project?.id !== this.config.projectId) {
       throw new JiraWorkInputError('Jira readback did not confirm the configured issue identity and project')
@@ -822,6 +827,7 @@ export class JiraWork extends JiraClient {
       project_id: this.config.projectId, issue_type: issueType ?? f.issuetype.name ?? f.issuetype.id,
       description: text(f.description), instructionText: text(f.description, 'omit'), decisions: decisionValue, links,
       followOn: followOnReceipt.safeParse(raw.properties?.[followOnProperty]).data,
+      owner_reservations: ownerReservationSchema.array().optional().parse(raw.properties?.[ownerReservationsProperty]),
     }
   }
 
@@ -1483,6 +1489,7 @@ export class JiraWork extends JiraClient {
   async statusHistory(cardId: string, after: JiraHistoryCursor = { total: 0, last: null }, signal?: AbortSignal, accountId?: string, request = this.observationRequest) {
     const id = this.id(cardId)
     const changes: JiraTrackedChange[] = []
+    const descriptions: { occurred_at: string; description: string | null }[] = []
     let offset = Math.max(0, after.total - 1)
     let last = after.last
     let service = accountId
@@ -1496,6 +1503,11 @@ export class JiraWork extends JiraClient {
         last = entry.id
         for (const item of entry.items) {
           const fieldId = item.fieldId ?? item.field
+          if (fieldId === 'description') {
+            const description: unknown = item.toString
+            descriptions.push({ occurred_at: entry.created ?? '', description: typeof description === 'string' ? description : null })
+            continue
+          }
           const field = fieldId === this.config.fields.owner ? 'owner' : fieldId
           if (field !== 'status' && field !== 'assignee' && field !== 'owner') continue
           const from = field === 'assignee' ? item.from : item.fromString
@@ -1516,7 +1528,7 @@ export class JiraWork extends JiraClient {
         }
       }
       offset += result.values.length
-      if (offset >= result.total) return { cursor: { total: result.total, last }, changes }
+      if (offset >= result.total) return { cursor: { total: result.total, last }, changes, ...(descriptions.length ? { descriptions } : {}) }
     }
   }
 
@@ -2184,10 +2196,12 @@ export class JiraWork extends JiraClient {
 
   async editAsMate(
     input: Pick<JiraEdit, 'kind' | 'card_id' | 'operation_id' | 'add_questions' | 'note' | 'next_check_in'> & {
+      reserve_for_owner?: z.infer<typeof reserveForOwnerSchema>
       blocker?: JiraExternalBlocker
       manual_exception?: JiraWaitManualException
     },
     actor: string,
+    contracts?: InspectorContractReader,
   ) {
     const { blocker, card_id, operation_id, add_questions, note, next_check_in, manual_exception } = input
     const operation = `mate-${digest(operation_id)}`
@@ -2196,6 +2210,49 @@ export class JiraWork extends JiraClient {
         throw new JiraWorkInputError('Set Owner first')
       }
       if (current.owner !== actor) throw new JiraWorkInputError('You may only submit questions or change blockers or check-ins on a card you own')
+    }
+    if (input.reserve_for_owner) {
+      return this.mutate(`mate-reserve:${digest(JSON.stringify(input))}`, input, actor, async attempt => {
+        if (blocker || add_questions || note || next_check_in || manual_exception) {
+          throw new JiraWorkInputError('Use reserve_for_owner separately so the card stays in review')
+        }
+        const mark = reserveForOwnerSchema.safeParse(input.reserve_for_owner)
+        if (!mark.success) throw new JiraWorkInputError('Name a criterion and a nonempty question for the owner')
+        const { criterion_id, question } = mark.data
+        if (requestsProof(question) || ownerDecision({ recommendation: { action: 'needs_owner', remaining_question: question } })?.asks !== 'owner') {
+          throw new JiraWorkInputError('Requests for work or missing proof cannot be reserved for the owner')
+        }
+        const id = this.id(card_id)
+        let current = await this.read(id)
+        requireOwner(this.view(current))
+        if (current.status !== reviewStatus) throw new JiraWorkInputError('Reserve a criterion only in Ready for Review')
+        if (!attempt.dispatched) {
+          const { plan } = await new InspectorReader(this, contracts).readCard(card_id)
+          const criterion = plan.find(item => item.criterion_id === criterion_id)
+          if (!criterion) {
+            throw new JiraWorkInputError('That criterion is not in the card’s review plan')
+          }
+          const reserved = plan.filter(item => item.owner_reserved)
+          if (reserved.length) {
+            if (reserved.length === 1 && reserved[0]!.criterion_id === criterion_id && reserved[0]!.owner_reserved === question) {
+              return attempt.confirm(current)
+            }
+            throw new JiraWorkInputError('This card already has a point reserved for the owner')
+          }
+          const value = [
+            ...(current.owner_reservations ?? []).map(item => ({ ...item, superseded: true })),
+            { criterion_id, criterion_text: criterion.outcome.expect, question, set_by: actor, set_at: new Date().toISOString() },
+          ]
+          await attempt.dispatch()
+          // A comment also advances the issue's edit time so intake rereads the plan.
+          await this.request(`issue/${id}`, 'PUT', { fields: {}, properties: [{ key: ownerReservationsProperty, value }],
+            ...this.commentUpdate(`Owner reservation recorded via Tin Star (${actor})`) })
+          current = await this.read(id)
+        }
+        const saved = current.owner_reservations?.find(item => !item.superseded && item.criterion_text && item.criterion_id === criterion_id)
+        if (saved?.question !== question || saved.set_by !== actor) throw new JiraWorkUnconfirmed('Jira did not confirm the owner reservation')
+        return attempt.confirm(current)
+      })
     }
     let sourceStatus: string | undefined
     const authorize: BeforeWrite = current => {

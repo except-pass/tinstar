@@ -105,6 +105,7 @@ export const tinsnipsQueueCardSchema = z.object({
   text_version: nonEmptyText.optional(),
   result_version: shortLabel.optional(),
   owner_question: nullableText.optional(),
+  owner_reserved: z.boolean().optional(),
   approval_text: nullableText.optional(),
   /** What stays open when the owner accepts this card. */
   open_text: nullableText.optional(),

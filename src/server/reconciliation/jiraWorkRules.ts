@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { NO_CRITERIA_ID } from '../../shared/reviewPacket'
 import { checkInTime } from '../../shared/checkIn'
 import { eventerConditionSchema, eventerFamilySchema, eventerLifetimeSchema } from '../../shared/eventer'
 import { jiraWorkIdSchema } from '../../shared/workIdentity'
@@ -208,6 +209,16 @@ export const jiraCreateSchema = z.object({
   provider: jiraCreationProvider.default('jira'), operation_id: operation, name: singleLine.max(255), owner: singleLine.optional(),
   description: multiline.optional(), issue_type: issueType.optional(),
 }).strict()
+export const reserveForOwnerSchema = z.object({
+  criterion_id: singleLine.max(256).refine(id => id !== NO_CRITERIA_ID, 'Name the criterion, not the missing-plan placeholder'),
+  question: prose.max(12000).transform(text => text.replace(/\s+/g, ' ')),
+}).strict()
+export const ownerReservationSchema = reserveForOwnerSchema.extend({
+  criterion_text: z.string().optional(), superseded: z.literal(true).optional(),
+  set_by: singleLine, set_at: z.string().datetime(),
+})
+export type OwnerReservation = z.infer<typeof ownerReservationSchema>
+
 export const jiraEditSchema = z.object({
   kind: z.literal('jira_edit'), card_id: jiraWorkIdSchema, operation_id: operation,
   name: singleLine.max(255).optional(), description: multiline.nullable().optional(), owner: singleLine.nullable().optional(),

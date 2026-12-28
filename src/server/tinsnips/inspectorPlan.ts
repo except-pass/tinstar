@@ -3,6 +3,7 @@ import {
   NO_CRITERIA_ID, planCriterionSchema, reviewerVerdictCurrency, reviewFindingSchema,
   type ReviewFinding, type ReviewPacket, type ReviewerVerdictRef,
 } from '../../shared/reviewPacket'
+import { ownerOnlyCriterion } from '../../shared/ownerReservation'
 import { ownerDecision } from '../../shared/ownerDecision'
 import { approvalDestination } from './hold'
 import { buildRelation, isUnstatedBuild } from './chapters/plan'
@@ -144,6 +145,16 @@ export function inspectorProvedAll(
     && (packet.owner_choice === null || (packet.owner_choice.kind === 'ship' && packet.owner_choice.destination === recommendation.destination))
 }
 
+/** Join wrapped question text before ownerDecision separates any quotes below it. */
+export function reviewDecision(verdict: ReviewerVerdictRef | null, plan?: ReviewPacket['plan']) {
+  if (!verdict || !plan?.some(item => item.owner_reserved)) return ownerDecision(verdict)
+  const raw = (typeof verdict.open_question === 'string' && verdict.open_question.trim())
+    || verdict.recommendation.remaining_question
+  if (!raw) return ownerDecision(verdict)
+  const [question = '', ...details] = raw.split(/(?<=\?)\s*\n/)
+  return ownerDecision({ ...verdict, open_question: [question.replace(/\s+/g, ' '), ...details].join('\n') })
+}
+
 export function inspectorProofComplete(
   packet: ReviewPacket, verdict: ReviewerVerdictRef, secondLook?: SecondLookCriterionConfirmation | null,
 ): boolean {
@@ -181,13 +192,12 @@ export function inspectorProofComplete(
     }
     return hasUsable
   }
-  const question = ownerDecision(verdict)
-  const ownerOnly = verdict.recommendation.action === 'needs_owner' && question?.asks === 'owner' && question.question
+  const ownerOnly = ownerOnlyCriterion(verdict, packet.plan, reviewDecision(verdict, packet.plan))
   return plan !== null && plan.plan.length === packet.plan.length
-    && plan.plan.every(item => item.owner_reserved === null || ownerOnly)
+    && plan.plan.every(item => item.owner_reserved === null || item.criterion_id === ownerOnly)
     && [...plan.findings, ...packetFindings, ...(verdict.findings as ReviewFinding[])].every(item =>
       (item?.state === 'pass' && item.basis === 'independent' && Array.isArray(item.evidence_ids) && item.evidence_ids.length > 0
         && evidenceSupportsCriterion(item))
-      || (ownerOnly && item?.state === 'unknown' && plan.plan.some(c => c.criterion_id === item.criterion_id && c.owner_reserved)))
+      || (item?.state === 'unknown' && ownerOnly !== null && item.criterion_id === ownerOnly))
     && packet.evidence_requests.every(item => item.state === 'answered')
 }

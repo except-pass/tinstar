@@ -575,12 +575,13 @@ export function DetailView({
         {!fromTopic && card.secondLookRemark?.trim() ? (
           <p className="subtitle second-look-remark">Second check remark: {card.secondLookRemark.trim()}</p>
         ) : null}
+        {card.finding.reservedQuestion && <p className="owner-question">{card.finding.reservedQuestion}</p>}
         {card.ownerNote ? (
           <div className="owner-note">
             {card.ownerNote.askedFor ? <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div> : null}
             {card.ownerNote.got && !normEq(card.ownerNote.got, leadSentence) && !normEq(card.ownerNote.got, heading) && !normEq(card.ownerNote.got, captionShownText) ? <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div> : null}
             {card.ownerNote.notPerfect ? <div><strong>Still open</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
-            {card.ownerNote.question && card.ownerNote.question.trim() !== 'Accept this?' ? <p className="owner-question">{card.ownerNote.question}</p> : null}
+            {!card.finding.reservedQuestion && card.ownerNote.question && card.ownerNote.question.trim() !== 'Accept this?' ? <p className="owner-question">{card.ownerNote.question}</p> : null}
           </div>
         ) : null}
         {actionsEnabled && ((!hasAnyClip && !gathering && !card.stale && onMakeSnip) || onSendBack) ? (
@@ -669,10 +670,11 @@ export function DetailView({
                 </div>
               </>
             )}
-            {!fromTopic && card.finding.remainingQuestion ? (
+            {!fromTopic && card.finding.remainingQuestion && (!card.finding.reservedQuestion || card.finding.questionDetails.length
+              || card.finding.whatWasDone || card.finding.approved || card.finding.openPoints.length) ? (
               <div className="question">
                 <h3 className="gold">Your decision</h3>
-                <p>{prose(card.finding.remainingQuestion)}</p>
+                {!card.finding.reservedQuestion && <p>{prose(card.finding.remainingQuestion)}</p>}
                 {([
                   ['What was said', card.finding.questionDetails.join('\n')],
                   ['What was done', card.finding.whatWasDone],

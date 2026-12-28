@@ -154,12 +154,18 @@ counts only as reported evidence. Only verified recommendations without an
 open question, hold, missing proof or concern qualify for Bulk. TinSnips
 groups them automatically. Neither check accepts a card.
 
-If the second reviewer confirms every criterion and supports the one-line
+When the plan reserves exactly one criterion for the owner and Inspector
+asks the owner that exact question (ignoring whitespace differences), the
+second reviewer can leave that criterion unconfirmed. Every other criterion
+still needs both checks. The card appears only in **Individual**, with the
+question on one line in the queue and on the opened card.
+
+If the second reviewer confirms every required point and supports the one-line
 summary, side remarks alone keep the card in **Individual** and out of **Bulk**.
-The card shows all remarks in one plain-text line above **more**. An unconfirmed
-criterion or an unsupported summary still sends the card to follow-up.
-If Inspector recorded a non-passing finding for the first unconfirmed
-criterion, the follow-up is `missing_proof`. A passing finding that the
+The card shows all remarks in one plain-text line above **more**. A missing
+required confirmation or an unsupported summary sends the card to follow-up.
+If Inspector recorded a non-passing finding for the first criterion missing
+required confirmation, the follow-up is `missing_proof`. A passing finding that the
 second reviewer cannot confirm is a `disagreement`, as are duplicate
 second-review entries for that criterion.
 

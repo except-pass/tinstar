@@ -102,6 +102,14 @@ The mate policy exposes four Tin Star work tools:
   when there is no primary blocker. See [Jira check-in edits](jira-work.md#jira-check-in-edits)
   for `next_check_in`. For `add_questions`, see the
   [Jira Decision workflow](jira-work.md#answer-decision).
+  In **Ready for Review**, the mate named as Jira Owner can reserve one
+  existing review criterion that the owner's word alone can settle. Send
+  `reserve_for_owner` as the only edit, for example
+  `{"criterion_id":"AC-02","question":"Did you switch on the badge?"}`.
+  Never use it to request work or missing proof. The card stays in review.
+  Jira records the mate, time, question and criterion wording. The reservation
+  applies only to that ID and wording in the current review cycle.
+  See [how TinSnips checks reserved questions](review-packet.md#private-tinsnips-review).
   Owner and assignee changes, decision answers, and other status moves retain
   their existing authority.
 - `attach_work` [attaches a file to Jira](jira-work.md#attach-a-file-to-jira).
