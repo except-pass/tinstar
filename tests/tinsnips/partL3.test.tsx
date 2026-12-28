@@ -90,7 +90,7 @@ describe('Part L3 page fixes', () => {
     expect(await screen.findByText('Live actions are turned off for this device.')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Back to queue' }))
-    expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Try again' })).toBeInTheDocument()
     expect(readCachedQueue(false)).not.toBeNull()
   })
 

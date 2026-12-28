@@ -168,7 +168,7 @@ class UnreadRetryClient implements TinSnipsClient {
 }
 
 describe('Part G unread failure notice and Retry', () => {
-  it('shows didn’t save with Retry for an unreadable read receipt, then Retry saves once cleanly', async () => {
+  it('offers Try again for an unreadable read receipt, then Retry saves once cleanly', async () => {
     const client = new UnreadRetryClient('The card could not be read. It stays on the list.')
     render(<TinSnipsApp client={client} />)
 
@@ -177,9 +177,9 @@ describe('Part G unread failure notice and Retry', () => {
       fireEvent.click(acceptBtn)
     })
 
-    expect(await screen.findByText(/DEMO-803 didn’t save/i)).toBeInTheDocument()
-    expect(screen.queryByText(/DEMO-803 changed/i)).not.toBeInTheDocument()
-    const retryBtn = screen.getByRole('button', { name: /Retry/i })
+    expect(await screen.findByText(/DEMO-803/i)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Look again' })).not.toBeInTheDocument()
+    const retryBtn = screen.getByRole('button', { name: /Try again/i })
     expect(client.writes).toEqual(['DEMO-801', 'DEMO-802'])
 
     await act(async () => {
@@ -187,7 +187,7 @@ describe('Part G unread failure notice and Retry', () => {
     })
 
     expect(await screen.findByText(/2 of 3 accepted|3 of 3 accepted/i)).toBeInTheDocument()
-    expect(screen.queryByText(/DEMO-803 didn’t save/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/DEMO-803/i)).not.toBeInTheDocument()
     expect(client.writes).toEqual(['DEMO-801', 'DEMO-802', 'DEMO-803'])
     expect(client.approveCalls).toHaveLength(2)
   })
@@ -201,8 +201,8 @@ describe('Part G unread failure notice and Retry', () => {
       fireEvent.click(acceptBtn)
     })
 
-    expect(await screen.findByText(/DEMO-803 changed/i)).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /Retry/i })).not.toBeInTheDocument()
+    expect(await screen.findByText('The card changed. It stays on the list.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Try again/i })).not.toBeInTheDocument()
     expect(client.writes).toEqual(['DEMO-801', 'DEMO-802'])
   })
 })

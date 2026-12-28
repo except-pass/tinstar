@@ -162,24 +162,21 @@ describe('Bulk review queue (Part A points 3-6)', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Accept 2 cards' }))
     const sent = client.approveCalls[0]!
     await act(async () => sent.reject(new Error('No receipt')))
-    const runs = JSON.parse(sessionStorage.getItem('tinsnips.topicRuns')!)
-    expect(runs).toMatchObject([{ id: sent.intent.approveOperationId, cards }])
-    const decisions = JSON.parse(sessionStorage.getItem('tinsnips.pendingDecisions')!)
-    expect(decisions.map((entry: { runId: string }) => entry.runId)).toEqual([runs[0].id, runs[0].id])
-    expect(decisions.every((entry: object) => !('frozenCards' in entry))).toBe(true)
+    const decisions = JSON.parse(localStorage.getItem('tinsnips.pendingDecisions')!)
+    expect(decisions).toMatchObject(sent.items.map(item => ({ item, intent: sent.intent, runId: sent.intent.approveOperationId })))
     first.unmount()
     render(<TinSnipsApp client={client} />)
-    fireEvent.click((await screen.findAllByRole('button', { name: 'Retry' }))[1]!)
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Try again' }))[1]!)
     await act(async () => client.followCalls[0]!.resolve(null))
     expect(client.approveCalls[1]).toMatchObject({ items: sent.items, snapshotId: sent.snapshotId, intent: sent.intent })
     const partial = [receipt('DEMO-111', 'accepted'), receipt('DEMO-112', 'failed')]
     await act(async () => client.approveCalls[1]!.resolve(partial))
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
     await act(async () => client.followCalls[1]!.resolve(partial))
     expect(client.approveCalls[2]!.items).toMatchObject([sent.items[1]!])
     expect(client.approveCalls[2]!.intent.approveOperationId).not.toBe(sent.intent.approveOperationId)
     expect(screen.getByText(/1 of 2 accepted/)).toBeInTheDocument()
-    expect(JSON.parse(sessionStorage.getItem('tinsnips.topicRuns')!)).toEqual([])
+    expect(JSON.parse(localStorage.getItem('tinsnips.pendingDecisions')!)).toMatchObject([{ cardId: 'DEMO-112', intent: client.approveCalls[2]!.intent }])
   })
 
   it('keeps the original operation when writing its settled decisions fails', async () => {
@@ -189,14 +186,14 @@ describe('Bulk review queue (Part A points 3-6)', () => {
     const first = render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: 'Accept 1 card' }))
     const sent = client.approveCalls[0]!
-    const write = Storage.prototype.setItem
-    const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
-      if (key === 'tinsnips.pendingDecisions') throw new Error('Quota exceeded')
-      write.call(this, key, value)
+    const remove = Storage.prototype.removeItem
+    const spy = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(function (this: Storage, key) {
+      if (this === localStorage && key === 'tinsnips.pendingDecisions') throw new Error('Storage unavailable')
+      remove.call(this, key)
     })
     try {
       await act(async () => sent.resolve([receipt(card.id, 'accepted')]))
-      expect(JSON.parse(sessionStorage.getItem('tinsnips.topicRuns')!)).toMatchObject([{ id: sent.intent.approveOperationId }])
+      expect(JSON.parse(localStorage.getItem('tinsnips.pendingDecisions')!)).toMatchObject([{ intent: sent.intent }])
     } finally {
       spy.mockRestore()
       first.unmount()
@@ -205,7 +202,7 @@ describe('Bulk review queue (Part A points 3-6)', () => {
     await waitFor(() => expect(client.followCalls).toHaveLength(1))
     await act(async () => client.followCalls[0]!.resolve([receipt(card.id, 'accepted')]))
     expect(client.approveCalls).toHaveLength(1)
-    expect(JSON.parse(sessionStorage.getItem('tinsnips.topicRuns')!)).toEqual([])
+    expect(localStorage.getItem('tinsnips.pendingDecisions')).toBeNull()
   })
 
   it('keeps a refused Snip hidden through reload and incomplete reads', async () => {
@@ -217,7 +214,7 @@ describe('Bulk review queue (Part A points 3-6)', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Make Snip' }))
     await act(async () => client.snipCalls[0]!.reject(new SelectionChanged('Changed', '2026-12-27T10:01:00Z')))
     expect(screen.queryByText(card.line)).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull()
     first.unmount()
     client.queue = { ...client.queue, complete: false, takenAt: '2026-12-27T10:03:00Z' }
     render(<TinSnipsApp client={client} />)
@@ -317,19 +314,20 @@ describe('Bulk review queue (Part A points 3-6)', () => {
       ],
     }
 
-    // First topic fails with UnknownOutcome (lost reply) -> shows DEMO-101 didn't save + Retry without interrupting Guardian firmware!
+    // First topic fails with UnknownOutcome (lost reply) -> shows DEMO-101 with Try again without interrupting Guardian firmware!
     await act(async () => { client.approveCalls[0]!.reject(new UnknownOutcome('Lost reply')) })
-    expect(screen.getByText('DEMO-101 didn’t save')).toBeInTheDocument()
+    expect(screen.getByText('DEMO-101')).toBeInTheDocument()
+    expect(screen.getByText('Lost reply')).toBeVisible()
     expect(screen.getByText('0 of 5 accepted · 0 saving')).toBeInTheDocument()
     expect(screen.getByText('First firmware fix')).toBeInTheDocument()
 
     // Retry follows operation ID first and settles without sending approve twice!
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
     expect(client.followCalls).toHaveLength(1)
     expect(client.followCalls[0]!.operationId).toBe(client.approveCalls[0]!.intent.approveOperationId)
     expect(client.approveCalls).toHaveLength(1)
     await act(async () => { client.followCalls[0]!.resolve([receipt('DEMO-101', 'accepted')]) })
-    expect(screen.queryByText('DEMO-101 didn’t save')).toBeNull()
+    expect(screen.queryByText('DEMO-101')).toBeNull()
     expect(screen.getByText('1 of 6 accepted · 0 saving')).toBeInTheDocument()
     expect(screen.getByText('Fleet portal')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Bulk 3/ })).toBeInTheDocument()

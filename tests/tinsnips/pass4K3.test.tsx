@@ -222,25 +222,25 @@ describe('Part K3 & K4 client fixes', () => {
 
     // Answer lost -> card enters failed/uncertain state with Retry
     await act(async () => { client.approveCalls[0]!.reject(new UnknownOutcome('Lost reply')) })
-    expect(await screen.findByText('DEMO-K301 didn’t save')).toBeInTheDocument()
+    expect(await screen.findByText('Lost reply')).toBeInTheDocument()
 
     // First Retry: followOperation still returns 'uncertain' -> MUST NOT resend approve
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
     expect(client.followCalls).toHaveLength(1)
     expect(client.followCalls[0]!.operationId).toBe(origOpId)
     await act(async () => { client.followCalls[0]!.resolve([receipt('DEMO-K301', 'uncertain', 'Still uncertain')]) })
     expect(client.approveCalls).toHaveLength(1)
-    expect(screen.getByText('DEMO-K301 didn’t save')).toBeInTheDocument()
+    expect(screen.getByText('Still uncertain')).toBeInTheDocument()
 
     // Second Retry: followOperation returns explicit 'failed' -> now safe to mint fresh opId and resend
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
     expect(client.followCalls).toHaveLength(2)
     expect(client.followCalls[1]!.operationId).toBe(origOpId)
     await act(async () => { client.followCalls[1]!.resolve([receipt('DEMO-K301', 'failed', 'Timed out before write')]) })
     await waitFor(() => expect(client.approveCalls).toHaveLength(2))
     expect(client.approveCalls[1]!.intent.approveOperationId).not.toBe(origOpId)
     await act(async () => { client.approveCalls[1]!.resolve([receipt('DEMO-K301', 'accepted')]) })
-    expect(screen.queryByText('DEMO-K301 didn’t save')).toBeNull()
+    expect(screen.queryByText('DEMO-K301')).toBeNull()
   })
 
   it('R7: retrying one failed card keeps unresolved sibling cards sharing the same topic operation ID', async () => {
@@ -257,15 +257,15 @@ describe('Part K3 & K4 client fixes', () => {
         receipt('DEMO-K312', 'failed', 'Timeout B'),
       ])
     })
-    expect(await screen.findByText('DEMO-K311 didn’t save')).toBeInTheDocument()
-    expect(screen.getByText('DEMO-K312 didn’t save')).toBeInTheDocument()
+    expect(await screen.findByText('DEMO-K311')).toBeInTheDocument()
+    expect(screen.getByText('DEMO-K312')).toBeInTheDocument()
 
-    const retry311 = within(screen.getByText('DEMO-K311 didn’t save').closest('.notice') as HTMLElement).getByRole('button', { name: 'Retry' })
+    const retry311 = within(screen.getByText('DEMO-K311').closest('.pending-fail') as HTMLElement).getByRole('button', { name: 'Try again' })
     fireEvent.click(retry311)
     await waitFor(() => expect(client.approveCalls).toHaveLength(2))
     expect(client.approveCalls[1]!.items.map(i => i.id)).toEqual(['DEMO-K311'])
     // Sibling DEMO-K312 failed notice MUST remain intact!
-    expect(screen.getByText('DEMO-K312 didn’t save')).toBeInTheDocument()
+    expect(screen.getByText('DEMO-K312')).toBeInTheDocument()
   })
 
   it('R10: Individual flow navigates in displayed order (takenOut -> written -> ready Snip) and stops before skipped cards', async () => {
@@ -316,7 +316,7 @@ describe('Part K3 & K4 client fixes', () => {
     expect(screen.getByText('Previously skipped card')).toBeInTheDocument()
   })
 
-  it('R19: 401/403 deletes all persisted device state (queue, unticked, snips, drafts, pending, runs, return, session counts) and clears the screen', async () => {
+  it('R19: auth refusal clears cached review data and preserves the migrated open Accept', async () => {
     const c1 = makeTopicCard('DEMO-K319', 'Cached topic card')
     const cachedQ = makeQueue([{ name: 'Checkout', cards: [c1] }], [])
     writeCachedQueue(cachedQ)
@@ -343,7 +343,7 @@ describe('Part K3 & K4 client fixes', () => {
     expect(readSnipRequests(false)).toEqual({})
     expect(localStorage.getItem('tinsnips.sendBackDraft')).toBeNull()
     expect(readAcceptedToday(false)).toEqual([])
-    expect(readPendingDecisions(false)).toEqual([])
+    expect(readPendingDecisions(false)).toMatchObject([{ cardId: c1.id, runId: 'op-run-1', state: 'failed' }])
     expect(storedRuns(false)).toEqual([])
     expect(loadReturnState()).toBeNull()
     expect(sessionStorage.getItem('tinsnips.tab')).toBeNull()
@@ -581,8 +581,8 @@ describe('Part K3 & K4 client fixes', () => {
       expect(screen.getByText('DEMO-K404 changed')).toBeInTheDocument()
       // Even though server temporarily returned pre-refusal refreshing snapshot containing K403 & K404,
       // both stay excluded from Bulk, Individual, and all counts:
-      expect(screen.queryByText('Topic card 3 changed')).toBeNull()
-      expect(screen.queryByText('Topic card 4 gone')).toBeNull()
+      expect(within(document.getElementById('list')!).queryByText('Topic card 3 changed')).toBeNull()
+      expect(within(document.getElementById('list')!).queryByText('Topic card 4 gone')).toBeNull()
       expect(screen.getByRole('button', { name: /^Bulk 0$/ })).toBeInTheDocument()
       expect(screen.getByRole('button', { name: /^Individual 0$/ })).toBeInTheDocument()
 
@@ -595,7 +595,7 @@ describe('Part K3 & K4 client fixes', () => {
       expect(screen.getByRole('button', { name: /^Bulk 0$/ })).toBeInTheDocument()
       fireEvent.click(screen.getByRole('button', { name: /^Individual 1$/ }))
       expect(await screen.findByText('Topic card 3 individual')).toBeInTheDocument()
-      expect(screen.queryByText('Topic card 4 gone')).toBeNull()
+      expect(within(document.getElementById('list')!).queryByText('Topic card 4 gone')).toBeNull()
     } finally {
       vi.unstubAllGlobals()
     }

@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { ProtoIcon } from './icons'
 import { acceptedVersionKey } from './pendingDecisions'
 import { bulkGroups, cardDisplayTitle, individualCards, preparingCards, topicVisual } from './queue'
@@ -38,6 +38,7 @@ interface QueueViewProps {
   onRetryQueue?: () => void
   restoring?: string[]
   acceptedThisVisit?: boolean
+  pendingNotice?: ReactNode
 }
 
 export function QueueView({
@@ -65,6 +66,7 @@ export function QueueView({
   onRetryQueue,
   restoring = [],
   acceptedThisVisit = false,
+  pendingNotice = null,
 }: QueueViewProps) {
   const bulkList = bulkGroups(answer)
   const bulkCount = bulkList.reduce((sum, group) => sum + group.cards.length, 0)
@@ -146,6 +148,7 @@ export function QueueView({
         </button>
       </nav>
       <div id="notice" aria-live="polite">
+        {pendingNotice}
         {failedCards.map(item => (
           <div className="flex notice warn" key={item.id}>
             <span className="grow">{item.text ?? `${item.cardId} didn’t save`}</span>

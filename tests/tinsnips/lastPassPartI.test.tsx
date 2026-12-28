@@ -312,7 +312,7 @@ describe('Part I UI repairs', () => {
 
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: 'Accept 1 card' }))
-    const retryBtn = await screen.findByRole('button', { name: 'Retry' })
+    const retryBtn = await screen.findByRole('button', { name: 'Try again' })
     fireEvent.click(retryBtn)
 
     await waitFor(() => {
@@ -334,7 +334,7 @@ describe('Part I UI repairs', () => {
     }))
     render(<TinSnipsApp client={clientSnipped} />)
     fireEvent.click(await screen.findByRole('button', { name: 'Accept 1 card' }))
-    const retrySnipped = await screen.findByRole('button', { name: 'Retry' })
+    const retrySnipped = await screen.findByRole('button', { name: 'Try again' })
 
     clientSnipped.queueAnswer = {
       ...queue,

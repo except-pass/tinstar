@@ -386,23 +386,23 @@ export class LiveTinSnipsClient implements TinSnipsClient {
             .then(found => found ?? new Promise<never>(() => {}))])
         } finally { watch.sending = false }
       }
-      const answer = await writeWithReadBack(id, post, () => this.waitForOperation(id, onProgress))
-      return receiptsFrom(settled(answer) ? answer : await this.waitForOperation(id, onProgress) ?? answer)
+      const answer = await writeWithReadBack(id, post, () => this.waitForOperation(id, onProgress, undefined, true))
+      return receiptsFrom(settled(answer) ? answer : await this.waitForOperation(id, onProgress, undefined, true) ?? answer)
     })
   }
 
-  async followOperation(id: string, onProgress: (progress: ApproveProgress) => void): Promise<CardReceipt[] | null> {
-    const found = await this.waitForOperation(id, onProgress)
+  async followOperation(id: string, onProgress: (progress: ApproveProgress) => void, stopOffline = false): Promise<CardReceipt[] | null> {
+    const found = await this.waitForOperation(id, onProgress, undefined, stopOffline)
     return found ? receiptsFrom(found) : null
   }
 
   /**
-   * Follows an operation for as long as the server works on it. A failed look, also after the phone slept,
-   * says nothing about the operation: the page looks again. Null means that the server does not know it.
+   * A failed lookup after the phone sleeps tells us nothing about the operation's outcome.
+   * See TinSnipsClient.followOperation for the offline and unknown-operation cases.
    * With `watch` the request itself is still under way, so an unknown operation may only not be there yet.
    */
   private async waitForOperation(id: string, onProgress?: (progress: ApproveProgress) => void,
-    watch?: { sending: boolean }): Promise<TinsnipsOperationAnswer | null> {
+    watch?: { sending: boolean }, stopOffline = false): Promise<TinsnipsOperationAnswer | null> {
     let done = 0
     let total = 0
     if (watch) await pause(1000)
@@ -410,6 +410,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       const read = await this.readOperationAnswer(id)
       if (watch && !watch.sending) return null
       if (read === null && !watch) return null
+      if (stopOffline && read === 'lost' && offlineNow()) throw new UnknownOutcome(MAY_HAVE_ARRIVED)
       if (read && read !== 'lost') {
         if (!read.working) return read
         done = countDone(read)

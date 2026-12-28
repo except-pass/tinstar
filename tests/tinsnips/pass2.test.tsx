@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 import { SelectionChanged, UnknownOutcome, type ApproveIntent, type ApproveItem, type ApproveProgress, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
-import { MISSING_OPERATION_GRACE_MS, TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
+import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 import { readCachedQueue } from '../../src/tinsnips/review/queueCache'
 import type { CardAnswer, CardDetail, CardReceipt, QueueAnswer, QueueCard, TopicCard, TopicGroup } from '../../src/tinsnips/review/types'
 import { SAMPLE_QUEUE } from './sampleClient'
@@ -146,7 +146,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(screen.getByText(b.line)).toBeVisible()
   })
 
-  it('makes the first visible Retry actionable after reloading a lost reply', async () => {
+  it('automatically replays a lost reply with the original IDs after a missing lookup', async () => {
     const a = makeTopicCard('DEMO-401', 'One', 'First line.')
     const client = new FaultClient(makeQueue([{ name: 'Fleet', cards: [a] }]))
     const first = render(<TinSnipsApp client={client} />)
@@ -155,10 +155,8 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     await act(async () => sent.reject(new UnknownOutcome('Lost reply')))
     first.unmount()
     render(<TinSnipsApp client={client} />)
-    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull()
     await act(async () => client.followCalls[0]!.resolve(null))
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
-    await act(async () => client.followCalls[1]!.resolve(null))
     expect(client.approveCalls[1]).toMatchObject({ ids: [a.id], intent: sent.intent })
   })
 
@@ -281,11 +279,11 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
         receipt('DEMO-402', 'failed', 'DEMO-402 failed'),
       ])
     })
-    expect(screen.getByText('DEMO-402 didn’t save')).toBeInTheDocument()
+    expect(screen.getByText('DEMO-402 failed')).toBeInTheDocument()
     expect(screen.getByText('1 of 5 accepted · 0 saving')).toBeInTheDocument()
 
     // Retry reads receipts via followOperation first, then sends ONLY unresolved c2.
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
     await waitFor(() => expect(reloadedClient.followCalls).toHaveLength(2))
     await act(async () => {
       reloadedClient.followCalls[1]!.resolve(null)
@@ -298,7 +296,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     await act(async () => {
       reloadedClient.approveCalls[1]!.reject(new SelectionChanged('DEMO-403: Changed'))
     })
-    expect(await screen.findByText('DEMO-403 changed')).toBeInTheDocument()
+    expect(await screen.findByText('DEMO-403: Changed')).toBeInTheDocument()
   })
 
   it.each(['Skip', 'Send Back'])('replays %s unchanged across failure and reload while advancing at once', async action => {
@@ -331,8 +329,8 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     // Reload: Retry checks followOperation with the saved Send Back operation id and preserves typed note.
     const secondClient = new FaultClient(queue, details)
     render(<TinSnipsApp client={secondClient} />)
-    const notice = await screen.findByText('DEMO-201 didn’t save')
-    fireEvent.click(within(notice.closest('.notice') as HTMLElement).getByRole('button', { name: 'Retry' }))
+    const notice = await screen.findByText('DEMO-201')
+    fireEvent.click(within(notice.closest('.pending-fail') as HTMLElement).getByRole('button', { name: 'Try again' }))
     await waitFor(() => expect(secondClient.followCalls).toHaveLength(1))
     expect(secondClient.followCalls[0]!.opId).toBe(sendBackOp)
     await act(async () => { secondClient.followCalls[0]!.resolve(null) })
@@ -434,7 +432,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(screen.queryByText('Fifth door line')).toBeNull()
   })
 
-  it('Findings 4, 6 & 7: keeps reloaded in-flight topic accept in saving on 404, settles & counts once without Jira receipt toast, and only fails after 30s + second look', async () => {
+  it('Findings 4, 6 & 7: keeps reloaded in-flight topic accept in saving on 404, settles & counts once without Jira receipt toast, and reports replay failure', async () => {
     vi.useFakeTimers()
     const c1 = makeTopicCard('DEMO-757', 'First card', 'First line')
     const c2 = makeTopicCard('DEMO-758', 'Second card', 'Second line')
@@ -468,27 +466,27 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
       : queue
     client2.followOperation = async (opId) => {
       expect(opId).toBe(savedOpId)
-      return serverAccepted ? [receipt('DEMO-757', 'accepted'), receipt('DEMO-758', 'accepted')] : null
+      return null
     }
     const second = render(<TinSnipsApp client={client2} />)
     await act(async () => { await Promise.resolve() })
     await act(async () => { await vi.advanceTimersByTimeAsync(1600) })
 
-    // Still under 30s: must stay saving, NEVER say "didn’t save"
-    expect(screen.queryByText(/didn’t save/)).toBeNull()
+    expect(client2.approveCalls).toMatchObject([{ ids: [c1.id, c2.id], intent: client1.approveCalls[0]!.intent }])
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull()
     expect(screen.getByText('0 of 6 accepted · 2 saving')).toBeInTheDocument()
 
     // Server finishes accepting both a few seconds later
     serverAccepted = true
-    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    await act(async () => client2.approveCalls[0]!.resolve([receipt(c1.id, 'accepted'), receipt(c2.id, 'accepted')]))
     expect(screen.getByText('2 of 6 accepted · 0 saving')).toBeInTheDocument()
-    expect(screen.queryByText(/didn’t save/)).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull()
     // Finding 7: never show "moved to Done in Jira. If this was a mistake..." for own accept
     expect(screen.queryByText(/moved to Done in Jira/)).toBeNull()
     expect(screen.queryByText(/If this was a mistake/)).toBeNull()
     second.unmount()
 
-    // Verify 30 s + second look STILL open -> finally transitions to didn't save, and never double counts if later accepted
+    // A failed replay stays actionable until the receipt is confirmed.
     localStorage.clear()
     sessionStorage.clear()
     const queue3 = makeQueue([{ name: 'Batch A', cards: [c1] }], [indiv[0]!])
@@ -504,22 +502,17 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     client4.followOperation = async () => null
     render(<TinSnipsApp client={client4} />)
     await act(async () => { await Promise.resolve() })
-    // Advance 25s -> still saving
-    await act(async () => { await vi.advanceTimersByTimeAsync(25_000) })
-    expect(screen.queryByText('DEMO-757 didn’t save')).toBeNull()
-    expect(screen.getByText('0 of 2 accepted · 1 saving')).toBeInTheDocument()
-
-    // Advance past 30s + second look -> now shows didn't save, total still 2
-    await act(async () => { await vi.advanceTimersByTimeAsync(MISSING_OPERATION_GRACE_MS + 3500) })
-    expect(screen.getByText('DEMO-757 didn’t save')).toBeInTheDocument()
+    expect(client4.approveCalls[0]!.intent).toEqual(client3.approveCalls[0]!.intent)
+    await act(async () => client4.approveCalls[0]!.reject(new UnknownOutcome('Lost reply')))
+    expect(screen.getByText('Lost reply')).toBeInTheDocument()
     expect(screen.getByText('0 of 2 accepted · 0 saving')).toBeInTheDocument()
 
     // Card subsequently resolves accepted by receipt on Retry -> error disappears, count is exact 1 of 2 (never 1 of 3)
     cardOpenOnBoard = false
     client4.followOperation = async () => [receipt('DEMO-757', 'accepted')]
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
     await act(async () => { await Promise.resolve() })
-    expect(screen.queryByText('DEMO-757 didn’t save')).toBeNull()
+    expect(screen.queryByText('DEMO-757')).toBeNull()
     expect(screen.getByText('1 of 2 accepted · 0 saving')).toBeInTheDocument()
     expect(screen.queryByText(/moved to Done in Jira/)).toBeNull()
   })
@@ -579,16 +572,16 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     render(<TinSnipsApp client={client} />)
 
     // Retry on DEMO-757: settled by followOperation receipt -> clears & counts without resending selection
-    const notice757 = await screen.findByText('DEMO-757 didn’t save')
-    fireEvent.click(within(notice757.closest('.notice') as HTMLElement).getByRole('button', { name: 'Retry' }))
-    await waitFor(() => expect(screen.queryByText('DEMO-757 didn’t save')).toBeNull())
+    const notice757 = await screen.findByText('DEMO-757')
+    fireEvent.click(within(notice757.closest('.pending-fail') as HTMLElement).getByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(screen.queryByText('DEMO-757')).toBeNull())
     expect(client.approveCalls).toHaveLength(0)
     expect(screen.getByText('1 of 2 accepted · 0 saving')).toBeInTheDocument()
 
     // Retry on DEMO-758 (still open on board): sends a single-item selection with brand-new operation IDs
-    expect(JSON.parse(sessionStorage.getItem('tinsnips.pendingDecisions')!)).toHaveLength(1)
-    const notice758 = screen.getByText('DEMO-758 didn’t save')
-    fireEvent.click(within(notice758.closest('.notice') as HTMLElement).getByRole('button', { name: 'Retry' }))
+    expect(JSON.parse(localStorage.getItem('tinsnips.pendingDecisions')!)).toHaveLength(1)
+    const notice758 = screen.getByText('DEMO-758')
+    fireEvent.click(within(notice758.closest('.pending-fail') as HTMLElement).getByRole('button', { name: 'Try again' }))
     await waitFor(() => expect(client.approveCalls).toHaveLength(1))
     const call = client.approveCalls[0]!
     expect(call.ids).toEqual(['DEMO-758'])
@@ -620,18 +613,14 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     render(<TinSnipsApp client={client2} />)
     await act(async () => { await Promise.resolve() })
 
-    // During grace window (< 30s), still keeps looking without claiming accepted
-    await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
-    expect(screen.getByText('0 of 2 accepted · 1 saving')).toBeInTheDocument()
-    expect(screen.queryByText('DEMO-801 is no longer in review')).toBeNull()
-
-    // After 30s + second look, no receipt -> shows plain "is no longer in review" with NO Retry and 0 accepted!
-    await act(async () => { await vi.advanceTimersByTimeAsync(MISSING_OPERATION_GRACE_MS + 3500) })
-    const goneNotice = screen.getByText('DEMO-801 is no longer in review')
-    expect(goneNotice).toBeInTheDocument()
-    expect(within(goneNotice.closest('.notice') as HTMLElement).queryByRole('button', { name: 'Retry' })).toBeNull()
+    expect(client2.approveCalls[0]!.intent).toEqual(client1.approveCalls[0]!.intent)
+    await act(async () => client2.approveCalls[0]!.resolve([receipt(c1.id, 'failed')]))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Try again' })) })
+    expect(client2.approveCalls).toHaveLength(1)
+    expect(screen.getByText('DEMO-801 is no longer in review')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Look again' })).toBeEnabled()
     expect(screen.getByText('0 of 1 accepted · 0 saving')).toBeInTheDocument()
-    expect(localStorage.getItem('tinsnips.acceptedToday')).toBeNull()
+    expect(JSON.parse(sessionStorage.getItem('tinsnips.acceptedToday')!)).toMatchObject({ keys: [], goneIds: [c1.id] })
   })
 
   it('0c508bf2 (2): Retry sends original tapped version, refuses changed card by name, accepts nothing, and returns card to queue list', async () => {
@@ -660,18 +649,18 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
 
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: 'Accept 1 card' }))
-    expect(await screen.findByText('DEMO-802 didn’t save')).toBeInTheDocument()
+    expect(await screen.findByText('Network error')).toBeInTheDocument()
 
     // Card text changes on the server while DEMO-802 is in failed state.
     failFirst = false
     client.queue = { ...updatedQueue, snapshotId: 'snap-pass2-updated', takenAt: '2026-12-22T15:01:00Z' }
 
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
     await waitFor(() => expect(sentVersions).toHaveLength(2))
     expect(sentVersions[1]).toEqual(sentVersions[0])
 
     // Refused by name; nothing accepted; updated card goes back onto the list to be looked at again!
-    expect(await screen.findByText('DEMO-802 changed')).toBeInTheDocument()
+    expect(await screen.findByText('DEMO-802 changed since your review.')).toBeInTheDocument()
     expect(screen.getByText('0 of 1 accepted · 0 saving')).toBeInTheDocument()
     fireEvent.click(await screen.findByRole('button', { name: /Batch A/ }))
     expect(await screen.findByText('Changed line v2')).toBeInTheDocument()
@@ -702,11 +691,11 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
       return receipt(input.cardId, 'skipped')
     }
     render(<TinSnipsApp client={clientSb} />)
-    fireEvent.click(await screen.findByRole('button', { name: 'Retry' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }))
     await waitFor(() => expect(clientSb.skipCalls).toHaveLength(1))
     expect(clientSb.skipCalls[0]!.packetVersion).toBe('pkt-201-old')
     expect(clientSb.skipCalls[0]!.operationId).toBe('op-sb-1')
-    expect(await screen.findByText('DEMO-201 changed')).toBeInTheDocument()
+    expect(await screen.findByText('DEMO-201 changed.')).toBeInTheDocument()
   })
 
   it('0c508bf2 (3): reload while server still works shows saving from operation route, then counts accepted once', async () => {
@@ -731,7 +720,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
       client2.followCalls[0]!.resolve([receipt('DEMO-803', 'accepted')])
     })
     expect(await screen.findByText('1 of 1 accepted · 0 saving')).toBeInTheDocument()
-    expect(screen.queryByText(/didn’t save/)).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull()
     expect(screen.queryByText(/moved to Done in Jira/)).toBeNull()
     second.unmount()
   })
@@ -809,9 +798,9 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     })
 
     expect(await screen.findByText('2 of 3 accepted · 0 saving')).toBeInTheDocument()
-    expect(screen.getByText('DEMO-653 changed')).toBeInTheDocument()
-    expect(screen.queryByText('DEMO-653 didn’t save')).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+    expect(screen.getByText('DEMO-653')).toBeInTheDocument()
+    expect(screen.getByText('The card changed or is no longer eligible.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull()
     const topicHeader = screen.getByRole('button', { name: /Fleet portal/ })
     expect(topicHeader).toHaveTextContent('1 card')
     fireEvent.click(topicHeader)

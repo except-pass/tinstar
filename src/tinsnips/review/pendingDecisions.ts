@@ -1,3 +1,4 @@
+import { clearTopicRuns, storedRuns } from './topicRuns'
 import { topicCard } from './takenOut'
 import type { ApproveIntent, ApproveItem } from './client'
 import type { CardDetail, QueueAnswer, QueueCard, TopicCard } from './types'
@@ -20,13 +21,29 @@ export interface PendingDecision {
   runId?: string
   intent: ApproveIntent
   state: PendingOutcome
+  sent?: boolean
+  waitingOffline?: boolean
   error?: string
   failureKind?: FailureKind
   lost?: boolean
 }
 
-const storeKey = (sample: boolean) => sample ? 'tinsnips.pendingDecisions.sample' : 'tinsnips.pendingDecisions'
+export const pendingStoreKey = (sample: boolean) => sample ? 'tinsnips.pendingDecisions.sample' : 'tinsnips.pendingDecisions'
+export const approvalItem = (card: QueueCard | TopicCard | CardDetail) => ({
+  resultVersion: card.resultVersion,
+  textVersion: card.textVersion,
+  commentMarks: card.commentMarks ?? [],
+  id: card.id,
+  packetVersion: card.packetVersion!,
+  destination: card.destination,
+  verdictAt: card.verdictAt ?? null,
+  ownerQuestion: card.ownerQuestion ?? null,
+})
+
 const acceptedKey = (sample: boolean) => sample ? 'tinsnips.acceptedToday.sample' : 'tinsnips.acceptedToday'
+
+export const isDurableAccept = (entry: PendingDecision) =>
+  (!entry.action || entry.action === 'approve') && entry.state !== 'saved'
 
 export function acceptedVersionKey(
   cardId: string,
@@ -40,7 +57,7 @@ export function acceptedVersionKey(
 
 export function clearPendingAndAccepted(sample: boolean) {
   try {
-    sessionStorage.removeItem(storeKey(sample))
+    sessionStorage.removeItem(pendingStoreKey(sample))
     sessionStorage.removeItem(acceptedKey(sample))
   } catch { /* Ignore storage failures on clear. */ }
 }
@@ -136,21 +153,89 @@ function isValidDecision(value: unknown, sample: boolean): value is PendingDecis
     && Boolean(entry.intent && typeof entry.intent.approveOperationId === 'string' && typeof entry.intent.selectionOperationId === 'string')
 }
 
-export function readPendingDecisions(sample: boolean): PendingDecision[] {
+export function readStorageList(sample: boolean, read: () => string | null): PendingDecision[] {
   try {
-    const parsed: unknown = JSON.parse(sessionStorage.getItem(storeKey(sample)) ?? '[]')
-    return Array.isArray(parsed) ? parsed.filter(item => isValidDecision(item, sample)) : []
+    const parsed: unknown = JSON.parse(read() ?? '[]')
+    return Array.isArray(parsed) ? parsed.filter(item => isValidDecision(item, sample)).map(entry =>
+      entry.failureKind === 'uncertain' && entry.sent === undefined && isDurableAccept(entry) ? { ...entry, sent: true } : entry) : []
   } catch {
     return []
   }
 }
 
-export function writePendingDecisions(sample: boolean, list: PendingDecision[]): boolean {
-  try {
-    if (list.length === 0) sessionStorage.removeItem(storeKey(sample))
-    else sessionStorage.setItem(storeKey(sample), JSON.stringify(list))
+function readLegacyTopicRuns(sample: boolean): PendingDecision[] {
+  const entries: PendingDecision[] = []
+  for (const run of storedRuns(sample)) {
+    if (typeof run?.id !== 'string' || !Array.isArray(run.cards)) continue
+    const snapshotId = typeof run.snapshotId === 'string' ? run.snapshotId : ''
+    const selectionOperationId = typeof run.selectionOperationId === 'string' ? run.selectionOperationId : ''
+    for (const card of run.cards) {
+      if (typeof card?.id !== 'string' || typeof card.packetVersion !== 'string' || typeof card.destination !== 'string') continue
+      entries.push({
+        cardId: card.id,
+        cardTitle: card.line || card.title || card.id,
+        destination: card.destination,
+        createdAt: run.createdAt,
+        sample,
+        snapshotId,
+        purpose: run.purpose === 'batch' ? 'batch' : 'topic',
+        item: { ...approvalItem(card), reviewCycleId: card.reviewCycleId ?? '' },
+        runId: run.id,
+        intent: { selectionOperationId, approveOperationId: run.id },
+        sent: true,
+        ...(snapshotId && selectionOperationId ? { state: 'saving' } : { state: 'failed', error: 'Not saved yet.' }),
+      })
+    }
+  }
+  return entries
+}
+
+export function mergePending(next: PendingDecision[], other: PendingDecision[], previous: PendingDecision[] = []) {
+  const key = (entry: PendingDecision) => JSON.stringify([entry.cardId, entry.intent.approveOperationId])
+  const seen = new Set([...previous, ...next].map(key))
+  return [...next, ...other.filter(entry => {
+    if (seen.has(key(entry))) return false
+    seen.add(key(entry))
     return true
-  } catch { return false }
+  })]
+}
+
+export function readPendingDecisions(sample: boolean): PendingDecision[] {
+  const sessionAll = readStorageList(sample, () => sessionStorage.getItem(pendingStoreKey(sample)))
+  const sessionDurable = sessionAll.filter(isDurableAccept).map(entry =>
+    entry.state === 'saving' && entry.sent === undefined ? { ...entry, sent: true } : entry)
+  const legacyRuns = readLegacyTopicRuns(sample)
+  const tabOnly = sessionAll.filter(entry => !isDurableAccept(entry))
+  const durable = mergePending(readLocalPendingDecisions(sample), [...sessionDurable, ...legacyRuns])
+  if (sessionDurable.length > 0 || legacyRuns.length > 0) {
+    try {
+      if (durable.length > 0) localStorage.setItem(pendingStoreKey(sample), JSON.stringify(durable))
+      if (tabOnly.length === 0) sessionStorage.removeItem(pendingStoreKey(sample))
+      else sessionStorage.setItem(pendingStoreKey(sample), JSON.stringify(tabOnly))
+      clearTopicRuns(sample)
+    } catch { /* Keep in memory if storage refuses migration write. */ }
+  }
+  return [...durable, ...tabOnly]
+}
+
+export function readLocalPendingDecisions(sample: boolean): PendingDecision[] {
+  return readStorageList(sample, () => localStorage.getItem(pendingStoreKey(sample))).filter(isDurableAccept)
+}
+
+export function writePendingDecisions(sample: boolean, list: PendingDecision[]): boolean {
+  const durable = list.filter(isDurableAccept)
+  const tabOnly = list.filter(entry => !isDurableAccept(entry))
+  let localOk = true
+  try {
+    if (durable.length === 0) localStorage.removeItem(pendingStoreKey(sample))
+    else localStorage.setItem(pendingStoreKey(sample), JSON.stringify(durable))
+  } catch { localOk = false }
+  let sessionOk = true
+  try {
+    if (tabOnly.length === 0) sessionStorage.removeItem(pendingStoreKey(sample))
+    else sessionStorage.setItem(pendingStoreKey(sample), JSON.stringify(tabOnly))
+  } catch { sessionOk = false }
+  return durable.length > 0 ? localOk : sessionOk
 }
 
 export const selectionVersion = (card: QueueCard | TopicCard | CardDetail | PendingDecision['item']) =>
@@ -176,12 +261,18 @@ export function reconcileSaved(list: PendingDecision[], answer: QueueAnswer, fre
   return list.filter(entry => entry.state !== 'saved' || matchesSavedVersion(entry, answer))
 }
 
+export const incompleteRun = (entry: PendingDecision) =>
+  Boolean(entry.runId && (!entry.snapshotId || !entry.intent.selectionOperationId))
+
 export function hiddenDecisionIds(list: PendingDecision[], skipping: string[], extra: ReadonlySet<string> = new Set()) {
   return new Set([
     ...skipping,
     ...extra,
     ...list
       .filter(entry => {
+        if (entry.purpose !== 'single' && entry.state === 'failed' && !incompleteRun(entry)) {
+          return entry.failureKind !== 'changed' && entry.failureKind !== 'gone'
+        }
         if (entry.action === 'skip') return entry.failureKind === 'uncertain' || entry.failureKind === 'missing'
         return entry.state !== 'failed' || entry.failureKind === 'uncertain' || entry.failureKind === 'missing'
       })
@@ -197,7 +288,9 @@ export function savingSummary(saving: PendingDecision[], persisted: boolean): st
   const base = saving.length === 1 ? 'Saving 1 card' : `Saving ${saving.length} cards`
   const message = saving.some(item => item.lost)
     ? `${base} · No connection. Still checking what was done.`
-    : `${base}…`
+    : saving.some(item => item.waitingOffline)
+      ? `${base} · Not sent yet. It goes out when you are online.`
+      : `${base}…`
   return persisted ? message : `${message} Keep this page open until this is saved.`
 }
 

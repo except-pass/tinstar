@@ -163,7 +163,7 @@ describe('TinSnips action honesty', () => {
     fireEvent.change(within(sheet).getByLabelText('Review note'), { target: { value: 'Need a receipt picture.' } })
     fireEvent.click(within(sheet).getByRole('button', { name: 'Send Back' }))
     // Send Back advances immediately; failure shows on the queue and keeps the draft note.
-    expect(await screen.findByText('DEMO-203 didn’t save')).toBeInTheDocument()
+    expect(await screen.findByText('A reason is required.')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /^Individual/ }))
     fireEvent.click(await screen.findByRole('button', { name: /Hold sample checkout until production verification/ }))
     fireEvent.click(await screen.findByRole('button', { name: 'Send Back' }))
@@ -219,8 +219,8 @@ describe('TinSnips action honesty', () => {
     fireEvent.click(screen.getByRole('button', { name: /^Bulk/ }))
     fireEvent.click(screen.getByRole('button', { name: 'Accept 2 cards' }))
     expect(await screen.findByText('1 of 5 accepted · 0 saving')).toBeInTheDocument()
-    expect(screen.getByText('DEMO-203 changed')).toBeInTheDocument()
-    expect(screen.queryByText('DEMO-202 didn’t save')).toBeNull()
+    expect(screen.getByText('Card changed after selection')).toBeInTheDocument()
+    expect(screen.queryByText('DEMO-202')).toBeNull()
   })
 
   it('hides actions until the opened card details finish loading', async () => {
@@ -440,16 +440,17 @@ describe('TinSnips action honesty', () => {
     client.approveImpl = async () => { throw new Error('Lost answer') }
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: 'Accept 2 cards' }))
-    expect(await screen.findByText('DEMO-202 didn’t save')).toBeInTheDocument()
-    expect(screen.getByText('DEMO-203 didn’t save')).toBeInTheDocument()
+    expect(await screen.findByText('DEMO-202')).toBeInTheDocument()
+    expect(screen.getByText('DEMO-203')).toBeInTheDocument()
     client.followOperation = async () => [receipt('DEMO-202', 'accepted'), receipt('DEMO-203', 'failed')]
     client.approveImpl = async (items, _snapshot, _intent, purpose) => {
       expect(items.map(item => item.id)).toEqual(['DEMO-203'])
       expect(purpose).toBe('topic')
       return [receipt('DEMO-203', 'accepted')]
     }
-    fireEvent.click(screen.getAllByRole('button', { name: 'Retry' })[1]!)
-    await waitFor(() => expect(screen.queryByText('DEMO-203 didn’t save')).toBeNull())
+    fireEvent.click(screen.getAllByRole('button', { name: 'Try again' })[1]!)
+    await waitFor(() => expect(screen.queryByText('DEMO-203')).toBeNull())
+    await waitFor(() => expect(client.approveCalls).toHaveLength(2))
     expect(client.approveCalls[1]).not.toEqual(client.approveCalls[0])
   })
 
@@ -564,12 +565,12 @@ it('retries definite refusals with new ids and uncertain approvals and skips wit
   fireEvent.change(within(sheet).getByLabelText('Review note'), { target: { value: 'Fix button' } })
   client.skipImpl = async input => receipt(input.cardId, 'failed', 'Skip failed')
   fireEvent.click(within(sheet).getByRole('button', { name: 'Send Back' }))
-  await screen.findByText('DEMO-203 didn’t save')
+  await screen.findByText('DEMO-203')
   for (const result of ['uncertain', 'failed'] as const) {
     client.skipImpl = async input => receipt(input.cardId, result, 'Skip ' + result)
-    const row = screen.getByText('DEMO-203 didn’t save').closest('.notice')!
-    fireEvent.click(within(row as HTMLElement).getByRole('button', { name: 'Retry' }))
-    if (result === 'failed') await screen.findByText('DEMO-203 didn’t save')
+    const row = screen.getByText('DEMO-203').closest('.pending-fail')!
+    fireEvent.click(within(row as HTMLElement).getByRole('button', { name: 'Try again' }))
+    if (result === 'failed') await screen.findByText('DEMO-203')
     else await waitFor(() => expect(client.skipCalls).toHaveLength(2))
   }
   const ids = client.skipCalls.map(input => input.operationId)
@@ -605,7 +606,8 @@ it('confirms the displayed topic selection when a refresh replaces a result with
       cards: group.cards.map(item => item.id === card.id ? { ...item, resultVersion: 'replacement-result' } : item),
     })),
   }))
-  expect(await screen.findByText('DEMO-202 changed')).toBeInTheDocument()
+  expect(await screen.findByText('DEMO-202')).toBeInTheDocument()
+  expect(screen.getAllByRole('button', { name: 'Look again' })).toHaveLength(2)
   expect(approve).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({
     id: card.id, resultVersion: 'original-result',
   })]), 'original', expect.anything(), 'topic', expect.any(Function))

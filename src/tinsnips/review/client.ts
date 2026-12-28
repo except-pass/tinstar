@@ -59,8 +59,8 @@ export interface TinSnipsClient {
     purpose: 'single' | 'batch' | 'topic',
     onProgress?: (progress: ApproveProgress) => void,
   ): Promise<CardReceipt[]>
-  /** Waits for an acceptance that was sent before. Null when the server does not know it. */
-  followOperation?(operationId: string, onProgress: (progress: ApproveProgress) => void): Promise<CardReceipt[] | null>
+  /** Returns null for an unknown operation. With stopOffline, a lost lookup while offline throws UnknownOutcome. */
+  followOperation?(operationId: string, onProgress: (progress: ApproveProgress) => void, stopOffline?: boolean): Promise<CardReceipt[] | null>
 }
 
 export class UnknownOutcome extends Error {}

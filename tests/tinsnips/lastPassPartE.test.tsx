@@ -194,7 +194,7 @@ describe('Last pass Part E start-page layout and completion state (E3-E4)', () =
     render(<TinSnipsApp client={arrivalClient} />)
     fireEvent.click(await screen.findByRole('button', { name: 'Accept 1 card' }))
     expect(await screen.findByText('Bulk review complete')).toBeInTheDocument()
-    const retrySaveBtn = await screen.findByRole('button', { name: 'Retry' })
+    const retrySaveBtn = await screen.findByRole('button', { name: 'Try again' })
     arrivalClient.approve = async (items, _s, intent) =>
       items.map(i => ({ id: i.id, title: i.id, destination: 'Done', result: 'accepted', reason: null, receipt: intent.approveOperationId }))
     fireEvent.click(retrySaveBtn)
