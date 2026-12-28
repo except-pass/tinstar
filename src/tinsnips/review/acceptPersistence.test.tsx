@@ -211,8 +211,7 @@ async function startRealServer({
   }
 }
 
-async function openSingleCardAndTapAccept(cardKey: string) {
-  const client = new LiveTinSnipsClient('isolated')
+async function openSingleCardAndTapAccept(cardKey: string, client = new LiveTinSnipsClient('isolated')) {
   const view = render(<TinSnipsApp client={client} />)
   const singleTab = await screen.findByRole('button', { name: /^Individual\b/i })
   fireEvent.click(singleTab)
@@ -230,41 +229,49 @@ function deferred<T>() {
   return { promise, resolve, reject }
 }
 
+function blockPageWrite(srv: Awaited<ReturnType<typeof startRealServer>>, endpoint: '/selection' | '/approve') {
+  const client = new LiveTinSnipsClient('isolated')
+  const approve = vi.spyOn(client, 'approve')
+  const blocked = deferred<Response>()
+  const started = deferred<void>()
+  srv.setInterceptor(async (path, _init, pass) => {
+    if (!path.endsWith(endpoint)) return pass()
+    started.resolve()
+    return blocked.promise
+  })
+  const closePage = async (view: ReturnType<typeof render>) => {
+    await started.promise
+    expect(srv.source.writes).toEqual([])
+    view.unmount()
+    blocked.reject(new Error('Page closed'))
+    await expect(approve.mock.results[0]!.value).rejects.toThrow('Page closed')
+    sessionStorage.clear()
+    srv.setInterceptor(null)
+    const offset = srv.calls.length
+    const intent = approve.mock.calls[0]![2]
+    return () => {
+      const replay = srv.calls.slice(offset)
+      const selection = replay.find(c => c.path.endsWith('/selection'))?.body
+      expect(selection?.operation_id).toBe(intent.selectionOperationId)
+      expect(selection).toEqual(srv.calls.find(c => c.path.endsWith('/selection'))?.body)
+      expect(replay.find(c => c.path.endsWith('/approve'))?.body?.operation_id).toBe(intent.approveOperationId)
+    }
+  }
+  return { client, closePage }
+}
+
 describe('TinSnips review Accept tap persistence (real server)', () => {
   it('completes once with the same IDs when closed after selection and before approve', async () => {
     const srv = await startRealServer({ singleKeys: ['DEMO-202'] })
     try {
-      const selDone = deferred<void>()
-      const blockApprove = deferred<Response>()
-      srv.setInterceptor(async (path, _init, pass) => {
-        if (path.endsWith('/selection')) {
-          const res = await pass()
-          selDone.resolve()
-          return res
-        }
-        if (path.endsWith('/approve')) return blockApprove.promise
-        return pass()
-      })
+      const { client, closePage } = blockPageWrite(srv, '/approve')
+      const { view } = await openSingleCardAndTapAccept('DEMO-202', client)
+      const checkReplay = await closePage(view)
 
-      const { view } = await openSingleCardAndTapAccept('DEMO-202')
-      await selDone.promise
-      await new Promise(r => setTimeout(r, 20))
-      expect(srv.source.writes).toEqual([])
-      view.unmount()
-      blockApprove.reject(new TypeError('Failed to fetch'))
-      sessionStorage.clear()
-      srv.setInterceptor(null)
-
-      const firstSel = srv.calls.find(c => c.path.endsWith('/selection'))!.body!
       render(<StrictMode><TinSnipsApp client={new LiveTinSnipsClient('isolated')} /></StrictMode>)
 
       await waitFor(() => expect(srv.source.writes).toEqual(['DEMO-202']), { timeout: 5000 })
-      const selections = srv.calls.filter(c => c.path.endsWith('/selection'))
-      expect(selections.length).toBeGreaterThanOrEqual(2)
-      expect(selections[1]!.body).toEqual(firstSel)
-      const approves = srv.calls.filter(c => c.path.endsWith('/approve'))
-      expect(approves.length).toBeGreaterThanOrEqual(1)
-      expect(approves.every(a => a.body?.operation_id === approves[0]!.body?.operation_id)).toBe(true)
+      checkReplay()
     } finally {
       await srv.close()
     }
@@ -273,28 +280,13 @@ describe('TinSnips review Accept tap persistence (real server)', () => {
   it('completes once when closed before the selection answer arrives', async () => {
     const srv = await startRealServer({ singleKeys: ['DEMO-202'] })
     try {
-      const selStarted = deferred<void>()
-      const blockSel = deferred<Response>()
-      srv.setInterceptor(async (path, _init, pass) => {
-        if (path.endsWith('/selection')) {
-          selStarted.resolve()
-          return blockSel.promise
-        }
-        return pass()
-      })
-
-      const { view } = await openSingleCardAndTapAccept('DEMO-202')
-      await selStarted.promise
-      expect(srv.source.writes).toEqual([])
-      view.unmount()
-      blockSel.reject(new TypeError('Failed to fetch'))
-      sessionStorage.clear()
-      srv.setInterceptor(null)
+      const { client, closePage } = blockPageWrite(srv, '/selection')
+      const { view } = await openSingleCardAndTapAccept('DEMO-202', client)
+      const checkReplay = await closePage(view)
 
       render(<TinSnipsApp client={new LiveTinSnipsClient('isolated')} />)
       await waitFor(() => expect(srv.source.writes).toEqual(['DEMO-202']), { timeout: 5000 })
-      const selections = srv.calls.filter(c => c.path.endsWith('/selection'))
-      expect(selections.every(s => s.body?.operation_id === selections[0]!.body?.operation_id)).toBe(true)
+      checkReplay()
     } finally {
       await srv.close()
     }
@@ -420,22 +412,9 @@ describe('TinSnips review Accept tap persistence (real server)', () => {
   it('does not claim nothing was changed when reopened offline after a request may have been sent', async () => {
     const srv = await startRealServer({ singleKeys: ['DEMO-202'] })
     try {
-      const blockSel = deferred<Response>()
-      const selSeen = deferred<void>()
-      srv.setInterceptor(async (path, _init, pass) => {
-        if (path.endsWith('/selection')) {
-          selSeen.resolve()
-          return blockSel.promise
-        }
-        return pass()
-      })
-
-      const { view } = await openSingleCardAndTapAccept('DEMO-202')
-      await selSeen.promise
-      view.unmount()
-      blockSel.reject(new TypeError('Failed to fetch'))
-      sessionStorage.clear()
-      srv.setInterceptor(null)
+      const { client, closePage } = blockPageWrite(srv, '/selection')
+      const { view } = await openSingleCardAndTapAccept('DEMO-202', client)
+      const checkReplay = await closePage(view)
 
       onlineState = false
       render(<TinSnipsApp client={new LiveTinSnipsClient('isolated')} />)
@@ -445,6 +424,32 @@ describe('TinSnips review Accept tap persistence (real server)', () => {
       onlineState = true
       fireEvent(window, new Event('online'))
       await waitFor(() => expect(srv.source.writes).toEqual(['DEMO-202']), { timeout: 5000 })
+      checkReplay()
+    } finally {
+      await srv.close()
+    }
+  }, 15_000)
+
+  it('settles a failed sibling before retrying the second uncertain card', async () => {
+    const keys = ['DEMO-241', 'DEMO-242']
+    const srv = await startRealServer({ bulkKeys: keys, singleKeys: [] })
+    try {
+      const client = new LiveTinSnipsClient('isolated')
+      const receipt = (id: string, result: 'failed' | 'uncertain' | 'accepted') =>
+        ({ id, result, title: id, destination: 'Done', reason: null, receipt: null })
+      const approve = vi.spyOn(client, 'approve')
+        .mockResolvedValueOnce([receipt('DEMO-241', 'failed'), receipt('DEMO-242', 'uncertain')])
+        .mockResolvedValueOnce([receipt('DEMO-242', 'accepted')])
+      vi.spyOn(client, 'followOperation').mockResolvedValueOnce(keys.map(id => receipt(id, 'failed')))
+      render(<TinSnipsApp client={client} />)
+      fireEvent.click(await screen.findByRole('button', { name: /Accept 2 cards/i }))
+      const buttons = await screen.findAllByRole('button', { name: 'Try again' })
+      fireEvent.click(buttons[1]!)
+      await waitFor(() => expect(approve).toHaveBeenCalledTimes(2))
+      expect(approve.mock.calls[1]![0].map(item => item.id)).toEqual(['DEMO-242'])
+      await waitFor(() => expect(JSON.parse(localStorage.getItem('tinsnips.pendingDecisions.sample') ?? '[]'))
+        .toMatchObject([{ cardId: 'DEMO-241', state: 'failed' }]))
+      expect(screen.queryByText(/Saving \d+ cards?/)).toBeNull()
     } finally {
       await srv.close()
     }
@@ -484,30 +489,14 @@ describe('TinSnips review Accept tap persistence (real server)', () => {
     const groupKeys = ['DEMO-241', 'DEMO-242', 'DEMO-243', 'DEMO-244', 'DEMO-245']
     const srv = await startRealServer({ bulkKeys: groupKeys, singleKeys: [] })
     try {
-      const selDone = deferred<void>()
-      const blockApprove = deferred<Response>()
-      srv.setInterceptor(async (path, _init, pass) => {
-        if (path.endsWith('/selection')) {
-          const res = await pass()
-          selDone.resolve()
-          return res
-        }
-        if (path.endsWith('/approve')) return blockApprove.promise
-        return pass()
-      })
-
-      const view1 = render(<TinSnipsApp client={new LiveTinSnipsClient('isolated')} />)
+      const { client, closePage } = blockPageWrite(srv, '/approve')
+      const view = render(<TinSnipsApp client={client} />)
       fireEvent.click(await screen.findByRole('button', { name: /Accept 5 cards/i }))
-      await selDone.promise
-      await new Promise(r => setTimeout(r, 20))
-      expect(srv.source.writes).toEqual([])
-      view1.unmount()
-      blockApprove.reject(new TypeError('Failed to fetch'))
-      sessionStorage.clear()
-      srv.setInterceptor(null)
+      const checkReplay = await closePage(view)
 
       render(<TinSnipsApp client={new LiveTinSnipsClient('isolated')} />)
       await waitFor(() => expect(srv.source.writes).toEqual(groupKeys), { timeout: 5000 })
+      checkReplay()
     } finally {
       await srv.close()
     }

@@ -2,6 +2,7 @@
 import { beforeEach, expect, it, vi } from 'vitest'
 import {
   clearPendingAndAccepted,
+  hiddenDecisionIds,
   pendingStoreKey,
   readPendingDecisions,
   reconcileSaved,
@@ -139,10 +140,18 @@ it('keeps runs without selection identity visible without scheduling replay', ()
     { id: 'one', cards, snapshotId: 'snap' },
     { id: 'two', cards, selectionOperationId: 'sel' },
   ]))
+  expect(hiddenDecisionIds(readPendingDecisions(false), []).has(sampleItem.id)).toBe(false)
   expect(readPendingDecisions(false)).toMatchObject([
     { state: 'failed', error: 'Not saved yet.' },
     { state: 'failed', error: 'Not saved yet.' },
   ])
+})
+
+it('keeps an uncertain legacy approval marked as sent across migration', () => {
+  const uncertain = makeApprove({ state: 'failed', failureKind: 'uncertain' })
+  sessionStorage.setItem(pendingStoreKey(false), JSON.stringify([uncertain]))
+  expect(readPendingDecisions(false)).toEqual([{ ...uncertain, sent: true }])
+  expect(readPendingDecisions(false)).toEqual([{ ...uncertain, sent: true }])
 })
 
 it('survives denied access to both storage objects', () => {
@@ -177,7 +186,7 @@ it('reports storage refusal and keeps open accepts on auth clear', () => {
   vi.restoreAllMocks()
   expect(writePendingDecisions(false, [open, failed])).toBe(true)
   sessionStorage.setItem('tinsnips.acceptedToday', JSON.stringify({ day: '2026-12-28', keys: ['DEMO-999'], total: 1, goneIds: [] }))
-  clearPendingAndAccepted(false, true)
+  clearPendingAndAccepted(false)
   expect(sessionStorage.getItem('tinsnips.acceptedToday')).toBeNull()
   expect(readPendingDecisions(false).map(e => e.cardId)).toEqual(['DEMO-901', 'DEMO-904'])
 })

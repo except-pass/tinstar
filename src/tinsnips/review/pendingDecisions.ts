@@ -55,14 +55,11 @@ export function acceptedVersionKey(
   return `${cardId}:::${fallbackOpId}`
 }
 
-export function clearPendingAndAccepted(sample: boolean, keepOpenAccepts = false) {
+export function clearPendingAndAccepted(sample: boolean) {
   try {
     sessionStorage.removeItem(pendingStoreKey(sample))
     sessionStorage.removeItem(acceptedKey(sample))
   } catch { /* Ignore storage failures on clear. */ }
-  if (keepOpenAccepts) return
-  clearTopicRuns(sample)
-  try { localStorage.removeItem(pendingStoreKey(sample)) } catch { /* Ignore storage failures on clear. */ }
 }
 
 function localDayKey(now = new Date()): string {
@@ -159,7 +156,8 @@ function isValidDecision(value: unknown, sample: boolean): value is PendingDecis
 export function readStorageList(sample: boolean, read: () => string | null): PendingDecision[] {
   try {
     const parsed: unknown = JSON.parse(read() ?? '[]')
-    return Array.isArray(parsed) ? parsed.filter(item => isValidDecision(item, sample)) : []
+    return Array.isArray(parsed) ? parsed.filter(item => isValidDecision(item, sample)).map(entry =>
+      entry.failureKind === 'uncertain' && entry.sent === undefined && isDurableAccept(entry) ? { ...entry, sent: true } : entry) : []
   } catch {
     return []
   }
@@ -263,12 +261,18 @@ export function reconcileSaved(list: PendingDecision[], answer: QueueAnswer, fre
   return list.filter(entry => entry.state !== 'saved' || matchesSavedVersion(entry, answer))
 }
 
+export const incompleteRun = (entry: PendingDecision) =>
+  Boolean(entry.runId && (!entry.snapshotId || !entry.intent.selectionOperationId))
+
 export function hiddenDecisionIds(list: PendingDecision[], skipping: string[], extra: ReadonlySet<string> = new Set()) {
   return new Set([
     ...skipping,
     ...extra,
     ...list
       .filter(entry => {
+        if (entry.purpose !== 'single' && entry.state === 'failed' && !incompleteRun(entry)) {
+          return entry.failureKind !== 'changed' && entry.failureKind !== 'gone'
+        }
         if (entry.action === 'skip') return entry.failureKind === 'uncertain' || entry.failureKind === 'missing'
         return entry.state !== 'failed' || entry.failureKind === 'uncertain' || entry.failureKind === 'missing'
       })
