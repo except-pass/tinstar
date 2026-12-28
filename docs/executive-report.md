@@ -1,7 +1,8 @@
 # Executive report
 
 The owner can read `GET /api/executive-report` and request a refresh with
-`?refresh=1`. This uses the configured Jira work observation and its page
+`?refresh=1`. Success returns `{ ok: true, data: { report } }`.
+This uses the configured Jira work observation and its page
 budget. Configure both Task and Epic issue type IDs in the work source.
 
 Copy [the example](executive-report.example.json) to `executive-report.json`

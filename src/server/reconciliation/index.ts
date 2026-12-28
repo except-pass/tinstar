@@ -1087,7 +1087,7 @@ export async function handleReconciliationRequest(sources: ReconciliationSources
     if (!sources.jiraWork) return fail(res, 'CONFIG_UNAVAILABLE', 'Work project is not configured.', { headers })
     try {
       const report = await sources.jiraWork.executiveReport(query.get('refresh') === '1')
-      return ok(res, report, { headers })
+      return ok(res, { report }, { headers })
     } catch (error) {
       return fail(res, 'BACKEND_UNAVAILABLE', error instanceof ReportUnavailable ? error.message : 'Report unavailable.', { headers })
     }

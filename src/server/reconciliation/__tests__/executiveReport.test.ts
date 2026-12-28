@@ -234,7 +234,7 @@ it('requires owner authorization per read, including cached results, and exposes
   pages.push({ issues: [raw('9301')], isLast: true })
   const result = await fetch(url + '?refresh=1')
   expect(result.headers.get('cache-control')).toBe('no-store')
-  expect(await result.json()).toMatchObject({ ok: true, data: { ungrouped: { openCount: 1 } } })
+  expect(await result.json()).toMatchObject({ ok: true, data: { report: { ungrouped: { openCount: 1 } } } })
   authorized = false
   expect(await (await fetch(url)).text()).not.toContain('9301')
   expect(requests).toHaveLength(2)
