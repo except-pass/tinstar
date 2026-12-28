@@ -296,7 +296,7 @@ export class SnapshotKeeper {
       && last.answer.cards.some(row => sourceReads(source).isOpening(row.card_key))
     if (!options.fresh && (!options.wait || opening) && last) {
       options.onListed?.(last.answer.cards.length)
-      const completed = !this.inflight.has(scope) && this.current(last)
+      const completed = !opening && !this.inflight.has(scope) && this.current(last)
       const response = this.withAge(last, !completed)
       if (!this.inflight.has(scope)) void this.start(source).catch(() => {})
       return this.serve(response, true)

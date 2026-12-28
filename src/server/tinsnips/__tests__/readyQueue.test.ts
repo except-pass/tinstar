@@ -9,6 +9,7 @@ import { seedOriginAllowlist } from '../../api/originAllowlist'
 import { TinsnipsApi } from '../api'
 import { MemoryCardSource } from '../source'
 import { TinsnipsStore } from '../store'
+import { sourceReads } from '../sourceReads'
 import { SnapshotKeeper } from '../snapshot'
 import { seedAutomaticResult } from './liveApi'
 
@@ -167,4 +168,32 @@ it('keeps a progressively completed topic when another card is removed', async (
     releaseOther()
     await keeper.queue(source, { wait: true })
   }
+})
+
+it('marks a wait as refreshing while A opens and lists again after B leaves review', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tinsnips-opening-'))
+  roots.push(root)
+  await writeFile(join(root, 'config.json'), JSON.stringify({ tinsnips: { intake: true } }))
+  const { packet: a, verdict } = TINSNIPS_API_FIXTURE_V1.cards[1]!
+  const b = { ...a, card_key: 'DEMO-981', review_cycle_id: 'rc-981', packet_version: 'pkt-981' }
+  const store = new TinsnipsStore(':memory:')
+  stores.push(store)
+  for (const packet of [a, b]) {
+    seedAutomaticResult(store, packet, { ...verdict!, review_cycle_id: packet.review_cycle_id, packet_version: packet.packet_version })
+  }
+  const source = new MemoryCardSource('live', [a, b])
+  const keeper = new SnapshotKeeper(store, () => false, undefined, root)
+  const wait = async () => (await keeper.queue(source, { wait: true })).answer
+  expect((await wait()).cards.map(row => row.card_key)).toContain(b.card_key)
+  const list = vi.spyOn(source, 'listReviewCards')
+  await sourceReads(source).run(a.card_key, async () => {
+    source.replace([a])
+    const cached = await wait()
+    expect(cached.refreshing).toBe(true)
+    expect(cached.cards.map(row => row.card_key)).toContain(b.card_key)
+    await vi.waitFor(() => expect(list).toHaveBeenCalled())
+  }, 'open')
+  const checked = await wait()
+  expect(checked.refreshing).toBeFalsy()
+  expect(checked.cards.map(row => row.card_key)).toEqual([a.card_key])
 })

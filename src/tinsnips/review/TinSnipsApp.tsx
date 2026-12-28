@@ -40,7 +40,7 @@ import {
 } from './pendingDecisions'
 import { ContextAnchor } from './links'
 import { QueueView, type FailedSaveNotice, type QueueTab } from './QueueView'
-import { bulkGroups, cardDisplayTitle, individualCards, needsInput, preparingCards, recommended, refreshFlow, reviewFlow } from './queue'
+import { bulkGroups, cardDisplayTitle, emptyQueue, individualCards, initialQueueTab, needsInput, preparingCards, readingTopics, recommended, refreshFlow, reviewFlow } from './queue'
 import { clearCachedQueue, readCachedQueue, writeCachedQueue } from './queueCache'
 import { clearReturnState, loadReturnState, readingPlace, saveReturnState } from './returnState'
 import {
@@ -519,7 +519,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       updateTaken(saved => stillTakenOut(saved, next))
       updateSnips(saved => stillSnipRequested(saved, next))
     }
-    if (!next.refreshing || next.cards.length > 0) writeCachedQueue(next)
+    if (!next.refreshing || !emptyQueue(next)) writeCachedQueue(next)
     for (const group of next.topics) {
       if (!topicOrderRef.current.includes(group.name)) topicOrderRef.current.push(group.name)
     }
@@ -527,11 +527,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     setAuthRefused(false)
     setQueue(next)
     const visible = withPending(withTakenOut(withSnipRequests(next, snipRef.current), takenRef.current), currentHiddenIds(), pendingRef.current)
-    const readingTopics = visible.topics.some(group => group.reading)
-      || (!visible.refreshing && visible.topicsReading && visible.topicsReading.done < visible.topicsReading.total)
-    const initial = bulkGroups(visible).length || readingTopics ? 'bulk'
-      : individualCards(visible).length ? 'single'
-        : preparingCards(visible).length || visible.pendingRemakes?.length ? 'prep' : null
+    const initial = initialQueueTab(visible)
     if (initial) setTab(current => current ?? initial)
     if (open) setFlow(items => refreshFlow(items, open, visible, complete))
   }
@@ -648,11 +644,11 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
 
   const [lookAgain, setLookAgain] = useState(0)
   const retryList = Boolean(!listReady && queueError && !authRefused)
+  const firstRead = Boolean(liveQueue && readingTopics(liveQueue) && emptyQueue(liveQueue))
   const hasPreparing = Boolean(liveQueue && preparingCards(liveQueue).length > 0)
   useEffect(() => {
     if ((!queue && !retryList) || initialRead.current !== client) return
-    const reading = Boolean(queue?.topicsReading && queue.topicsReading.done < queue.topicsReading.total)
-    const firstRead = queue && reading && (!queue.refreshing || !queue.cards.length) && !queue.topics.some(group => group.cards.length)
+    const reading = queue && readingTopics(queue)
     const unreadTopics = Boolean(queue?.topicUnread?.length)
     const delay = retryList ? IDLE_POLL_MS : firstRead ? 400 : reading || queue?.refreshing ? REFRESHING_POLL_MS : unreadTopics ? RETRY_MS : hasPreparing ? PREPARING_POLL_MS : IDLE_POLL_MS
     let currentView = true
@@ -707,7 +703,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       if (timer) clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [client, queue, hasPreparing, lookAgain, retryList])
+  }, [client, queue, hasPreparing, firstRead, lookAgain, retryList])
 
   const markHandled = (ids: string[]) => {
     for (const id of ids) forgetCard(id)
@@ -920,7 +916,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     prefetched.current = new Set()
     authRefusedRef.current = false
     setAuthRefused(false)
-    setTab(readSavedTab(client.sample))
+    setTab(readSavedTab(client.sample) ?? (liveQueue?.sample === client.sample ? initialQueueTab(liveQueue) : null))
     const offline = typeof navigator !== 'undefined' && navigator.onLine === false
     const stored = readPendingDecisions(client.sample).map(entry => {
       const normalized = entry.failureKind === 'uncertain' && entry.state === 'failed' && client.followOperation
@@ -1535,14 +1531,18 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       }
       if (!nextReceipts) {
         if (confirmedNotSaved) {
-          const freshQ = queueLoadInFlight.current && queueRef.current && cardOpenInAnswer(queueRef.current, decision.cardId)
-            ? queueRef.current
-            : await client.loadQueue(undefined, !isSkip).catch((err: unknown) => {
-              if (isAuthError(err)) throw err
-              return null
-            })
+          const freshQ = await client.loadQueue(undefined, true).catch((err: unknown) => {
+            if (isAuthError(err)) throw err
+            return null
+          })
           if (gen !== authGen.current) return
-          if (!isSkip && freshQ && completeList(freshQ, true) && !cardOpenInAnswer(freshQ, decision.cardId)) {
+          if (!freshQ || freshQ.refreshing) {
+            replacePendingEntry(decision, {
+              ...decision, state: 'failed', failureKind: 'retryable', error: LIST_NOT_REFRESHED,
+            })
+            return
+          }
+          if (!isSkip && completeList(freshQ, true) && !cardOpenInAnswer(freshQ, decision.cardId)) {
             replacePendingEntry(decision, {
               ...decision,
               state: 'failed',
@@ -1553,9 +1553,9 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
             })
             return
           }
-          const freshTopicCard = freshQ ? topicCard(freshQ, decision.cardId) : undefined
-          const freshQueueCard = freshQ?.cards.find(card => card.id === decision.cardId)
-          if ((decision.purpose === 'topic' || decision.purpose === 'batch') && freshQ && (!freshTopicCard || freshQueueCard?.snipState)) {
+          const freshTopicCard = topicCard(freshQ, decision.cardId)
+          const freshQueueCard = freshQ.cards.find(card => card.id === decision.cardId)
+          if ((decision.purpose === 'topic' || decision.purpose === 'batch') && (!freshTopicCard || freshQueueCard?.snipState)) {
             forgetCard(decision.cardId)
             replacePendingEntry(decision, {
               ...decision,
@@ -1569,7 +1569,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
             return
           }
           // Keep decision.item (exact tapped packetVersion & reviewCycleId); never adopt a newer queue version without review.
-          const freshSnapshotId = freshQ?.snapshotId ?? decision.snapshotId
+          const freshSnapshotId = freshQ.snapshotId
           const freshIntent = approvalIds()
           const updated: PendingDecision = {
             ...decision,
@@ -1780,19 +1780,22 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
         item.cardId === entry.cardId && item.intent.approveOperationId === entry.intent.approveOperationId)
       if (gen !== authGen.current || navigation.current !== opened || queueRead.current !== read || !stillPending) return
       const { cardId, cardTitle } = entry
-      if (changedRefusedRef.current[cardId] && !next.refreshing) {
+      if (next.refreshing) {
+        report(`Could not open ${cardTitle}. Please look again.`)
+        return
+      }
+      if (changedRefusedRef.current[cardId]) {
         const copy = { ...changedRefusedRef.current }
         delete copy[cardId]
         saveRefusals(copy)
       }
-      if (changedRefusedRef.current[cardId]) return
       const topic = topicCard(next, cardId)
-      if (topic && !next.refreshing) takeOut([topic])
+      if (topic) takeOut([topic])
       const hydrated = withPending(withTakenOut(withSnipRequests(next, snipRef.current), takenRef.current), currentHiddenIds())
       const flowItems = reviewFlow(hydrated, cardId)
       const items = flowItems.length ? flowItems : hydrated.cards.filter(card => card.id === cardId)
       const index = items.findIndex(card => card.id === cardId)
-      if (next.refreshing || index < 0) {
+      if (index < 0) {
         const gone = completeList(next, true) && !topic && !next.cards.some(card => card.id === cardId)
         if (gone && !incompleteRun(entry)) replacePendingEntry(entry, null)
         const message = gone ? `${cardTitle} is no longer in the review queue.` : `Could not open ${cardTitle}. Please look again.`

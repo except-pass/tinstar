@@ -4,7 +4,7 @@ import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 import { SelectionChanged, UnknownOutcome, type ApproveIntent, type ApproveItem, type ApproveProgress, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
-import { readCachedQueue } from '../../src/tinsnips/review/queueCache'
+import { readCachedQueue, writeCachedQueue } from '../../src/tinsnips/review/queueCache'
 import type { CardAnswer, CardDetail, CardReceipt, QueueAnswer, QueueCard, TopicCard, TopicGroup } from '../../src/tinsnips/review/types'
 import { SAMPLE_QUEUE } from './sampleClient'
 
@@ -127,6 +127,38 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(topic).toHaveFocus()
     fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
     expect(client.approveCalls[0]!.ids).toEqual([a.id])
+  })
+
+  it('polls quickly through gathering placeholders and slows down at the first usable card', async () => {
+    vi.useFakeTimers()
+    const card = { ...SAMPLE_QUEUE.cards[0]!, group: 'needs_input' as const, topic: null }
+    const placeholder = { ...card, group: 'gathering' as const, packetVersion: null, snipState: undefined }
+    const partial = { ...makeQueue([], [placeholder]), refreshing: true, topicsReading: { done: 0, total: 2 } }
+    const client = new FaultClient(partial)
+    const reads = vi.spyOn(client, 'loadQueue')
+    render(<TinSnipsApp client={client} />)
+    await act(async () => { await Promise.resolve() })
+    expect(screen.getByText('Reading the review queue')).toBeVisible()
+    expect(screen.queryByText('Nothing to accept right now')).toBeNull()
+    client.queue = { ...partial, cards: [card], topicsReading: { done: 1, total: 2 } }
+    await act(async () => { await vi.advanceTimersByTimeAsync(400) })
+    expect(screen.getByRole('button', { name: 'Individual 1' })).toHaveClass('on')
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
+    expect(reads).toHaveBeenCalledTimes(2)
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(reads).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps Bulk selected when accepting the last cached topic before refresh completes', () => {
+    const topic = makeTopicCard('DEMO-401', 'One', 'First line.')
+    const queue = makeQueue([{ name: 'Fleet', cards: [topic] }])
+    writeCachedQueue(queue)
+    const client = new FaultClient(queue)
+    client.loadQueueImpl = () => new Promise(() => {})
+    render(<TinSnipsApp client={client} />)
+    expect(screen.getByRole('button', { name: /^Individual [1-9]/ })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
+    expect(screen.getByRole('button', { name: 'Bulk 0' })).toHaveClass('on')
   })
 
   it('shows reading while results are pending and picks up new results within seconds', async () => {
