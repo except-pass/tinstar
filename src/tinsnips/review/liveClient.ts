@@ -410,6 +410,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
       const read = await this.readOperationAnswer(id)
       if (watch && !watch.sending) return null
       if (read === null && !watch) return null
+      if (read === 'lost' && offlineNow() && !watch) throw new UnknownOutcome(MAY_HAVE_ARRIVED)
       if (read && read !== 'lost') {
         if (!read.working) return read
         done = countDone(read)
