@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 import { createServer, type ViteDevServer } from 'vite'
+import { emptyFeedback } from '../src/shared/snipFeedback'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../src/shared/tinsnipsApi.fixture'
 
 let server: ViteDevServer
@@ -37,11 +38,13 @@ test('only TinSnips installs, badges live decisions and blocks stale decisions',
       await save
       return route.fulfill({ status: 400, json: { error: { message: 'Save refused' } } })
     }
+    if (url.pathname.endsWith('/feedback')) return route.fulfill({ json: { ok: true, data: emptyFeedback } })
     if (!url.pathname.endsWith('/queue')) return route.fulfill({ json: { ok: true } })
     if (failList) return route.fulfill({ status: 503, json: { error: { message: 'Unavailable' } } })
     const data = {
       ...fixture.queue, scope: url.searchParams.get('scope'), live_actions_enabled: true, live_actions_notice: null,
       counts: { recommended: 0, gathering: 0, needs_input: 0, waiting: empty ? 0 : 2 },
+      topic_unread: [{ card_key: fixture.queue.cards[2]!.card_key, title: 'Reading details' }],
       cards: [], topics: empty ? [] : [{ name: 'Checkout', cards: topic }],
     }
     return route.fulfill({ json: { ok: true, data } })
@@ -64,8 +67,9 @@ test('only TinSnips installs, badges live decisions and blocks stale decisions',
   await expect(page.getByText('Could not refresh the list.')).toBeVisible()
   await expect(accept).toBeDisabled()
   failList = false
-  await page.getByRole('button', { name: 'Retry' }).click()
-  await expect(accept).toBeEnabled()
+  // An unread topic normally polls every 30 seconds. Recover without a manual retry.
+  await expect(accept).toBeEnabled({ timeout: 6000 })
+  await expect(page.getByText('Error', { exact: true })).toHaveCount(0)
   await page.getByRole('checkbox').last().click()
   await page.getByRole('button', { name: 'Accept 1 card' }).click()
   await expect.poll(() => badges.at(-1)).toBe(1)

@@ -63,9 +63,13 @@ it('replays offline displays after leaving an individual and a group', async () 
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Offline')))
   const queue = new FeedbackQueue(false)
   const group: FeedbackSubject = { type: 'group', topic: 'Examples', members: [subject.version] }
-  queue.watch(subject, vi.fn())()
+  const notify = vi.fn()
+  const leave = queue.watch(subject, notify)
   queue.watch(group, vi.fn())()
-  await vi.waitFor(() => expect(queue.view(subject).status).toBe('Error'))
+  await vi.waitFor(() => expect(notify).toHaveBeenCalled())
+  expect(queue.view(subject).status).toBe('')
+  expect(queue.view(group).status).toBe('')
+  leave()
   const seen: FeedbackSubject[] = []
   vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
     seen.push(JSON.parse(String(init.body)).subject)

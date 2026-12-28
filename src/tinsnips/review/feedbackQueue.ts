@@ -124,7 +124,9 @@ export class FeedbackQueue {
     }
     const rejected = this.rejected.get(key)?.event
     if (rejected) state = applyFeedback(state, rejected)
-    return { ...state, status: this.oversized.has(key) ? 'Feedback too large' : this.failed.has(key) ? 'Error' : dirty ? 'Saving…' : '' }
+    // A failed display read is retried silently. Only unsaved feedback needs a warning.
+    const status = dirty ? (this.failed.has(key) ? 'Error' : 'Saving…') : ''
+    return { ...state, status: this.oversized.has(key) ? 'Feedback too large' : status }
   }
 
   private notify() {

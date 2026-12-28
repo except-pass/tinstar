@@ -644,11 +644,12 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
   })
 
   const [lookAgain, setLookAgain] = useState(0)
+  const retryList = Boolean(!listReady && queueError && !authRefused)
   const hasPreparing = Boolean(liveQueue && preparingCards(liveQueue).length > 0)
   useEffect(() => {
-    if (!queue || initialRead.current !== client) return
-    const reading = Boolean(queue.topicsReading)
-    if (!reading && !listIsFresh.current && (queue.refreshing || (queue.ageMs ?? 0) > 0)) {
+    if ((!queue && !retryList) || initialRead.current !== client) return
+    const reading = Boolean(queue?.topicsReading)
+    if (queue && !retryList && !reading && !listIsFresh.current && (queue.refreshing || (queue.ageMs ?? 0) > 0)) {
       waitRefreshPending.current = true
       void refreshQueue().then(next => {
         waitRefreshPending.current = false
@@ -658,8 +659,8 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       })
       return
     }
-    const unreadTopics = Boolean(queue.topicUnread?.length)
-    const delay = reading ? 400 : queue.refreshing ? REFRESHING_POLL_MS : unreadTopics ? RETRY_MS : hasPreparing ? PREPARING_POLL_MS : IDLE_POLL_MS
+    const unreadTopics = Boolean(queue?.topicUnread?.length)
+    const delay = retryList ? IDLE_POLL_MS : reading ? 400 : queue?.refreshing ? REFRESHING_POLL_MS : unreadTopics ? RETRY_MS : hasPreparing ? PREPARING_POLL_MS : IDLE_POLL_MS
     let currentView = true
     let timer: ReturnType<typeof setTimeout> | null = null
     const schedule = () => {
@@ -678,7 +679,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       }
       const gen = authGen.current
       const read = ++queueRead.current
-      const wait = !reading && (hasPreparing || unreadTopics || queue.refreshing)
+      const wait = !reading && (hasPreparing || unreadTopics || queue?.refreshing)
       const active = wait ? client.loadQueue(undefined, true) : client.loadQueue()
       queueLoadInFlight.current = active
       void active.then(next => {
@@ -713,7 +714,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       if (timer) clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [client, queue, hasPreparing, lookAgain])
+  }, [client, queue, hasPreparing, lookAgain, retryList])
 
   const markHandled = (ids: string[]) => {
     for (const id of ids) forgetCard(id)
