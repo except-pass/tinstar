@@ -77,14 +77,23 @@ async function upload(req: IncomingMessage, dir: string, created: number) {
       }
       await writeFile(join(temp, 'subject.json'), JSON.stringify(parsed), { mode: 0o600 })
     }
-    if (created + voiceDay <= Date.now() || existsSync(dir + '.closed')) return
-    try {
-      await rename(temp, dir)
-      expire(dir, created)
-    } catch (error) {
-      // A nonempty destination belongs to the first successful upload.
-      const code = (error as NodeJS.ErrnoException).code
-      if (code !== 'ENOTEMPTY' && code !== 'EEXIST') throw error
+    for (let attempt = 0; ; attempt++) {
+      if (created + voiceDay <= Date.now() || existsSync(dir + '.closed')) return
+      try {
+        await rename(temp, dir)
+        expire(dir, created)
+        break
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code !== 'ENOTEMPTY' && code !== 'EEXIST') throw error
+        if ((await state(dir)).state !== 'missing') break
+        if (attempt) throw error
+        for (const entry of await readdir(dir, { withFileTypes: true })) {
+          if (entry.isFile() && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(entry.name)) {
+            await rm(join(dir, entry.name), { force: true })
+          }
+        }
+      }
     }
     if (existsSync(dir + '.closed')) await rm(dir, { recursive: true, force: true })
   } finally {
