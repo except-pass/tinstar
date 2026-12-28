@@ -521,19 +521,25 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     setAuthRefused(false)
     setQueue(next)
     const visible = withPending(withTakenOut(withSnipRequests(next, snipRef.current), takenRef.current), currentHiddenIds(), pendingRef.current)
+    const readingTopics = visible.topics.some(group => group.reading)
+      || (!visible.refreshing && visible.topicsReading && visible.topicsReading.done < visible.topicsReading.total)
+    const initial = bulkGroups(visible).length || readingTopics ? 'bulk'
+      : individualCards(visible).length ? 'single'
+        : preparingCards(visible).length || visible.pendingRemakes?.length ? 'prep' : null
+    if (initial) setTab(current => current ?? initial)
     if (open) setFlow(items => refreshFlow(items, open, visible, complete))
   }
 
   const queueRead = useRef(0)
   const queueLoadInFlight = useRef<Promise<QueueAnswer> | null>(null)
-  const reloadQueue = async (onCount?: (count: number) => void) => {
+  const reloadQueue = async (onCount?: (count: number) => void, wait = false) => {
     const gen = authGen.current
     const read = ++queueRead.current
     while (queueLoadInFlight.current) {
       await queueLoadInFlight.current.catch(() => null)
       if (gen !== authGen.current) return null as unknown as QueueAnswer
     }
-    const active = client.loadQueue(onCount)
+    const active = client.loadQueue(onCount, wait)
     queueLoadInFlight.current = active
     let next: QueueAnswer
     try {
@@ -633,7 +639,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
   useEffect(() => {
     if (!queue || initialRead.current !== client) return
     const reading = Boolean(queue.topicsReading && queue.topicsReading.done < queue.topicsReading.total)
-    const firstRead = reading && !queue.cards.length && !queue.topics.some(group => group.cards.length)
+    const firstRead = reading && (!queue.refreshing || !queue.cards.length) && !queue.topics.some(group => group.cards.length)
     const unreadTopics = Boolean(queue.topicUnread?.length)
     const delay = firstRead ? 400 : reading || queue.refreshing ? REFRESHING_POLL_MS : unreadTopics ? RETRY_MS : hasPreparing ? PREPARING_POLL_MS : IDLE_POLL_MS
     let currentView = true
@@ -785,8 +791,6 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
 
     lockedUntilRef.current = Date.now() + ACCEPT_LOCK_MS
     setAcceptLocked(true)
-    // Keep Bulk's completion message visible when the last topic leaves the list.
-    setTab('bulk')
     updateAcceptedThisVisit(true)
     if (lockTimerRef.current) clearTimeout(lockTimerRef.current)
     lockTimerRef.current = setTimeout(() => setAcceptLocked(false), ACCEPT_LOCK_MS)
@@ -1746,7 +1750,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       else setQueueError(message)
     }
     const gen = authGen.current
-    const request = reloadQueue()
+    const request = reloadQueue(undefined, true)
     const read = queueRead.current
     void request.then(next => {
       const stillPending = pendingRef.current.some(item =>
