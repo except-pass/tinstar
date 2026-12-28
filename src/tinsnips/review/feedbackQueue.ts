@@ -2,7 +2,7 @@ import { VoiceQueue } from './voiceQueue'
 import { apiFetch } from '../../apiClient'
 import { TINSNIPS_API_BASE } from '../../shared/tinsnipsApi'
 import {
-  applyFeedback, emptyFeedback, feedbackRequest, feedbackState,
+  applyFeedback, emptyFeedback, legacyFeedbackRequest, feedbackState,
   type FeedbackChange, type FeedbackEvent, type FeedbackState, type FeedbackSubject,
 } from '../../shared/snipFeedback'
 import { newOperationId } from './operationId'
@@ -51,9 +51,14 @@ export class FeedbackQueue {
         if (!key?.startsWith(this.prefix)) continue
         try {
           const record = JSON.parse(localStorage.getItem(key)!)
-          const parsed = feedbackRequest.safeParse(record)
+          const parsed = legacyFeedbackRequest.safeParse(record)
           if (parsed.success && parsed.data.scope === this.scope) {
             const { subject, events: [event] } = parsed.data
+            if (event?.kind === 'transcript') {
+              const { job_id, text, state } = event.payload
+              if (state !== 'deleted' && text?.trim()) this.voice.restore(key, subject, job_id, text)
+              continue
+            }
             this.pending.push({ subject, event, at: record.at, storageId: key.slice(this.prefix.length) })
           }
         } catch { /* A corrupt entry must not strand other cards. */ }
@@ -63,7 +68,7 @@ export class FeedbackQueue {
   }
 
   start() {
-    const stopVoice = 'indexedDB' in globalThis || typeof MediaRecorder !== 'undefined'
+    const stopVoice = this.voice.hasJobs || 'indexedDB' in globalThis || typeof MediaRecorder !== 'undefined'
       ? this.voice.start(this.scope) : undefined
     this.active = true
     window.addEventListener('online', this.flush)

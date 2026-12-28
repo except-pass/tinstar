@@ -100,7 +100,7 @@ const subject = { type: 'summary', version: {
   card_key: 'sample', review_cycle_id: 'cycle', result_version: 'one', packet_version: null, text: 'Shown', clip_sha256: null,
 } } as const
 
-it('ignores old browser transcript events and never returns spoken text', async () => {
+it('ignores empty or deleted legacy events and never returns spoken text', async () => {
   const { call, live } = await setup()
   saveRecording(live.db, subject, 'job', 'Sample')
   const send = (events: unknown[]) => call(phone, 'feedback', { scope: 'live', subject, events })
@@ -117,6 +117,25 @@ it('ignores old browser transcript events and never returns spoken text', async 
   const route = 'voice/' + Date.now() + '-' + crypto.randomUUID()
   expect((await call(phone, route)).ok).toBe(false)
   for (const action of ['cancel', 'retry', 'ack']) expect((await call(phone, route + '/' + action, {})).ok).toBe(false)
+})
+
+it('imports a confirmed legacy comment once and keeps the first complete text', async () => {
+  const { call, live } = await setup()
+  const send = (text: string, state = 'confirmed') => call(phone, 'feedback', {
+    scope: 'live', subject, events: [{ kind: 'transcript', event_id: crypto.randomUUID(), payload: { job_id: 'legacy', state, text } }],
+  })
+  const rows = () => live.db.prepare("SELECT event_id, payload FROM snip_feedback_events WHERE kind='transcript'").all()
+  expect((await send('Sample', 'deleted')).ok).toBe(true)
+  expect(rows().length).toBe(0)
+  for (const text of ['Sample', 'Sample', 'Changed']) {
+    const response = await send(text)
+    expect(response.ok).toBe(true)
+    expect(response.data).not.toHaveProperty('transcript')
+  }
+  expect(rows().length).toBe(1)
+  expect(rows()[0]!.event_id).toBe('voice:legacy')
+  const payload = JSON.parse(String(rows()[0]!.payload))
+  expect(payload.state === 'automatic' && payload.text === 'Sample').toBe(true)
 })
 
 async function recording(separate = false) {

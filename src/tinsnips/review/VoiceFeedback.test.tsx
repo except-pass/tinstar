@@ -123,3 +123,42 @@ it.each([59999, 60000])('starts a %i byte upload before storage completes', size
     expect(new Headers(init.headers).get('X-Voice-Scope')).toBe('isolated')
   } finally { stop() }
 })
+
+it.each(['voice', 'feedback'])('recovers the old %s queue only after a successful retry', async source => {
+  const store = memory()
+  const key = 'tinsnips.feedback.live.old'
+  const draft = 'Sample'
+  if (source === 'voice') await store.put({ id: 'job', subject: first, draft })
+  else localStorage.setItem(key, JSON.stringify({ scope: 'live', subject: first, events: [
+    { kind: 'transcript', event_id: 'old', payload: { state: 'confirmed', job_id: 'job', text: draft } },
+  ] }))
+  const pending = async () => source === 'voice' ? (await store.all()).length : Number(localStorage.getItem(key) !== null)
+  let attempts = 0
+  let saved = 0
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+    if (path.endsWith('/voice')) return Response.json({ data: { enabled: false, failed: 0 } })
+    const reader = new FileReader()
+    const body = await new Promise<string>(resolve => {
+      reader.onload = () => resolve(String(reader.result))
+      reader.readAsText(init.body as Blob)
+    })
+    const { subject, scope, events } = JSON.parse(body)
+    const event = events[0]
+    if (!path.endsWith('/feedback') || scope !== 'live' || subject.version.result_version !== first.version.result_version ||
+        event.kind !== 'transcript' || event.payload.job_id !== 'job' || event.payload.text !== draft) return Response.error()
+    if (++attempts === 1) return new Response(null, { status: 503 })
+    saved++
+    return Response.json({ ok: true, data: {} })
+  })
+  const queue = new FeedbackQueue(false)
+  const stop = queue.voice.start('live', store)
+  try {
+    render(<VoiceWarning queue={queue} />)
+    await screen.findByRole('alert')
+    expect(await pending()).toBe(1)
+    act(() => window.dispatchEvent(new Event('online')))
+    await waitFor(async () => expect(await pending()).toBe(0))
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(saved).toBe(1)
+  } finally { stop() }
+})

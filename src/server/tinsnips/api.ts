@@ -9,8 +9,8 @@ import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { ZodError } from 'zod'
-import { feedbackRequest } from '../../shared/snipFeedback'
-import { saveFeedback } from './feedback'
+import { legacyFeedbackRequest } from '../../shared/snipFeedback'
+import { saveFeedback, saveRecording } from './feedback'
 import { ok, fail } from '../api/envelope'
 import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsStepSchema, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsPlaceAnswerSchema, tinsnipsPlaceRequestSchema, tinsnipsQueueQuerySchema, type TinsnipsHold, type TinsnipsMediaDescriptor, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
@@ -341,16 +341,19 @@ export class TinsnipsApi {
         return ok(res, { history, clips }, { headers })
       }
       if (req.method === 'POST' && route === 'feedback') {
-        const body = JSON.parse(await readBody(req))
-        // Acknowledge edits left in old tabs' queues without saving or echoing them.
-        const hadEvents = Array.isArray(body?.events) && body.events.length > 0
-        if (hadEvents) {
-          body.events = body.events.filter((event: { kind?: string } | null) => event?.kind !== 'transcript')
-        }
-        const { scope, subject, events } = feedbackRequest.parse(body)
+        const { scope, subject, events } = legacyFeedbackRequest.parse(JSON.parse(await readBody(req)))
+        const changes = events.filter(event => event.kind !== 'transcript')
+        const recordings = events.filter(event => event.kind === 'transcript')
+          .map(event => event.payload).filter(payload => payload.state !== 'deleted' && payload.text?.trim())
         const refused = await this.actions.scopes[scope].refuseWrite(req)
-        if (refused && events.length) return fail(res, 'FORBIDDEN', refused, { headers })
-        const state = saveFeedback(this.actions.scopes[scope].store.db, subject, events, !!refused || (hadEvents && !events.length))
+        if (refused && (changes.length || recordings.length)) return fail(res, 'FORBIDDEN', refused, { headers })
+        const db = this.actions.scopes[scope].store.db
+        for (const { job_id, text } of recordings) {
+          // Older edits used independent event IDs. Never overwrite or resurrect an existing job.
+          if (!db.prepare(`SELECT 1 FROM snip_feedback_events WHERE kind='transcript'
+            AND json_extract(payload,'$.job_id')=? LIMIT 1`).get(job_id)) saveRecording(db, subject, job_id, text!)
+        }
+        const state = saveFeedback(db, subject, changes, !!refused || (!!events.length && !changes.length))
         return ok(res, state, { headers })
       }
       const archived = mediaRead && mediaMatch && /^remake-(\d+)$/.exec(mediaMatch[2]!)

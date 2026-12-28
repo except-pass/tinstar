@@ -51,6 +51,13 @@ export const feedbackRequest = z.object({
   subject: feedbackSubject,
   events: z.array(feedbackEvent),
 })
+// Only for draining records written by earlier pages. New feedback has no transcript field.
+export const legacyFeedbackRequest = feedbackRequest.extend({
+  events: z.array(feedbackEvent.or(z.object({
+    kind: z.literal('transcript'),
+    payload: z.object({ job_id: z.string().min(1), text: z.string().optional(), state: z.string().optional() }),
+  }))),
+})
 export const feedbackState = z.object({
   remake: remakeState.optional(), seq: z.number(), rating, ids: z.array(z.string()), text: z.string(),
 })

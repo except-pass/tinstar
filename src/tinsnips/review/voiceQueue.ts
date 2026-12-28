@@ -5,7 +5,9 @@ import { TINSNIPS_API_BASE } from '../../shared/tinsnipsApi'
 export interface VoiceJob {
   id: string
   subject: FeedbackSubject
-  audio: Blob
+  audio?: Blob
+  draft?: string
+  storageKey?: string
   failed?: boolean
 }
 
@@ -41,14 +43,23 @@ async function request(path: string, job?: VoiceJob, scope = 'live') {
     headers.set('X-Voice-Scope', scope)
     headers.set('X-Voice-Subject-Bytes', String(subject.size))
     body = new Blob([subject, job.audio])
+  } else if (job?.draft) {
+    headers.set('Content-Type', 'application/json')
+    const payload = { job_id: job.id, text: job.draft, state: 'automatic' }
+    body = new Blob([JSON.stringify({ scope, subject: job.subject, events: [
+      { kind: 'transcript', event_id: 'voice:' + job.id, payload },
+    ] })])
+    path = '/feedback'
   }
-  const response = await apiFetch(TINSNIPS_API_BASE + '/voice' + path, {
+  const response = await apiFetch(TINSNIPS_API_BASE + path, {
     method: body ? 'POST' : 'GET', body,
     mode: 'same-origin', redirect: 'error', cache: 'no-store',
     headers, signal: AbortSignal.timeout(60000), keepalive: !!body && body.size < 60000,
   })
   if (!response.ok) throw new Error('Speech unavailable')
-  return (await response.json()).data
+  const result = await response.json()
+  if (result.ok === false) throw new Error('Speech unavailable')
+  return result.data
 }
 
 // Lives above the card, so navigation never changes the destination of a result.
@@ -59,6 +70,12 @@ export class VoiceQueue {
   private busy = new Set<string>()
   private store?: ReturnType<typeof voiceStore>
   private scope = 'live'
+
+  get hasJobs() { return this.jobs.size > 0 }
+
+  restore(storageKey: string, subject: FeedbackSubject, id: string, draft: string) {
+    this.jobs.set(storageKey, { id, subject, draft, storageKey })
+  }
 
   get failed() {
     return this.serverFailed || [...this.jobs.values()].some(job => job.failed)
@@ -82,7 +99,7 @@ export class VoiceQueue {
     this.store = store
     let active = true
     const poll = () => {
-      void request('').then(data => {
+      void request('/voice').then(data => {
         if (!active) return
         this.enabled = data.enabled
         this.serverFailed = data.failed > 0
@@ -95,7 +112,7 @@ export class VoiceQueue {
       if (!active) return
       for (const job of jobs) {
         // Older pages also stored entries for jobs already handed to the server.
-        if (!job.audio) void store.remove(job.id).catch(() => {})
+        if (!job.audio && !job.draft?.trim()) void store.remove(job.id).catch(() => {})
         else if (!this.jobs.has(job.id)) this.jobs.set(job.id, job)
       }
       this.notify()
@@ -126,21 +143,23 @@ export class VoiceQueue {
   }
 
   private async upload(job: VoiceJob) {
-    this.busy.add(job.id)
+    const key = job.storageKey ?? job.id
+    this.busy.add(key)
     try {
-      await request('/' + job.id, job, this.scope)
-      this.jobs.delete(job.id)
-      void this.store?.remove(job.id).catch(() => { /* Replays use the same ID. */ })
+      await request('/voice/' + job.id, job, this.scope)
+      this.jobs.delete(key)
+      if (job.storageKey) localStorage.removeItem(job.storageKey)
+      else void this.store?.remove(job.id).catch(() => { /* Replays use the same ID. */ })
     } catch {
       // Move a failed job behind the others so it cannot block later recordings.
-      this.jobs.delete(job.id)
-      this.jobs.set(job.id, job)
+      this.jobs.delete(key)
+      this.jobs.set(key, job)
       if (!job.failed) {
         job.failed = true
-        void this.store?.put(job).catch(() => {})
+        if (!job.storageKey) void this.store?.put(job).catch(() => {})
       }
     } finally {
-      this.busy.delete(job.id)
+      this.busy.delete(key)
       this.notify()
     }
   }
