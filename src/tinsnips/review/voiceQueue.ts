@@ -1,6 +1,6 @@
 import { apiFetch } from '../../apiClient'
 import type { FeedbackSubject } from '../../shared/snipFeedback'
-import { voiceDay, type VoiceResult } from '../../shared/snipVoice'
+import type { VoiceResult } from '../../shared/snipVoice'
 import { TINSNIPS_API_BASE } from '../../shared/tinsnipsApi'
 
 export interface VoiceJob {
@@ -50,21 +50,22 @@ export function voiceStore(scope: string) {
   }
 }
 
-async function request(path: string, job?: VoiceJob, signal = AbortSignal.timeout(60000)) {
+async function request(path: string, job?: VoiceJob, signal = AbortSignal.timeout(60000), scope = 'live') {
   // A subject can contain a whole group of summaries, too large for HTTP headers.
   const headers = new Headers({ 'X-Tinstar-UI': '1' })
   let body: Blob | undefined
   if (job?.audio) {
     const subject = new Blob([JSON.stringify(job.subject)])
+    headers.set('X-Voice-Scope', scope)
     headers.set('X-Voice-Subject-Bytes', String(subject.size))
     body = new Blob([subject, job.audio])
   }
   const response = await apiFetch(TINSNIPS_API_BASE + '/voice' + path, {
     method: body || job?.action ? 'POST' : 'GET', body,
     mode: 'same-origin', redirect: 'error', cache: 'no-store',
-    headers, signal,
+    headers, signal, keepalive: !!body && body.size < 60000,
   })
-  if (response.status === 413) return { state: 'failed' }
+  if (response.status === 413) return { state: 'rejected' }
   if (!response.ok) throw new Error('Speech unavailable')
   return (await response.json()).data
 }
@@ -75,10 +76,18 @@ export class VoiceQueue {
   enabled = false
   storageError = false
   private store?: ReturnType<typeof voiceStore>
-  private edited = new WeakSet<VoiceJob>()
+  private scope = 'live'
+  private queued = new WeakSet<VoiceJob>()
+  subjects = new Map<string, FeedbackSubject>()
+
+  constructor(private feedback: {
+    collect: (job: VoiceJob, saved: () => void) => void
+    refresh: (subject: FeedbackSubject) => Promise<void>
+  }) {}
+
   private unsaved = new WeakMap<VoiceJob, Pick<VoiceJob, 'id' | 'revision'> | undefined>()
   private busy = new Map<string, AbortController>()
-  private uploading = false
+  private uploading = 0
   private listeners = new Set<() => void>()
   private revision = 0
 
@@ -87,12 +96,13 @@ export class VoiceQueue {
     return () => { this.listeners.delete(listener) }
   }
   snapshot = () => this.revision
-  private notify() {
+  notify() {
     this.revision++
     this.listeners.forEach(listener => listener())
   }
 
   start(scope: string, store = voiceStore(scope)) {
+    this.scope = scope
     this.store = store
     let active = true
     const discover = () => {
@@ -130,14 +140,6 @@ export class VoiceQueue {
     this.notify()
   }
 
-  confirmationRevision(job: VoiceJob, confirmedAt: number) {
-    return this.edited.has(job) ? confirmedAt : job.draftRevision ?? 0
-  }
-
-  isCurrent(job: VoiceJob) {
-    return this.change(job, job, true)
-  }
-
   private async change(previous: VoiceJob | undefined, next: VoiceJob | undefined, checkOnly = false) {
     const id = (previous ?? next!).id
     if (this.jobs.find(item => item.id === id) !== previous) return false
@@ -165,7 +167,7 @@ export class VoiceQueue {
       }
       this.warn()
       if (next && previous === next && this.jobs.includes(next) && !baseline()) {
-        return checkOnly || next.action === 'cancel' || next.action === 'retry'
+        return checkOnly || !!next.action
       }
     }
     return false
@@ -173,29 +175,40 @@ export class VoiceQueue {
 
   record(subject: FeedbackSubject, audio: Blob, started: number) {
     const job = { subject, id: started + '-' + crypto.randomUUID(), audio }
-    void this.change(undefined, job).then(this.tick)
+    void this.change(undefined, job)
+    void this.sync(job)
   }
 
-  cancel(job: VoiceJob) {
+  async cancel(job: VoiceJob) {
+    if (!await this.change(job, { id: job.id, subject: job.subject, action: 'cancel' })) return false
     this.busy.get(job.id)?.abort()
-    void this.change(job, { id: job.id, subject: job.subject, action: 'cancel' }).then(this.tick)
+    this.tick()
+    return true
   }
 
   retry(job: VoiceJob) {
     void this.change(job, { ...job, failed: false, action: job.audio ? undefined : 'retry' }).then(this.tick)
   }
 
-  edit(job: VoiceJob, draft: string) {
-    const next = { ...job, draft, draftRevision: (job.draftRevision ?? 0) + 1 }
-    this.edited.add(next)
-    void this.change(job, next)
+  private async collect(job: VoiceJob) {
+    if (this.queued.has(job) || !job.draft?.trim()) return
+    this.queued.add(job)
+    if (!await this.change(job, job, true)) {
+      this.queued.delete(job)
+      return
+    }
+    this.subjects.set(JSON.stringify(job.subject), job.subject)
+    this.feedback.collect(job, () => {
+      // Legacy jobs may still have a server draft. Only acknowledge a durable save.
+      void this.change(job, { id: job.id, subject: job.subject, action: 'ack' }).then(this.tick)
+    })
   }
 
   private tick = () => {
     for (const job of this.jobs) {
-      if ((job.audio || job.failed) && Date.now() >= Number(job.id.slice(0, 13)) + voiceDay) {
-        this.cancel(job)
-      } else if (!this.busy.has(job.id) && !job.failed && (job.action || job.draft === undefined)) {
+      if (job.draft !== undefined) {
+        void this.collect(job)
+      } else if (!this.busy.has(job.id) && !job.failed) {
         // Leave connections available for Accept during an offline backlog.
         if (job.action !== 'cancel' && (this.busy.size >= 2 || (this.uploading && job.audio))) continue
         void this.sync(job)
@@ -207,27 +220,31 @@ export class VoiceQueue {
     const controller = new AbortController()
     const timer = window.setTimeout(() => controller.abort(), 60000)
     this.busy.set(job.id, controller)
-    if (job.audio) this.uploading = true
+    if (job.audio) this.uploading++
     try {
-      // Acknowledge only after the draft transaction has committed.
+      // Do not send a superseded action from another tab.
       if (job.action && !await this.change(job, job)) return
-      const result: VoiceResult = await request('/' + job.id + (job.action ? '/' + job.action : ''), job, controller.signal)
+      const result: VoiceResult = await request('/' + job.id + (job.action ? '/' + job.action : ''), job, controller.signal, this.scope)
       if (!this.jobs.includes(job)) return
-      if (job.action === 'cancel' || result.state === 'expired') {
-        if (job.action === 'ack') {
-          const next = { ...job, action: undefined }
-          if (this.edited.has(job)) this.edited.add(next)
-          await this.change(job, next)
-        } else await this.change(job, undefined)
-      } else if (result.state === 'ready') {
-        await this.change(job, { id: job.id, subject: job.subject, draft: result.text, action: 'ack' })
+      if (job.action === 'cancel' || job.action === 'ack' || result.state === 'expired') {
+        await this.change(job, undefined)
+      } else if (result.state === 'saved') {
+        await this.feedback.refresh(job.subject)
+        this.subjects.set(JSON.stringify(job.subject), job.subject)
+        await this.change(job, undefined)
+      } else if (result.state === 'ready' || result.state === 'silent') {
+        const next = { id: job.id, subject: job.subject, draft: result.state === 'ready' ? result.text : '' }
+        await this.change(job, next)
+        if (this.jobs.includes(next)) void this.collect(next)
       } else if (result.state !== 'waiting' || job.audio || job.action) {
-        await this.change(job, { id: job.id, subject: job.subject, failed: result.state !== 'waiting' })
+        // A rejected upload still needs its local audio for a retry.
+        await this.change(job, { id: job.id, subject: job.subject, failed: result.state !== 'waiting',
+          audio: result.state === 'rejected' ? job.audio : undefined })
       }
     } catch { /* Busy or offline. Retry with the same ID and body. */ }
     finally {
       window.clearTimeout(timer)
-      if (job.audio) this.uploading = false
+      if (job.audio) this.uploading--
       this.busy.delete(job.id)
       if (this.jobs.some(item => item.id === job.id && item !== job && (item.action === 'cancel' || (job.action !== 'ack' && item.action === 'ack')))) this.tick()
     }
