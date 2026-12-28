@@ -822,6 +822,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     void client.makeSnip({
       cardId: entry.cardId,
       reviewCycleId: entry.reviewCycleId,
+      snipVersion: entry.snipVersion,
       resultVersion: entry.resultVersion || undefined,
       packetVersion: entry.packetVersion || undefined,
       operationId: entry.operationId,
@@ -1460,6 +1461,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       cardId: decision.item.id,
       reviewCycleId: decision.item.reviewCycleId,
       textVersion: decision.item.textVersion,
+      snipVersion: decision.item.snipVersion,
       resultVersion: decision.item.resultVersion,
       verdictAt: decision.item.verdictAt,
       commentMarks: decision.item.commentMarks,
@@ -2203,6 +2205,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             cardUrl: detail.cardLink.url,
             destination: detail.destination,
             reviewCycleId: detail.reviewCycleId,
+            snipVersion: detail.snipVersion,
             resultVersion: detail.resultVersion,
             packetVersion: detail.packetVersion,
             liveActionAllowed: current?.liveActionAllowed,

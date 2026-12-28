@@ -1,3 +1,6 @@
+import { records } from '../dataset'
+import { sha } from '../corpus'
+import { snipVersionId } from '../../../shared/snipVersion'
 import { createServer } from 'node:http'
 import { mkdirSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -167,6 +170,8 @@ async function setupPlaceEnv(packets: ReviewPacket[], existingRoot?: string, hol
   const close = async () => {
     server.closeAllConnections()
     await new Promise<void>(resolve => server.close(() => resolve()))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    await api.corpus.settle()
     liveStore.close()
     isolatedStore.close()
   }
@@ -556,7 +561,7 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       expect(initial.manual_snips).toBe(true)
       const first = initial.cards[0]!
       const body = {
-        scope: 'live', operation_id: 'manual-snip-901', card_key: packet.card_key,
+        scope: 'live', operation_id: 'manual-snip-901', snip_version: first.snip_version, card_key: packet.card_key,
         review_cycle_id: packet.review_cycle_id, result_version: first.result_version, packet_version: packet.packet_version,
       }
       if (withClip) {
@@ -581,7 +586,7 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       await checkPending()
       expect(tinsnipsSnipOkSchema.parse((await env.ownerCall('snip', body)).json).data).toEqual(request)
 
-      const placed = await env.placeCall({ ...placement, line: 'Reserve now shows percent' })
+      const placed = await env.placeCall({ ...placement, attempt_id: 'writer-attempt', line: 'Reserve now shows percent' })
       const resultAt = tinsnipsPlaceOkSchema.parse(placed.json).data.logged_at
       if (withClip) {
         const dir = join(env.root, 'prepared-clips')
@@ -592,12 +597,25 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
           result_at: resultAt, video: 'reserve.mp4', captions: 'reserve.vtt',
         }))
       }
+      await env.api.corpus.sweep(env.liveStore)
+      const captured = records(env.api.corpus)
+      const event = captured.find(r => r.stage === 'placement' && r.at === resultAt)!
+      expect(event.parent).toBe('writer-attempt')
+      expect(event.payload.request).toBe(request.operation_id)
+      expect(first.snip_version).toMatch(/^[a-f0-9]{64}$/)
+      expect(captured.find(r => r.stage === 'make_snip')?.version).toBe(first.snip_version)
+      expect(env.api.corpus.health.generationMissing).toBe(1)
+      if (withClip) expect(captured.find(r => r.parent === event.id)?.assets[0]?.hash).toBe(sha('mp4-bytes'))
       const finished = await queue()
       expect(finished.topics).toEqual([])
       expect(env.liveStore.listPreparingSnips()).toEqual([])
       const detail = tinsnipsCardOkSchema.parse((await env.ownerCall('card/DEMO-901?scope=live')).json).data
       expect(finished.cards[0]).toMatchObject({ has_clip: withClip, line: 'Reserve now shows percent' })
       expect(detail.review_line).toBe('Reserve now shows percent')
+      expect(detail.snip_version).toBe(withClip ? 'unknown' : snipVersionId({ card_key: packet.card_key, review_cycle_id: packet.review_cycle_id,
+        packet_version: packet.packet_version, result_version: detail.result_version!, text: 'Reserve now shows percent',
+        clip_sha256: null }))
+      expect(finished.cards[0]?.snip_version).toBe(detail.snip_version)
       for (const row of [finished.cards[0], detail]) {
         expect(row).toMatchObject({
           bucket: 'needs_input', eligible: false, snip_state: withClip ? 'ready' : null,
@@ -1299,4 +1317,75 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       await env.close()
     }
   })
+})
+
+it('uses placement authorization and immutable IDs for agent capture', async () => {
+  const env = await setupPlaceEnv([makeInventedPacket()])
+  try {
+    const post = (body: unknown, token?: string) => fetch(env.base + 'corpus', {
+      method: 'POST', headers: token ? { Authorization: 'Bearer ' + token } : {}, body: JSON.stringify(body),
+    })
+    const entry = { schema: 1, id: 'writer', card: 'sample', stage: 'writing', kind: 'attempt',
+      at: '2026-01-01T00:00:00Z', outcome: 'partial', payload: { raw: 'draft' } }
+    expect((await post(entry)).ok).toBe(false)
+    expect((await post(entry, env.token)).status).toBe(200)
+    expect((await post(entry, env.token)).status).toBe(200)
+    expect((await post({ ...entry, payload: { raw: 'changed' } }, env.token)).status).toBe(409)
+  } finally { await env.close() }
+})
+
+it('journals cleaned placement fields without changing the live verdict', async () => {
+  const env = await setupPlaceEnv([makeInventedPacket()])
+  try {
+    const secret = 'TINSTAR_INSTALL_TOKEN=' + 'a'.repeat(40)
+    const result = await env.placeCall({ card_key: 'DEMO-901', read_at: '2026-12-27T10:10:00Z',
+      place: 'bulk', topic: 'Battery', line: secret, attempt_id: secret, destination: 'Done' })
+    expect(result.status).toBe(200)
+    expect(env.liveStore.latestIntakeVerdictForCard('DEMO-901')?.line).toBe(secret)
+    const rows = env.liveStore.db.prepare('SELECT * FROM placement_history').all()
+    expect(rows).toHaveLength(1)
+    expect(JSON.stringify(rows)).not.toContain('a'.repeat(40))
+    const event = JSON.parse(String(rows[0]!.payload))
+    expect(event.payload.final.line).toContain('omitted')
+    expect(event.payload).not.toHaveProperty('packet')
+    expect(event.payload.final).not.toHaveProperty('comments_read')
+    await env.api.corpus.sweep(env.liveStore)
+    expect(records(env.api.corpus)[0]?.parent).toBe(event.parent)
+  } finally { await env.close() }
+})
+
+it('uses a worker digest and the displayed prepared title when the line is absent', async () => {
+  const packet = makeInventedPacket()
+  const env = await setupPlaceEnv([packet])
+  const worker = env.api.corpus.start(env.liveStore)
+  try {
+    const placed = await env.placeCall({ card_key: packet.card_key, read_at: '2026-12-27T10:10:00Z',
+      place: 'individual', asked_for: 'Reserve', got: 'Percent', looking_at: 'Tile', more: 'Checked',
+      doubt: 'Check wrapping', destination: 'Done' })
+    const result_at = tinsnipsPlaceOkSchema.parse(placed.json).data.logged_at
+    const dir = join(env.root, 'prepared-clips')
+    mkdirSync(dir, { recursive: true })
+    const path = join(dir, 'reserve.mp4')
+    await writeFile(path, 'video')
+    await writeFile(join(dir, 'reserve.vtt'), 'WEBVTT')
+    const manifest = (title: string) => writeFile(join(dir, packet.card_key + '.json'),
+      JSON.stringify({ result_at, title, video: 'reserve.mp4', captions: 'reserve.vtt' }))
+    await manifest('Reserve')
+    expect(env.liveStore.clipDigest?.(path)).toBeUndefined()
+    await vi.waitFor(() => expect(env.liveStore.clipDigest?.(path)).toBe(sha('video')), { timeout: 10000 })
+    for (const title of ['Reserve', 'Updated reserve']) {
+      await manifest(title)
+      const queue = tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live&wait=1')).json).data
+      const detail = tinsnipsCardOkSchema.parse((await env.ownerCall('card/DEMO-901?scope=live&wait=1')).json).data
+      const expected = snipVersionId({ card_key: packet.card_key, review_cycle_id: packet.review_cycle_id,
+        packet_version: packet.packet_version, result_version: detail.result_version!, text: title, clip_sha256: sha('video') })
+      expect(detail.snip_version).toBe(expected)
+      expect(queue.cards[0]?.snip_version).toBe(expected)
+    }
+    await writeFile(path, 'replacement')
+    expect(env.liveStore.clipDigest?.(path)).toBeUndefined()
+  } finally {
+    worker.kill()
+    await env.close()
+  }
 })

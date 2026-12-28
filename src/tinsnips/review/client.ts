@@ -4,6 +4,7 @@ export interface SkipInput {
   cardId: string
   reviewCycleId: string
   textVersion?: string
+  snipVersion?: string
   resultVersion?: string
   verdictAt?: string | null
   commentMarks?: CardAnswer['card']['commentMarks']
@@ -16,6 +17,7 @@ export interface SkipInput {
 export interface MakeSnipInput {
   cardId: string
   reviewCycleId: string
+  snipVersion?: string
   resultVersion?: string
   packetVersion?: string | null
   operationId: string
@@ -27,6 +29,7 @@ export interface ApproveIntent {
 }
 
 export interface ApproveItem {
+  snipVersion?: string
   resultVersion?: string
   textVersion?: string
   commentMarks?: CardAnswer['card']['commentMarks']

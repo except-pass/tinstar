@@ -1,3 +1,4 @@
+import { cardDisplayTitle } from '../../shared/snipText'
 import type { QueueAnswer, QueueCard, SnipState, TopicCard } from './types'
 
 export interface SnipRequestEntry {
@@ -7,6 +8,7 @@ export interface SnipRequestEntry {
   cardUrl: string | null
   destination: string | null
   reviewCycleId: string
+  snipVersion?: string
   resultVersion: string
   packetVersion: string
   operationId: string
@@ -67,6 +69,7 @@ export function snipEntryFromTopic(card: TopicCard, operationId: string, topic?:
     cardUrl: card.cardUrl,
     destination: card.destination,
     reviewCycleId: card.reviewCycleId ?? '',
+    snipVersion: card.snipVersion,
     resultVersion: card.resultVersion ?? '',
     packetVersion: card.packetVersion ?? '',
     operationId,
@@ -85,12 +88,13 @@ export function snipEntryFromCard(card: {
   cardUrl?: string | null
   destination: string | null
   reviewCycleId?: string | null
+  snipVersion?: string
   resultVersion?: string
   packetVersion: string | null
   liveActionAllowed?: boolean
   area?: string
 }, operationId: string): SnipRequestEntry {
-  const displayTitle = card.line?.trim() || card.preparedTitle?.trim() || card.title
+  const displayTitle = cardDisplayTitle(card)
   return {
     cardId: card.id,
     title: displayTitle,
@@ -98,6 +102,7 @@ export function snipEntryFromCard(card: {
     cardUrl: card.cardUrl ?? null,
     destination: card.destination,
     reviewCycleId: card.reviewCycleId ?? '',
+    snipVersion: card.snipVersion,
     resultVersion: card.resultVersion ?? '',
     packetVersion: card.packetVersion ?? '',
     operationId,
@@ -173,6 +178,7 @@ export function withSnipRequests(answer: QueueAnswer, requests: Record<string, S
       batchEligible: false,
       poster: null,
       reviewCycleId: req.reviewCycleId || null,
+      snipVersion: req.snipVersion,
       resultVersion: req.resultVersion || undefined,
       packetVersion: req.packetVersion || null,
       liveActionAllowed: req.liveActionAllowed,

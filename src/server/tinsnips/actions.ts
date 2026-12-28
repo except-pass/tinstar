@@ -215,7 +215,7 @@ export class Actions {
         operation_id: request.operation_id,
         requested_at: now(),
         state: hasClip ? 'ready' : 'preparing',
-      })
+      }, request)
       if (saved.state === 'preparing' && scope.hasClipPlanner === false) {
         // Asking for a Snip brings a previously deferred card back into review.
         const skip = scope.store.skip(target.key, raw.review_cycle_id, raw.packet_version)
@@ -689,19 +689,19 @@ export class Actions {
           const row = snapshot.data.cards.find(card => card.card_key === ref.card_key)
           if (row && (Boolean(row.snip_state) || this.snipBatchBlocked(scope, ref.card_key, row.review_cycle_id))) {
             this.logRefusal('snip_requested', ref.card_key)
-            refused.push({ card_key: ref.card_key, card_title: row.card_title, reason: `${ref.card_key}: A Snip was requested for this card.` })
+            refused.push({ card_key: ref.card_key, snip_version: ref.snip_version, card_title: row.card_title, reason: `${ref.card_key}: A Snip was requested for this card.` })
             continue
           }
           if (row && (row.read_status !== 'found' || !row.packet_version || typeof row.review_cycle_id !== 'string' || !row.build_revision)) {
             this.logRefusal('snapshot_row_unread', ref.card_key)
             unreadKeys.add(ref.card_key)
-            refused.push({ card_key: ref.card_key, card_title: row.card_title, reason: unread })
+            refused.push({ card_key: ref.card_key, snip_version: ref.snip_version, card_title: row.card_title, reason: unread })
             continue
           }
           // One card that is gone or changed is named in the result. The others go on.
           if (!listed || !row || !row.topic) {
             this.logRefusal('topic_row_missing', ref.card_key)
-            refused.push({ card_key: ref.card_key, card_title: row?.card_title ?? ref.card_key, reason: topicMissing })
+            refused.push({ card_key: ref.card_key, snip_version: ref.snip_version, card_title: row?.card_title ?? ref.card_key, reason: topicMissing })
             continue
           }
           const snapshotDiff = ref.packet_version !== row.packet_version ? 'snapshot_packet_version_changed'
@@ -712,11 +712,11 @@ export class Actions {
             : null
           if (snapshotDiff) {
             this.logRefusal(snapshotDiff, ref.card_key)
-            refused.push({ card_key: ref.card_key, card_title: row.card_title, reason: topicChanged })
+            refused.push({ card_key: ref.card_key, snip_version: ref.snip_version, card_title: row.card_title, reason: topicChanged })
             continue
           }
           const destination = listed.destination
-          items.push({ comment_marks: listed.comment_marks ?? row.comment_marks, text_version: listed.text_version ?? row.text_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at ?? null,
+          items.push({ comment_marks: listed.comment_marks ?? row.comment_marks, text_version: listed.text_version ?? row.text_version, snip_version: ref.snip_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at ?? null,
             approval_text: null, open_text: null, question: row.owner_question ?? null, review_cycle_id: row.review_cycle_id, packet_version: row.packet_version, contract_version: row.contract_version,
             build_revision: row.build_revision, verdict_currency: row.verdict_currency, destination, skip_path: row.skip_path,
             verb: destination === 'Done' ? 'Accept Final' : 'Accept Review', topic: row.topic, line: listed.line })
@@ -734,7 +734,7 @@ export class Actions {
           }
           const rejectBatchItem = (reason: string, isUnread = false) => {
             if (isUnread) unreadKeys.add(ref.card_key)
-            refused.push({ card_key: ref.card_key, card_title: row?.card_title ?? ref.card_key, reason })
+            refused.push({ card_key: ref.card_key, snip_version: ref.snip_version, card_title: row?.card_title ?? ref.card_key, reason })
           }
           try {
             if (row) await this.assertLiveCard(scope, row.card_key)
@@ -787,7 +787,7 @@ export class Actions {
             }
             throw new Conflict(changed)
           }
-          const candidate = { comment_marks: row.comment_marks!, text_version: row.text_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at,
+          const candidate = { comment_marks: row.comment_marks!, text_version: row.text_version, snip_version: ref.snip_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at,
             approval_text: row.approval_text, open_text: row.open_text ?? null, question: row.owner_question ?? null, hold: row.hold ?? null, review_cycle_id: row.review_cycle_id!, packet_version: row.packet_version!,
             contract_version: row.contract_version === null || typeof row.contract_version === 'string' ? row.contract_version : null,
             build_revision: row.build_revision!, verdict_currency: row.verdict_currency, destination: destination!, skip_path: row.skip_path,

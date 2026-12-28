@@ -1,3 +1,4 @@
+import { recorded, sources, step } from '../capture'
 import { createHash } from 'node:crypto'
 import { closeSync, createWriteStream, mkdirSync, openSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -1178,6 +1179,7 @@ export async function runClipJobForCard(input: {
       workDir,
       clipJobs: input.clipJobs,
     })
+    sources({ packet, facts, verdict, media, textByMediaId }, Object.fromEntries(downloaded))
     const plannerImages = sampledVisuals.map(v => v.image)
 
     let plannerModel = model
@@ -1186,7 +1188,7 @@ export async function runClipJobForCard(input: {
         packet, verdict, cardKind, media, probes, textByMediaId, facts, sampledVisuals, extraWordNote,
       })
       if (input.invokePlanner) {
-        const planned = await input.invokePlanner({
+        const planned = await recorded('snip_plan', input.invokePlanner)({
           cardKey: packet.card_key,
           prompt,
           schema: CLIP_PLAN_JSON_SCHEMA as unknown as Record<string, unknown>,
@@ -1326,7 +1328,7 @@ export async function runClipJobForCard(input: {
       })
       const verifyImages = citedVisuals.map(v => v.image)
       if (input.invokeVerifier) {
-        const res = await input.invokeVerifier({
+        const res = await recorded('clip_verify', input.invokeVerifier)({
           cardKey: packet.card_key,
           prompt: verifyPrompt,
           schema: CLIP_VERIFY_JSON_SCHEMA as unknown as Record<string, unknown>,
@@ -1466,6 +1468,7 @@ export async function runClipJobForCard(input: {
     for (const spoken of speechItems) {
       const vPath = join(voiceDir, `${createHash('sha256').update(`pass4\n${spoken}`).digest('hex').slice(0, 16)}.wav`)
       const secs = await speak(spoken, vPath)
+      step('speech', { spoken, seconds: secs }, secs ? { voice: vPath } : {}, undefined, secs ? 'success' : 'failure')
       if (secs === null || !(secs > 0)) {
         return {
           ok: false,
@@ -1748,6 +1751,7 @@ export async function runClipJobForCard(input: {
       blocks,
     }
 
+    step('render', { chapter, storyboard: finalKept, transcript: speechItems }, { clip: clipOutPath, poster: posterOutPath })
     chapters.saveMadeClip({
       cardKey: packet.card_key,
       packetVersion: packet.packet_version,

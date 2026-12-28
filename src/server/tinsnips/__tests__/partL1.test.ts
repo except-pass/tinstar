@@ -1,3 +1,6 @@
+import { Corpus } from '../corpus'
+import { captureJob } from '../capture'
+import { records } from '../dataset'
 import { SnapshotKeeper } from '../snapshot'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
@@ -399,7 +402,8 @@ describe('Part L1 server, result and proof fixes', () => {
       proof.cleanup()
     }
     let planned: string[] = []
-    await runClipJobForCard({
+    const corpus = new Corpus(dir)
+    await captureJob(corpus, packet, () => runClipJobForCard({
       source, target, packet, verdict, secondLook: makeSecondLook(packet, verdict), cardKind: 'visual', dir, clipJobs,
       chapters: new ChapterService({ dir }), resultVersion: 'sample',
       invokePlanner: async ({ images }) => {
@@ -407,7 +411,13 @@ describe('Part L1 server, result and proof fixes', () => {
         return { output: { kind: 'before_after', title: 'Save', sentences: [], missing_proof: 'No plan' },
           tokens: { input: 1, output: 1, total: 2 } }
       },
-    })
+    }))
+    await corpus.sweep()
+    const plan = records(corpus).find(r => r.stage === 'snip_plan')!
+    expect(plan.payload.raw).toBeUndefined()
+    expect(plan.payload.partial).toBe(true)
+    expect(plan.payload.parsed).toMatchObject({ missing_proof: 'No plan' })
+    expect(plan.assets.some(a => a.role === 'image-0')).toBe(true)
     expect(planned).toContain('att-cur')
     expect(planned.length).toBeLessThanOrEqual(12)
   }, 30000)

@@ -1,3 +1,4 @@
+import { cardDisplayTitle, supplied } from '../../shared/snipText'
 import { ownerOnlyCriterion } from '../../shared/ownerReservation'
 import type { FindingState, ReviewFinding, ReviewPacket } from '../../shared/reviewPacket'
 import type {
@@ -24,12 +25,6 @@ function mediaState(status: TinsnipsMediaStatus | undefined, access?: 'available
   if (status === 'stale') return 'stale'
   if (status === 'inaccessible' || access === 'inaccessible') return 'closed'
   return 'available'
-}
-
-// Missing fields in older packets can carry a literal placeholder.
-function supplied(value?: string | null): string | null {
-  const text = value?.replace(/\bno-criteria\b/gi, 'unstated checks').trim()
-  return text && !/^(?:Not recorded(?: · Not recorded)*|The card states no (?:criteria|checks)\.?)$/i.test(text) ? text : null
 }
 
 function recorded(value: string | null | undefined, fallback: string): string {
@@ -60,6 +55,7 @@ function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     reviewCycleId: card.review_cycle_id,
     packetVersion: card.packet_version,
     textVersion: card.text_version,
+    snipVersion: card.snip_version,
     resultVersion: card.result_version,
     verdictAt: card.verdict_at ?? null,
     ownerQuestion: card.owner_question ?? null,
@@ -82,13 +78,14 @@ function mapTopicCard(card: TinsnipsTopicCard) {
   return {
     id: card.card_key,
     title: card.title,
-    line: card.line,
+    line: cardDisplayTitle({ line: card.line, title: card.title }),
     destination: card.destination,
     cardUrl: card.card_url,
     liveActionAllowed: card.live_action_allowed !== false,
     reviewCycleId: card.review_cycle_id,
     packetVersion: card.packet_version,
     textVersion: card.text_version,
+    snipVersion: card.snip_version,
     resultVersion: card.result_version,
     commentMarks: card.comment_marks,
     verdictAt: card.verdict_at ?? null,
@@ -98,9 +95,10 @@ function mapTopicCard(card: TinsnipsTopicCard) {
 
 export function mapQueueAnswer(answer: TinsnipsQueueAnswer): QueueAnswer {
   const cards = answer.cards.map(mapQueueCard)
+  const topics = (answer.topics ?? []).map(group => ({ name: group.name, cards: group.cards.map(mapTopicCard), reading: group.reading }))
   const topicLines = new Map<string, string>()
-  for (const group of answer.topics ?? []) {
-    for (const card of group.cards) topicLines.set(card.card_key, card.line)
+  for (const group of topics) {
+    for (const card of group.cards) topicLines.set(card.id, card.line)
   }
   for (const card of cards) {
     const line = topicLines.get(card.id)
@@ -138,7 +136,7 @@ export function mapQueueAnswer(answer: TinsnipsQueueAnswer): QueueAnswer {
       gathering: answer.counts.gathering,
     },
     cards,
-    topics: (answer.topics ?? []).map(group => ({ name: group.name, cards: group.cards.map(mapTopicCard), reading: group.reading })),
+    topics,
   }
 }
 
@@ -312,9 +310,8 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   const detail: CardDetail = {
     id: packet.card_key,
     topicName: (answer as { topic_label?: string | null }).topic_label ?? null,
-    line: supplied(typeof (verdict as { line?: unknown } | null)?.line === 'string'
-      ? (verdict as { line: string }).line
-      : (answer as { review_line?: string | null }).review_line ?? null),
+    line: supplied((answer as { review_line?: string | null }).review_line ??
+      verdict?.line),
     gathering: answer.bucket === 'gathering',
     fromCard: supplied(context?.from_card),
     area: answer.area ?? recorded(context?.area, 'Not recorded'),
@@ -448,6 +445,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     packetVersion: packet.packet_version,
     stale: answer.verdict_currency === 'stale',
     textVersion: answer.text_version,
+    snipVersion: answer.snip_version,
     resultVersion: answer.result_version,
     commentMarks: answer.comment_marks ?? packet.comment_marks,
     revision: JSON.stringify([packet.review_cycle_id, packet.packet_version, answer.text_version, answer.result_version, answer.verdict?.logged_at, answer.verdict_currency, answer.verdict_stale_reason]),

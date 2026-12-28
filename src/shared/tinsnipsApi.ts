@@ -104,6 +104,7 @@ export const tinsnipsQueueCardSchema = z.object({
   question_incomplete: z.boolean().optional(),
   verdict_at: nullableText.optional(),
   text_version: nonEmptyText.optional(),
+  snip_version: z.string().optional(),
   result_version: shortLabel.optional(),
   owner_question: nullableText.optional(),
   owner_reserved: z.boolean().optional(),
@@ -195,6 +196,7 @@ export const tinsnipsTopicCardSchema = z.object({
   card_url: nullableText,
   packet_version: shortLabel.nullable(),
   text_version: nonEmptyText.optional(),
+  snip_version: z.string().optional(),
   result_version: shortLabel.optional(),
   comment_marks: z.array(commentMarkSchema).optional(),
   verdict_at: nullableText.optional(),
@@ -394,6 +396,7 @@ export type TinsnipsCheck = z.infer<typeof tinsnipsCheckSchema>
 export const tinsnipsCardAnswerSchema = z.object({
   text_version: nonEmptyText.optional(),
   comment_marks: z.array(commentMarkSchema).optional(),
+  snip_version: z.string().optional(),
   result_version: shortLabel.optional(),
   area: z.string().trim().max(256).optional(),
   schema: z.literal(TINSNIPS_API_SCHEMA),
@@ -477,6 +480,7 @@ export const tinsnipsSelectionPurposeSchema = z.enum(['single', 'batch', 'topic'
 export type TinsnipsSelectionPurpose = z.infer<typeof tinsnipsSelectionPurposeSchema>
 
 export const tinsnipsSelectionItemRefSchema = z.object({
+  snip_version: z.string().optional(),
   result_version: shortLabel.optional(),
   text_version: nonEmptyText.optional(),
   comment_marks: z.array(commentMarkSchema).optional(),
@@ -517,7 +521,7 @@ export const tinsnipsSelectionAnswerSchema = batchSelectionSchema.extend({
     destination: shortLabel,
   }).passthrough()),
   /** Cards of a topic that were gone or changed. The others can still be accepted. */
-  refused: z.array(z.object({ card_key: shortLabel, card_title: nonEmptyText, reason: nonEmptyText })).optional(),
+  refused: z.array(z.object({ card_key: shortLabel, snip_version: z.string().optional(), card_title: nonEmptyText, reason: nonEmptyText })).optional(),
 }).passthrough()
 export type TinsnipsSelectionAnswer = z.infer<typeof tinsnipsSelectionAnswerSchema>
 
@@ -538,6 +542,7 @@ export const tinsnipsSkipRequestSchema = z.object({
   text_version: nonEmptyText.optional(),
   /** Null for a finished card, which has no Inspector result. */
   verdict_at: shortLabel.nullable().optional(),
+  snip_version: z.string().optional(),
   result_version: shortLabel.optional(),
   comment_marks: z.array(commentMarkSchema).optional(),
   reason: z.string().min(1).max(12000).nullable().optional().default(null),
@@ -622,6 +627,7 @@ export const tinsnipsSnipRequestSchema = z.object({
   scope: tinsnipsScopeSchema,
   card_key: shortLabel,
   review_cycle_id: shortLabel.nullable().optional(),
+  snip_version: z.string().optional(),
   result_version: shortLabel.optional(),
   packet_version: shortLabel.nullable().optional(),
 }).passthrough()
@@ -659,6 +665,7 @@ const blankToNull = <T extends z.ZodTypeAny>(schema: T) =>
   z.preprocess(value => (typeof value === 'string' && !value.trim() ? null : value), schema.nullable().optional().default(null))
 
 export const tinsnipsPlaceRequestSchema = z.object({
+  attempt_id: z.string().optional(),
   card_key: shortLabel,
   read_at: blankToNull(isoDateTime),
   place: tinsnipsPlaceSchema,
@@ -708,6 +715,7 @@ export const tinsnipsTokenCountsSchema = z.object({
 })
 
 export const tinsnipsClipUsageAnswerSchema = z.object({
+  corpus: z.object({ generationMissing: z.number(), attempts: z.number(), events: z.number(), outbox: z.number(), lastFailure: z.string() }).optional(),
   day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   limit: z.number().int().min(0),
   used: z.number().int().min(0),

@@ -1,3 +1,4 @@
+import { recorded } from './capture'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -409,7 +410,7 @@ export async function runSecondLook(input: {
 
   const slImages = citedImages(input.packet, input.verdict, input.images ?? options.images)
   const raw = options.invokeModel
-    ? await options.invokeModel({
+    ? await recorded('second_look', options.invokeModel)({
       model,
       prompt,
       schema,
