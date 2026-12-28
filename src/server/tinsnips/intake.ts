@@ -807,7 +807,6 @@ export class IntakeWorker {
       let rawVerdict!: IntakeVerdictShape
       let changedMidRun = false
       const tooLong = new Error(TOO_LONG_FOLLOW_UP_REASON)
-      const needsShortReading = new Error('Short reading required')
       let shortReading = false
       const pullCache = new Map<string, Promise<PullReadbackResult>>()
       try {
@@ -833,10 +832,7 @@ export class IntakeWorker {
             shortReading: isShort,
           })
         const checkMaterial = (current: ReviewPacket) => {
-          const size = measureWithMode(current, shortReading)
-          if (size > ceiling) {
-            throw shortReading ? tooLong : needsShortReading
-          }
+          if (measureWithMode(current, shortReading) > ceiling) throw tooLong
         }
         if (measureWithMode(packet, false) > ceiling) {
           shortReading = true
@@ -871,11 +867,11 @@ export class IntakeWorker {
             this.store.recordAiUsage({ day: recAt.slice(0, 10), cardKey: job.card_key, kind: 'inspector', tokens: usage, recordedAt: recAt })
           },
         }
-        const runFirstLook = async (isShort: boolean) => {
+        const runFirstLook = async () => {
           let seenCallbacks = 0
           const raw = await inspectFn(this.source, target, packet, {
             ...inspectOpts,
-            shortReading: isShort,
+            shortReading,
             onModelUsage: usage => {
               seenCallbacks++
               inspectOpts.onModelUsage?.(usage)
@@ -887,19 +883,16 @@ export class IntakeWorker {
           }
           return raw
         }
-        const runFirstWithShortFallback = async () => {
-          try {
-            return await runFirstLook(shortReading)
-          } catch (err) {
-            if (err !== needsShortReading || shortReading) throw err
-            shortReading = true
-            if (measureWithMode(packet, true) > ceiling) throw tooLong
-            return await runFirstLook(true)
-          }
+        try {
+          rawVerdict = await runFirstLook()
+        } catch (err) {
+          if (err !== tooLong || started || shortReading) throw err
+          shortReading = true
+          checkMaterial(packet)
+          rawVerdict = await runFirstLook()
         }
-        rawVerdict = await runFirstWithShortFallback()
         if (!hasRequiredModelFields(rawVerdict)) {
-          rawVerdict = await runFirstWithShortFallback()
+          rawVerdict = await runFirstLook()
           if (!hasRequiredModelFields(rawVerdict)) {
             throw new Error('Model response omitted required topic, card_kind, or 20-word line.')
           }

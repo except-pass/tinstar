@@ -12,7 +12,7 @@ import type { RawWorkComment } from '../../inspector/reviewer/types'
 import type { JiraWork } from '../../reconciliation/jiraWork'
 import { TinsnipsApi } from '../api'
 import { evaluateBulkRule } from '../bulkRule'
-import { IntakeWorker, TOO_LONG_FOLLOW_UP_REASON } from '../intake'
+import { IntakeWorker, measureFirstCheckReviewMaterialChars, TOO_LONG_FOLLOW_UP_REASON } from '../intake'
 import type { SecondLookResult } from '../secondLook'
 import { MemoryCardSource, type CardSource } from '../source'
 import { TinsnipsStore, intakeVersionKey } from '../store'
@@ -697,6 +697,49 @@ describe('short reading for cards over the ceiling', () => {
     expect(reads).toBe(2)
     await start()
     expect(reads).toBe(2)
+  })
+
+  it('sets aside an oversized expanded plan without restarting the first judgment', async () => {
+    const packet = makePacket()
+    const description = 'Keep the audit log after a retry.'
+    const initialSize = measureFirstCheckReviewMaterialChars({ packet, cardDescription: description })
+    const root = makeRoot({ tinsnips: { intake: true, review_size_ceiling: initialSize + 100 } })
+    const store = new TinsnipsStore(join(root, 'expanded.sqlite'))
+    stores.push(store)
+    const source: CardSource = new MemoryCardSource('live', [packet])
+    source.reviewerInput = async ({ id, key }) => ({ record: { card: { id, key, description } }, deps: {} })
+    let judgments = 0
+    let secondLooks = 0
+    const worker = new IntakeWorker(source, store, {
+      root,
+      invokeInspector: async () => {
+        judgments++
+        const draft = makeModelDraft(['AC-01'], 'proof')
+        return {
+          ...draft,
+          findings: [{ ...draft.findings[0]!, state: 'fail', disclosed: 'defect', note: 'Retry throws.' }],
+          proposed_action: 'return',
+          omitted_criteria_caught: ['OMITTED-01: ' + description],
+          omitted_sources: [{
+            criterion_id: 'OMITTED-01', location: 'description', quote: description,
+            decision_number: null, comment_id: null,
+          }],
+        }
+      },
+      invokeSecondLook: async () => { secondLooks++; throw new Error('Unexpected second look') },
+    })
+    try {
+      worker.observeListed((await source.listReviewCards()).targets)
+      await worker.waitForIdle()
+      expect(judgments).toBe(1)
+      expect(secondLooks).toBe(0)
+      expect(store.nextHourlySlotAt(1)).not.toBeNull()
+      expect(store.intakeVerdict(intakeVersionKey(packet))).toBeNull()
+      expect(store.followUps()).toMatchObject([{ kind: 'too_long', reason: TOO_LONG_FOLLOW_UP_REASON }])
+    } finally {
+      worker.stop()
+      await worker.waitForIdle()
+    }
   })
 
   it('(d) sets a card aside with unchanged too_long reason, 0 model calls, and 0 hourly slots when short reading is still over ceiling', async () => {
