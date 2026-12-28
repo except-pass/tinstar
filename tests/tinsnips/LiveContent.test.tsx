@@ -101,6 +101,7 @@ it('shows Narrated Snip or Written review in Individual without thumbnails', asy
   queue.sample = false
   const first = queue.cards.find(card => card.group === 'needs_input')!
   first.hasClip = true
+  first.hasRemarks = true
   const second = queue.cards.find(card => card.group === 'recommended')!
   second.hasClip = false
   vi.spyOn(client, 'loadQueue').mockResolvedValue(queue)
@@ -108,6 +109,7 @@ it('shows Narrated Snip or Written review in Individual without thumbnails', asy
   const view = render(<TinSnipsApp client={client} />)
   fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
   expect(await screen.findByText(first.title)).toBeInTheDocument()
+  expect(screen.getByText('Additional remarks')).toBeVisible()
   expect(view.container.querySelector('.thumb')).toBeNull()
   expect(screen.getByText(`${first.id} · Narrated Snip`)).toBeInTheDocument()
   expect(screen.getByText(`${second.id} · Written review`)).toBeInTheDocument()

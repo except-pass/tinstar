@@ -573,7 +573,10 @@ export function DetailView({
           <p className="subtitle fallback-line">{card.fallbackLine.trim()}</p>
         ) : null}
         {!fromTopic && card.secondLookRemark?.trim() ? (
-          <p className="subtitle second-look-remark">Second check remark: {card.secondLookRemark.trim()}</p>
+          <section className="second-look-remark">
+            <h3>Additional findings from the checks (not acceptance criteria)</h3>
+            {card.secondLookRemark.split('\n').map((line, index) => <p className="subtitle" key={index}>{line}</p>)}
+          </section>
         ) : null}
         {card.finding.reservedQuestion && <p className="owner-question">{card.finding.reservedQuestion}</p>}
         {card.ownerNote ? (

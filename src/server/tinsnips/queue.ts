@@ -712,6 +712,7 @@ export async function buildQueueAnswer(input: {
         : ranked.decision?.question ?? packet?.recommendation.remaining_question ?? readReason,
       approval_text: ranked.approvalText,
       open_text: fallbackLine ?? (intakeRule?.bucket === 'individual' ? intakeRule.openText : ranked.openText),
+      has_remarks: intakeRule?.bucket === 'individual' && Boolean(intakeRule.secondLookRemark),
       owner_question: intakeRule?.bucket === 'individual' ? intakeRule.ownerQuestion : ranked.decision?.question ?? null,
       ...(packet && ownerOnlyCriterion(verdict, packet.plan, ranked.decision)
         ? { owner_reserved: true } : {}),

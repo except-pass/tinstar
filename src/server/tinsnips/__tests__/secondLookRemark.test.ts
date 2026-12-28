@@ -49,6 +49,7 @@ function makePacket(overrides: Partial<ReviewPacket> = {}): ReviewPacket {
     plan: [
       {
         criterion_id: 'AC-01',
+        source_kind: 'listed' as const,
         outcome: { given: 'Log uploaded', when: 'Check runs', expect: 'Shows calibrated status', fails_if: 'Status stays unknown' },
         method: 'independent_check',
         setup: { environment: 'isolated', role: 'inspector', data: 'sample', equipment: 'read-only', steps: ['Check log'] },
@@ -195,12 +196,84 @@ function invokeApi(api: TinsnipsApi, method: string, path: string, body?: unknow
 }
 
 describe('Second look side remarks stay in Individual and never hide or enter Bulk', () => {
+  it.each(['gathering', 'return', 'accept'] as const)('judges only written criteria when additional points lead to %s', action => {
+    const packet = makePacket()
+    const own = packet.plan[0]!
+    packet.plan.push({ ...own, criterion_id: 'AC-02', source_kind: 'contract' })
+    packet.findings.push({ ...packet.findings[0]!, criterion_id: 'AC-02' })
+    const verdict = makeVerdict(packet)
+    const extra = (criterion_id: string, expect: string) => ({
+      ...own, criterion_id, source_kind: 'inspector_found' as const, outcome: { ...own.outcome, expect },
+    })
+    const extras = [extra('F1', 'Print the log'), extra('F2', 'Export the log'), extra('F3', 'Sort the log')]
+    verdict.plan = [...packet.plan, ...extras]
+    const detail = 'The preview was blank. '.repeat(24).trim()
+    const findings = [
+      ...packet.findings,
+      { ...packet.findings[0]!, criterion_id: 'F1', state: 'fail', note: detail },
+      { ...packet.findings[0]!, criterion_id: 'F2', state: 'unknown', note: 'No file.' },
+      { ...packet.findings[0]!, criterion_id: 'F3' },
+    ]
+    verdict.findings = findings
+    verdict.recommendation = { ...packet.recommendation, action, eligible: false, destination: action === 'return' ? 'Queued' : null,
+      unmet_criterion_ids: ['F1', 'F2'], blockers: ['Printing failed.'] }
+    const secondLook = makeSecondLook(packet, verdict, { concerns: ['The export\nwas not shown.', detail] })
+    secondLook.criteria.push({ criterion_id: 'F2', confirmed: false, note: 'Could not export.' },
+      { criterion_id: 'F3', confirmed: false, note: 'Order is unclear.' })
+    const input = { packet, verdict, secondLook, readStatus: 'found' as const, readComplete: true, hold: null, skip: null, snipState: null }
+    expect(evaluateBulkRule(input)).toMatchObject({
+      bucket: 'individual', eligible: false, destination: 'Done', followUp: null,
+      secondLookRemark: [
+        'Print the log — fail — ' + detail + ' — The second check did not confirm this point.',
+        'Export the log — unknown — No file. — Could not export.',
+        'Sort the log — Order is unclear.',
+        'The export was not shown.', detail,
+      ].join('\n'),
+    })
+    packet.evidence_requests.push({
+      card_key: packet.card_key, review_cycle_id: packet.review_cycle_id,
+      request_id: 'proof', state: 'open', requested_at: packet.assembled_at, result: null, text: 'Show the current log.',
+    })
+    expect(evaluateBulkRule(input)).toMatchObject({ bucket: 'follow_up', followUp: { kind: 'missing_proof' } })
+    packet.evidence_requests = []
+    secondLook.criteria[0]!.confirmed = false
+    expect(evaluateBulkRule(input)).toMatchObject({ bucket: 'follow_up', followUp: { kind: 'disagreement' } })
+    secondLook.criteria[0]!.confirmed = true
+    verdict.recommendation.unmet_criterion_ids.push('AC-02')
+    expect(evaluateBulkRule(input).bucket).toBe('follow_up')
+    verdict.findings = [...packet.findings, ...extras.map(item => ({ ...packet.findings[0]!, criterion_id: item.criterion_id }))]
+    secondLook.criteria = [...packet.plan, ...extras].map(item => ({ criterion_id: item.criterion_id, confirmed: true, note: 'OK' }))
+    secondLook.concerns = []
+    packet.findings[1]!.state = 'fail'
+    expect(evaluateBulkRule(input)).toMatchObject({ bucket: 'follow_up', followUp: { kind: 'fault' } })
+    packet.findings[1]!.state = 'pass'
+    verdict.recommendation = packet.recommendation
+    expect(evaluateBulkRule(input).bucket).toBe('bulk')
+    expect(evaluateBulkRule({ ...input, priorSnipRequested: true }).bucket).toBe('individual')
+  })
+
+  it('includes the draft note and gap for an unpromoted omission', () => {
+    const packet = makePacket()
+    const verdict = makeVerdict(packet)
+    verdict.omitted_criteria_caught = ['OMITTED-01: Print the log']
+    verdict.model_draft = { findings: [{
+      criterion_id: 'OMITTED-01', state: 'unknown', note: 'No preview.', remaining_gap: 'Show a printed page.',
+    }] }
+    expect(evaluateBulkRule({
+      packet, verdict, secondLook: makeSecondLook(packet, verdict),
+      readStatus: 'found', readComplete: true, hold: null, skip: null, snipState: null,
+    })).toMatchObject({
+      bucket: 'individual',
+      secondLookRemark: 'Print the log — unknown — No preview. — Show a printed page. — The second check did not confirm this point.',
+    })
+  })
+
   it('separates side remarks in secondLookPassed and classifies them as individual in evaluateBulkRule', () => {
     const packet = makePacket()
     const verdict = makeVerdict(packet)
 
     const detail = 'Older attachment details. '.repeat(12).trim()
-    const remark = `The current log is readable. I could not verify the older attachment. ${detail}`
+    const remark = `The current log is readable. I could not verify the older attachment.\n${detail}`
     const remarkSecondLook = makeSecondLook(packet, verdict, {
       concerns: ['The current log is readable.\nI could not verify the older attachment.', detail],
     })
@@ -225,16 +298,15 @@ describe('Second look side remarks stay in Individual and never hide or enter Bu
       followUp: null,
     })
 
-    // Unsupported summary line still goes to follow_up (concern).
+    const concern = `Summary claims extra retry behavior. ${detail}`
     const unsupportedLineSecondLook = makeSecondLook(packet, verdict, {
       line_supported: false,
-      line_concern: 'Summary claims extra retry behavior.',
+      line_concern: concern,
       concerns: ['Older attachment unreadable.'],
     })
     expect(secondLookPassed(packet, verdict, unsupportedLineSecondLook)).toEqual({
-      ok: false,
-      kind: 'concern',
-      reason: 'Summary claims extra retry behavior.',
+      ok: true,
+      remark: `${concern}\nOlder attachment unreadable.`,
     })
     expect(evaluateBulkRule({
       packet,
@@ -246,13 +318,15 @@ describe('Second look side remarks stay in Individual and never hide or enter Bu
       skip: null,
       snipState: null,
     })).toMatchObject({
-      bucket: 'follow_up',
+      bucket: 'individual',
       eligible: false,
-      followUp: { kind: 'concern' },
+      secondLookRemark: `${concern}\nOlder attachment unreadable.`,
+      followUp: null,
     })
 
     // Unconfirmed criterion still goes to follow_up (disagreement).
     const unconfirmedSecondLook = makeSecondLook(packet, verdict, {
+      ...unsupportedLineSecondLook,
       criteria: [{ criterion_id: 'AC-01', confirmed: false, note: 'Missing proof.' }],
       concerns: ['Side note.'],
     })
@@ -305,7 +379,18 @@ describe('Second look side remarks stay in Individual and never hide or enter Bu
     const api = new TinsnipsApi(source, new MemoryCardSource('isolated', []), store, dir, isoStore, undefined, {
       whois: async () => ({ Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } }),
       intake: {
-        runInspector: async (_src, _target, packet) => makeVerdict(packet),
+        runInspector: async (_src, _target, packet) => {
+          const verdict = makeVerdict(packet)
+          if (packet.card_key === pktRemark.card_key) {
+            const point = packet.plan[0]!
+            verdict.plan = [...packet.plan, { ...point, criterion_id: 'F1', source_kind: 'inspector_found',
+              outcome: { ...point.outcome, expect: 'Print the log' } }]
+            verdict.findings = [...packet.findings, { ...packet.findings[0]!, criterion_id: 'F1', state: 'fail', note: 'Blank page.' }]
+            verdict.recommendation = { ...packet.recommendation, action: 'return', eligible: false, destination: 'Queued',
+              remaining_question: 'Please fix the blank print preview.', unmet_criterion_ids: ['F1'] }
+          }
+          return verdict
+        },
         invokeSecondLook: async ({ cardKey }) => ({
           criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'Confirmed in cal.log.' }],
           line_supported: cardKey === 'DEMO-850',
@@ -320,44 +405,49 @@ describe('Second look side remarks stay in Individual and never hide or enter Bu
     await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')
     await api.intake!.waitForIdle()
 
-    const tracked = store.latestIntakeVerdictForCard(pktRemark.card_key)!
-    expect(store.hasOpenFollowUpForVersion(tracked.card_key, tracked.version_key)).toBe(false)
-    store.saveFollowUp({
-      card_key: tracked.card_key,
-      version_key: tracked.version_key,
-      review_cycle_id: tracked.review_cycle_id,
-      packet_version: tracked.packet_version,
-      kind: 'concern',
-      reason: 'Could not verify the older attachment note.',
-      recorded_at: tracked.logged_at,
-    })
-    expect(store.hasOpenFollowUpForVersion(tracked.card_key, tracked.version_key)).toBe(true)
-    expect(await api.intake!.syncObservedTargets()).toBe(0)
-    expect(store.hasOpenFollowUpForVersion(tracked.card_key, tracked.version_key)).toBe(false)
+    for (const packet of [pktRemark, pktBadLine]) {
+      const tracked = store.latestIntakeVerdictForCard(packet.card_key)!
+      expect(store.hasOpenFollowUpForVersion(tracked.card_key, tracked.version_key)).toBe(false)
+      store.saveFollowUp({
+        card_key: tracked.card_key,
+        version_key: tracked.version_key,
+        review_cycle_id: tracked.review_cycle_id,
+        packet_version: tracked.packet_version,
+        kind: 'concern',
+        reason: tracked.second_look!.line_concern ?? 'Could not verify the older attachment note.',
+        recorded_at: tracked.logged_at,
+      })
+      expect(store.hasOpenFollowUpForVersion(tracked.card_key, tracked.version_key)).toBe(true)
+      expect(await api.intake!.syncObservedTargets()).toBe(0)
+      expect(store.hasOpenFollowUpForVersion(tracked.card_key, tracked.version_key)).toBe(false)
+    }
 
-    // Only DEMO-851 (unsupported line) opens a concern follow-up; DEMO-850 does not.
     const followUpsRes = await invokeApi(api, 'GET', '/api/tinsnips/follow-ups?scope=live')
     expect(followUpsRes.status).toBe(200)
     const followItems = (followUpsRes.json.data as { items: Array<{ card_key: string; kind: string }> }).items
-    expect(followItems.map(item => `${item.card_key}:${item.kind}`)).toEqual(['DEMO-851:concern'])
+    expect(followItems).toEqual([])
 
-    // Queue shows DEMO-850 in Individual (needs_input), never in Bulk topics, and hides DEMO-851.
     const qRes = await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')
     expect(qRes.status).toBe(200)
     const q = qRes.json.data as TinsnipsQueueAnswer
     expect(q.topics ?? []).toEqual([])
-    expect(q.cards.map(c => c.card_key)).toEqual(['DEMO-850'])
-    const row = q.cards[0]!
+    expect(q.cards.map(c => c.card_key).sort()).toEqual(['DEMO-850', 'DEMO-851'])
+    expect(q.cards.find(c => c.card_key === 'DEMO-851')).toMatchObject({ bucket: 'needs_input', eligible: false })
+    const summaryCard = await invokeApi(api, 'GET', '/api/tinsnips/card/DEMO-851?scope=live')
+    expect(summaryCard.json.data).toMatchObject({ second_look_remark: 'Summary claims behavior not shown in cal.log.' })
+    const row = q.cards.find(c => c.card_key === 'DEMO-850')!
     expect(row.bucket).toBe('needs_input')
     expect(row.eligible).toBe(false)
     expect(row.topic).toBeNull()
+    expect(row.has_remarks).toBe(true)
 
     // Card detail carries second_look_remark.
     const cardRes = await invokeApi(api, 'GET', '/api/tinsnips/card/DEMO-850?scope=live')
     expect(cardRes.status).toBe(200)
     const cardAnswer = cardRes.json.data as TinsnipsCardAnswer
-    expect(cardAnswer.second_look_remark).toBe('Could not verify the older attachment note. Extra detail here. Another concern.')
+    expect(cardAnswer.second_look_remark).toBe('Print the log — fail — Blank page. — The second check did not confirm this point.\nCould not verify the older attachment note. Extra detail here.\nAnother concern.')
     expect(cardAnswer.bucket).toBe('needs_input')
+    expect(cardAnswer.decision?.question).toBe(row.owner_question)
     expect(cardAnswer.eligible).toBe(false)
 
     // Bulk (batch and topic) selection must refuse DEMO-850.

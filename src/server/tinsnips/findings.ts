@@ -20,6 +20,13 @@ const list = <T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, value: unknown): T
     return parsed.success ? [parsed.data] : []
   })
 
+export function inspectorFindings(verdict: ReviewerVerdictRef, names: Map<string, string>) {
+  const confirmed = list(findingSchema, verdict.findings)
+  const draft = list(findingSchema, (verdict.model_draft as { findings?: unknown } | undefined)?.findings)
+    .filter(item => names.has(item.criterion_id) && !confirmed.some(other => other.criterion_id === item.criterion_id))
+  return { confirmed, draft }
+}
+
 function proofLink(id: string, urls: Map<string, string>, media: TinsnipsMediaDescriptor[]): TinsnipsCheck['links'][number] {
   const [, kind, rest] = /^(?:opened-)?(comment|att|text-attachment|image|pr|run|job-log|commit|card)-(.+)$/.exec(id) ?? []
   const [, repo, number] = /^([^/]+\/.+)-(\w+)$/.exec(rest ?? '') ?? []
@@ -44,9 +51,7 @@ export function inspectorChecks(packet: ReviewPacket, verdict: ReviewerVerdictRe
     ...list(z.string(), verdict.omitted_criteria_caught).map(text => /^([^:\s]+):\s*(.+)$/s.exec(text)).filter(match => match !== null).map(match => [match[1]!, match[2]!] as const),
     ...list(z.object({ criterion_id: z.string(), outcome: z.object({ expect: z.string() }) }), verdict.plan).map(item => [item.criterion_id, item.outcome.expect] as const),
   ])
-  const confirmed = list(findingSchema, verdict.findings)
-  const draft = list(findingSchema, (verdict.model_draft as { findings?: unknown } | undefined)?.findings)
-    .filter(item => names.has(item.criterion_id) && !confirmed.some(other => other.criterion_id === item.criterion_id))
+  const { confirmed, draft } = inspectorFindings(verdict, names)
   const check = (item: Finding, own: boolean): TinsnipsCheck => ({
     criterion_id: item.criterion_id,
     on_card: packet.plan.some(criterion => criterion.criterion_id === item.criterion_id),

@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import {
-  NO_CRITERIA_ID, planCriterionSchema, reviewerVerdictCurrency, reviewFindingSchema,
+  planCriterionSchema, reviewerVerdictCurrency, reviewFindingSchema,
   type ReviewFinding, type ReviewPacket, type ReviewerVerdictRef,
 } from '../../shared/reviewPacket'
 import { ownerOnlyCriterion } from '../../shared/ownerReservation'
@@ -17,14 +17,17 @@ export interface SecondLookCriterionConfirmation {
   criteria: Array<{ criterion_id: string; confirmed: boolean }>
 }
 
-/** Rejects duplicate or contradictory second-look rows; returns entries only when every criterion appears once. */
+export function isOwnCriterion(item: ReviewPacket['plan'][number]) {
+  return item.source_kind === 'contract' || item.source_kind === 'listed'
+}
+
+/** A duplicate invalidates confirmation for that point alone. */
 export function indexUniqueSecondLookCriteria<T extends { criterion_id: string; confirmed: boolean }>(
   criteria: ReadonlyArray<T>,
-): Map<string, T> | null {
-  const byId = new Map<string, T>()
+): Map<string, T | null> {
+  const byId = new Map<string, T | null>()
   for (const entry of criteria) {
-    if (byId.has(entry.criterion_id)) return null
-    byId.set(entry.criterion_id, entry)
+    byId.set(entry.criterion_id, byId.has(entry.criterion_id) ? null : entry)
   }
   return byId
 }
@@ -68,7 +71,7 @@ export function reportedFailClearedByBothLooks(
     return false
   }
   const byId = indexUniqueSecondLookCriteria(secondLook.criteria)
-  return Boolean(byId?.get(criterionId)?.confirmed === true)
+  return byId.get(criterionId)?.confirmed === true
 }
 
 export function effectivePacketFindings(
@@ -98,8 +101,8 @@ export function effectivePacketFindings(
 }
 
 /**
- * The criteria of a current result, when it covers every criterion of the card. Inspector works them
- * out itself for a card without a written list. Null when the result has no such plan.
+ * Keep the card's own wording and reservations. A result must cover every explicit criterion.
+ * Points supplied only by the check can never add acceptance criteria.
  */
 export function inspectorPlan(
   card: ReviewPacket,
@@ -108,12 +111,11 @@ export function inspectorPlan(
 ): Pick<ReviewPacket, 'plan' | 'findings'> | null {
   const parsed = inspectorPlanSchema.safeParse(verdict?.plan)
   if (!parsed.success || !Array.isArray(verdict?.findings)) return null
-  const own = card.plan.filter(item => item.criterion_id !== NO_CRITERIA_ID)
-  if (parsed.data.some(item => item.criterion_id === NO_CRITERIA_ID)
-    || own.some(item => !parsed.data.some(other => other.criterion_id === item.criterion_id))) return null
+  const own = card.plan.filter(isOwnCriterion)
+  if (own.some(item => !parsed.data.some(other => other.criterion_id === item.criterion_id))) return null
   const given = verdict.findings as Array<{ criterion_id?: unknown } | null>
-  // The card's own wording and reservations stay.
-  const plan = parsed.data.map(item => own.find(other => other.criterion_id === item.criterion_id) ?? item)
+  const plan = [...card.plan, ...parsed.data.filter(item => !card.plan.some(other => other.criterion_id === item.criterion_id))
+    .map(item => isOwnCriterion(item) ? { ...item, source_kind: 'inspector_found' as const } : item)]
   const findings = plan.map(({ criterion_id }): ReviewFinding => {
     const original = card.findings.find(item => item.criterion_id === criterion_id)
     if (original && closed.includes(original.state) && !reportedFailClearedByBothLooks(card, verdict, secondLook, criterion_id)) {
@@ -127,7 +129,7 @@ export function inspectorPlan(
 }
 
 /**
- * Whether Inspector proved every point of this card itself. It checked the files behind each point
+ * Whether Inspector recommends approval and proved the card's explicit criteria. It checked the files behind each point
  * when it wrote the result, so the page does not need to have them again.
  */
 export function inspectorProvedAll(
@@ -155,11 +157,9 @@ export function reviewDecision(verdict: ReviewerVerdictRef | null, plan?: Review
   return ownerDecision({ ...verdict, open_question: [question.replace(/\s+/g, ' '), ...details].join('\n') })
 }
 
-export function inspectorProofComplete(
+export function proofForFinding(
   packet: ReviewPacket, verdict: ReviewerVerdictRef, secondLook?: SecondLookCriterionConfirmation | null,
-): boolean {
-  const plan = inspectorPlan(packet, verdict, secondLook)
-  const packetFindings = effectivePacketFindings(packet, verdict, secondLook)
+) {
   const maybeOpened = (verdict as { opened_evidence?: ReviewPacket['evidence'] }).opened_evidence
   const openedEvidence = Array.isArray(maybeOpened) ? maybeOpened : []
   const evById = new Map([...packet.evidence, ...openedEvidence].map(item => [item.evidence_id, item]))
@@ -170,8 +170,8 @@ export function inspectorProofComplete(
     && secondLook.verdict_logged_at === verdict.logged_at,
   )
   const uniqueSecondLook = secondLook ? indexUniqueSecondLookCriteria(secondLook.criteria) : null
-  if (secondLook && !uniqueSecondLook) return false
-  const evidenceSupportsCriterion = (finding: ReviewFinding): boolean => {
+  return (finding: ReviewFinding): boolean => {
+    if (finding.state !== 'pass' || finding.basis !== 'independent' || !Array.isArray(finding.evidence_ids)) return false
     let hasUsable = false
     for (const id of finding.evidence_ids) {
       const ev = evById.get(id)
@@ -192,12 +192,24 @@ export function inspectorProofComplete(
     }
     return hasUsable
   }
-  const ownerOnly = ownerOnlyCriterion(verdict, packet.plan, reviewDecision(verdict, packet.plan))
-  return plan !== null && plan.plan.length === packet.plan.length
-    && plan.plan.every(item => item.owner_reserved === null || item.criterion_id === ownerOnly)
-    && [...plan.findings, ...packetFindings, ...(verdict.findings as ReviewFinding[])].every(item =>
-      (item?.state === 'pass' && item.basis === 'independent' && Array.isArray(item.evidence_ids) && item.evidence_ids.length > 0
-        && evidenceSupportsCriterion(item))
-      || (item?.state === 'unknown' && ownerOnly !== null && item.criterion_id === ownerOnly))
+}
+
+export function inspectorProofComplete(
+  packet: ReviewPacket, verdict: ReviewerVerdictRef, secondLook?: SecondLookCriterionConfirmation | null,
+): boolean {
+  const plan = inspectorPlan(packet, verdict, secondLook)
+  const own = packet.plan.filter(isOwnCriterion)
+  if (!plan || !own.length) return false
+  const ownerOnly = ownerOnlyCriterion(verdict, own, reviewDecision(verdict, own))
+  const proved = proofForFinding(packet, verdict, secondLook)
+  const confirmations = secondLook && indexUniqueSecondLookCriteria(secondLook.criteria)
+  const ownIds = new Set(own.map(item => item.criterion_id))
+  const findings = [...plan.findings, ...effectivePacketFindings(packet, verdict, secondLook), ...(verdict.findings as ReviewFinding[])]
+  return own.every(({ criterion_id, owner_reserved }) => {
+    const entry = confirmations?.get(criterion_id)
+    if (criterion_id === ownerOnly) return entry !== null
+    return owner_reserved === null && (!confirmations || entry?.confirmed)
+  }) && findings.every(item => !ownIds.has(item?.criterion_id) || proved(item)
+      || (item.criterion_id === ownerOnly && item.state === 'unknown'))
     && packet.evidence_requests.every(item => item.state === 'answered')
 }

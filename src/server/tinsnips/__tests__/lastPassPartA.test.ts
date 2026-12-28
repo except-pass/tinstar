@@ -49,6 +49,7 @@ function makePacket(overrides: Partial<ReviewPacket> = {}): ReviewPacket {
     plan: [
       {
         criterion_id: 'AC-01',
+        source_kind: 'listed' as const,
         outcome: { given: 'Door opens', when: 'Counter increments', expect: 'Lamp turns green and count increments', fails_if: 'Lamp stays dark' },
         method: 'independent_check',
         setup: { environment: 'isolated', role: 'inspector', data: 'sample', equipment: 'read-only', steps: ['Run check'] },
@@ -384,6 +385,7 @@ describe('Last pass Part A: good cards reach Bulk and proof is shared cleanly', 
       plan: [
         {
           criterion_id: 'AC-01',
+          source_kind: 'listed' as const,
           outcome: { given: 'Script runs', when: 'Door opens', expect: 'Counter increments cleanly', fails_if: 'No count' },
           method: 'independent_check',
           setup: { environment: 'isolated', role: 'inspector', data: 'sample', equipment: 'read-only', steps: ['Run script'] },
@@ -394,6 +396,7 @@ describe('Last pass Part A: good cards reach Bulk and proof is shared cleanly', 
         },
         {
           criterion_id: 'AC-02',
+          source_kind: 'listed' as const,
           outcome: { given: 'Door page open', when: 'Lamp updates', expect: 'Lamp shows green in recording and button label matches', fails_if: 'Wrong color' },
           method: 'independent_check',
           setup: { environment: 'isolated', role: 'inspector', data: 'sample', equipment: 'read-only', steps: ['Watch frames'] },
