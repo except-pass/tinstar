@@ -136,3 +136,34 @@ it('keeps a complete dated snapshot on transient errors, then retries', async ()
   await screen.findByRole('button', { name: 'Refresh report' })
   expect(screen.queryByText(/Stale snapshot/)).toBeNull()
 })
+
+it('keeps the selected destination and inventory on a revision conflict', async () => {
+  const request = vi.fn().mockResolvedValueOnce(Response.json({ ok: true, data: { report: fixture } }))
+    .mockResolvedValueOnce(Response.json({
+      ok: false, error: { code: 'conflict', message: 'Revision changed', details: { revision: 'new' } },
+    }, { status: 409 }))
+  vi.stubGlobal('fetch', request)
+  render(<ExecutiveRoute />)
+  fireEvent.click(await screen.findByRole('button', { name: /Ungrouped 3 open/ }))
+  click(/Unmapped epics/)
+  search('Gallery')
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: group.id } })
+  click('Assign epic')
+  expect(await screen.findByText(/reporting map changed/)).toBeVisible()
+  expect(screen.getByRole('combobox')).toHaveValue(group.id)
+  expect(button(/Ungrouped 3 open/)).toBeInTheDocument()
+  expect(request).toHaveBeenCalledTimes(2)
+})
+
+it('reports mapping exceptions and keeps conflicted or closed epics read-only', () => {
+  const inventory = fixture.ungrouped!
+  const epics = inventory.epics.map((epic, i) => ({ ...epic, reason: i ? 'closed' as const : 'conflict' as const }))
+  render(<ExecutivePage report={{ ...report, ungrouped: { ...inventory, epics } }} scope={scope} onRegistryChange={vi.fn()} />)
+  click(/Ungrouped 3 open/)
+  click(/Unmapped epics/)
+  fireEvent.click(screen.getByText('Gallery (1)'))
+  fireEvent.click(screen.getByText('Studio (0)'))
+  expect(screen.getByText(/Conflicting assignments/)).toBeVisible()
+  expect(screen.getByText(/Closed epic/)).toBeVisible()
+  expect(screen.queryByRole('combobox')).toBeNull()
+})
