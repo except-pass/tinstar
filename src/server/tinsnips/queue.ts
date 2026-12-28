@@ -1,3 +1,4 @@
+import { ownerOnlyCriterion } from '../../shared/ownerReservation'
 import {
   rankReviewQueueCard, reviewFindingSchema, reviewerVerdictCurrency, evidenceItemSchema,
   commentAddedSince, COMMENT_ADDED_MESSAGE,
@@ -712,6 +713,8 @@ export async function buildQueueAnswer(input: {
       approval_text: ranked.approvalText,
       open_text: fallbackLine ?? (intakeRule?.bucket === 'individual' ? intakeRule.openText : ranked.openText),
       owner_question: intakeRule?.bucket === 'individual' ? intakeRule.ownerQuestion : ranked.decision?.question ?? null,
+      ...(packet && ownerOnlyCriterion(verdict, packet.plan, ranked.decision)
+        ? { owner_reserved: true } : {}),
       question_incomplete: ranked.decision?.answerable === false,
       hold: hidden ? null : hold,
       skip_path: hidden ? null : skip?.path ?? null,

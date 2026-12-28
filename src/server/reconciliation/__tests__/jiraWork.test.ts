@@ -644,17 +644,24 @@ it('carries owner reservations into local and copied plans without replacing oth
   const reader = new InspectorReader(jira)
   const original = await reader.readCard(card_id)
   const question = 'Did you enable the badge?'
-  const added = 'Do you approve the badge color?'
-  for (const [criterion_id, text] of [['AC-02', question], ['AC-03', added]] as const) {
-    expect(await jira.editAsMate({ kind: 'jira_edit', card_id, operation_id: `reserve-${criterion_id}`,
-      reserve_for_owner: { criterion_id, question: text } }, 'Mate A')).toMatchObject({ outcome: 'saved' })
+  const reserve = (operation_id: string, criterion_id: string, text = question) =>
+    jira.editAsMate({ kind: 'jira_edit', card_id, operation_id, reserve_for_owner: { criterion_id, question: text } }, 'Mate A')
+  expect(await reserve('unknown', 'AC-03')).toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('review plan') })
+  for (const [index, request] of ['Please attach the missing screenshot?', 'Where is the test evidence?',
+    'Where are the files?', 'Please send logs?', 'Where are the test results?', 'Where is the proof?'].entries()) {
+    expect(await reserve(`proof-${index}`, 'AC-02', request)).toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('missing proof') })
   }
+  expect(await reserve('reserve-point', 'AC-02')).toMatchObject({ outcome: 'saved' })
+  const beforeRepeat = f.requests.length
+  expect(await reserve('repeat-point', 'AC-02')).toMatchObject({ outcome: 'saved' })
+  expect(await reserve('other-point', 'AC-01')).toMatchObject({ outcome: 'not-saved', message: expect.stringContaining('already') })
+  expect(await reserve('other-question', 'AC-02', 'Do you approve the badge color?')).toMatchObject({ outcome: 'not-saved' })
+  expect(f.requests.slice(beforeRepeat).every(({ method }) => method === 'GET')).toBe(true)
   const packet = await reader.readCard(card_id)
   expect(packet.packet_version).not.toBe(original.packet_version)
   expect(packet.plan).toMatchObject([
     { criterion_id: 'AC-01', owner_reserved: null },
     { criterion_id: 'AC-02', owner_reserved: question, outcome: { expect: 'Identify who enabled it' } },
-    { criterion_id: 'AC-03', owner_reserved: added },
   ])
   const copy = packetFromCopy({ ...await jira.get(card_id, true), attachments: [], changelog: [],
     implementation_contract: { outcome: 'unavailable', reason: 'No completed contract with that version', versions: [] } })
@@ -662,11 +669,8 @@ it('carries owner reservations into local and copied plans without replacing oth
 
   issue.fields.description = jiraText('Show the badge.')
   const unlisted = await reader.readCard(card_id)
-  expect(unlisted.plan).toMatchObject([
-    { outcome: { expect: 'Show the badge.' }, owner_reserved: null },
-    { criterion_id: 'AC-02', owner_reserved: question },
-    { criterion_id: 'AC-03', owner_reserved: added },
-  ])
+  expect(unlisted.plan).toMatchObject([{ criterion_id: 'no-criteria', source_kind: 'placeholder', owner_reserved: null }])
+  expect(await reserve('unlisted', 'AC-01')).toMatchObject({ outcome: 'not-saved' })
 })
 
 it('limits configured mate labels to attributed work edits and reports loss of access without writing', async () => {
@@ -799,7 +803,8 @@ it('limits configured mate labels to attributed work edits and reports loss of a
       expect(writes()).toBe(before)
     }
     const review = f.make('60106', 'WORK-106', config.projectId,
-      { status: { name: 'Ready for Review' }, [config.fields.owner]: { value: 'Mate A' } })
+      { status: { name: 'Ready for Review' }, [config.fields.owner]: { value: 'Mate A' },
+        description: jiraText('Acceptance criteria\n- AC-02: Identify who enabled the badge') })
     f.issues.set(review.id, review)
     const reviewCard = { card_id: `jira:sample.atlassian.net:${config.projectId}:${review.id}` }
     const beforeReview = f.requests.length

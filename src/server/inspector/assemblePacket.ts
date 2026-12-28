@@ -471,39 +471,6 @@ function inferPlanFromCard(card: AssembleReviewPacketInput['card'], contract?: I
   })
 }
 
-/** Overlay review edits without rewriting approved contracts or treating an owner's answer as proof. */
-function applyOwnerReservations(plan: PlanCriterion[], card: AssembleReviewPacketInput['card'], submitted: number | null) {
-  const marks = card.owner_reservations?.filter(mark => submitted === null || Date.parse(mark.set_at) >= submitted)
-  if (!marks?.length) return
-  // With no listed criteria, the owner's question must not replace proof of the work described on the card.
-  const placeholder = plan.find(item => item.source_kind === 'placeholder')
-  if (placeholder) {
-    let id = 'card-requirements'
-    while (marks.some(mark => mark.criterion_id === id)) id += '-1'
-    const text = withoutReviewerCommands(card.description ?? '').trim() || card.title
-    placeholder.criterion_id = id
-    placeholder.source_kind = 'free_text'
-    placeholder.outcome = { given: card.title, when: 'The card is reviewed', expect: text, fails_if: 'The work does not meet the card requirements' }
-    placeholder.proof_required = text
-    placeholder.setup.steps = ['Verify the requirements in the card description']
-  }
-  for (const mark of marks) {
-    const { criterion_id, question } = mark
-    const existing = plan.find(item => item.criterion_id === criterion_id)
-    if (existing) {
-      existing.owner_reserved = question
-      existing.owner_reserved_at = mark.set_at
-      continue
-    }
-    plan.push({
-      criterion_id, source_kind: 'listed', method: 'explicit_authorization', reviewer: 'owner',
-      outcome: { given: 'The card is in review', when: 'The owner answers', expect: question, fails_if: 'The owner disagrees' },
-      setup: { environment: 'review', role: 'owner', data: card.key, equipment: 'none', steps: [] },
-      proof_required: 'The owner’s own answer', owner_reserved: question, owner_reserved_at: mark.set_at, release_checks: [],
-    })
-  }
-}
-
 function resolveReviewCycle(input: AssembleReviewPacketInput, fallbackTimestamp: string) {
   const reviewEntries = (input.status_history ?? [])
     .filter(change => change.to === 'Ready for Review' || change.to === 'Review')
@@ -635,8 +602,14 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
   const singleCriterionId = validCriteria.size === 1 ? plan[0]!.criterion_id : null
   const build = resolveBuild(input)
   const cycle = resolveReviewCycle(input, fallbackTime)
-  // Keep unlabelled proof associated with the original plan when adding an owner-only question.
-  applyOwnerReservations(plan, input.card, cycle.submitted)
+  for (const mark of input.card.owner_reservations ?? []) {
+    if (cycle.submitted !== null && Date.parse(mark.set_at) < cycle.submitted) continue
+    const criterion = plan.find(item => item.criterion_id === mark.criterion_id && item.source_kind !== 'placeholder')
+    if (criterion) {
+      criterion.owner_reserved = mark.question
+      criterion.owner_reserved_at = mark.set_at
+    }
+  }
   let submissionEvidenceId: string | undefined
 
   const relatedMap = new Map<string, RelatedCard>()

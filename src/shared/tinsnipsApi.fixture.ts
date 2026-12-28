@@ -1,3 +1,4 @@
+import { ownerOnlyCriterion } from './ownerReservation'
 import type { PacketPresentationOverlay } from '../tinsnips/presentation'
 import { ownerDecision } from './ownerDecision'
 import {
@@ -418,6 +419,7 @@ function queueCard(answer: TinsnipsCardAnswer, extras: Partial<TinsnipsQueueCard
     packet_version: answer.packet.packet_version,
     verdict_at: answer.verdict?.logged_at ?? null,
     owner_question: answer.decision?.question ?? null,
+    owner_reserved: Boolean(ownerOnlyCriterion(answer.verdict, answer.packet.plan, answer.decision)),
     build_revision: answer.packet.build.revision,
     bucket: extras.bucket ?? ranked.bucket,
     eligible: extras.eligible ?? ranked.eligible,
@@ -437,7 +439,7 @@ const needsInputPacket = packet({
   key: 'DEMO-201',
   title: 'Confirm sample cart footer spacing',
   revision: 'rev-201',
-  ownerReserved: 'Only the owner may judge the sample spacing.',
+  ownerReserved: 'Does the sample spacing feel balanced?',
   rec: recommendation({
     action: 'needs_owner',
     destination: 'Done',

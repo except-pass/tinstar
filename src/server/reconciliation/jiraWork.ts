@@ -4,6 +4,8 @@ import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
+import { InspectorReader, type InspectorContractReader } from '../inspector/reader'
+import { requestsProof } from '../../shared/ownerReservation'
 import { ownerDecision } from '../../shared/ownerDecision'
 import { checkInCalendarDate, checkInTime, effectiveCheckIn } from '../../shared/checkIn'
 import { pullUrlPattern, releasePull } from '../../shared/pullIdentity'
@@ -2193,6 +2195,7 @@ export class JiraWork extends JiraClient {
       manual_exception?: JiraWaitManualException
     },
     actor: string,
+    contracts?: InspectorContractReader,
   ) {
     const { blocker, card_id, operation_id, add_questions, note, next_check_in, manual_exception } = input
     const operation = `mate-${digest(operation_id)}`
@@ -2210,7 +2213,7 @@ export class JiraWork extends JiraClient {
         const mark = reserveForOwnerSchema.safeParse(input.reserve_for_owner)
         if (!mark.success) throw new JiraWorkInputError('Name a criterion and a nonempty question for the owner')
         const { criterion_id, question } = mark.data
-        if (ownerDecision({ recommendation: { action: 'needs_owner', remaining_question: question } })?.asks !== 'owner') {
+        if (requestsProof(question) || ownerDecision({ recommendation: { action: 'needs_owner', remaining_question: question } })?.asks !== 'owner') {
           throw new JiraWorkInputError('Requests for work or missing proof cannot be reserved for the owner')
         }
         const id = this.id(card_id)
@@ -2218,7 +2221,17 @@ export class JiraWork extends JiraClient {
         requireOwner(this.view(current))
         if (current.status !== reviewStatus) throw new JiraWorkInputError('Reserve a criterion only in Ready for Review')
         if (!attempt.dispatched) {
-          // Keep the audit on the card, separate from comments that might be mistaken for proof.
+          const { plan } = await new InspectorReader(this, contracts).readCard(card_id)
+          if (!plan.some(item => item.criterion_id === criterion_id)) {
+            throw new JiraWorkInputError('That criterion is not in the card’s review plan')
+          }
+          const reserved = plan.filter(item => item.owner_reserved)
+          if (reserved.length) {
+            if (reserved.length === 1 && reserved[0]!.criterion_id === criterion_id && reserved[0]!.owner_reserved === question) {
+              return attempt.confirm(current)
+            }
+            throw new JiraWorkInputError('This card already has a point reserved for the owner')
+          }
           const value = [...(current.owner_reservations ?? []), { criterion_id, question, set_by: actor, set_at: new Date().toISOString() }]
           await attempt.dispatch()
           // A comment also advances the issue's edit time so intake rereads the plan.

@@ -3,6 +3,7 @@ import {
   NO_CRITERIA_ID, planCriterionSchema, reviewerVerdictCurrency, reviewFindingSchema,
   type ReviewFinding, type ReviewPacket, type ReviewerVerdictRef,
 } from '../../shared/reviewPacket'
+import { ownerOnlyCriterion } from '../../shared/ownerReservation'
 import { ownerDecision } from '../../shared/ownerDecision'
 import { approvalDestination } from './hold'
 import { buildRelation, isUnstatedBuild } from './chapters/plan'
@@ -154,27 +155,6 @@ export function reviewDecision(verdict: ReviewerVerdictRef | null, plan?: Review
   return ownerDecision({ ...verdict, open_question: [question.replace(/\s+/g, ' '), ...details].join('\n') })
 }
 
-function ownerOnlyQuestion(verdict: ReviewerVerdictRef, plan: ReviewPacket['plan']) {
-  if (verdict.recommendation.action !== 'needs_owner'
-    || (verdict.model_draft as { question_for?: string } | undefined)?.question_for === 'worker') return null
-  const decision = reviewDecision(verdict, plan)
-  return decision?.asks === 'owner' ? decision.question : null
-}
-
-/** A new reservation records the exact question. Older plans can instead describe the judgment in prose. */
-export function ownerOnlyCriterion(verdict: ReviewerVerdictRef, plan: ReviewPacket['plan']) {
-  const question = ownerOnlyQuestion(verdict, plan)
-  if (!question) return null
-  const matches = plan.filter(item => {
-    const reserved = item.owner_reserved?.replace(/\s+/g, ' ').trim()
-    if (!reserved) return false
-    if (item.owner_reserved_at || reserved.endsWith('?')) return question === reserved
-    const unmet = verdict.recommendation.unmet_criterion_ids
-    return !unmet.length || unmet.includes(item.criterion_id)
-  })
-  return matches.length === 1 ? matches[0]!.criterion_id : null
-}
-
 export function inspectorProofComplete(
   packet: ReviewPacket, verdict: ReviewerVerdictRef, secondLook?: SecondLookCriterionConfirmation | null,
 ): boolean {
@@ -212,13 +192,12 @@ export function inspectorProofComplete(
     }
     return hasUsable
   }
-  const ownerOnly = ownerOnlyQuestion(verdict, packet.plan)
+  const ownerOnly = ownerOnlyCriterion(verdict, packet.plan, reviewDecision(verdict, packet.plan))
   return plan !== null && plan.plan.length === packet.plan.length
-    && plan.plan.every(item => item.owner_reserved === null || (ownerOnly
-      && (!item.owner_reserved_at || item.owner_reserved === ownerOnly)))
+    && plan.plan.every(item => item.owner_reserved === null || item.criterion_id === ownerOnly)
     && [...plan.findings, ...packetFindings, ...(verdict.findings as ReviewFinding[])].every(item =>
       (item?.state === 'pass' && item.basis === 'independent' && Array.isArray(item.evidence_ids) && item.evidence_ids.length > 0
         && evidenceSupportsCriterion(item))
-      || (ownerOnly && item?.state === 'unknown' && plan.plan.some(c => c.criterion_id === item.criterion_id && c.owner_reserved)))
+      || (item?.state === 'unknown' && ownerOnly !== null && item.criterion_id === ownerOnly))
     && packet.evidence_requests.every(item => item.state === 'answered')
 }

@@ -385,7 +385,7 @@ export class ReconciliationMcp {
       }, async input => result(jiraWorkReadback(await jira.get(input.card_id, input.details))))
       this.registerCheckWriteAccess(catalog, actor, jira)
       catalog.registerTool('update_work', {
-        description: `Record a note on a Task or Epic through Tin Star, attributed to the supplied mate label. On a card you own, you can set an external blocker when none exists, submit Decision Questions for Will, or set next_check_in (${allowDateTime ? 'YYYY-MM-DD, today or later; or ISO 8601 date-time with offset, in the future' : 'YYYY-MM-DD, today or later'}) while it is in Waiting For. Notes are optional for these edits. In Ready for Review, use reserve_for_owner alone with criterion_id and question on a card you own. This adds the point if absent. Use only when the owner’s word alone can settle it, never for missing proof. Use kind:jira_edit. Retry with the same operation_id and inputs.`,
+        description: `Record a note on a Task or Epic through Tin Star, attributed to the supplied mate label. On a card you own, you can set an external blocker when none exists, submit Decision Questions for Will, or set next_check_in (${allowDateTime ? 'YYYY-MM-DD, today or later; or ISO 8601 date-time with offset, in the future' : 'YYYY-MM-DD, today or later'}) while it is in Waiting For. Notes are optional for these edits. In Ready for Review, use reserve_for_owner alone with criterion_id and question on a card you own. Reserve only one existing criterion in the review plan. Use only when the owner’s word alone can settle it, never for missing proof. Use kind:jira_edit. Retry with the same operation_id and inputs.`,
         inputSchema: mateWorkEdit,
         ...(allowDateTime ? {} : { discoverySchema: mateWorkDateOnlyEdit }),
         annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
@@ -395,7 +395,8 @@ export class ReconciliationMcp {
         const note = input.note?.split('\n').map(line => `> ${line}`).join('\n')
         const conflict = this.eventer?.store.manualWaitConflict(input, actor)
         if (conflict) return result(conflict)
-        const saved = await jira.editAsMate({ ...input, note }, actor)
+        const contracts = this.readers.readImplementationContract?.bind(this.readers)
+        const saved = await jira.editAsMate({ ...input, note }, actor, contracts && { readImplementationContract: contracts })
         return result(jiraWorkReadback(await this.recordEditManualException(saved, input, actor)))
       })
       this.registerAttachWork(catalog, actor, jira, true)

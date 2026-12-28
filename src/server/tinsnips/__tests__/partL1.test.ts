@@ -199,17 +199,24 @@ describe('Owner-reserved criteria', () => {
       store.completeIntakeResult({ packet, versionKey: intakeVersionKey(packet), verdict, secondLook, inspectorTokens: null })
       const keeper = new SnapshotKeeper(store, () => true, undefined, root, undefined, undefined, () => true)
       const { answer } = await keeper.queue(source, { wait: true })
-      expect(answer.cards).toMatchObject([{ bucket: 'needs_input', eligible: false, owner_question: question }])
+      expect(answer.cards).toMatchObject([{ bucket: 'needs_input', eligible: false, owner_question: question, owner_reserved: true }])
       expect(answer.topics ?? []).toEqual([])
       const opened = await buildCardAnswer({ source, store, root, liveActions: false, cardKey: packet.card_key, snapshotId: answer.snapshot_id })
       expect(opened.answer.decision?.question).toBe(question)
     } finally { store.close() }
   })
 
-  it('uses the first check for an older plan describing the reserved judgment in words', () => {
+  it.each([
+    ['Only the owner knows who enabled the badge.', 'Should we change the color?'],
+    ['Please attach the missing screenshot?', 'Please attach the missing screenshot?'],
+    ['Where is the test evidence?', 'Where is the test evidence?'],
+  ])('refuses an exemption for %s even with one unmet point', (reserved, asked) => {
     const input = review()
-    input.packet.plan[1]!.owner_reserved = 'Only the owner knows who enabled the badge.'
-    expect(evaluateBulkRule(input)).toMatchObject({ bucket: 'individual', eligible: false, ownerQuestion: question })
+    input.packet.plan[1]!.owner_reserved = reserved
+    input.verdict.recommendation.remaining_question = asked
+    expect(secondLookPassed(input.packet, input.verdict, input.secondLook).ok).toBe(false)
+    input.secondLook.criteria[1]!.confirmed = true
+    expect(evaluateBulkRule(input).bucket).toBe('follow_up')
   })
 
   it('still needs both checks on every other point and refuses missing proof', () => {
@@ -786,7 +793,7 @@ describe('Part L1 server, result and proof fixes', () => {
       card_title: 'Single choice card',
       review_cycle_id: 'rc-13a',
       packet_version: 'pkt-13a',
-      plan: [{ ...makePacket().plan[0]!, owner_reserved: 'Confirm copy' }],
+      plan: [{ ...makePacket().plan[0]!, owner_reserved: 'Keep short label?' }],
     })
     const pBatch = makePacket({
       card_key: 'DEMO-L13B',

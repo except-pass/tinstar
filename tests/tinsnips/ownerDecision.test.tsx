@@ -89,3 +89,16 @@ it('shows the reserved question once on the Individual row and immediately on op
   fireEvent.click(card.getByText('more'))
   expect(card.getAllByText(question)).toHaveLength(1)
 })
+
+it('keeps ordinary owner questions off Individual rows', async () => {
+  const client = new SampleTinSnipsClient()
+  const queue = await client.loadQueue()
+  const row = queue.cards.find(card => card.id === 'DEMO-201')!
+  row.ownerReserved = false
+  row.ownerQuestion = 'Should we change the color?'
+  client.loadQueue = async () => queue
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  const button = await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ })
+  expect(button).not.toHaveTextContent(row.ownerQuestion)
+})

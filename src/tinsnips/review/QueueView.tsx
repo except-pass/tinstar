@@ -272,7 +272,7 @@ export function QueueView({
                   </span>
                   <span className="grow">
                     {title}
-                    {card.ownerQuestion && <><br /><small>{card.ownerQuestion}</small></>}
+                    {card.ownerReserved && card.ownerQuestion && <><br /><small>{card.ownerQuestion}</small></>}
                     {card.fallbackLine && !fallbackRetryBar ? (
                       <>
                         <br />

@@ -26,6 +26,7 @@ export interface QueueCard {
   resultVersion?: string
   verdictAt?: string | null
   ownerQuestion?: string | null
+  ownerReserved?: boolean
   reviewCycleId?: string | null
   packetVersion: string | null
   liveActionAllowed: boolean

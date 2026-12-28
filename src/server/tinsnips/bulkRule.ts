@@ -1,3 +1,4 @@
+import { ownerOnlyCriterion } from '../../shared/ownerReservation'
 import {
   commentAddedSince,
   reviewerVerdictCurrency,
@@ -7,7 +8,7 @@ import {
 } from '../../shared/reviewPacket'
 import type { TinsnipsFollowUpKind, TinsnipsHold, TinsnipsSkipRequest } from '../../shared/tinsnipsApi'
 import { approvalDestination } from './hold'
-import { DUPLICATE_CRITERION_NOTE, indexUniqueSecondLookCriteria, inspectorPlan, inspectorPlanSchema, inspectorProofComplete, inspectorProvedAll, ownerOnlyCriterion, reviewDecision } from './inspectorPlan'
+import { DUPLICATE_CRITERION_NOTE, indexUniqueSecondLookCriteria, inspectorPlan, inspectorPlanSchema, inspectorProofComplete, inspectorProvedAll, reviewDecision } from './inspectorPlan'
 import type { SecondLookResult } from './secondLook'
 import { textChanged } from './savedInput'
 import { hasAllComments } from './topics'
@@ -110,7 +111,7 @@ export function secondLookPassed(
       reason: 'The second look returned duplicate entries for a criterion.',
     }
   }
-  const ownerOnly = ownerOnlyCriterion(verdict, plan)
+  const ownerOnly = ownerOnlyCriterion(verdict, plan, reviewDecision(verdict, plan))
   for (const criterion of plan) {
     const entry = byId.get(criterion.criterion_id)
     if (!entry || !entry.confirmed) {
