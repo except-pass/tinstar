@@ -29,7 +29,7 @@ const writingDate = z.string().datetime({ offset: true })
 function linkWriter(item: Version, writer?: Attempt, fallback = item.at) {
   if (item.attempt) return
   item.attempt = writer
-  item.at = writer && writingDate.safeParse(writer.at).success ? writer.at : item.displayedAt ?? fallback
+  item.at = writer && writingDate.safeParse(writer.at).success && Number.isFinite(Date.parse(writer.at)) ? writer.at : item.displayedAt ?? fallback
 }
 
 export function qualityRows(db: Database, root?: string) {
@@ -62,14 +62,15 @@ export function qualityRows(db: Database, root?: string) {
   const corpus = records(root)
   const writers = new Map((corpus ?? []).filter(a => a.kind === 'attempt' && a.outcome === 'success' &&
     (a.stage === 'writing' || a.stage === 'correction')).map(a => [a.id, a]))
-  function generated(id: string, source: Attempt, writer?: Attempt) {
+  function generated(id: string, source: Attempt): Version {
     const item: Version = versions.get(id) ?? { id, type: source.assets.some(a => a.role === 'clip') ? 'snip' : 'summary',
       shown: false, reasons: [], at: source.at }
-    linkWriter(item, source.kind === 'attempt' ? source : writer)
     versions.set(id, item)
+    return item
   }
   const verdicts = new Set<string>()
   const placed = new Set<string>()
+  const placements = new Map<string, Version[]>()
   for (const placement of corpus ?? []) {
     if (placement.kind !== 'event' || placement.stage !== 'placement') continue
     verdicts.add(placement.version)
@@ -78,20 +79,22 @@ export function qualityRows(db: Database, root?: string) {
     const writer = parent && parent.card === placement.card ? parent : undefined
     if (writer) placed.add(writer.id)
     const key = JSON.stringify([placement.card, placement.version])
-    const shown = displays.get(key)
-    if (shown) {
-      for (const item of shown) linkWriter(item, writer, placement.at)
-    } else {
-      // Until display supplies the final hash, the placement identifies the result.
-      generated(key, placement, writer)
-    }
+    const items = displays.get(key) ?? [generated(key, placement)]
+    placements.set(key, items)
+    for (const item of items) linkWriter(item, writer, placement.at)
   }
   for (const attempt of writers.values()) {
     if (placed.has(attempt.id)) continue
+    const result = attempt.payload.resultVersion
+    const items = typeof result === 'string' && placements.get(JSON.stringify([attempt.card, result]))
+    if (items) {
+      for (const item of items) linkWriter(item, attempt)
+      continue
+    }
     const id = attempt.version
     if (!id || id === 'unknown' || verdicts.has(id) || (!versions.has(id) && !/^[a-f0-9]{64}$/.test(id)) ||
         displays.has(JSON.stringify([attempt.card, id]))) continue
-    generated(id, attempt)
+    linkWriter(generated(id, attempt), attempt)
   }
   return { versions, corpus }
 }

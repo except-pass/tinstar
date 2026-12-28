@@ -437,6 +437,18 @@ it('counts a placement without a writer once alongside a rated version', async (
   expect(read()).toMatchObject({ generated: 2, shown: 2, rated: 1 })
 })
 
+it('matches a later writer to a placement before and after display', async () => {
+  const { store, corpus, root } = await setup()
+  await corpus.ingest({ schema: 1, kind: 'event', id: 'placement', card: attempt.card,
+    stage: 'placement', outcome: 'placed', version: display.version.result_version, at, payload: {} })
+  await corpus.ingest({ ...attempt, payload: { ...attempt.payload, displayedText: display.version.text,
+    cycle: display.version.review_cycle_id, resultVersion: display.version.result_version } })
+  const read = () => quality(qualityRows(store.db, root), new URLSearchParams('days=0&type=summary'))
+  expect(read()).toMatchObject({ generated: 1, shown: 0, models: ['test'] })
+  saveFeedback(store.db, display, [{ kind: 'rating', event_id: 'vote', payload: { value: 'up' } }])
+  expect(read()).toMatchObject({ generated: 1, shown: 1, rated: 1, models: ['test'] })
+})
+
 it('uses placement time until display when the writer date is invalid', async () => {
   const { store, corpus, root } = await setup()
   await corpus.ingest({ ...attempt, at: 'invalid', version: 'unknown' })
@@ -449,9 +461,9 @@ it('uses placement time until display when the writer date is invalid', async ()
   expect(read().generated).toBe(0)
 })
 
-it('uses display time for an invalid writing date in both quality views', async () => {
+it.each(['invalid', '2026-01-01T10:00:00+99:99'])('uses display time for invalid writing date %s in both quality views', async date => {
   const { store, corpus, root } = await setup()
-  await corpus.ingest({ ...attempt, version: snipVersionId(display.version), at: 'invalid' })
+  await corpus.ingest({ ...attempt, version: snipVersionId(display.version), at: date })
   saveFeedback(store.db, display, [
     { kind: 'rating', event_id: 'vote', payload: { value: 'down' } },
     { kind: 'categories', event_id: 'reason', payload: { ids: ['jargon'], taxonomy: 1 } },
