@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { buildQueueAnswer } from '../queue'
+import { createReadOnlyEvidenceOpener } from '../../inspector/reviewer/opener'
 import { INSPECTOR_VERDICT_SCHEMA } from '../../inspector/reviewer/types'
 import { importVerdicts } from '../import'
 import { configuredSource, packetFromCopy, RemoteTinStarSource } from '../source'
@@ -110,4 +111,145 @@ it('never falls back to Jira for an unconfigured selection', async () => {
     expect(selected.jiraTarget).toBeUndefined()
   }
   expect(jira).not.toHaveBeenCalled()
+})
+
+it('reads linked cards outside the review list read-only, reports missing or refused cards unavailable, and enforces limits and ceiling', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'review-linked-'))
+  const tokenFile = join(root, 'token')
+  const at = '2026-01-01T00:00:00Z'
+  const rpc = (data: unknown) => Response.json({ result: { content: [{ text: JSON.stringify(data) }] } })
+  const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = []
+  const attachments = [{ id: '1', filename: 'notes.txt', mime_type: 'text/plain', size: 12, created_at: at, author: null }]
+
+  const mainCard = {
+    projectName: 'Board',
+    key: 'DEMO-51',
+    id: '51',
+    name: 'Primary review card',
+    updated_at: at,
+    status: 'Ready for Review',
+    blocker: null,
+    decision_questions: [],
+    description: '## Acceptance criteria\n- AC-01: Verify linked cards DEMO-88, DEMO-999, DEMO-77',
+  }
+  const doneLinkedCard = {
+    projectName: 'Board',
+    key: 'DEMO-88',
+    id: '88',
+    name: 'Completed dependency',
+    updated_at: at,
+    status: 'Done',
+    owner: 'Sample Owner',
+    description: 'Finished prerequisite work.',
+  }
+
+  vi.stubGlobal('fetch', async (address: string | URL, init: RequestInit) => {
+    const url = new URL(address)
+    if (url.pathname.endsWith('/attachments')) {
+      return url.searchParams.has('attachment_id')
+        ? new Response('hello world\n', { headers: { 'Content-Type': 'text/plain' } })
+        : Response.json({ data: { attachments } })
+    }
+    expect(url.pathname).toBe('/api/reconciliation/mcp')
+    const { params } = JSON.parse(String(init.body)) as { params: { name: string; arguments: Record<string, unknown> } }
+    toolCalls.push({ name: params.name, args: params.arguments })
+    if (params.name === 'search_work') {
+      if (params.arguments.query === 'DEMO-88') {
+        expect(params.arguments.history).toBe(true)
+        return rpc({
+          total: 1,
+          next_offset: null,
+          coverage: { intentions: { status: 'fresh', coverage: 'complete' } },
+          records: [{ card: { id: '88', source: { last_edited_time: at, source: { displayKey: 'DEMO-88' } } } }],
+        })
+      }
+      if (params.arguments.query === 'DEMO-77') {
+        return rpc({
+          total: 1,
+          next_offset: null,
+          coverage: { intentions: { status: 'fresh', coverage: 'complete' } },
+          records: [{ card: { id: '77', source: { last_edited_time: at, source: { displayKey: 'DEMO-77' } } } }],
+        })
+      }
+      if (params.arguments.query === 'DEMO-999') {
+        return rpc({
+          total: 0,
+          next_offset: null,
+          coverage: { intentions: { status: 'fresh', coverage: 'complete' } },
+          records: [],
+        })
+      }
+      return rpc({
+        total: 1,
+        next_offset: null,
+        coverage: { intentions: { status: 'fresh', coverage: 'complete' } },
+        records: [{ card: { id: '51', source: { last_edited_time: at, source: { displayKey: 'DEMO-51' } } } }],
+      })
+    }
+    if (params.name === 'get_work') {
+      if (params.arguments.card_id === '51') {
+        return rpc({ card: mainCard, comments: [], implementation_contract: { outcome: 'available', manifest: { version: '1', hash: 'h1' } } })
+      }
+      if (params.arguments.card_id === '88') {
+        return rpc({
+          outcome: 'available',
+          card: doneLinkedCard,
+          comments: [{ id: '881', created_at: at, body: 'Verified done.' }],
+          implementation_contract: { outcome: 'available', chunks: [{ index: 0, text: 'Done contract' }], next_offset: null },
+        })
+      }
+      if (params.arguments.card_id === '77') {
+        return rpc({ outcome: 'unavailable', card: { id: '77', key: 'DEMO-77' }, message: 'Board refused card read' })
+      }
+    }
+    throw new Error(`Unexpected MCP tool call: ${params.name}`)
+  })
+
+  try {
+    await writeFile(tokenFile, 'demo-token')
+    const source = new RemoteTinStarSource({ address: 'https://demo.invalid', tokenFile, callerName: 'sample' })
+    const target = (await source.listReviewCards()).targets[0]!
+    const packet = await source.readPacket(target)
+    const { record, deps } = await source.reviewerInput(target)
+
+    toolCalls.length = 0
+    const seenEvidenceCounts: number[] = []
+    const opened = await createReadOnlyEvidenceOpener({
+      ...deps,
+      allowedProjects: new Set(['DEMO']),
+      checkMaterial: current => {
+        seenEvidenceCounts.push(current.evidence.length)
+      },
+    })({
+      packet,
+      cardId: target.id,
+      cardDescription: record?.card.description,
+      recentComments: record?.comments ?? [],
+      missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: null,
+      sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+    })
+
+    // Non-review card (Done) is opened; nonexistent and board-refused cards are reported unavailable
+    expect(opened?.newEvidence.some(e => e.evidence_id === 'opened-card-DEMO-88')).toBe(true)
+    const doneEvidence = opened?.newEvidence.find(e => e.evidence_id === 'opened-card-DEMO-88')
+    expect(doneEvidence?.media[0]?.caption).toContain('DEMO-88 (Done): Completed dependency')
+    expect(doneEvidence?.media[1]?.caption).toContain('Verified done.')
+    expect(opened?.unavailableSources).toContainEqual(expect.objectContaining({
+      source: 'card:DEMO-999',
+      reason: 'Linked card unavailable via read-only get_work',
+    }))
+    expect(opened?.unavailableSources).toContainEqual(expect.objectContaining({
+      source: 'card:DEMO-77',
+      reason: 'Board refused card read',
+    }))
+    // Size ceiling hook ran with opened items
+    expect(seenEvidenceCounts.length).toBeGreaterThan(0)
+    // Only read-only MCP calls (search_work / get_work) were issued
+    expect(toolCalls.length).toBeGreaterThan(0)
+    expect(toolCalls.every(c => c.name === 'search_work' || c.name === 'get_work')).toBe(true)
+  } finally {
+    vi.unstubAllGlobals()
+    await rm(root, { recursive: true, force: true })
+  }
 })

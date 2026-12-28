@@ -482,6 +482,142 @@ export const defaultPullReader: PullReader = async (repo, prNumber) => {
 
 export type ExecCommandFn = (file: string, args: string[], options: { timeout: number }) => Promise<{ stdout: string }>
 
+const RUN_VIEW_JSON_FIELDS_NO_ATTEMPT = 'conclusion,createdAt,databaseId,displayTitle,event,headBranch,headSha,jobs,name,number,startedAt,status,updatedAt,url,workflowName'
+const RUN_VIEW_JSON_FIELDS = `attempt,${RUN_VIEW_JSON_FIELDS_NO_ATTEMPT}`
+const RUN_LIST_JSON_FIELDS_NO_ATTEMPT = 'conclusion,createdAt,databaseId,displayTitle,event,headBranch,headSha,name,startedAt,status,url,workflowName'
+const RUN_LIST_JSON_FIELDS = `attempt,${RUN_LIST_JSON_FIELDS_NO_ATTEMPT}`
+const MAX_CONTRACT_PAGES = 200
+const CONTRACT_PAGE_LIMIT = 10
+
+function isUnknownAttemptFieldError(error: unknown): boolean {
+  const parts = [error instanceof Error ? error.message : String(error)]
+  if (error && typeof error === 'object' && 'stderr' in error) {
+    const stderr = (error as { stderr?: unknown }).stderr
+    if (typeof stderr === 'string' || Buffer.isBuffer(stderr)) {
+      parts.push(String(stderr))
+    }
+  }
+  return /Unknown JSON fields?:[^\n]*\battempt\b/i.test(parts.join('\n'))
+}
+
+export type McpReadToolCall = (
+  name: 'search_work' | 'get_work',
+  args: Record<string, unknown>,
+) => Promise<Record<string, unknown> | null>
+
+/** Completes paginated implementation_contract chunks through read-only get_work calls. */
+export async function completeMcpContract(
+  callTool: McpReadToolCall,
+  cardId: string,
+  first: RawWorkCardRecord,
+): Promise<RawWorkCardRecord> {
+  const firstContract = first.implementation_contract
+  if (typeof firstContract?.next_offset !== 'number') {
+    return first
+  }
+
+  const chunksByIndex = new Map<number, { index?: number; text: string }>()
+  for (const [i, chunk] of (firstContract.chunks ?? []).entries()) {
+    const idx = typeof chunk.index === 'number' ? chunk.index : i
+    chunksByIndex.set(idx, { ...chunk, index: idx })
+  }
+
+  let nextOffset: number | null | undefined = firstContract.next_offset
+  const revision = firstContract.manifest?.version
+  for (let page = 1; page < MAX_CONTRACT_PAGES && typeof nextOffset === 'number'; page++) {
+    const nextRecord = await callTool('get_work', {
+      card_id: cardId,
+      details: false,
+      implementation_contract: {
+        offset: nextOffset,
+        limit: CONTRACT_PAGE_LIMIT,
+        ...(revision ? { revision } : {}),
+      },
+    }).catch(() => null) as RawWorkCardRecord | null
+    const nextContract = nextRecord?.implementation_contract
+    if (!nextContract || nextContract.outcome !== 'available') break
+    const pageChunks = nextContract.chunks ?? []
+    if (pageChunks.length === 0) break
+    for (const [i, chunk] of pageChunks.entries()) {
+      const idx = typeof chunk.index === 'number' ? chunk.index : nextOffset + i
+      chunksByIndex.set(idx, { ...chunk, index: idx })
+    }
+    const followingOffset = nextContract.next_offset
+    if (followingOffset === nextOffset) break
+    nextOffset = followingOffset
+  }
+
+  const mergedChunks = [...chunksByIndex.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, chunk]) => chunk)
+
+  return {
+    ...first,
+    implementation_contract: {
+      ...firstContract,
+      chunks: mergedChunks,
+      next_offset: nextOffset ?? null,
+    },
+  }
+}
+
+/** Reads a card via read-only get_work and completes paginated contract chunks. */
+export async function readMcpCardWithContract(
+  callTool: McpReadToolCall,
+  cardId: string,
+  details = true,
+): Promise<RawWorkCardRecord | null> {
+  const first = await callTool('get_work', {
+    card_id: cardId,
+    details,
+    implementation_contract: { offset: 0, limit: CONTRACT_PAGE_LIMIT },
+  }) as RawWorkCardRecord | null
+  if (!first) return null
+  return completeMcpContract(callTool, cardId, first)
+}
+
+/** Creates a read-only JiraCardReader backed by MCP search_work (history=true) and get_work. */
+export function createMcpJiraReader(
+  callTool: McpReadToolCall,
+  options?: { resolveKnownId?: (cardKey: string) => string | undefined },
+): JiraCardReader {
+  return async cardKey => {
+    let cardId = options?.resolveKnownId?.(cardKey)
+    if (!cardId) {
+      const searchInner = await callTool('search_work', {
+        history: true,
+        query: cardKey,
+        limit: 20,
+      }) as {
+        outcome?: string
+        message?: string
+        records?: Array<{
+          card?: {
+            id?: string
+            key?: string
+            source?: { displayKey?: string; source?: { displayKey?: string } }
+          }
+        }>
+      } | null
+      if (searchInner?.outcome === 'unavailable' && !Array.isArray(searchInner.records)) {
+        return {
+          outcome: 'unavailable',
+          card: { id: cardKey, key: cardKey },
+          ...(typeof searchInner.message === 'string' ? { message: searchInner.message } : {}),
+        }
+      }
+      const matched = searchInner?.records?.find(r =>
+        r.card?.source?.source?.displayKey === cardKey
+        || r.card?.key === cardKey
+        || r.card?.source?.displayKey === cardKey,
+      )
+      cardId = matched?.card?.id
+      if (!cardId) return null
+    }
+    return readMcpCardWithContract(callTool, cardId, true)
+  }
+}
+
 export function createDefaultRunReader(execCmd: ExecCommandFn = execFileAsync): RunReader {
   return async (repo, runId) => {
     const [viewRes, jobsRes] = await Promise.allSettled([
@@ -490,7 +626,7 @@ export function createDefaultRunReader(execCmd: ExecCommandFn = execFileAsync): 
         [
           'run', 'view', runId,
           '--repo', repo,
-          '--json', 'attempt,conclusion,createdAt,databaseId,displayTitle,event,headBranch,headSha,jobs,name,number,startedAt,status,updatedAt,url,workflowName',
+          '--json', RUN_VIEW_JSON_FIELDS,
         ],
         { timeout: GITHUB_READ_TIMEOUT_MS },
       ),
@@ -501,11 +637,27 @@ export function createDefaultRunReader(execCmd: ExecCommandFn = execFileAsync): 
       ),
     ])
 
-    if (viewRes.status !== 'fulfilled') {
+    let viewStdout: string
+    let attemptRefused = false
+    if (viewRes.status === 'fulfilled') {
+      viewStdout = viewRes.value.stdout
+    } else if (isUnknownAttemptFieldError(viewRes.reason)) {
+      attemptRefused = true
+      const retried = await execCmd(
+        'gh',
+        [
+          'run', 'view', runId,
+          '--repo', repo,
+          '--json', RUN_VIEW_JSON_FIELDS_NO_ATTEMPT,
+        ],
+        { timeout: GITHUB_READ_TIMEOUT_MS },
+      )
+      viewStdout = retried.stdout
+    } else {
       throw viewRes.reason instanceof Error ? viewRes.reason : new Error(String(viewRes.reason))
     }
 
-    const parsed = JSON.parse(viewRes.value.stdout) as {
+    const parsed = JSON.parse(viewStdout) as {
       databaseId?: number | string
       displayTitle?: string | null
       workflowName?: string | null
@@ -593,8 +745,24 @@ export function createDefaultRunReader(execCmd: ExecCommandFn = execFileAsync): 
         : []
     }
 
+    if (attempt === null && attemptRefused) {
+      try {
+        const { stdout: runApiStdout } = await execCmd(
+          'gh',
+          ['api', `/repos/${repo}/actions/runs/${runId}`],
+          { timeout: GITHUB_READ_TIMEOUT_MS },
+        )
+        const runApiParsed = JSON.parse(runApiStdout) as { run_attempt?: number | null }
+        if (typeof runApiParsed.run_attempt === 'number') {
+          attempt = runApiParsed.run_attempt
+        }
+      } catch {
+        // Optional REST fallback leaves attempt null (not known) when unavailable.
+      }
+    }
+
     let attempt1Jobs: RunJobInfo[] | undefined
-    if ((attempt ?? 1) > 1) {
+    if (attempt !== null && attempt > 1) {
       try {
         const { stdout: a1Stdout } = await execCmd(
           'gh',
@@ -677,7 +845,7 @@ export function selectJobLogExcerpt(
     jobId: string
     jobName: string
     runId: string
-    attempt: number
+    attempt: number | null
     commit: string | null
     cardTokens: Set<string>
   },
@@ -764,7 +932,7 @@ export function selectJobLogExcerpt(
   const prioritizedIndices = [...tier1, ...tier2, ...tier3Totals, ...tier3Rest, ...tier4]
 
   const headerPrefix = (n: number) =>
-    `selected lines, ${n} of ${totalLines} | job=${meta.jobName} (${meta.jobId}) | run=${meta.runId} | attempt=${meta.attempt} | commit=${meta.commit ?? 'unknown'}`
+    `selected lines, ${n} of ${totalLines} | job=${meta.jobName} (${meta.jobId}) | run=${meta.runId} | attempt=${meta.attempt ?? 'unknown'} | commit=${meta.commit ?? 'unknown'}`
   const headerOverhead = headerPrefix(totalLines).length + 1
   const omittedNoticeReserve = resultIndices.length > 0 ? `\n${resultIndices.length} more result lines not shown`.length : 0
   const bodyBudget = Math.max(0, MAX_JOB_LOG_CHARS - headerOverhead - omittedNoticeReserve)
@@ -799,65 +967,116 @@ export function selectJobLogExcerpt(
   return parts.join('\n')
 }
 
-export const defaultCommitRunsReader: CommitRunsReader = async (repo, commitRef) => {
-  let fullSha = commitRef.trim()
-  if (!/^[0-9a-f]{40}$/i.test(fullSha)) {
-    const { stdout: resolved } = await execFileAsync(
-      'gh',
-      ['api', `/repos/${repo}/commits/${fullSha}`, '--jq', '.sha'],
-      { timeout: GITHUB_READ_TIMEOUT_MS },
-    )
-    fullSha = resolved.trim()
-    if (!fullSha) {
-      throw new Error(`Could not resolve commit ${commitRef} in ${repo}`)
+export function createDefaultCommitRunsReader(execCmd: ExecCommandFn = execFileAsync): CommitRunsReader {
+  return async (repo, commitRef) => {
+    let fullSha = commitRef.trim()
+    if (!/^[0-9a-f]{40}$/i.test(fullSha)) {
+      const { stdout: resolved } = await execCmd(
+        'gh',
+        ['api', `/repos/${repo}/commits/${fullSha}`, '--jq', '.sha'],
+        { timeout: GITHUB_READ_TIMEOUT_MS },
+      )
+      fullSha = resolved.trim()
+      if (!fullSha) {
+        throw new Error(`Could not resolve commit ${commitRef} in ${repo}`)
+      }
+    }
+
+    let stdout: string
+    let attemptRefused = false
+    try {
+      const res = await execCmd(
+        'gh',
+        [
+          'run', 'list',
+          '--commit', fullSha,
+          '--repo', repo,
+          '--limit', '20',
+          '--json', RUN_LIST_JSON_FIELDS,
+        ],
+        { timeout: GITHUB_READ_TIMEOUT_MS },
+      )
+      stdout = res.stdout
+    } catch (error) {
+      if (!isUnknownAttemptFieldError(error)) throw error
+      attemptRefused = true
+      const retried = await execCmd(
+        'gh',
+        [
+          'run', 'list',
+          '--commit', fullSha,
+          '--repo', repo,
+          '--limit', '20',
+          '--json', RUN_LIST_JSON_FIELDS_NO_ATTEMPT,
+        ],
+        { timeout: GITHUB_READ_TIMEOUT_MS },
+      )
+      stdout = retried.stdout
+    }
+
+    const rows = JSON.parse(stdout) as Array<{
+      databaseId?: number | string
+      workflowName?: string | null
+      name?: string | null
+      displayTitle?: string | null
+      event?: string | null
+      headBranch?: string | null
+      headSha?: string | null
+      attempt?: number | null
+      status?: string | null
+      conclusion?: string | null
+      startedAt?: string | null
+      createdAt?: string | null
+      url?: string | null
+    }>
+
+    const apiAttempts = new Map<string, number>()
+    if (attemptRefused && Array.isArray(rows) && rows.some(row => typeof row.attempt !== 'number')) {
+      try {
+        const { stdout: apiStdout } = await execCmd(
+          'gh',
+          ['api', `/repos/${repo}/actions/runs?head_sha=${encodeURIComponent(fullSha)}&per_page=20`],
+          { timeout: GITHUB_READ_TIMEOUT_MS },
+        )
+        const apiParsed = JSON.parse(apiStdout) as {
+          workflow_runs?: Array<{ id?: number | string; run_attempt?: number | null }>
+        }
+        for (const wf of apiParsed.workflow_runs ?? []) {
+          if (wf.id != null && typeof wf.run_attempt === 'number') {
+            apiAttempts.set(String(wf.id), wf.run_attempt)
+          }
+        }
+      } catch {
+        // Optional REST fallback leaves attempt null (not known) when unavailable.
+      }
+    }
+
+    return {
+      commitSha: fullSha,
+      runs: Array.isArray(rows)
+        ? rows.map(row => {
+          const runId = String(row.databaseId ?? '')
+          return {
+            runId,
+            workflowName: row.workflowName ?? row.name ?? null,
+            displayTitle: row.displayTitle ?? null,
+            event: row.event ?? null,
+            headBranch: row.headBranch ?? null,
+            headSha: row.headSha ?? fullSha,
+            attempt: typeof row.attempt === 'number' ? row.attempt : (apiAttempts.get(runId) ?? null),
+            status: row.status ?? 'unknown',
+            conclusion: row.conclusion ?? null,
+            startedAt: row.startedAt ?? row.createdAt ?? null,
+            createdAt: row.createdAt ?? null,
+            url: row.url ?? null,
+          }
+        }).filter(r => Boolean(r.runId))
+        : [],
     }
   }
-  const { stdout } = await execFileAsync(
-    'gh',
-    [
-      'run', 'list',
-      '--commit', fullSha,
-      '--repo', repo,
-      '--limit', '20',
-      '--json', 'attempt,conclusion,createdAt,databaseId,displayTitle,event,headBranch,headSha,name,startedAt,status,url,workflowName',
-    ],
-    { timeout: GITHUB_READ_TIMEOUT_MS },
-  )
-  const rows = JSON.parse(stdout) as Array<{
-    databaseId?: number | string
-    workflowName?: string | null
-    name?: string | null
-    displayTitle?: string | null
-    event?: string | null
-    headBranch?: string | null
-    headSha?: string | null
-    attempt?: number | null
-    status?: string | null
-    conclusion?: string | null
-    startedAt?: string | null
-    createdAt?: string | null
-    url?: string | null
-  }>
-  return {
-    commitSha: fullSha,
-    runs: Array.isArray(rows)
-      ? rows.map(row => ({
-        runId: String(row.databaseId ?? ''),
-        workflowName: row.workflowName ?? row.name ?? null,
-        displayTitle: row.displayTitle ?? null,
-        event: row.event ?? null,
-        headBranch: row.headBranch ?? null,
-        headSha: row.headSha ?? fullSha,
-        attempt: typeof row.attempt === 'number' ? row.attempt : null,
-        status: row.status ?? 'unknown',
-        conclusion: row.conclusion ?? null,
-        startedAt: row.startedAt ?? row.createdAt ?? null,
-        createdAt: row.createdAt ?? null,
-        url: row.url ?? null,
-      })).filter(r => Boolean(r.runId))
-      : [],
-  }
 }
+
+export const defaultCommitRunsReader: CommitRunsReader = createDefaultCommitRunsReader()
 
 type EvidenceScope = string[] | 'card'
 type LinkOrigin = { body: string; created_at: string; scope: EvidenceScope }
@@ -1700,7 +1919,9 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
               `- ${r.workflowName ?? r.displayTitle ?? 'unknown-workflow'}`,
               `event=${r.event ?? 'unknown'}`,
               `branch=${r.headBranch ?? 'unknown'}`,
-              `attempt=${r.attempt ?? 1}${(r.attempt ?? 1) > 1 ? ' (rerun > 1)' : ''}`,
+              typeof r.attempt === 'number'
+                ? `attempt=${r.attempt}${r.attempt > 1 ? ' (rerun > 1)' : ''}`
+                : 'attempt=unknown',
               `result=${r.conclusion ?? r.status}`,
               `start=${start ?? 'unknown'}${beforeMerge ? ' [before the merge]' : ''}${isPrLastCommit ? ' [last commit of the pull request]' : ''}`,
               r.url ?? `https://github.com/${target.repo}/actions/runs/${r.runId}`,
@@ -1932,7 +2153,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       runUrl: string
       jobId: string
       jobName: string
-      attempt: number
+      attempt: number | null
       headSha: string | null
       beforeMerge: boolean
       criterionIds: EvidenceScope
@@ -1965,10 +2186,12 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       const isPrLastCommit = Boolean(
         readback.headSha && prLastCommits.get(run.repo)?.has(readback.headSha.toLowerCase()),
       )
-      const attemptNum = readback.attempt ?? 1
-      const attemptNote = attemptNum > 1
-        ? `${attemptNum} (rerun: attempt > 1 — not a first-attempt pass)`
-        : String(attemptNum)
+      const attemptNum = typeof readback.attempt === 'number' ? readback.attempt : null
+      const attemptNote = attemptNum === null
+        ? 'unknown'
+        : attemptNum > 1
+          ? `${attemptNum} (rerun: attempt > 1 — not a first-attempt pass)`
+          : String(attemptNum)
       const resolvedRunUrl = readback.url ?? run.url
 
       const timingNotes = [
@@ -2006,14 +2229,14 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       const jobsLines = readback.jobs.map(job =>
         formatJobLine(job, '- ', targetedJobs.includes(job) || job.conclusion === 'failure'),
       )
-      const attempt1Lines = attemptNum > 1
+      const attempt1Lines = attemptNum !== null && attemptNum > 1
         ? (readback.attempt1Jobs?.length
           ? readback.attempt1Jobs.map(job => formatJobLine(job, '- Attempt 1: ', false))
           : ['- Attempt 1 jobs: unavailable'])
         : []
       const combinedJobLines = [...jobsLines, ...attempt1Lines]
       const jobsText = combinedJobLines.length > 0
-        ? `Jobs (${readback.jobs.length}${attemptNum > 1 ? `, attempt=${attemptNum} + attempt 1` : ''}):\n${combinedJobLines.join('\n')}`
+        ? `Jobs (${readback.jobs.length}${attemptNum !== null && attemptNum > 1 ? `, attempt=${attemptNum} + attempt 1` : ''}):\n${combinedJobLines.join('\n')}`
         : 'Jobs: none recorded'
 
       const media: EvidenceItem['media'] = [
@@ -2023,7 +2246,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
 
       const isCitedRun = run.citedOrder !== null
       const runJobCount = Math.max(1, readback.jobs.length)
-      const registerJobCandidate = (job: RunJobInfo, jobAttempt: number, fromCitedAttempt = true) => {
+      const registerJobCandidate = (job: RunJobInfo, jobAttempt: number | null, fromCitedAttempt = true) => {
         if (!job.id) return
         const jKey = `${run.repo}#${job.id}`
         const isDirect = run.jobIds.includes(job.id)
@@ -2059,7 +2282,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
       for (const job of readback.jobs) {
         registerJobCandidate(job, attemptNum, true)
       }
-      if (attemptNum > 1 && readback.attempt1Jobs) {
+      if (attemptNum !== null && attemptNum > 1 && readback.attempt1Jobs) {
         for (const a1Job of readback.attempt1Jobs) {
           registerJobCandidate(a1Job, 1, false)
         }
@@ -2119,7 +2342,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           ...(j.runnerName ? { runner_name: j.runnerName } : {}),
           ...(j.labels?.length ? { labels: j.labels } : {}),
         })),
-        ...(attemptNum > 1 && readback.attempt1Jobs
+        ...(attemptNum !== null && attemptNum > 1 && readback.attempt1Jobs
           ? {
             attempt_1_jobs: readback.attempt1Jobs.map(j => ({
               id: j.id,

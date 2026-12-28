@@ -12,7 +12,15 @@ import {
   inferCardKey,
   reconstructReviewEpisodes,
 } from './history'
-import { createReadOnlyEvidenceOpener, readAllComments, type JiraCardReader } from './opener'
+import {
+  completeMcpContract,
+  createMcpJiraReader,
+  createReadOnlyEvidenceOpener,
+  readAllComments,
+  readMcpCardWithContract,
+  type JiraCardReader,
+  type McpReadToolCall,
+} from './opener'
 import { retrievePlaybookLessons, seedDefaultPlaybook } from './playbook'
 import {
   applyConflictingComments,
@@ -43,8 +51,57 @@ import type {
 } from './types'
 
 const execFileAsync = promisify(execFile)
-const MAX_CONTRACT_PAGES = 200
-const CONTRACT_PAGE_LIMIT = 10
+
+function createCliMcpToolCall(mcpToolPath: string): McpReadToolCall {
+  return async (name, payload) => {
+    const res = await execFileAsync(
+      mcpToolPath,
+      [name, JSON.stringify(payload)],
+      { timeout: 20_000 },
+    )
+    const outer = JSON.parse(res.stdout) as { result?: { content?: Array<{ text?: string }> } }
+    return JSON.parse(outer.result?.content?.[0]?.text ?? 'null') as Record<string, unknown> | null
+  }
+}
+
+export async function readFullCardWithContract(
+  mcpToolPath: string,
+  cardId: string,
+  details = true,
+): Promise<RawWorkCardRecord | null> {
+  return readMcpCardWithContract(createCliMcpToolCall(mcpToolPath), cardId, details)
+}
+
+async function loadExportedContract(record: RawWorkCardRecord, mcpToolPath: string | null) {
+  if (!mcpToolPath || !record.card.id) return
+  if (record.implementation_contract) {
+    if (typeof record.implementation_contract.next_offset === 'number') {
+      const full = await completeMcpContract(createCliMcpToolCall(mcpToolPath), record.card.id, record)
+      record.implementation_contract = full.implementation_contract
+    }
+    return
+  }
+  const full = await readFullCardWithContract(mcpToolPath, record.card.id, false)
+  if (full?.implementation_contract?.outcome === 'available') {
+    record.implementation_contract = full.implementation_contract
+  }
+}
+
+const COMMENT_READ_WARNING = 'Jira comments could not be read'
+
+/** get_work gives only the newest comments. On any failure the record keeps saying that its history was cut. */
+async function loadFullComments(record: RawWorkCardRecord, serverUrl: string | null, serverToken: string | null) {
+  if (!record.more_comments || !serverUrl || !record.card.id) return
+  try {
+    const comments = await readAllComments(serverUrl, serverToken, record.card.id)
+    if (!comments) throw new Error('the server could not read all comments')
+    record.comments = comments
+    record.more_comments = false
+    if (record.warnings) record.warnings = record.warnings.filter(item => item !== COMMENT_READ_WARNING)
+  } catch (error) {
+    process.stderr.write(`${inferCardKey(record)}: comment history stays cut: ${error instanceof Error ? error.message : String(error)}\n`)
+  }
+}
 
 export function resolveMcpToolPath(cliFlag: string | undefined, env: NodeJS.ProcessEnv = process.env): {
   path: string | null
@@ -80,122 +137,13 @@ export function resolveServerUrl(cliFlag: string | undefined, env: NodeJS.Proces
   return { url: configured.replace(/\/+$/, ''), notice: null }
 }
 
-async function callMcpGetWork(
-  mcpToolPath: string,
-  payload: Record<string, unknown>,
-): Promise<RawWorkCardRecord | null> {
-  const getRes = await execFileAsync(
-    mcpToolPath,
-    ['get_work', JSON.stringify(payload)],
-    { timeout: 20_000 },
-  )
-  const getOuter = JSON.parse(getRes.stdout) as { result?: { content?: Array<{ text?: string }> } }
-  return JSON.parse(getOuter.result?.content?.[0]?.text ?? 'null') as RawWorkCardRecord | null
-}
-
-export async function readFullCardWithContract(
-  mcpToolPath: string,
-  cardId: string,
-  details = true,
-): Promise<RawWorkCardRecord | null> {
-  const first = await callMcpGetWork(mcpToolPath, {
-    card_id: cardId,
-    details,
-    implementation_contract: { offset: 0, limit: CONTRACT_PAGE_LIMIT },
-  })
-  if (!first) return null
-
-  return completeContract(mcpToolPath, cardId, first)
-}
-
-async function completeContract(mcpToolPath: string, cardId: string, first: RawWorkCardRecord) {
-  const firstContract = first.implementation_contract
-  if (typeof firstContract?.next_offset !== 'number') {
-    return first
-  }
-
-  const chunksByIndex = new Map<number, { index?: number; text: string }>()
-  for (const [i, chunk] of (firstContract.chunks ?? []).entries()) {
-    const idx = typeof chunk.index === 'number' ? chunk.index : i
-    chunksByIndex.set(idx, { ...chunk, index: idx })
-  }
-
-  let nextOffset: number | null | undefined = firstContract.next_offset
-  const revision = firstContract.manifest?.version
-  for (let page = 1; page < MAX_CONTRACT_PAGES && typeof nextOffset === 'number'; page++) {
-    const nextRecord: RawWorkCardRecord | null = await callMcpGetWork(mcpToolPath, {
-      card_id: cardId,
-      details: false,
-      implementation_contract: {
-        offset: nextOffset,
-        limit: CONTRACT_PAGE_LIMIT,
-        ...(revision ? { revision } : {}),
-      },
-    }).catch(() => null)
-    const nextContract: RawWorkCardRecord['implementation_contract'] = nextRecord?.implementation_contract
-    if (!nextContract || nextContract.outcome !== 'available') break
-    const pageChunks = nextContract.chunks ?? []
-    if (pageChunks.length === 0) break
-    for (const [i, chunk] of pageChunks.entries()) {
-      const idx = typeof chunk.index === 'number' ? chunk.index : nextOffset + i
-      chunksByIndex.set(idx, { ...chunk, index: idx })
-    }
-    const followingOffset: number | null | undefined = nextContract.next_offset
-    if (followingOffset === nextOffset) break
-    nextOffset = followingOffset
-  }
-
-  const mergedChunks = [...chunksByIndex.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([, chunk]) => chunk)
-
-  return {
-    ...first,
-    implementation_contract: {
-      ...firstContract,
-      chunks: mergedChunks,
-      next_offset: nextOffset ?? null,
-    },
-  }
-}
-
-async function loadExportedContract(record: RawWorkCardRecord, mcpToolPath: string | null) {
-  if (!mcpToolPath || !record.card.id) return
-  if (record.implementation_contract) {
-    if (typeof record.implementation_contract.next_offset === 'number') {
-      const full = await completeContract(mcpToolPath, record.card.id, record)
-      record.implementation_contract = full.implementation_contract
-    }
-    return
-  }
-  const full = await readFullCardWithContract(mcpToolPath, record.card.id, false)
-  if (full?.implementation_contract?.outcome === 'available') {
-    record.implementation_contract = full.implementation_contract
-  }
-}
-
-const COMMENT_READ_WARNING = 'Jira comments could not be read'
-
-/** get_work gives only the newest comments. On any failure the record keeps saying that its history was cut. */
-async function loadFullComments(record: RawWorkCardRecord, serverUrl: string | null, serverToken: string | null) {
-  if (!record.more_comments || !serverUrl || !record.card.id) return
-  try {
-    const comments = await readAllComments(serverUrl, serverToken, record.card.id)
-    if (!comments) throw new Error('the server could not read all comments')
-    record.comments = comments
-    record.more_comments = false
-    if (record.warnings) record.warnings = record.warnings.filter(item => item !== COMMENT_READ_WARNING)
-  } catch (error) {
-    process.stderr.write(`${inferCardKey(record)}: comment history stays cut: ${error instanceof Error ? error.message : String(error)}\n`)
-  }
-}
-
 function createReadOnlyJiraReader(
   cardsDir: string,
   preloadedByKey: Map<string, RawWorkCardRecord>,
   mcpToolPath: string | null,
 ): JiraCardReader {
   const siblingCardsDir = join(dirname(cardsDir), 'cards')
+  const mcpReader = mcpToolPath ? createMcpJiraReader(createCliMcpToolCall(mcpToolPath)) : null
   return async cardKey => {
     const cachedPath = join(siblingCardsDir, `${cardKey}.json`)
     const cached = preloadedByKey.get(cardKey) ?? (existsSync(cachedPath)
@@ -206,21 +154,7 @@ function createReadOnlyJiraReader(
       return cached
     }
 
-    if (!mcpToolPath) return null
-    const searchRes = await execFileAsync(
-      mcpToolPath,
-      ['search_work', JSON.stringify({ history: true, query: cardKey, limit: 5 })],
-      { timeout: 20_000 },
-    )
-    const searchOuter = JSON.parse(searchRes.stdout) as { result?: { content?: Array<{ text?: string }> } }
-    const searchInner = JSON.parse(searchOuter.result?.content?.[0]?.text ?? '{}') as {
-      records?: Array<{ card?: { id?: string; source?: { source?: { displayKey?: string } } } }>
-    }
-    const matched = searchInner.records?.find(r => r.card?.source?.source?.displayKey === cardKey)
-    const cardId = matched?.card?.id
-    if (!cardId) return null
-
-    return readFullCardWithContract(mcpToolPath, cardId, true)
+    return mcpReader ? mcpReader(cardKey) : null
   }
 }
 
