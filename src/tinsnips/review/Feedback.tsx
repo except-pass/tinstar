@@ -11,7 +11,7 @@ export const FeedbackContext = createContext<FeedbackQueue | null>(null)
 
 export function displayedVersion(card: CardDetail | TopicCard, text: string) {
   return {
-    card_key: card.id, review_cycle_id: card.reviewCycleId ?? '', packet_version: card.packetVersion,
+    snip_version: card.snipVersion, card_key: card.id, review_cycle_id: card.reviewCycleId ?? '', packet_version: card.packetVersion,
     result_version: card.resultVersion ?? '', text, clip_sha256: 'clipSha256' in card ? card.clipSha256 ?? null : null,
   }
 }

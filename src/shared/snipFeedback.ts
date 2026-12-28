@@ -17,6 +17,7 @@ export const feedbackCategories = {
 }
 
 const version = z.object({
+  snip_version: z.string().optional(),
   card_key: z.string().min(1),
   review_cycle_id: z.string(),
   packet_version: z.string().nullable(),

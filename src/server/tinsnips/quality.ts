@@ -1,3 +1,5 @@
+import type { Entry as Attempt } from './corpus'
+import { comparable, decodeRecord } from './dataset'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import type { DatabaseSync as Database } from 'node:sqlite'
@@ -5,11 +7,6 @@ import { feedbackCategories, type FeedbackSubject } from '../../shared/snipFeedb
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
 type Kind = FeedbackSubject['type']
-type Attempt = {
-  version: string; at: string; card: string; eligible: boolean; omissions: string[]
-  assets: { role: string }[]
-  payload: { revision?: string; template?: string; model?: string; final?: unknown; messages?: unknown; system?: unknown; tools?: unknown }
-}
 type Version = {
   id: string; type: Kind; at: string; shown: boolean; parent?: string
   rating?: 'up' | 'down' | null; reasons: string[]; attempt?: Attempt
@@ -20,8 +17,8 @@ function attempts(root?: string): Attempt[] | null {
   try {
     const db = new DatabaseSync(join(root, 'tinsnips', 'corpus.sqlite'), { readOnly: true })
     try {
-      return db.prepare("SELECT payload FROM records WHERE kind='attempt' ORDER BY rowid").all()
-        .map(row => JSON.parse(String(row.payload))).filter(r => r.outcome === 'success')
+      return db.prepare("SELECT payload,hash FROM records WHERE kind='attempt' ORDER BY rowid").all()
+        .map(decodeRecord).filter(r => r.outcome === 'success')
     } finally { db.close() }
   } catch { return null } // The generation store can be installed independently.
 }
@@ -65,11 +62,6 @@ function weekOf(at: string) {
   return date.toISOString().slice(0, 10)
 }
 
-function sameInputs(a: Attempt, b: Attempt) {
-  const inputs = ({ payload: p }: Attempt) => JSON.stringify([p.system, p.tools, p.messages])
-  return inputs(a) === inputs(b)
-}
-
 export function quality({ versions, corpus }: Data, query: URLSearchParams, now = Date.now()) {
   const days = Number(query.get('days') ?? 30)
   const since = days > 0 ? now - days * day : 0
@@ -97,9 +89,7 @@ export function quality({ versions, corpus }: Data, query: URLSearchParams, now 
       const before = v.parent && versions.get(v.parent)
       const a = before && before.rating === 'down' && before.attempt
       const b = v.attempt
-      if (a && a.eligible && b?.eligible && a.card === b.card && a.payload.revision &&
-          a.payload.revision === b.payload.revision && sameInputs(a, b)
-          && JSON.stringify(a.payload.final) !== JSON.stringify(b.payload.final)) pairs++
+      if (a && b && comparable(a, b)) pairs++
     } else for (const reason of v.reasons) counts.set(reason, (counts.get(reason) ?? 0) + 1)
     weeks.set(week, point)
   }

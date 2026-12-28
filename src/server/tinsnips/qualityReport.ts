@@ -22,8 +22,8 @@ export function proposal({ versions }: ReturnType<typeof qualityRows>, days: num
   for (const v of versions.values()) {
     if (v.rating !== 'down' || Date.parse(v.at) < now - days * 86400000 || Date.parse(v.at) > now) continue
     const a = v.attempt
-    const template = a?.payload.template ?? 'Unknown'
-    const model = a?.payload.model ?? 'Unknown'
+    const template = typeof a?.payload.template === 'string' ? a.payload.template : 'Unknown'
+    const model = typeof a?.payload.model === 'string' ? a.payload.model : 'Unknown'
     for (const reason of v.reasons) {
       const key = JSON.stringify([v.type, template, model, reason])
       const group = groups.get(key) ?? { type: v.type, template, model, reason, count: 0, examples: [] as string[],

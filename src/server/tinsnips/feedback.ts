@@ -7,13 +7,19 @@ function digest(value: unknown) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex')
 }
 
+// Old offline drafts can predate server-supplied IDs. Never share the
+// worker's temporary 'unknown' marker between unrelated cards.
+function displayedId(version: Extract<FeedbackSubject, { version: unknown }>['version']) {
+  return version.snip_version && version.snip_version !== 'unknown' ? version.snip_version : snipVersionId(version)
+}
+
 // The queue may already have moved on by the time an offline edit arrives.
 export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events: FeedbackEvent[]) {
   const group = subject.type === 'group' ? {
     topic: subject.topic,
-    members: subject.members.map(v => ({ card_key: v.card_key, snipVersionId: snipVersionId(v) })),
+    members: subject.members.map(v => ({ card_key: v.card_key, snipVersionId: displayedId(v) })),
   } : null
-  const id = subject.type === 'group' ? digest(group) : snipVersionId(subject.version)
+  const id = subject.type === 'group' ? digest(group) : displayedId(subject.version)
   const card = subject.type === 'group' ? null : subject.version.card_key
   const feedbackId = digest(['owner', subject.type, id])
   db.exec('SAVEPOINT feedback')
@@ -24,7 +30,7 @@ export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events:
     shown.run(id, JSON.stringify(subject), now, now)
     // Expanding a group also exposes each written line, without rating it.
     if (subject.type === 'group') for (const version of subject.members) {
-      shown.run(snipVersionId(version), JSON.stringify({ type: 'summary', version }), now, now)
+      shown.run(displayedId(version), JSON.stringify({ type: 'summary', version }), now, now)
     }
     const insert = db.prepare(`INSERT INTO snip_feedback_events
       (event_id, feedback_id, at, actor, subject_type, subject_id, card_key, kind, payload, schema_version)

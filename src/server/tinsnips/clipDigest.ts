@@ -27,7 +27,15 @@ export async function clipDigest(paths: string[]): Promise<string | null> {
       throw error
     })
   }))
-  const digest = parts.length === 1 ? parts[0]! : createHash('sha256').update(parts.join('')).digest('hex')
+  return rememberClip(paths, parts)
+}
+
+function combinedHash(parts: string[]) {
+  return parts.length === 1 ? parts[0]! : createHash('sha256').update(JSON.stringify(parts)).digest('hex')
+}
+
+export function rememberClip(paths: string[], hashes: string[]) {
+  const digest = combinedHash(hashes)
   sources.set(digest, paths)
   return digest
 }
@@ -46,7 +54,7 @@ export async function archiveClip(root: string, hash: string, paths = sources.ge
   try {
     for (const [i, path] of paths.entries()) await copyFile(path, files[i]!)
     const parts = await Promise.all(files.map(hashFile))
-    const actual = parts.length === 1 ? parts[0] : createHash('sha256').update(parts.join('')).digest('hex')
+    const actual = combinedHash(parts)
     if (actual !== hash) throw new Error('Clip changed')
     for (const [i, file] of files.entries()) await rename(file, archivePath(root, hash, i))
   } finally {

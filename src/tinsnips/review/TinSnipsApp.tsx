@@ -833,6 +833,7 @@ function Review({ client }: { client: TinSnipsClient }) {
     void client.makeSnip({
       cardId: entry.cardId,
       reviewCycleId: entry.reviewCycleId,
+      snipVersion: entry.snipVersion,
       resultVersion: entry.resultVersion || undefined,
       packetVersion: entry.packetVersion || undefined,
       operationId: entry.operationId,
@@ -1135,18 +1136,20 @@ function Review({ client }: { client: TinSnipsClient }) {
   }, [finished, pending, savedReceipts, skipping, addMessage])
 
   useEffect(() => {
-    if (!detail || detail.id !== current?.id || detail.reviewRun.state !== 'running') return
+    if (!detail || detail.id !== current?.id) return
+    const waitingForClip = detail.snipVersion === 'unknown' && !client.sample
+    if (!waitingForClip && detail.reviewRun.state !== 'running') return
     let cancelled = false
     let timer: ReturnType<typeof setTimeout>
     const check = async () => {
       try {
-        const answer = await fetchCard(detail.id)
+        const answer = await fetchCard(detail.id, waitingForClip)
         if (cancelled) return
         const card = answer.card
         rememberCard(card)
         if (setDetail(card)) setChangedMeanwhile(true)
-        if (card.reviewRun.state !== 'running') {
-          await refreshQueue()
+        if (card.reviewRun.state !== 'running' && !(waitingForClip && card.snipVersion === 'unknown')) {
+          if (!waitingForClip) await refreshQueue()
           return
         }
       } catch (err) {
@@ -1165,7 +1168,7 @@ function Review({ client }: { client: TinSnipsClient }) {
     }
     timer = setTimeout(check, 3000)
     return () => { cancelled = true; clearTimeout(timer) }
-  }, [client, current?.id, detail?.id, detail?.reviewRun.state, detail?.packetVersion])
+  }, [client, current?.id, detail?.id, detail?.reviewRun.state, detail?.packetVersion, detail?.snipVersion])
 
   useEffect(() => {
     if (!current || modalBusy) return
@@ -1471,6 +1474,7 @@ function Review({ client }: { client: TinSnipsClient }) {
       cardId: decision.item.id,
       reviewCycleId: decision.item.reviewCycleId,
       textVersion: decision.item.textVersion,
+      snipVersion: decision.item.snipVersion,
       resultVersion: decision.item.resultVersion,
       verdictAt: decision.item.verdictAt,
       commentMarks: decision.item.commentMarks,
@@ -2214,6 +2218,7 @@ function Review({ client }: { client: TinSnipsClient }) {
             cardUrl: detail.cardLink.url,
             destination: detail.destination,
             reviewCycleId: detail.reviewCycleId,
+            snipVersion: detail.snipVersion,
             resultVersion: detail.resultVersion,
             packetVersion: detail.packetVersion,
             liveActionAllowed: current?.liveActionAllowed,

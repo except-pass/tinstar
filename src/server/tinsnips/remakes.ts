@@ -29,7 +29,7 @@ export function finishRemake(db: DatabaseSync, data: TinsnipsPlaceRequest, at: s
   db.exec('SAVEPOINT finish_remake')
   try {
     if (child) db.prepare('INSERT INTO snip_versions(id,subject,created,parent) VALUES(?,?,?,?)')
-      .run(child, JSON.stringify({ type: clip ? 'snip' : 'summary', version }), at, row.subject_id!)
+      .run(child, JSON.stringify({ type: clip ? 'snip' : 'summary', version: { ...version, snip_version: child } }), at, row.subject_id!)
     db.prepare(`INSERT INTO snip_feedback_events
       (event_id,feedback_id,at,actor,subject_type,subject_id,card_key,kind,payload,schema_version)
       VALUES(?,?,?,'owner',?,?,?,'remake',?,1)`)

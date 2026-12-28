@@ -1,3 +1,4 @@
+import { recorded, wireOutput } from '../../tinsnips/capture'
 import { spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -623,7 +624,11 @@ function parseTokenUsage(stdout: string, stderr: string, promptChars: number, ou
  * Only the built-in Codex invocation requests a read-only sandbox. A custom
  * shell command must be trusted even though it runs in a temporary directory.
  */
-export async function runStructuredModelCommand({
+export function runStructuredModelCommand(request: ModelRequest) {
+  return recorded(request.kind ?? 'inspector', executeModel, true)(request)
+}
+
+async function executeModel({
   command,
   model,
   prompt,
@@ -683,6 +688,12 @@ export async function runStructuredModelCommand({
       child.stdin.end()
     })
 
+    let raw = ''
+    try {
+      raw = readFileSync(outputPath, 'utf8')
+    } catch { /* stand-in may write stdout */ }
+    if (!raw.trim()) raw = stdout
+    wireOutput(raw)
     if (code !== 0) {
       const combined = `${stderr}\n${stdout}`
       if (isQuotaRefusalText(combined)) {
@@ -691,11 +702,6 @@ export async function runStructuredModelCommand({
       throw new Error(`codex exec exited with ${code}: ${combined.slice(-600)}`)
     }
 
-    let raw = ''
-    try {
-      raw = readFileSync(outputPath, 'utf8').trim()
-    } catch { /* stand-in may write stdout */ }
-    if (!raw) raw = stdout.trim()
     const parsed = JSON.parse(raw) as unknown
     let output: unknown = parsed
     let wrapperTokens: unknown
@@ -1056,7 +1062,7 @@ export async function reviewSinglePacket(
       }
       options.beforeModel?.(packet)
       modelCalls++
-      const draft = planDraftSchema.parse(await (options.invokePlanner ?? invokeStructuredModel)({
+      const draft = planDraftSchema.parse(await (options.invokePlanner ? recorded('planner', options.invokePlanner) : invokeStructuredModel)({
         ...planRequest,
         kind: 'planner',
         onUsage: usage => recordTokens('planner', { ...usage, prompt_chars: planRequest.prompt.length }),
@@ -1286,7 +1292,7 @@ export async function reviewSinglePacket(
       if (before > attachedImages.length) pictureSelectionSummary = [pictureSelectionSummary,
         'Other builds omitted: ' + (before - attachedImages.length)].filter(Boolean).join('. ')
     }
-    const invoker = options.invokeModel ?? spawnCodexHeadlessReviewer
+    const invoker = options.invokeModel ? recorded('inspector', options.invokeModel) : spawnCodexHeadlessReviewer
     const schema = zodToJsonSchema(modelVerdictDraftSchema, { $refStrategy: 'none' }) as Record<string, unknown>
     const judge = async () => {
       options.beforeModel?.(packet)

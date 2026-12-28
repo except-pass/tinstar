@@ -23,6 +23,7 @@ export interface QueueCard {
   batchEligible: boolean
   poster: string | null
   textVersion?: string
+  snipVersion?: string
   resultVersion?: string
   verdictAt?: string | null
   ownerQuestion?: string | null
@@ -49,6 +50,7 @@ export interface TopicCard {
   reviewCycleId?: string | null
   packetVersion: string | null
   textVersion?: string
+  snipVersion?: string
   resultVersion?: string
   commentMarks?: CardDetail['commentMarks']
   verdictAt?: string | null
@@ -213,6 +215,7 @@ export interface CardDetail {
   sources: ContextLink[]
   sourceLine: string
   textVersion?: string
+  snipVersion?: string
   resultVersion?: string
   verdictAt?: string | null
   ownerQuestion?: string | null
