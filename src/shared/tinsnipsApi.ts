@@ -683,7 +683,7 @@ export const tinsnipsPlaceRequestSchema = z.object({
   destination: blankToNull(tinsnipsDestinationSchema),
 }).passthrough().superRefine((val, ctx) => {
   if (val.remake_request_id) {
-    if (val.place === 'off' || !(val.remake_failure || val.line || val.got)) {
+    if (val.place === 'off' || !(val.remake_failure || val.line)) {
       ctx.addIssue({ code: 'custom', message: 'A remake needs a result or a failure reason.' })
     }
     return

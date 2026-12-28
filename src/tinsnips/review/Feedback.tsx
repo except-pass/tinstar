@@ -3,7 +3,7 @@ import { TINSNIPS_API_BASE } from '../../shared/tinsnipsApi'
 import { VoiceFeedback } from './VoiceFeedback'
 import { createContext, useContext, useEffect, useReducer, useState } from 'react'
 import { feedbackCategories, type FeedbackSubject } from '../../shared/snipFeedback'
-import type { FeedbackQueue } from './feedbackQueue'
+import { feedbackTextLimit, type FeedbackQueue } from './feedbackQueue'
 import { Icon } from './icons'
 import type { CardDetail, TopicCard } from './types'
 
@@ -29,11 +29,12 @@ function Rating({ queue, subject }: { queue: FeedbackQueue; subject: FeedbackSub
   const [open, setOpen] = useState(false)
   const { rating, ids, text, status, remake } = queue.view(snapshot)
   const question = snapshot.type === 'group' ? 'Were these summaries helpful?' : 'Was this a good Snip?'
+  const [recording, setRecording] = useState(false)
   const [choosing, choose] = useState(false)
   function request() {
     queue.add(snapshot, { kind: 'remake', payload: { state: 'requested' } })
     choose(false)
-    setOpen(false)
+    if (!recording) setOpen(false)
   }
   function rate(next: 'up' | 'down') {
     if (next === 'down' && rating === next && !open) {
@@ -70,11 +71,11 @@ function Rating({ queue, subject }: { queue: FeedbackQueue; subject: FeedbackSub
         </div>
         <label>
           <strong>Additional feedback</strong><small>Optional</small>
-          <textarea rows={2} placeholder="What should we have done differently?" value={text}
+          <textarea maxLength={feedbackTextLimit} rows={2} placeholder="What should we have done differently?" value={text}
             onChange={event => queue.add(snapshot, { kind: 'text', payload: { text: event.target.value } })}
             onBlur={queue.flush} />
         </label>
-        <VoiceFeedback subject={snapshot} queue={queue} />
+        <VoiceFeedback onRecording={setRecording} subject={snapshot} queue={queue} />
         <div className="voice-actions">
           {snapshot.type !== 'group' && (!remake || remake.state === 'failed') && (choosing ? <>
             <small>Spoken feedback is still unconfirmed. Wait and confirm it before tapping Remake Snip again, or continue without it.</small>
@@ -82,7 +83,7 @@ function Rating({ queue, subject }: { queue: FeedbackQueue; subject: FeedbackSub
             <button type="button" onClick={request}>Use current feedback</button>
           </> : <button type="button" className="snip" onClick={() => {
             const pending = queue.voice.jobs.some(job => job.action !== 'cancel' && JSON.stringify(job.subject) === JSON.stringify(snapshot))
-            if (pending) choose(true)
+            if (recording || pending) choose(true)
             else request()
           }}>Remake Snip</button>)}
           <button type="button" className="dismiss" onClick={() => { choose(false); setOpen(false) }}>Dismiss</button>

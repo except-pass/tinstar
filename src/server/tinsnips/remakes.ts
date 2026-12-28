@@ -23,7 +23,7 @@ export function finishRemake(db: DatabaseSync, data: TinsnipsPlaceRequest, at: s
   if (prior) return { ...JSON.parse(String(prior.payload)), logged_at: prior.at }
   const parent = JSON.parse(String(row.subject)) as FeedbackSubject
   if (parent.type === 'group') return null
-  const version = { ...parent.version, text: data.line ?? data.got ?? '', result_version: terminal, clip_sha256: clip }
+  const version = { ...parent.version, text: data.line!, result_version: terminal, clip_sha256: clip }
   const child = data.remake_failure ? null : snipVersionId(version)
   const result = { ...payload, state: child ? 'ready' : 'failed', new_subject_id: child, reason: data.remake_failure }
   db.exec('SAVEPOINT finish_remake')

@@ -3,13 +3,13 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { emptyFeedback, type FeedbackSubject } from '../../shared/snipFeedback'
 import { FeedbackQueue } from './feedbackQueue'
 
-const subject: FeedbackSubject = {
+const subject = {
   type: 'summary',
   version: {
     card_key: 'DEMO-1', review_cycle_id: 'cycle', packet_version: 'one',
     result_version: 'result', text: 'Keep a draft', clip_sha256: null,
   },
-}
+} satisfies FeedbackSubject
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -55,4 +55,49 @@ it('still sends when storage is denied and ignores a late read of the previous s
   await vi.waitFor(() => expect(notify).toHaveBeenCalled())
   expect(queue.view(subject)).toMatchObject({ rating: 'up', status: '' })
   leave()
+})
+
+it('replays offline displays after leaving an individual and a group', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Offline')))
+  const queue = new FeedbackQueue(false)
+  const group: FeedbackSubject = { type: 'group', topic: 'Examples', members: [subject.version] }
+  queue.watch(subject, vi.fn())()
+  queue.watch(group, vi.fn())()
+  await vi.waitFor(() => expect(queue.view(subject).status).toBe('Error'))
+  const seen: FeedbackSubject[] = []
+  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+    seen.push(JSON.parse(String(init.body)).subject)
+    return Response.json({ data: emptyFeedback })
+  })
+  const stop = new FeedbackQueue(false).start()
+  await vi.waitFor(() => expect(localStorage.length).toBe(0))
+  expect(seen).toEqual(expect.arrayContaining([subject, group]))
+  stop()
+})
+
+it('splits by encoded bytes and keeps a remake behind a recoverable oversized comment', async () => {
+  const other = { ...subject, version: { ...subject.version, card_key: 'OTHER' } }
+  const entries = [
+    { subject, kind: 'text', payload: { text: 'x'.repeat(1_000_000) } },
+    { subject, kind: 'remake', payload: { state: 'requested' } },
+    ...[1, 2].map(() => ({ subject: other, kind: 'text', payload: { text: '\u0001'.repeat(95_000) } })),
+  ]
+  entries.forEach(({ subject, ...event }, at) => localStorage.setItem('tinsnips.feedback.live.e' + at,
+    JSON.stringify({ scope: 'live', subject, at, events: [{ ...event, event_id: 'e' + at }] })))
+  const bodies: string[] = []
+  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+    bodies.push(String(init.body))
+    return Response.json({ data: emptyFeedback })
+  })
+  const queue = new FeedbackQueue(false)
+  const stop = queue.start()
+  await vi.waitFor(() => expect(localStorage.length).toBe(2))
+  expect(queue.view(subject).status).toBe('Feedback too large')
+  queue.add(subject, { kind: 'text', payload: { text: 'Shorter' } })
+  queue.flush()
+  await vi.waitFor(() => expect(localStorage.length).toBe(0))
+  expect(bodies.every(body => new TextEncoder().encode(body).length <= 1_000_000)).toBe(true)
+  expect(bodies.map(body => JSON.parse(body).events.map((e: { event_id: string }) => e.event_id)))
+    .toEqual([['e2'], ['e3'], ['e0', 'e1']])
+  stop()
 })

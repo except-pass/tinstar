@@ -1,5 +1,4 @@
-import { existsSync } from 'node:fs'
-import { archiveClip, archivePath, clipDigest } from './clipDigest'
+import { clipFiles } from './clipDigest'
 import { finishRemake, remakeHistory } from './remakes'
 import { quality, qualityRows } from './quality'
 import { restoreRecordingExpiry, voiceFeedback } from './voiceFeedback'
@@ -322,6 +321,8 @@ export class TinsnipsApi {
     try {
       const route = url.pathname.slice(BASE.length + 1)
       if (route === 'voice' || route.startsWith('voice/')) {
+        const refused = req.method === 'POST' && await this.refuseWrite(req)
+        if (refused) return fail(res, 'FORBIDDEN', refused, { headers })
         return voiceFeedback(this.root ?? getConfigRoot(), route, req, res, headers)
       }
       const scopeName = url.searchParams.get('scope') === 'isolated' ? 'isolated' : 'live'
@@ -336,25 +337,24 @@ export class TinsnipsApi {
         if (corpusRoot) for (const subject of history) {
           const hash = subject.type !== 'group' && subject.version.clip_sha256
           if (!hash || !/^[a-f0-9]{64}$/.test(hash)) continue
-          let n = 0
-          while (existsSync(archivePath(corpusRoot, hash, n))) n++
-          clips[hash] = n
+          clips[hash] = clipFiles(this.corpus, hash).length
         }
         return ok(res, { history, clips }, { headers })
       }
       if (req.method === 'POST' && route === 'feedback') {
         const { scope, subject, events } = feedbackRequest.parse(JSON.parse(await readBody(req)))
-        const state = saveFeedback(this.actions.scopes[scope].store.db, subject, events)
-        if (scope === 'live' && subject.type === 'snip' && subject.version.clip_sha256 && events.some(e => e.kind === 'remake')) {
-          await archiveClip(this.root ?? getConfigRoot(), subject.version.clip_sha256).catch(() => {
-            log.warn('tinsnips', 'Original clip unavailable for remake')
-          })
-        }
+        const refused = await this.actions.scopes[scope].refuseWrite(req)
+        if (refused && events.length) return fail(res, 'FORBIDDEN', refused, { headers })
+        const state = saveFeedback(this.actions.scopes[scope].store.db, subject, events, !!refused)
         return ok(res, state, { headers })
       }
       const archived = mediaRead && mediaMatch && /^remake-(\d+)$/.exec(mediaMatch[2]!)
       if (archived && corpusRoot && /^[a-f0-9]{64}$/.test(mediaMatch![1]!)) {
-        const file = archivePath(corpusRoot, mediaMatch![1]!, Number(archived[1]))
+        const hash = mediaMatch![1]!
+        const known = feedbackDb.prepare(`SELECT 1 FROM snip_versions WHERE json_extract(subject,'$.version.clip_sha256')=?
+          AND (parent IS NOT NULL OR id IN (SELECT subject_id FROM snip_feedback_events WHERE kind='remake'))`).get(hash)
+        const file = known && clipFiles(this.corpus, hash)[Number(archived[1])]
+        if (!file) return fail(res, 'NOT_FOUND', 'Clip unavailable', { headers })
         const opened = openPreparedFile(file, 'video/mp4', req.headers.range)
         if (!opened.body) return fail(res, 'NOT_FOUND', 'Clip unavailable', { headers, status: opened.status })
         res.writeHead(opened.status, { ...headers, ...opened.headers })
@@ -623,9 +623,7 @@ export class TinsnipsApi {
         let hash = null
         if (data.remake_clip && !data.remake_failure && !db.prepare('SELECT 1 FROM snip_feedback_events WHERE event_id=?').get('remake:' + id)) {
           const root = this.root ?? getConfigRoot()
-          const files = [join(root, 'prepared-clips', id + '.mp4')]
-          hash = await clipDigest(files)
-          if (hash) await archiveClip(root, hash, files)
+          hash = await this.corpus.retainClip(join(root, 'prepared-clips', id + '.mp4'))
         }
         const result = finishRemake(db, data, loggedAt, hash)
         if (!result) return fail(res, 'CONFLICT', 'No matching remake request.', { headers })

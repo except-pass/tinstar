@@ -1319,6 +1319,25 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
   })
 })
 
+it('keeps feedback reads available on a read-only device without writing displays or voice jobs', async () => {
+  const env = await setupPlaceEnv([])
+  try {
+    await writeFile(join(env.root, 'config.json'), JSON.stringify({
+      ask: { ownerLogins: ['owner'] }, tinsnips: { no_write_hosts: ['owner-phone'] },
+    }))
+    const subject = { type: 'summary', version: { card_key: 'DEMO', review_cycle_id: 'cycle',
+      packet_version: null, result_version: 'one', text: 'Sample', clip_sha256: null } }
+    expect((await env.ownerCall('feedback', { scope: 'live', subject, events: [] })).status).toBe(200)
+    const events = [{ event_id: 'rate', kind: 'rating', payload: { value: 'up' } }]
+    expect((await env.ownerCall('feedback', { scope: 'live', subject, events })).status).toBe(403)
+    expect(env.liveStore.db.prepare('SELECT * FROM snip_versions').all()).toEqual([])
+    for (const action of ['', '/ack', '/cancel', '/retry']) {
+      expect((await env.ownerCall('voice/' + Date.now() + '-' + crypto.randomUUID() + action, {})).status).toBe(403)
+    }
+    expect((await env.ownerCall('feedback', { scope: 'isolated', subject, events })).status).toBe(200)
+  } finally { await env.close() }
+})
+
 it('finishes only the named remake after review, without touching either card or its decision', async () => {
   const env = await setupPlaceEnv([])
   try {
@@ -1335,6 +1354,7 @@ it('finishes only the named remake after review, without touching either card or
       request('first'), request('first'), request('duplicate')])
     expect(saved.json.data.remake.state).toBe('requested')
     await feedback(b, [request('second')])
+    expect((await env.placeCall({ ...result, line: undefined, got: 'After' })).status).toBe(400)
     expect((await env.placeCall({ ...result, card_key: 'DEMO-2' })).status).toBe(409)
     expect((await env.placeCall(result, { token: null })).status).not.toBe(200)
     const ready = await env.placeCall(result)

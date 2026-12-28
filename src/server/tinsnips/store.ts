@@ -151,6 +151,7 @@ function placementRecord(packet: ReviewPacket, facts: CardFacts | undefined, ver
 export class TinsnipsStore {
   readonly db: SqliteDatabase
   clipDigest?: (path: string) => string | undefined
+  clipParts?: (digest: string, hashes: string[], paths: string[]) => void
   manualSnips = false
   private snapshotsRemovedAt = 0
 

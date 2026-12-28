@@ -4,7 +4,7 @@ Open **Snip quality** from the review queue. Expand **Remake history** to find a
 
 ## Producing a revision
 
-The existing private placement client can answer requests without moving the card through review again. Read pending work from the action database with a read-only connection.
+As with Make Snip, the writing process runs outside this server. The existing private placement client can answer requests without moving the card through review again. Read pending work from the action database with a read-only connection.
 
 ```sql
 SELECT e.event_id AS request_id, e.card_key, e.feedback_id,
@@ -18,7 +18,7 @@ ORDER BY e.seq;
 
 For that feedback ID, take the last event of each of the kinds `categories`, `text` and `transcript` at or before the cutoff sequence. Use only confirmed transcripts. The subject contains the displayed version, including the card, cycle, packet revision and clip identity. Use the original inputs for that revision with the approved writing instructions. Report a failure if the original inputs cannot be recovered.
 
-Send an authenticated `POST /api/tinsnips/place` with the same `card_key`, `place` set to `individual` or `bulk`, `remake_request_id` and the complete new review text in `line` (falls back to `got`). For a video, first stage the finished MP4 as `prepared-clips/<request_id>.mp4` under the config root and include `remake_clip: true`. A written result needs no file. To report failure, supply a short reader-facing `remake_failure` instead of the result. The first completion wins. The response carries the new subject ID on success. Use `remake:<request_id>` as the result version when recording the generation.
+Send an authenticated `POST /api/tinsnips/place` with the same `card_key`, `place` set to `individual` or `bulk`, `remake_request_id` and the complete new review text in `line`. For a video, first stage the finished MP4 as `prepared-clips/<request_id>.mp4` under the config root and include `remake_clip: true`. A written result needs no file. To report failure, supply a short reader-facing `remake_failure` instead of the result. The first completion wins. The response carries the new subject ID on success. Use `remake:<request_id>` as the result version when recording the generation.
 
 ## Interpreting quality
 
@@ -28,4 +28,4 @@ The dataset section counts eligible attempts in the optional generation store. A
 
 ## Preparing a proposal
 
-Run `npx tsx scripts/snip-quality.ts NEW_DIRECTORY [DAYS] [MINIMUM_COUNT]` with the normal config root or set `TINSTAR_CONFIG_HOME` to a private copy. The defaults are 30 days and 3 complaints per reason, subject type, instruction version and model. Use a fresh output directory for each run. The command creates a private directory and writes `proposal.md` and `proposal.json`. Only exportable generation outputs can appear as examples. Review the evidence before deciding whether to edit any instructions. There is no automatic publishing, training or schedule.
+Run `npx tsx scripts/snip-quality.ts NEW_DIRECTORY [DAYS] [MINIMUM_COUNT]` with the normal config root or set `TINSTAR_CONFIG_HOME` to a private copy. The defaults are 30 days and 1 complaint per reason, subject type, instruction version and model. Use a fresh output directory for each run. The command creates a private directory and writes `proposal.md` and `proposal.json`. Only exportable generation outputs can appear as examples. Review the evidence before deciding whether to edit any instructions. There is no automatic publishing, training or schedule.

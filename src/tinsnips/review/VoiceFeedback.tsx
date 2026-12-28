@@ -1,29 +1,33 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { FeedbackSubject } from '../../shared/snipFeedback'
 import { voiceBytes, voiceModel } from '../../shared/snipVoice'
-import type { FeedbackQueue } from './feedbackQueue'
+import { feedbackTextLimit, type FeedbackQueue } from './feedbackQueue'
 import { Icon } from './icons'
 import type { VoiceJob } from './voiceQueue'
 
-type Props = { queue: FeedbackQueue; subject: FeedbackSubject }
+type Props = { queue: FeedbackQueue; subject: FeedbackSubject; onRecording?: (active: boolean) => void }
 
-function Recorder({ queue, subject }: Props) {
+function Recorder({ queue, subject, onRecording }: Props) {
   const session = useRef<{ stop?: () => void; cancel?: () => void } | null>(null)
   const [state, setState] = useState<'asking' | 'recording' | 'idle'>('idle')
   const [error, setError] = useState('')
   useEffect(() => () => {
-    session.current?.cancel?.()
-    session.current = null
-  }, [])
+    if (session.current?.stop) session.current.stop()
+    else session.current = null
+    onRecording?.(false)
+  }, [onRecording])
 
   function cancel() {
-    session.current?.cancel?.()
+    const current = session.current
     session.current = null
+    current?.cancel?.()
+    onRecording?.(false)
     setState('idle')
   }
 
   async function start() {
     setError('')
+    onRecording?.(true)
     setState('asking')
     const current: NonNullable<typeof session.current> = {}
     session.current = current
@@ -59,6 +63,7 @@ function Recorder({ queue, subject }: Props) {
         release()
         if (session.current !== current) return
         session.current = null
+        onRecording?.(false)
         setState('idle')
         if (!bytes || bytes > voiceBytes) setError('Try a shorter recording with sound.')
         else queue.voice.record(subject, new Blob(chunks, { type: recorder.mimeType }), started)
@@ -88,10 +93,9 @@ function Draft({ queue, job }: { queue: FeedbackQueue; job: VoiceJob }) {
   const { draft, subject } = job
   function confirm() {
     if (!draft?.trim()) return
-    queue.add(subject, { kind: 'transcript', payload: {
+    if (queue.add(subject, { kind: 'transcript', payload: {
       text: draft.trim(), state: 'confirmed', job_id: job.id, model: voiceModel,
-    } })
-    voice.cancel(job)
+    } })) voice.cancel(job)
   }
   return <div className="voice-actions">
     {draft === undefined ? <>
@@ -99,25 +103,41 @@ function Draft({ queue, job }: { queue: FeedbackQueue; job: VoiceJob }) {
       {job.failed && <button type="button" onClick={() => voice.retry(job)}>Retry</button>}
     </> : <>
       <label><strong>Transcript draft</strong>
-        <textarea rows={3} value={draft} onChange={event => voice.edit(job, event.target.value)} />
+        <textarea maxLength={feedbackTextLimit} rows={3} value={draft} onChange={event => voice.edit(job, event.target.value)} />
       </label>
       <small role="status">{draft ? 'Ready for review' : 'No speech detected'}</small>
-      <button type="button" disabled={!draft.trim()} onClick={confirm}>Confirm transcript</button>
+      {draft.length > feedbackTextLimit && <small role="alert">Shorten the transcript before confirming.</small>}
+      <button type="button" disabled={!draft.trim() || draft.length > feedbackTextLimit} onClick={confirm}>Confirm transcript</button>
     </>}
     <button type="button" onClick={() => voice.cancel(job)}>Cancel</button>
   </div>
 }
 
-export function VoiceFeedback({ queue, subject }: Props) {
+function ShortenTranscript({ queue, subject, transcript }: Props & {
+  transcript: NonNullable<ReturnType<FeedbackQueue['oversizedTranscript']>>
+}) {
+  const [text, setText] = useState(transcript.text)
+  return <label>Shorten the transcript to send it
+    <textarea rows={3} value={text} onChange={event => setText(event.target.value)} />
+    <button type="button" disabled={!text.trim() || text.length > feedbackTextLimit}
+      onClick={() => queue.add(subject, { kind: 'transcript', payload: { ...transcript, text: text.trim() } })}>
+      Confirm transcript
+    </button>
+  </label>
+}
+
+export function VoiceFeedback({ queue, subject, onRecording }: Props) {
   const { voice } = queue
   useSyncExternalStore(voice.subscribe, voice.snapshot)
   const jobs = voice.jobs.filter(job => job.action !== 'cancel' && JSON.stringify(job.subject) === JSON.stringify(subject))
+  const rejected = queue.oversizedTranscript(subject)
   const confirmed = queue.view(subject).transcript
   return <>
     {jobs.length ? jobs.map(job => <Draft key={job.id} queue={queue} job={job} />) :
-      <Recorder subject={subject} queue={queue} />}
+      <Recorder subject={subject} queue={queue} onRecording={onRecording} />}
     {voice.storageError && <small role="alert">Browser storage unavailable. Keep this page open.</small>}
-    {confirmed && <small>Confirmed transcript · {confirmed.text}</small>}
+    {rejected && <ShortenTranscript key={rejected.job_id} queue={queue} subject={subject} transcript={rejected} />}
+    {confirmed && !rejected && <small>Confirmed transcript · {confirmed.text}</small>}
   </>
 }
 

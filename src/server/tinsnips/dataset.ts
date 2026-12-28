@@ -7,7 +7,7 @@ export function decodeRecord(row: { payload?: unknown; hash?: unknown }): Entry 
   return sanitize(JSON.parse(String(row.payload)))
 }
 
-export function comparable(before: Entry, after: Entry) {
+function comparable(before: Entry, after: Entry) {
   const inputs = ({ payload: p }: Entry) => canonical([p.system, p.instructions, p.tools, p.messages])
   return before.eligible && after.eligible && before.card === after.card && !!before.payload.revision &&
     before.payload.revision === after.payload.revision && inputs(before) === inputs(after) &&
@@ -27,12 +27,34 @@ function counts(values: string[]) {
   return Object.fromEntries(totals)
 }
 
-export async function exportDataset(corpus: Corpus, dir: string) {
-  const rows = records(corpus)
-  const byId = new Map(rows.map(r => [r.id, r]))
+export function datasetSelection(rows: Entry[]) {
   const versions = new Map<string, Entry>()
   const ratings = new Map<string, Entry>()
   const remakes = new Map<string, Entry>()
+  for (const r of rows) {
+    if (r.kind === 'attempt' && r.version !== 'unknown') versions.set(r.version, r)
+    if (r.kind !== 'event' || !r.id.startsWith('feedback:') || r.payload.subject === 'group') continue
+    if (r.stage === 'rating') ratings.set(r.version, r)
+    if (r.stage === 'remake') remakes.set(r.version, r)
+  }
+  function rating(version: string) {
+    const row = ratings.get(version)
+    return row && !row.omissions.length ? (row.payload.data as { value: string | null }).value : null
+  }
+  function preferred(row: Entry) {
+    const remake = remakes.get(row.version)
+    if (!remake || remake.omissions.length || rating(row.version) !== 'down') return
+    const data = remake.payload.data as { state: string; new_subject_id: string }
+    const after = versions.get(data.new_subject_id)
+    if (data.state === 'ready' && after && rating(after.version) === 'up' && comparable(row, after)) return after
+  }
+  return { rating, preferred }
+}
+
+export async function exportDataset(corpus: Corpus, dir: string) {
+  const rows = records(corpus)
+  const byId = new Map(rows.map(r => [r.id, r]))
+  const { rating, preferred } = datasetSelection(rows)
   const groups = new Map<string, string>()
   function root(key: string): string {
     const parent = groups.get(key)
@@ -51,14 +73,6 @@ export async function exportDataset(corpus: Corpus, dir: string) {
       if (typeof key === 'string' && key) unite(r.card, key)
     }
     if (r.parent && byId.has(r.parent)) unite(r.card, byId.get(r.parent)!.card)
-    if (r.kind === 'attempt' && r.version !== 'unknown') versions.set(r.version, r)
-    if (r.kind !== 'event' || !r.id.startsWith('feedback:') || r.payload.subject === 'group') continue
-    if (r.stage === 'rating') ratings.set(r.version, r)
-    if (r.stage === 'remake') remakes.set(r.version, r)
-  }
-  function rating(version: string) {
-    const row = ratings.get(version)
-    return row && !row.omissions.length ? (row.payload.data as { value: string | null }).value : null
   }
   const examples: object[] = []
   const corrections: object[] = []
@@ -80,11 +94,8 @@ export async function exportDataset(corpus: Corpus, dir: string) {
     if (row.stage === 'correction' && before && before.eligible && before.card === row.card &&
         before.version !== 'unknown' && row.payload.originalVersion === before.version &&
         canonical(before.payload.final) !== canonical(final)) corrections.push({ ...common, originalVersion: before.version, original: before.payload.final, corrected: final })
-    const remake = remakes.get(row.version)
-    if (!remake || remake.omissions.length || rating(row.version) !== 'down') continue
-    const data = remake.payload.data as { state: string; new_subject_id: string }
-    const after = versions.get(data.new_subject_id)
-    if (data.state === 'ready' && after && rating(after.version) === 'up' && comparable(row, after)) {
+    const after = preferred(row)
+    if (after) {
       preferences.push({ ...common, chosen: after.payload.final, chosenId: after.id, rejected: final })
     }
   }

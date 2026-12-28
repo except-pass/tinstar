@@ -1,4 +1,4 @@
-import { rememberClip } from './clipDigest'
+import { combinedHash } from './clipDigest'
 import { snipVersionId } from '../../shared/snipVersion'
 import { cardDisplayTitle } from '../../shared/snipText'
 import { ownerOnlyCriterion } from '../../shared/ownerReservation'
@@ -230,7 +230,8 @@ function shownVersion(store: TinsnipsStore, packet: ReviewPacket, result: string
       files.push(path)
       hashes.push(hash)
     }
-    const clip_sha256 = files.length ? rememberClip(files, hashes) : null
+    const clip_sha256 = files.length ? combinedHash(hashes) : null
+    if (clip_sha256 && hashes.length > 1) store.clipParts?.(clip_sha256, hashes, files)
     return { clip_sha256, snip_version: snipVersionId({ card_key: packet.card_key,
       review_cycle_id: packet.review_cycle_id, packet_version: packet.packet_version,
       result_version: result, text, clip_sha256 }) }

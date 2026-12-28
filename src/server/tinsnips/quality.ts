@@ -1,5 +1,5 @@
 import type { Entry as Attempt } from './corpus'
-import { comparable, decodeRecord } from './dataset'
+import { datasetSelection, decodeRecord } from './dataset'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import type { DatabaseSync as Database } from 'node:sqlite'
@@ -8,27 +8,35 @@ import { feedbackCategories, type FeedbackSubject } from '../../shared/snipFeedb
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
 type Kind = FeedbackSubject['type']
 type Version = {
-  id: string; type: Kind; at: string; shown: boolean; parent?: string
+  id: string; type: Kind; at: string; shown: boolean
   rating?: 'up' | 'down' | null; reasons: string[]; attempt?: Attempt
 }
 
-function attempts(root?: string): Attempt[] | null {
+function records(root?: string): Attempt[] | null {
   if (!root) return null
   try {
     const db = new DatabaseSync(join(root, 'tinsnips', 'corpus.sqlite'), { readOnly: true })
     try {
-      return db.prepare("SELECT payload,hash FROM records WHERE kind='attempt' ORDER BY rowid").all()
-        .map(decodeRecord).filter(r => r.outcome === 'success')
+      return db.prepare("SELECT payload,hash FROM records WHERE kind='attempt' OR stage IN ('rating','remake','placement') ORDER BY rowid").all()
+        .map(decodeRecord)
     } finally { db.close() }
   } catch { return null } // The generation store can be installed independently.
 }
 
 export function qualityRows(db: Database, root?: string) {
   const versions = new Map<string, Version>()
-  for (const row of db.prepare("SELECT id,json_extract(subject,'$.type') AS type,created,shown,parent FROM snip_versions").all()) {
+  const displays = new Map<string, Version[]>()
+  for (const row of db.prepare('SELECT id,subject,created,shown FROM snip_versions').all()) {
     const id = String(row.id)
-    versions.set(id, { id, type: row.type as Kind, at: String(row.created), shown: !!row.shown,
-      parent: row.parent ? String(row.parent) : undefined, reasons: [] })
+    const subject = JSON.parse(String(row.subject)) as FeedbackSubject
+    const item: Version = { id, type: subject.type, at: String(row.created), shown: !!row.shown, reasons: [] }
+    versions.set(id, item)
+    if (subject.type !== 'group') {
+      const key = JSON.stringify([subject.version.card_key, subject.version.result_version])
+      const list = displays.get(key) ?? []
+      list.push(item)
+      displays.set(key, list)
+    }
   }
   // A rating predating display tracking is also proof of display.
   for (const row of db.prepare(`SELECT subject_id,subject_type,at,kind,payload FROM snip_feedback_events
@@ -41,12 +49,28 @@ export function qualityRows(db: Database, root?: string) {
     else item.reasons = [...new Set<string>(value.ids)].filter(key => Object.hasOwn(feedbackCategories, key))
     versions.set(id, item)
   }
-  const corpus = attempts(root)
-  for (const attempt of corpus ?? []) {
+  const corpus = records(root)
+  const writers = new Map((corpus ?? []).filter(a => a.kind === 'attempt' && a.outcome === 'success' &&
+    (a.stage === 'writing' || a.stage === 'correction')).map(a => [a.id, a]))
+  const verdicts = new Set<string>()
+  for (const placement of corpus ?? []) {
+    if (placement.kind !== 'event' || placement.stage !== 'placement') continue
+    verdicts.add(placement.version)
+    if (!placement.parent) continue
+    const writer = writers.get(placement.parent)
+    if (!writer || writer.card !== placement.card) continue
+    for (const item of displays.get(JSON.stringify([placement.card, placement.version])) ?? []) {
+      item.attempt = writer
+      item.at = writer.at
+    }
+  }
+  for (const attempt of writers.values()) {
     const id = attempt.version
-    if (!id || id === 'unknown') continue
+    if (!id || id === 'unknown' || verdicts.has(id) || (!versions.has(id) && !/^[a-f0-9]{64}$/.test(id)) ||
+        displays.has(JSON.stringify([attempt.card, id]))) continue
     const item: Version = versions.get(id) ?? { id, type: attempt.assets.some(a => a.role === 'clip') ? 'snip' : 'summary',
       shown: false, reasons: [], at: attempt.at }
+    if (item.attempt) continue
     item.at = attempt.at
     item.attempt = attempt
     versions.set(id, item)
@@ -76,7 +100,7 @@ export function quality({ versions, corpus }: Data, query: URLSearchParams, now 
   const selected = all.filter(v => within(v.at) && matches(v.attempt))
   const weeks = new Map<string, { week: string; rated: number; up: number }>()
   const counts = new Map<string, number>()
-  let rated = 0, up = 0, pairs = 0
+  let rated = 0, up = 0
   for (const v of selected) {
     if (!v.rating) continue
     rated++
@@ -86,17 +110,22 @@ export function quality({ versions, corpus }: Data, query: URLSearchParams, now 
     if (v.rating === 'up') {
       up++
       point.up++
-      const before = v.parent && versions.get(v.parent)
-      const a = before && before.rating === 'down' && before.attempt
-      const b = v.attempt
-      if (a && b && comparable(a, b)) pairs++
     } else for (const reason of v.reasons) counts.set(reason, (counts.get(reason) ?? 0) + 1)
     weeks.set(week, point)
   }
-  const dataset = !corpus || kind === 'group' ? null : {
-    examples: corpus.filter(a => a.eligible && matches(a) && within(a.at) &&
-      (versions.get(a.version)?.type ?? (a.assets.some(x => x.role === 'clip') ? 'snip' : 'summary')) === kind).length,
-    pairs,
+  const included = (a: Attempt) => matches(a) && within(a.at) &&
+    (versions.get(a.version)?.type ?? (a.assets.some(x => x.role === 'clip') ? 'snip' : 'summary')) === kind
+  let dataset = null
+  if (corpus && kind !== 'group') {
+    const { preferred } = datasetSelection(corpus)
+    let examples = 0, pairs = 0
+    for (const row of corpus) {
+      if (!row.eligible) continue
+      if (included(row)) examples++
+      const after = preferred(row)
+      if (after && included(after)) pairs++
+    }
+    dataset = { examples, pairs }
   }
   return { models: options('model'), templates: options('template'), generated: selected.length,
     shown: selected.filter(v => v.shown).length, rated, up, dataset,

@@ -38,8 +38,13 @@ it('counts shown versions, current ratings and exportable examples separately', 
       })
     }
     db.prepare('UPDATE snip_versions SET parent=? WHERE id IN (?,?)').run(ids[2]!, ids[20]!, ids[21]!)
+    for (const stage of ['snip_plan', 'clip_verify']) {
+      await corpus.ingest({ schema: 1, kind: 'attempt', stage, id: stage, version: stage === 'snip_plan' ? 'f'.repeat(64) : ids[2]!,
+        outcome: 'success', card: 'DEMO', at: new Date().toISOString(), payload: { model: 'verifier' } })
+    }
+    expect(read().models).toEqual(['large', 'small'])
     expect(read()).toMatchObject({ generated: 100, shown: 80, rated: 59, up: 40,
-      complaints: [['jargon', 19]], dataset: { examples: 99, pairs: 1 } })
+      complaints: [['jargon', 19]], dataset: { examples: 99, pairs: 0 } })
     expect(read().weeks).toHaveLength(4)
     expect(read('days=6').generated).toBe(25)
     expect(read('template=v1&model=small').generated).toBe(50)

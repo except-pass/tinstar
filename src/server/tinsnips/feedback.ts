@@ -14,7 +14,7 @@ function displayedId(version: Extract<FeedbackSubject, { version: unknown }>['ve
 }
 
 // The queue may already have moved on by the time an offline edit arrives.
-export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events: FeedbackEvent[]) {
+export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events: FeedbackEvent[], readOnly = false) {
   const group = subject.type === 'group' ? {
     topic: subject.topic,
     members: subject.members.map(v => ({ card_key: v.card_key, snipVersionId: displayedId(v) })),
@@ -22,6 +22,7 @@ export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events:
   const id = subject.type === 'group' ? digest(group) : displayedId(subject.version)
   const card = subject.type === 'group' ? null : subject.version.card_key
   const feedbackId = digest(['owner', subject.type, id])
+  if (readOnly) return readFeedback(db, feedbackId)
   db.exec('SAVEPOINT feedback')
   try {
     const now = new Date().toISOString()
@@ -51,26 +52,31 @@ export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events:
         state: 'requested', new_subject_id: null })
     }
 
-    const rows = db.prepare(`SELECT seq, kind, payload FROM snip_feedback_events WHERE seq IN (
-      SELECT MAX(seq) FROM snip_feedback_events WHERE feedback_id = ?
-      AND kind IN ('rating','categories','text','transcript','remake') GROUP BY kind
-    ) ORDER BY seq`).all(feedbackId)
-    let state = emptyFeedback
-    for (const row of rows) {
-      if (row.kind === 'remake') {
-        const { state: status, reason, new_subject_id } = JSON.parse(String(row.payload))
-        const child = new_subject_id && db.prepare('SELECT subject FROM snip_versions WHERE id=?').get(new_subject_id)
-        state = { ...state, seq: Number(row.seq), remake: { state: status, reason,
-          subject: child ? JSON.parse(child.subject) : undefined } }
-        continue
-      }
-      const event = { kind: row.kind, payload: JSON.parse(String(row.payload)) } as FeedbackChange
-      state = applyFeedback({ ...state, seq: Number(row.seq) }, event)
-    }
+    const state = readFeedback(db, feedbackId)
     db.exec('RELEASE feedback')
     return state
   } catch (error) {
     db.exec('ROLLBACK TO feedback; RELEASE feedback')
     throw error
   }
+}
+
+function readFeedback(db: DatabaseSync, feedbackId: string) {
+  const rows = db.prepare(`SELECT seq, kind, payload FROM snip_feedback_events WHERE seq IN (
+    SELECT MAX(seq) FROM snip_feedback_events WHERE feedback_id = ?
+    AND kind IN ('rating','categories','text','transcript','remake') GROUP BY kind
+  ) ORDER BY seq`).all(feedbackId)
+  let state = emptyFeedback
+  for (const row of rows) {
+    if (row.kind === 'remake') {
+      const { state: status, reason, new_subject_id } = JSON.parse(String(row.payload))
+      const child = new_subject_id && db.prepare('SELECT subject FROM snip_versions WHERE id=?').get(new_subject_id)
+      state = { ...state, seq: Number(row.seq), remake: { state: status, reason,
+        subject: child ? JSON.parse(child.subject) : undefined } }
+      continue
+    }
+    const event = { kind: row.kind, payload: JSON.parse(String(row.payload)) } as FeedbackChange
+    state = applyFeedback({ ...state, seq: Number(row.seq) }, event)
+  }
+  return state
 }

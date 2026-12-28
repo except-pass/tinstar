@@ -7,7 +7,7 @@ import { qualityRows } from '../src/server/tinsnips/quality'
 import { proposal } from '../src/server/tinsnips/qualityReport'
 import { tinsnipsStorePath } from '../src/server/tinsnips/store'
 
-const [dir, period = '30', threshold = '3'] = process.argv.slice(2)
+const [dir, period = '30', threshold = '1'] = process.argv.slice(2)
 const days = Number(period), minimum = Number(threshold)
 if (!dir || ![days, minimum].every(n => Number.isSafeInteger(n) && n > 0)) {
   throw new Error('Usage: tsx scripts/snip-quality.ts NEW_DIRECTORY [DAYS] [MINIMUM_COUNT]')
