@@ -50,11 +50,19 @@ export function voiceStore(scope: string) {
   }
 }
 
-async function request(path: string, audio?: Blob, post = false, signal = AbortSignal.timeout(60000)) {
+async function request(path: string, job?: VoiceJob, signal = AbortSignal.timeout(60000)) {
+  // A subject can contain a whole group of summaries, too large for HTTP headers.
+  const headers = new Headers({ 'X-Tinstar-UI': '1' })
+  let body: Blob | undefined
+  if (job?.audio) {
+    const subject = new Blob([JSON.stringify(job.subject)])
+    headers.set('X-Voice-Subject-Bytes', String(subject.size))
+    body = new Blob([subject, job.audio])
+  }
   const response = await apiFetch(TINSNIPS_API_BASE + '/voice' + path, {
-    method: audio || post ? 'POST' : 'GET', body: audio,
+    method: body || job?.action ? 'POST' : 'GET', body,
     mode: 'same-origin', redirect: 'error', cache: 'no-store',
-    headers: { 'X-Tinstar-UI': '1' }, signal,
+    headers, signal,
   })
   if (response.status === 413) return { state: 'failed' }
   if (!response.ok) throw new Error('Speech unavailable')
@@ -203,7 +211,7 @@ export class VoiceQueue {
     try {
       // Acknowledge only after the draft transaction has committed.
       if (job.action && !await this.change(job, job)) return
-      const result: VoiceResult = await request('/' + job.id + (job.action ? '/' + job.action : ''), job.audio, !!job.action, controller.signal)
+      const result: VoiceResult = await request('/' + job.id + (job.action ? '/' + job.action : ''), job, controller.signal)
       if (!this.jobs.includes(job)) return
       if (job.action === 'cancel' || result.state === 'expired') {
         if (job.action === 'ack') {
