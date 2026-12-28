@@ -286,11 +286,16 @@ for the repair and verify it. An unread follow-up needs to be opened.
 A reported fix or unclear status needs independent proof. A tracked fault
 still blocks acceptance and does not override a separate defect or owner hold.
 
-TinSnips can read linked cards outside the review queue. The CLI checks the
-export and sibling `cards/` cache first. Configure a trusted MCP executable
-with `--mcp-tool` or `TINSTAR_INSPECTOR_MCP_TOOL` for CLI cache misses.
-When the card ID is unknown, both readers search history for the exact Jira
-key. Missing or refused cards remain unavailable.
+Both local and remote TinSnips reviews can read linked cards outside the
+review queue. The local source looks up the exact key in the configured Jira
+project. In the test copy, the reviewer treats linked keys outside
+`tinsnips.test_identity.cards` as unavailable.
+
+The CLI checks the export and sibling `cards/` cache first. Configure a trusted
+MCP executable with `--mcp-tool` or `TINSTAR_INSPECTOR_MCP_TOOL` for CLI
+cache misses.
+When the card ID is unknown, the remote source and the CLI use MCP to search
+history for the exact Jira key. Missing or refused cards remain unavailable.
 
 Linked reads use only card details and comments. The CLI also uses the MCP
 tool to complete partial or missing contracts for the cards under review.
