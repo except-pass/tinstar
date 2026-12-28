@@ -33,15 +33,16 @@ export async function collectRecordings(root: string, stores: Stores) {
     if (!/^\d{13}-[a-f0-9-]{36}$/.test(id)) continue
     const dir = join(jobs, id)
     try {
+      if (receipt(dir)) {
+        await rm(dir, { recursive: true, force: true })
+        continue
+      }
       if (!existsSync(join(dir, 'ready')) || !existsSync(join(dir, 'subject.json'))) continue
       const raw = JSON.parse(await readFile(join(dir, 'subject.json'), 'utf8'))
       if (raw.scope !== 'live' && raw.scope !== 'isolated') continue
       const subject = feedbackSubject.parse(raw)
       const text = await readFile(join(dir, 'ready'), 'utf8')
-      if (receipt(dir)) {
-        await rm(dir, { recursive: true, force: true })
-        continue
-      }
+      if (receipt(dir)) continue
       if (text.trim()) saveFeedback(raw.scope === 'live' ? stores.live : stores.isolated, subject, [automaticTranscript(id, text)])
       await closeJob(dir, text.trim() ? 'saved' : 'silent')
     } catch { /* Keep unread results for the next pass. Never log private inputs. */ }

@@ -90,12 +90,11 @@ function Recorder({ queue, subject, onRecording }: Props) {
 
 function Pending({ queue, job }: { queue: FeedbackQueue; job: VoiceJob }) {
   const silent = job.draft !== undefined && !job.draft.trim()
-  function discard() {
-    // The server may already have committed a result since our last poll.
-    if (!silent) queue.add(job.subject, { kind: 'transcript', payload: {
+  async function discard() {
+    if (!await queue.voice.cancel(job) || silent) return
+    queue.add(job.subject, { kind: 'transcript', payload: {
       job_id: job.id, model: voiceModel, text: '', state: 'deleted', revision: Date.now(),
     } })
-    queue.voice.cancel(job)
   }
   return <div className="voice-actions">
     <small role="status">{job.failed ? 'Transcription failed. Recording kept until retry succeeds or you delete it.'
@@ -119,7 +118,6 @@ function Transcript({ queue, subject }: Props) {
     <label>Transcript
       <textarea rows={3} value={transcript.text} onChange={event => edit(event.target.value)} onBlur={queue.flush} />
     </label>
-    {queue.oversizedTranscript(subject) && <small role="alert">Shorten the transcript to send it.</small>}
     <small role="status">{status || (queue.recentlySaved(subject) ? 'Saved' : '')}</small>
     <button type="button" onClick={() => edit('', true)}>Delete transcript</button>
   </div>

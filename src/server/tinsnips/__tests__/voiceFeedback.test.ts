@@ -211,3 +211,15 @@ it('keeps the latest remaining job in the scoped seven-day inbox through deletio
   live.db.prepare('UPDATE snip_feedback_events SET at=?').run(new Date(Date.now() - 8 * voiceDay).toISOString())
   expect(await inbox()).toEqual([])
 })
+
+it('removes failed audio left behind after publishing a cancellation receipt', async () => {
+  const { root, live } = await setup()
+  const dir = join(root, 'tinsnips-voice', 'jobs', Date.now() + '-' + crypto.randomUUID())
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, 'audio'), 'sample')
+  await writeFile(join(dir, 'failed'), '')
+  await writeFile(dir + '.closed', 'expired')
+  await collectRecordings(root, { live: live.db, isolated: live.db })
+  expect(existsSync(dir)).toBe(false)
+  expect(await readFile(dir + '.closed', 'utf8')).toBe('expired')
+})

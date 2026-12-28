@@ -60,7 +60,7 @@ export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events:
         if (prior && (original || prior.state === 'deleted' || Number(prior.revision ?? -1) >= (revision ?? 0))) continue
         const provenance = prior?.initial_state === 'automatic' ? (prior.initial === text ? 'automatic' : 'confirmed') : state
         append(original ? 'voice:' + job_id : event.event_id, event.kind,
-          state === 'deleted' || !text.trim() ? { ...event.payload, state: 'deleted', text: '' } :
+          state === 'deleted' ? { ...event.payload, text: '' } :
             { ...event.payload, state: provenance })
         continue
       }
@@ -118,5 +118,5 @@ export function recentTranscripts(db: DatabaseSync) {
     GROUP BY feedback_id ORDER BY latest DESC`).all(since).map(row => ({
       subject: { ...JSON.parse(String(row.subject)), type: row.subject_type },
       state: readFeedback(db, String(row.feedback_id)),
-    }))
+    })).filter(row => row.state.transcript?.text.trim())
 }

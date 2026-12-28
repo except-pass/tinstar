@@ -189,30 +189,29 @@ it.each(['card', 'inbox'])('migrates a browser draft, corrects and deletes it fr
   } finally { stop(); server.close() }
 })
 
-it('keeps an oversized draft until shortening saves it automatically', async () => {
-  const store = memory()
-  const id = Date.now() + '-' + crypto.randomUUID()
-  await store.put({ id, subject: first, draft: 'x'.repeat(1_000_001) })
-  const queue = new FeedbackQueue(false)
-  const writes: string[] = []
+function savedTranscript() {
+  const server = new TinsnipsStore(':memory:')
+  saveFeedback(server.db, first, [automaticTranscript('one', 'Original')])
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-    if (url.endsWith('/feedback')) {
-      writes.push(JSON.parse(String(init.body)).events[0].payload.text)
-      return Response.json({ data: emptyFeedback })
-    }
-    return Response.json({ data: { state: 'expired' } })
+    if (url.includes('/transcripts?')) return Response.json({ data: recentTranscripts(server.db) })
+    const { subject, events } = feedbackRequest.parse(JSON.parse(String(init.body)))
+    return Response.json({ data: saveFeedback(server.db, subject, events) })
   })
-  const stop = queue.voice.start('live', store)
+  return server
+}
+
+it('refuses an oversized transcript edit and still saves a rating', async () => {
+  const queue = new FeedbackQueue(false)
+  const server = savedTranscript()
   try {
     render(<VoiceInbox queue={queue} />)
-    await screen.findByText(/Shorten the transcript/)
-    const field = screen.getByLabelText('Transcript') as HTMLTextAreaElement
-    expect(field.value.length).toBe(1_000_001)
-    fireEvent.change(field, { target: { value: 'Short' } })
-    fireEvent.blur(field)
-    await waitFor(async () => expect(await store.all()).toEqual([]))
-    expect(writes).toEqual(['Short'])
-  } finally { stop() }
+    const field = await screen.findByLabelText('Transcript')
+    fireEvent.change(field, { target: { value: 'x'.repeat(1_000_001) } })
+    expect(field).toHaveValue('Original')
+    expect(localStorage.length).toBe(0)
+    act(() => queue.add(first, { kind: 'rating', payload: { value: 'up' } }))
+    await waitFor(() => expect(saveFeedback(server.db, first, [], true).rating).toBe('up'))
+  } finally { server.close() }
 })
 
 it('refreshes server-saved feedback in the inbox without sending the transcript back', async () => {
@@ -299,4 +298,56 @@ it.each([59999, 60000])('starts a %i byte upload before storage completes', size
     expect(init.keepalive).toBe(size < 60000)
     expect(new Headers(init.headers).get('X-Voice-Scope')).toBe('isolated')
   } finally { stop() }
+})
+
+it('keeps a cleared transcript editable after autosave', async () => {
+  const server = savedTranscript()
+  try {
+    render(<VoiceInbox queue={new FeedbackQueue(false)} />)
+    const field = await screen.findByLabelText('Transcript')
+    fireEvent.change(field, { target: { value: '' } })
+    await waitFor(() => expect(saveFeedback(server.db, first, [], true).transcript).toMatchObject({ state: 'confirmed', text: '' }))
+    expect(recentTranscripts(server.db)).toEqual([])
+    expect(screen.getByLabelText('Transcript')).toBe(field)
+    fireEvent.change(field, { target: { value: 'Replacement' } })
+    fireEvent.blur(field)
+    await waitFor(() => expect(saveFeedback(server.db, first, [], true).transcript?.text).toBe('Replacement'))
+  } finally { server.close() }
+})
+
+it('ignores deletion from a stale failed recording', async () => {
+  const store = memory()
+  const job = { id: 'sample', subject: first, failed: true, revision: 'old' }
+  await store.put(job)
+  const send = vi.fn().mockResolvedValue(Response.json({ data: { enabled: true } }))
+  vi.stubGlobal('fetch', send)
+  const queue = new FeedbackQueue(false)
+  const stop = queue.voice.start('live', store)
+  try {
+    render(<VoiceFeedback queue={queue} subject={first} />)
+    const button = await screen.findByText('Delete')
+    await store.change(job.id, () => undefined)
+    fireEvent.click(button)
+    await waitFor(() => expect(queue.voice.jobs).toHaveLength(0))
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(localStorage.length).toBe(0)
+  } finally { stop() }
+})
+
+it('replaces the server inbox on reconnect while retaining a local edit', async () => {
+  const server = new TinsnipsStore(':memory:')
+  saveFeedback(server.db, first, [automaticTranscript('one', 'Original')])
+  saveFeedback(server.db, second, [automaticTranscript('two', 'Other')])
+  vi.stubGlobal('fetch', vi.fn()
+    .mockResolvedValueOnce(Response.json({ data: recentTranscripts(server.db) }))
+    .mockResolvedValueOnce(Response.json({ data: [] }))
+    .mockRejectedValue(new Error('Offline')))
+  try {
+    render(<VoiceInbox queue={new FeedbackQueue(false)} />)
+    fireEvent.change(await screen.findByDisplayValue('Original'), { target: { value: 'Local' } })
+    expect(screen.getByDisplayValue('Other')).toBeTruthy()
+    act(() => window.dispatchEvent(new Event('online')))
+    await waitFor(() => expect(screen.queryByDisplayValue('Other')).toBeNull())
+    expect(screen.getByDisplayValue('Local')).toBeTruthy()
+  } finally { server.close() }
 })

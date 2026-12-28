@@ -78,7 +78,7 @@ export class VoiceQueue {
   private store?: ReturnType<typeof voiceStore>
   private scope = 'live'
   private queued = new WeakSet<VoiceJob>()
-  readonly subjects = new Map<string, FeedbackSubject>()
+  subjects = new Map<string, FeedbackSubject>()
 
   constructor(private feedback: {
     collect: (job: VoiceJob, saved: () => void) => void
@@ -179,9 +179,11 @@ export class VoiceQueue {
     void this.sync(job)
   }
 
-  cancel(job: VoiceJob) {
+  async cancel(job: VoiceJob) {
+    if (!await this.change(job, { id: job.id, subject: job.subject, action: 'cancel' })) return false
     this.busy.get(job.id)?.abort()
-    void this.change(job, { id: job.id, subject: job.subject, action: 'cancel' }).then(this.tick)
+    this.tick()
+    return true
   }
 
   retry(job: VoiceJob) {
