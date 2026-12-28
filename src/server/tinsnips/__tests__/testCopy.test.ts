@@ -123,7 +123,13 @@ it('shows the banner and reads only the listed cards', async () => {
   const cfg = await loadTinsnipsConfig(root)
   const copyOpen = openTestCopy(cfg, root, fetcher)!
   const listed = await copyOpen.source.listReviewCards()
-  const pkt201 = await copyOpen.source.readPacket(listed.targets.find(t => t.key === 'DEMO-201')!)
+  const target = listed.targets.find(t => t.key === 'DEMO-201')!
+  const pkt201 = await copyOpen.source.readPacket(target)
+  const { deps } = await copyOpen.source.reviewerInput(target)
+  asked.clear()
+  expect(await deps.jiraReader!('DEMO-202')).toMatchObject({ card: { key: 'DEMO-202' } })
+  expect(await deps.jiraReader!('DEMO-203')).toBeNull()
+  expect([...asked]).toEqual(['DEMO-202'])
   const initStore = new TinsnipsStore(tinsnipsStorePath(root))
   const sample = fixture.cards[1]!
   const v201 = { ...sample.verdict!, packet_version: pkt201.packet_version, review_cycle_id: pkt201.review_cycle_id,
