@@ -17,8 +17,8 @@
 .executive header { background:white; border-bottom:1px solid var(--line) }
 .executive header .ex-wrap,.ex-heading,.ex-actions,.executive .ex-strip,.ex-legend,.ex-readout,.ex-readout>div,.ex-trend>div,.ex-trend button>span { display:flex; align-items:center }
 .executive header .ex-wrap { height:60px; gap:20px; color:var(--sub); font-size:.95rem }
-.executive header a,.executive time { display:flex; align-items:center; gap:10px }
-.executive header a { color:#162a3e; text-decoration:none; font-size:1.2rem; letter-spacing:-.04em; font-weight:700 }
+.executive header .ex-brand,.executive time { display:flex; align-items:center; gap:10px }
+.executive header .ex-brand { color:#162a3e; text-decoration:none; font-size:1.2rem; letter-spacing:-.04em; font-weight:700 }
 .executive header span { border-left:1px solid #d8dfe6; padding:3px 0 3px 20px }
 .executive time { margin-left:auto; font-size:.875rem }
 .ex-heading { justify-content:space-between; margin:24px 0 19px; font-size:.91rem; color:var(--sub) }
@@ -86,7 +86,7 @@
   .ex-strip span,.executive header span { display:none }
 }
 @media(max-width:760px) {
-  .executive header a { font-size:1rem }
+  .executive header .ex-brand { font-size:1rem }
   .executive header img { width:25px }
   .executive time { font-size:0; gap:0 }
   .executive time b { font-size:.76rem }

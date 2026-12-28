@@ -138,7 +138,7 @@ it('prints the report identity, department and snapshot without navigation or co
   expect(header.querySelector('img')).toHaveAttribute('src', source.brand!.logoUrl)
   expect(header).toHaveTextContent('Engineering')
   expect(header.querySelector('time')).toHaveAttribute('datetime', source.observedAt)
-  expect(header.querySelector('button, a[href]')).toBeNull()
+  expect(header.querySelector('button, a')).toBeNull()
   rerender(<Summary report={{ ...source, brand: undefined }} scope={scope} />)
   expect(header).toHaveTextContent('Tin Star')
   expect(header.querySelector('img')).toBeNull()
