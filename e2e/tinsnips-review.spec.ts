@@ -1,5 +1,8 @@
 import { expect, test } from '@playwright/test'
 import { createServer } from 'vite'
+import { SnapshotKeeper } from '../src/server/tinsnips/snapshot'
+import { MemoryCardSource } from '../src/server/tinsnips/source'
+import { intakeVersionKey, TinsnipsStore } from '../src/server/tinsnips/store'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../src/shared/tinsnipsApi.fixture'
 
 test.use({ viewport: { width: 390, height: 844 }, hasTouch: true })
@@ -98,6 +101,53 @@ test('opens all twelve individual reviews while a picture is pending and after i
   } finally {
     finishDetail()
     release()
+    await server.close()
+  }
+})
+
+test('lists the other twelve placements while the first card never answers', async ({ page }) => {
+  const server = await createServer({ server: { host: '127.0.0.1', port: 0, hmr: false } })
+  const store = new TinsnipsStore(':memory:')
+  const template = fixture.cards[0]!
+  const packets = Array.from({ length: 13 }, (_, index) => {
+    const packet = {
+      ...template.packet, card_key: `DEMO-${301 + index}`, card_title: `Placed review ${index + 1}`,
+      review_cycle_id: `cycle-${index}`, packet_version: `packet-${index}`,
+    }
+    const verdict = { ...template.verdict!, review_cycle_id: packet.review_cycle_id,
+      packet_version: packet.packet_version, placement: { place: 'individual' } }
+    store.completeIntakeResult({ versionKey: intakeVersionKey(packet), packet, verdict, secondLook: null, inspectorTokens: null })
+    return packet
+  })
+  const source = new MemoryCardSource('live', packets)
+  const keeper = new SnapshotKeeper(store, () => true, undefined, process.cwd(), undefined, undefined, () => false)
+  const read = source.readPacket.bind(source)
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  const started: string[] = []
+  source.readPacket = async target => {
+    started.push(target.key)
+    if (target.key === packets[0]!.card_key) await held
+    return read(target)
+  }
+  try {
+    await page.route('**/api/**', async route => {
+      if (!new URL(route.request().url()).pathname.endsWith('/queue')) return route.fulfill({ status: 404 })
+      const { answer } = await keeper.queue(source)
+      return route.fulfill({ json: { ok: true, data: answer } })
+    })
+    await server.listen()
+    await page.goto(server.resolvedUrls!.local[0] + 'tinsnips.html', { waitUntil: 'domcontentloaded' })
+    const rows = page.getByRole('button', { name: /Placed review/ })
+    await expect(rows).toHaveCount(12)
+    expect(started[0]).toBe(packets[0]!.card_key)
+    for (const packet of packets.slice(1)) {
+      await expect(page.getByRole('button', { name: new RegExp(packet.card_key + '\\b') })).toBeVisible()
+    }
+  } finally {
+    release()
+    await keeper.queue(source, { wait: true })
+    store.close()
     await server.close()
   }
 })
