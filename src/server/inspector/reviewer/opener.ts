@@ -1815,12 +1815,17 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           remainingTotalDiffBudget = Math.max(0, remainingTotalDiffBudget - diffSelection.diff.length)
         }
 
-        if (readback.diffText && readback.diffUnreadReason) {
+        if (readback.diffText && (deps.shortReading || readback.diffUnreadReason)) {
           const covered = new Set([...diffSelection.includedWholeFiles, ...diffSelection.cutFiles, ...diffSelection.omittedFiles])
           diffSelection.omittedFiles.push(...readback.changedFiles.filter(path => !covered.has(path)))
         }
         const hasDiffAndChecks = Boolean(diffSelection.diff.trim() && !readback.diffUnreadReason && readback.checksText?.trim())
-        const openedScope = hasDiffAndChecks ? 'pr_full_readback' : 'pr_metadata_only'
+        const completeCoverage = !deps.shortReading || (
+          !readback.changedFilesPartial
+          && !diffSelection.omittedFiles.length && !diffSelection.cutFiles.length
+          && (readback.changedFileCount == null || diffSelection.includedWholeFiles.length === readback.changedFileCount)
+        )
+        const openedScope = hasDiffAndChecks && completeCoverage ? 'pr_full_readback' : 'pr_metadata_only'
         const boundedViewText = clip(readback.viewText, MAX_PR_VIEW_CHARS)
         const media: EvidenceItem['media'] = [
           ...chunkCaptionMedia('pr_view', pr.url, boundedViewText),

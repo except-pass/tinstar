@@ -374,6 +374,38 @@ describe('short reading for cards over the ceiling', () => {
     expect(prNoDiff?.media.some(m => m.kind === 'pr_diff')).toBe(false)
   })
 
+  it('blocks requests for omitted or cut code and credits an uncut short reading', async () => {
+    const packet = makePacket()
+    const target = 'diff --git a/src/target.ts b/src/target.ts\n@@ -1 +1 @@\n-old\n+included'
+    const other = 'diff --git a/src/other.ts b/src/other.ts\n@@ -1 +1 @@\n-old\n+excluded'
+    const open = (diffText: string, changedFiles: string[]) => createReadOnlyEvidenceOpener({
+      shortReading: true,
+      pullReader: async () => ({ viewText: 'PR #42', checksText: 'passed', changedFiles, diffText }),
+    })({
+      packet,
+      missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: {
+        request_id: 'req', card_key: packet.card_key, review_cycle_id: packet.review_cycle_id,
+        requested_at: '2026-12-27T10:00:00Z', state: 'open', result: null,
+        text: 'Read the entire diff for https://github.com/example/app/pull/42',
+      },
+      sourceAvailability: { browserAllowedToday: false, externalCheckerAvailable: false, labQueueAvailable: false },
+    })
+    const mixed = await open([target, other].join('\n'), ['src/target.ts', 'src/other.ts'])
+    const pr = mixed?.newEvidence.find(e => e.source.kind === 'pr_readback')
+    expect(pr?.media.filter(m => m.kind === 'pr_diff').map(m => m.caption)).toEqual([target])
+    expect(pr).toMatchObject({ opened_scope: 'pr_metadata_only', omitted_diff_files: ['src/other.ts'] })
+    expect(mixed?.resolvedEvidenceRequest?.state).toBe('blocked')
+
+    const cut = await open(target + 'x'.repeat(90_000), ['src/target.ts'])
+    expect(cut?.newEvidence[0]).toMatchObject({ opened_scope: 'pr_metadata_only', cut_diff_files: ['src/target.ts'] })
+    expect(cut?.resolvedEvidenceRequest?.state).toBe('blocked')
+
+    const complete = await open(target, ['src/target.ts'])
+    expect(complete?.newEvidence[0]?.opened_scope).toBe('pr_full_readback')
+    expect(complete?.resolvedEvidenceRequest?.state).toBe('answered')
+  })
+
   it('(e) bulkRule sends a marked short-reading card to Individual only, never Bulk, while unmarked cards are unaffected', () => {
     const packet = makePacket({
       evidence: [
@@ -446,7 +478,6 @@ describe('short reading for cards over the ceiling', () => {
     const isoStore = new TinsnipsStore(join(dir, 'iso.sqlite'))
     stores.push(store, isoStore)
 
-    // DEMO-980: Full PR diff + old comments push over 10,000 ceiling, short reading drops old non-decision comments and unnamed diff -> under 10,000!
     const shortCardPkt = makePacket({
       card_key: 'DEMO-980',
       packet_version: 'pkt-980-1',
@@ -481,7 +512,7 @@ describe('short reading for cards over the ceiling', () => {
       { id: 'c-old-drop', created_at: '2026-12-01T10:00:00Z', body: 'DROPPED_OLD_COMMENT_TOKEN? ' + 'B'.repeat(4_000) },
       { id: 'c-old-dec', created_at: '2026-12-02T10:00:00Z', body: 'Answer Decision (D1) via Tin Star (owner)\nOwner words: KEPT_OWNER_DECISION_TOKEN' },
       { id: 'c-handin', created_at: '2026-12-20T10:00:00Z', body: 'Submit for Review via Tin Star (mate)\nEvidence: https://github.com/example/app/pull/42' },
-      { id: 'c-new', created_at: '2026-12-27T09:50:00Z', body: 'HANDIN_FOLLOWUP_TOKEN' },
+      { id: 'c-new', created_at: '2026-12-27T09:50:00Z', body: 'HANDIN_FOLLOWUP_TOKEN https://github.com/example/app/pull/44' },
     ]
     const comments981: RawWorkComment[] = [
       { id: 'c-full-old', created_at: '2026-12-01T10:00:00Z', body: 'FULL_MODE_OLD_COMMENT? kept under ceiling.' },
@@ -499,11 +530,16 @@ describe('short reading for cards over the ceiling', () => {
             return {
               viewText: 'PR #42 Summary',
               checksText: 'checks: passed',
-              changedFiles: ['src/target.ts', 'src/huge-other.ts'],
-              diffText: [
-                'diff --git a/src/target.ts b/src/target.ts\n--- a/src/target.ts\n+++ b/src/target.ts\n@@ -1 +1 @@\n-a\n+NAMED_FILE_CODE',
-                'diff --git a/src/huge-other.ts b/src/huge-other.ts\n--- a/src/huge-other.ts\n+++ b/src/huge-other.ts\n@@ -1 +1 @@\n+' + 'UNNAMED_HUGE_DIFF_'.repeat(600),
-              ].join('\n'),
+              changedFiles: ['src/target.ts'],
+              diffText: 'diff --git a/src/target.ts b/src/target.ts\n--- a/src/target.ts\n+++ b/src/target.ts\n@@ -1 +1 @@\n-a\n+NAMED_FILE_CODE',
+            }
+          }
+          if (num === '44') {
+            return {
+              viewText: 'PR #44 Summary',
+              checksText: 'checks: passed',
+              changedFiles: ['src/huge-other.ts'],
+              diffText: 'diff --git a/src/huge-other.ts b/src/huge-other.ts\n--- a/src/huge-other.ts\n+++ b/src/huge-other.ts\n@@ -1 +1 @@\n+' + 'UNNAMED_HUGE_DIFF_'.repeat(600),
             }
           }
           return {
