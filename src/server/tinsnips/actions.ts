@@ -374,7 +374,6 @@ export class Actions {
       skip,
       snipState,
       priorSnipRequested: priorSnip,
-      shortReading: intakeRecord.short_reading,
     })
     if (rule.bucket !== 'bulk') return null
     return {
@@ -608,7 +607,6 @@ export class Actions {
         skip: skip ?? null,
         snipState: effectiveSnip,
         priorSnipRequested: scope.store.hasSnipInCycle(target.key, raw.review_cycle_id),
-        shortReading: intakeRecord.short_reading,
       })
       if (purpose === 'batch' && rule.bucket !== 'bulk') {
         this.logRefusal(`bucket_${rule.bucket}`, frozen.card_key)

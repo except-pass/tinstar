@@ -144,23 +144,17 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function isNamedDiffFile(path: string, namedTextCorpus: string, strictBase = false): boolean {
+function isNamedDiffFile(path: string, criteria: string): boolean {
   const normalized = path.replace(/^\.\//, '')
-  const baseName = normalized.split('/').pop() ?? normalized
-  if (namedTextCorpus.includes(normalized)) return true
-  if (baseName.length < 4) return false
-  if (!strictBase) return namedTextCorpus.includes(baseName)
-  const re = new RegExp(`(?:^|[^A-Za-z0-9_.-])([A-Za-z0-9_./-]*${escapeRegExp(baseName)})(?=$|[^A-Za-z0-9_./-]|\\.(?=\\s|$))`, 'g')
-  for (const match of namedTextCorpus.matchAll(re)) {
-    const token = match[1]?.replace(/^\.\//, '')
-    if (token && (normalized === token || normalized.endsWith(`/${token}`))) return true
-  }
-  return false
+  const baseName = normalized.split('/').pop()!
+  const name = normalized === baseName ? escapeRegExp(normalized) : `${escapeRegExp(normalized)}|${escapeRegExp(baseName)}`
+  return new RegExp(String.raw`(?:^|[\s\x60"'([{,:;])(?:\./)?(?:${name})(?=$|[\s\x60"')\]},:;!?]|\.(?=\s|$))`).test(criteria)
 }
 
 function classifyDiffFile(path: string, namedTextCorpus: string): number {
   const normalized = path.replace(/^\.\//, '')
-  if (isNamedDiffFile(path, namedTextCorpus)) {
+  const baseName = normalized.split('/').pop() ?? normalized
+  if (namedTextCorpus.includes(normalized) || (baseName.length >= 4 && namedTextCorpus.includes(baseName))) {
     return 0
   }
   if (/(?:^|\/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|Gemfile\.lock|poetry\.lock|composer\.lock|(?:dist|build|generated)\/)|(?:\.min\.(?:js|css)|\.generated\.[^.]+|\.map)$/i.test(normalized)) {
@@ -217,18 +211,15 @@ function selectPrioritizedDiff(
     }
   }
 
-  const allSections = sections.map((sec, index) => ({
-    ...sec,
-    index,
-    priority: classifyDiffFile(sec.path, namedTextCorpus),
-  }))
-  const skippedUnmatched = options.onlyNamedFiles
-    ? allSections.filter(sec => !isNamedDiffFile(sec.path, namedTextCorpus, true)).map(sec => sec.path)
-    : []
-  const ordered = (options.onlyNamedFiles
-    ? allSections.filter(sec => isNamedDiffFile(sec.path, namedTextCorpus, true))
-    : allSections
-  ).sort((a, b) => a.priority - b.priority || a.index - b.index)
+  const skippedUnmatched: string[] = []
+  const ordered = sections
+    .filter(sec => {
+      if (!options.onlyNamedFiles || isNamedDiffFile(sec.path, namedTextCorpus)) return true
+      skippedUnmatched.push(sec.path)
+      return false
+    })
+    .map((sec, index) => ({ ...sec, index, priority: classifyDiffFile(sec.path, namedTextCorpus) }))
+    .sort((a, b) => a.priority - b.priority || a.index - b.index)
 
   let remaining = prBudget
   const chosen: Array<{ path: string; text: string }> = []
@@ -1828,7 +1819,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           const covered = new Set([...diffSelection.includedWholeFiles, ...diffSelection.cutFiles, ...diffSelection.omittedFiles])
           diffSelection.omittedFiles.push(...readback.changedFiles.filter(path => !covered.has(path)))
         }
-        const hasDiffAndChecks = Boolean(readback.diffText && !readback.diffUnreadReason && readback.checksText)
+        const hasDiffAndChecks = Boolean(diffSelection.diff.trim() && !readback.diffUnreadReason && readback.checksText?.trim())
         const openedScope = hasDiffAndChecks ? 'pr_full_readback' : 'pr_metadata_only'
         const boundedViewText = clip(readback.viewText, MAX_PR_VIEW_CHARS)
         const media: EvidenceItem['media'] = [

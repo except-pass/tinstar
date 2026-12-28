@@ -254,8 +254,22 @@ describe('short reading for cards over the ceiling', () => {
         created_at: '2026-12-04T10:00:00Z',
         body: 'Submit via Tin Star (coord)\nOwner said (2026-12-04): "Keep the new retry cap."',
       },
+      { id: 'answer', created_at: '2026-12-05T10:00:00Z', body: 'Answer Decision (D1) via Tin Star (owner)\nChoice: Keep the check.' },
+      { id: 'reject', created_at: '2026-12-06T10:00:00Z', body: 'Reject Review via Tin Star (owner)\nReason: Missing proof.' },
+      { id: 'proof', created_at: '2026-12-19T10:00:00Z', body: 'Verified the retry cap.' },
       { id: 'c5', created_at: '2026-12-20T10:00:00Z', body: 'Submit for Review via Tin Star (mate)\nEvidence: https://github.com/example/app/pull/42' },
       { id: 'c6', created_at: '2026-12-21T10:00:00Z', body: 'Follow-up proof note after hand-in.' },
+      { id: 'later', created_at: '2026-12-22T10:00:00Z', body: 'Submit for Review failed yesterday' },
+    ]
+    packet.submission_evidence_id = 'comment-proof'
+    packet.evidence = [{
+      evidence_id: 'comment-proof', source: { kind: 'jira_comment', id: 'proof', url: null },
+      captured_at: '2026-12-19T10:00:00Z', role: 'worker', reported_by: 'mate', environment: 'test',
+      build_revision: 'rev-980', criterion_ids: ['AC-01'], media: [], access: { status: 'available', reason: null },
+    }]
+    packet.hold_comments = [
+      { captured_at: comments[1]!.created_at, observation: comments[1]!.body! },
+      { captured_at: comments[1]!.created_at, observation: 'Already unblocked' },
     ]
 
     const commentIds = (items: ReturnType<typeof trimCommentsForPrompt>) =>
@@ -263,7 +277,8 @@ describe('short reading for cards over the ceiling', () => {
 
     // First check (no verdict) in short reading
     const firstTrimmed = trimCommentsForPrompt(comments, { packet, shortReading: true })
-    expect(commentIds(firstTrimmed)).toEqual(['c3', 'c4', 'c5', 'c6'])
+    expect(commentIds(firstTrimmed)).toEqual(['c3', 'c4', 'answer', 'reject', 'proof', 'c5', 'c6', 'later'])
+    expect(firstTrimmed).toHaveLength(9)
     expect(typeof firstTrimmed[0]).toBe('string')
     expect(String(firstTrimmed[0])).toContain('2 older comments')
     expect(String(firstTrimmed[0])).toContain('not a contradiction')
@@ -276,23 +291,31 @@ describe('short reading for cards over the ceiling', () => {
       firstStartedAt: '2026-12-27T10:05:00Z',
       shortReading: true,
     })
-    expect(commentIds(secondTrimmed)).toEqual(['c3', 'c4', 'c5', 'c6'])
+    expect(commentIds(secondTrimmed)).toEqual(['c3', 'c4', 'answer', 'reject', 'proof', 'c5', 'c6', 'later'])
     expect(typeof secondTrimmed[0]).toBe('string')
     expect(String(secondTrimmed[0])).toContain('not a contradiction')
 
     // Full mode without shortReading keeps c2 (keywords) and c1 (no shortReading restriction) as before
     const fullTrimmed = trimCommentsForPrompt(comments, { packet })
     expect(commentIds(fullTrimmed)).toContain('c2')
+    const noReceipt = comments.slice(-2)
+    expect(commentIds(trimCommentsForPrompt(noReceipt, { packet: makePacket(), shortReading: true })))
+      .toEqual(['c6', 'later'])
   })
 
   it('(c) includes PR diff code only for files named in a criterion while always keeping summary, changed file list, and check results', async () => {
     const packet = makePacket()
+    packet.plan[0]!.release_checks = ['Check x.c and src/other.tsx.']
     const pullReader = async () => ({
       viewText: 'PR #42 Title: Update target\nState: MERGED\nBody: Fixes target and refactors unrelated.',
       checksText: 'unit-tests\tpass\t12s',
-      changedFiles: ['src/target.ts', 'src/unrelated.ts', 'src/comment-named.ts'],
+      changedFiles: ['src/target.ts', 'src/unrelated.ts', 'src/comment-named.ts', 'target.ts', 'src/other.ts', 'src/x.c', 'nested/src/target.ts'],
       diffText: [
         'diff --git a/src/target.ts b/src/target.ts\n--- a/src/target.ts\n+++ b/src/target.ts\n@@ -1 +1 @@\n-oldTarget()\n+newTarget()',
+        'diff --git a/target.ts b/target.ts\n+rootTarget()',
+        'diff --git a/src/other.ts b/src/other.ts\n+wrongExtension()',
+        'diff --git a/src/x.c b/src/x.c\n+shortName()',
+        'diff --git a/nested/src/target.ts b/nested/src/target.ts\n+suffixMatch()',
         'diff --git a/src/unrelated.ts b/src/unrelated.ts\n--- a/src/unrelated.ts\n+++ b/src/unrelated.ts\n@@ -1 +1 @@\n-oldUnrelated()\n+newUnrelated()',
         'diff --git a/src/comment-named.ts b/src/comment-named.ts\n--- a/src/comment-named.ts\n+++ b/src/comment-named.ts\n@@ -1 +1 @@\n-oldCommentFile()\n+newCommentFile()',
       ].join('\n'),
@@ -316,6 +339,8 @@ describe('short reading for cards over the ceiling', () => {
     expect(captionsByKind('pr_checks')).toContain('unit-tests\tpass')
     expect(captionsByKind('changed_files')).toContain('src/target.ts, src/unrelated.ts, src/comment-named.ts')
     expect(captionsByKind('pr_diff')).toContain('newTarget()')
+    expect(captionsByKind('pr_diff')).toContain('shortName()')
+    expect(captionsByKind('pr_diff')).not.toMatch(/rootTarget|wrongExtension|suffixMatch/)
     expect(captionsByKind('pr_diff')).not.toContain('newUnrelated()')
     expect(captionsByKind('pr_diff')).not.toContain('newCommentFile()')
 
@@ -326,16 +351,23 @@ describe('short reading for cards over the ceiling', () => {
         outcome: { given: 'Ready', when: 'Run', expect: 'Everything passes cleanly', fails_if: 'Fails' },
         setup: { ...packet.plan[0]!.setup, steps: ['Run checks'] },
         proof_required: 'CI checks green',
+        release_checks: [],
       }],
     })
     const openedNoDiff = await opener({
       packet: noFilePacket,
       recentComments: [{ id: 'c1', created_at: '2026-12-27T09:00:00Z', body: 'PR https://github.com/example/app/pull/42' }],
       missingCriterionIds: ['AC-01'],
-      openEvidenceRequest: null,
+      openEvidenceRequest: {
+        request_id: 'req', card_key: packet.card_key, review_cycle_id: packet.review_cycle_id,
+        requested_at: '2026-12-27T10:00:00Z', state: 'open', result: null,
+        text: 'Read the diff for https://github.com/example/app/pull/42',
+      },
       sourceAvailability,
     })
     const prNoDiff = openedNoDiff?.newEvidence.find(e => e.source.kind === 'pr_readback')
+    expect(prNoDiff?.opened_scope).toBe('pr_metadata_only')
+    expect(openedNoDiff?.resolvedEvidenceRequest?.state).toBe('blocked')
     expect(prNoDiff?.media.some(m => m.kind === 'pr_view')).toBe(true)
     expect(prNoDiff?.media.some(m => m.kind === 'changed_files')).toBe(true)
     expect(prNoDiff?.media.some(m => m.kind === 'pr_checks')).toBe(true)
@@ -384,19 +416,6 @@ describe('short reading for cards over the ceiling', () => {
       snipState: null,
     })
     expect(unmarked).toMatchObject({ bucket: 'bulk', eligible: true, destination: 'Done' })
-
-    const markedByProp = evaluateBulkRule({
-      packet,
-      readStatus: 'found',
-      readComplete: true,
-      hold: null,
-      verdict,
-      secondLook,
-      skip: null,
-      snipState: null,
-      shortReading: true,
-    })
-    expect(markedByProp).toMatchObject({ bucket: 'individual', eligible: false, destination: 'Done' })
 
     const markedOnVerdict = evaluateBulkRule({
       packet,
@@ -535,10 +554,8 @@ describe('short reading for cards over the ceiling', () => {
     // Stored results carry short_reading on DEMO-980 and NOT on DEMO-981
     const rec980 = store.intakeVerdict(intakeVersionKey(shortCardPkt))
     const rec981 = store.intakeVerdict(intakeVersionKey(fullCardPkt))
-    expect(rec980?.short_reading).toBe(true)
-    expect((rec980?.verdict as { short_reading?: boolean }).short_reading).toBe(true)
-    expect(rec981?.short_reading).toBe(false)
-    expect((rec981?.verdict as { short_reading?: boolean }).short_reading).toBeUndefined()
+    expect(rec980?.verdict.short_reading).toBe(true)
+    expect(rec981?.verdict.short_reading).toBeUndefined()
 
     // Both checks for DEMO-980 saw ONLY the short reading + omission notice
     const p1 = inspectorPrompts.get('DEMO-980')!
@@ -610,6 +627,40 @@ describe('short reading for cards over the ceiling', () => {
       }],
     })
     expect(singleSel.status).toBe(200)
+  })
+
+  it('rechecks a previously oversized unchanged card only once across restarts', async () => {
+    const root = makeRoot({ tinsnips: { review_size_ceiling: 1, intake: true } })
+    const path = join(root, 'live.sqlite')
+    const packet = makePacket()
+    const source = new MemoryCardSource('live', [packet])
+    const targets = (await source.listReviewCards()).targets.map(t => ({ ...t, lastEdited: packet.assembled_at }))
+    let reads = 0
+    ;(source as CardSource).reviewerInput = async () => {
+      reads++
+      return { record: { card: { id: packet.card_key } }, deps: {} }
+    }
+    const start = async () => {
+      const store = new TinsnipsStore(path)
+      const worker = new IntakeWorker(source, store, { root })
+      try {
+        worker.observeListed(targets)
+        await worker.waitForIdle()
+        expect(store.followUps()).toMatchObject([{ kind: 'too_long' }])
+      } finally {
+        worker.stop()
+        store.close()
+      }
+    }
+    await start()
+    expect(reads).toBe(1)
+    const earlier = new TinsnipsStore(path)
+    earlier.db.exec('DELETE FROM intake_meta')
+    earlier.close()
+    await start()
+    expect(reads).toBe(2)
+    await start()
+    expect(reads).toBe(2)
   })
 
   it('(d) sets a card aside with unchanged too_long reason, 0 model calls, and 0 hourly slots when short reading is still over ceiling', async () => {

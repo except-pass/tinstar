@@ -31,6 +31,10 @@ function ownerReceipt(body: string): { action: 'Accept Review' | 'Accept Final' 
   return reason ? { action: 'Reject Review', actor, rest: `Reason: ${reason}` } : null
 }
 const SUBMIT_REVIEW_RE = /^Submit for Review\s+via Tin Star\s*\(([^)]+)\)(?:\r?\n([\s\S]*))?$/i
+export function isReviewSubmission(body: string): boolean {
+  return SUBMIT_REVIEW_RE.test(body.trim()) || /^Submit for Review(?:\s+build)?:/i.test(body.trim())
+}
+
 const ANSWER_DECISION_RE = /^Answer Decision\s*(?:\((?<decisionId>[^)]+)\))?\s*via Tin Star\s*\((?<actor>[^)]+)\)(?:\r?\n(?<rest>[\s\S]*))?$/i
 const URL_RE = /https?:\/\/[^\s)>"']+/g
 

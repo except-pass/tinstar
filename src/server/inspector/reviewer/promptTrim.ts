@@ -5,6 +5,7 @@ import {
   extractRelayedOwnerAnswers,
   hasReviewConflict,
   isOwnerAuthoredComment,
+  isReviewSubmission,
 } from './history'
 import type { RawWorkComment } from './types'
 
@@ -68,28 +69,20 @@ export function trimCommentsForPrompt(
       || buildRelation(item.build_revision, packet.build.revision) === 'same')))) keepCommentIds.add(id)
   }
   const ordered = [...notes.values()].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
-  const held = new Set(packet.hold_comments?.map(h => h.observation.trim()))
-
-  let handInIndex = -1
-  let handInCutoff = Infinity
+  const held = new Set(shortReading ? [] : packet.hold_comments?.map(h => h.observation.trim()))
+  let handInCutoff = -Infinity
   if (shortReading) {
-    for (const decision of extractRecordedOwnerDecisions(ordered, options.cardUrl)) {
-      keepCommentIds.add(decision.comment_id)
-    }
-    for (const relayed of extractRelayedOwnerAnswers(ordered, { ownerName: options.cardOwner, cardKey: packet.card_key })) {
-      keepCommentIds.add(relayed.comment_id)
-    }
-    for (let i = ordered.length - 1; i >= 0; i--) {
-      if (/^Submit for Review\b/i.test((ordered[i]!.body ?? '').trim())) {
-        handInIndex = i
-        break
+    const handIn = submission?.captured_at ?? options.submittedAt ?? packet.submitted_at
+      ?? ordered.findLast(c => isReviewSubmission(c.body ?? ''))?.created_at
+    const at = Date.parse(handIn ?? '')
+    if (Number.isFinite(at)) handInCutoff = at
+    for (const comment of ordered) {
+      if (keepCommentIds.has(comment.id) || Date.parse(comment.created_at) >= handInCutoff) continue
+      if (isOwnerAuthoredComment(comment.body?.trim() ?? '')
+        || extractRecordedOwnerDecisions([comment], options.cardUrl).length
+        || extractRelayedOwnerAnswers([comment], { ownerName: options.cardOwner, cardKey: packet.card_key }).length) {
+        keepCommentIds.add(comment.id)
       }
-    }
-    if (handInIndex < 0 && submission?.source.kind === 'jira_comment') {
-      handInIndex = ordered.findIndex(c => c.id === submission.source.id)
-    }
-    if (handInIndex < 0) {
-      handInCutoff = Date.parse(options.submittedAt ?? submission?.captured_at ?? '') || Infinity
     }
   }
 
@@ -97,8 +90,7 @@ export function trimCommentsForPrompt(
   const kept = ordered.flatMap(({ id, body = '', created_at, updated_at }, index) => {
     const at = Date.parse(created_at)
     const include = shortReading
-      ? (keepCommentIds.has(id) || held.has(body.trim())
-        || (handInIndex >= 0 ? index >= handInIndex : Number.isFinite(handInCutoff) && (!Number.isFinite(at) || at >= handInCutoff)))
+      ? keepCommentIds.has(id) || !Number.isFinite(at) || at >= handInCutoff
       : (() => {
           const protectedNote = keepCommentIds.has(id) || cited.has(id) || held.has(body.trim())
             || isOwnerAuthoredComment(body)

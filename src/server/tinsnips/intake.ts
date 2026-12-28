@@ -924,9 +924,6 @@ export class IntakeWorker {
             now: () => new Date(this.nowMs()).toISOString(),
             topic: verdictWithTokens.topic ?? null,
             line: verdictWithTokens.line ?? null,
-            shortReading,
-            cardOwner: record?.card.owner ?? null,
-            cardUrl: record?.card.url ?? null,
             onUsage: usage => {
               slUsageRecorded = true
               const recAt = new Date(this.nowMs()).toISOString()
@@ -1000,7 +997,6 @@ export class IntakeWorker {
         secondLook,
         inspectorTokens: inspectorTokens.total > 0 ? inspectorTokens : null,
         followUp: classification.bucket === 'follow_up' ? classification.followUp : null,
-        shortReading,
         nowIso: new Date(this.nowMs()).toISOString(),
       })
       if (saved) {

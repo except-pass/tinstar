@@ -1,3 +1,4 @@
+import { isReviewSubmission } from './reviewer/history'
 import { withoutReviewerCommands } from './reviewer/criteria'
 import { DESIGN_CONTEXT_SCHEMA, type HierarchyRef } from '../../shared/designContext'
 import { designHistory, unassignedParent } from '../reconciliation/designContext'
@@ -485,7 +486,7 @@ function resolveReviewCycle(input: AssembleReviewPacketInput, fallbackTimestamp:
       previous: reviewEntries.length > 1 ? Date.parse(reviewEntries.at(-2)!.occurred_at) : -Infinity,
     }
   }
-  const submissions = input.comments.items.filter(comment => /\bSubmit for Review\b/i.test(comment.body))
+  const submissions = input.comments.items.filter(comment => isReviewSubmission(comment.body))
   const submitComment = submissions.at(-1)
   if (submitComment) {
     return {
@@ -1075,6 +1076,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
     card_key: clampLabel(input.card.key),
     card_title: input.card.title.trim() || input.card.key,
     review_cycle_id: cycle.id,
+    ...(cycle.submitted !== null && Number.isFinite(cycle.submitted) && { submitted_at: new Date(cycle.submitted).toISOString() }),
     ...(submissionEvidenceId && { submission_evidence_id: submissionEvidenceId }),
     contract_version: input.contract?.hash ?? input.contract?.version ?? null,
     build,

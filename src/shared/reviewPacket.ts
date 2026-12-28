@@ -373,6 +373,7 @@ export const reviewPacketSchema = z.object({
   card_title: nonEmptyText,
   review_cycle_id: shortLabel,
   submission_evidence_id: shortLabel.optional(),
+  submitted_at: isoDateTime.optional(),
   contract_version: nullableText,
   build: reviewBuildSchema,
   packet_version: shortLabel,

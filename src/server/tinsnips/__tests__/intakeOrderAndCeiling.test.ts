@@ -350,12 +350,12 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     expect(checked).toEqual([changed.card_key, old.card_key, fresh.card_key])
   })
 
-  it('defaults missing or invalid ceilings to 40000 and accepts positive integers', () => {
-    expect(loadTinsnipsConfigSync(makeRoot()).reviewSizeCeiling).toBe(40_000)
+  it('defaults missing or invalid ceilings to 120000 and accepts positive integers', () => {
+    expect(loadTinsnipsConfigSync(makeRoot()).reviewSizeCeiling).toBe(120_000)
     expect(loadTinsnipsConfigSync(makeRoot({ tinsnips: { review_size_ceiling: 15_000 } })).reviewSizeCeiling).toBe(15_000)
     for (const review_size_ceiling of [-1, 1.5, 'invalid']) {
       expect(tinsnipsConfigSchema.parse({ review_size_ceiling, intake: true })).toMatchObject({
-        review_size_ceiling: 40_000, intake: true,
+        review_size_ceiling: 120_000, intake: true,
       })
     }
   })

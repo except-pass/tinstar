@@ -84,9 +84,6 @@ export interface RunSecondLookOptions {
   recentComments?: RawWorkComment[]
   topic?: string | null
   line?: string | null
-  shortReading?: boolean
-  cardOwner?: string | null
-  cardUrl?: string | null
   onUsage?: (usage: TokenUsage) => void
 }
 
@@ -390,9 +387,6 @@ export async function runSecondLook(input: {
     textFiles: input.textFiles ?? options.textFiles,
     unopenedProof: input.unopenedProof ?? options.unopenedProof,
     recentComments: input.recentComments ?? options.recentComments,
-    shortReading: input.shortReading ?? options.shortReading,
-    cardOwner: input.cardOwner ?? options.cardOwner,
-    cardUrl: input.cardUrl ?? options.cardUrl,
   })
   const timeoutMs = options.timeoutMs ?? DEFAULT_REVIEWER_TIMEOUT_MS
   const checkedAt = (options.now ?? (() => new Date().toISOString()))()
