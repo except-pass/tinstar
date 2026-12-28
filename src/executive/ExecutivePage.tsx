@@ -12,7 +12,7 @@ import './executive.css'
 export type Depth = 'initiative' | 'epic' | 'task'
 export interface ExecutivePageProps {
   report: ExecutiveReport & { brand?: { name: string; logoUrl?: string } }
-  scope: { depth: Depth; trend: boolean }
+  scope: { depth: Depth; trend: boolean; name?: string }
   controls?: ReactNode
   catalog?: ViewCatalog
   onOpenInventory?(): void
@@ -40,7 +40,7 @@ export function ExecutivePage({ report, scope, controls, presenting, catalog, on
     </div></header>
     <main className="ex-wrap">
       <div className="ex-heading">
-        <div><h1>Executive overview</h1>
+        <div><h1>{presenting && scope.name && scope.name !== 'Executive' ? scope.name : 'Executive overview'}</h1>
           {count(groups.length, 'initiative')} · {count(epicCount, 'epic')} · {count(groups.reduce((n, g) => n + g.metrics.total, 0), 'linked task')}
         </div>
         <div className="ex-actions">{controls}</div>

@@ -92,7 +92,7 @@ body:has(.ev-editor[open]) {overflow:hidden}
   .ev-paper .ex-hero p {font-size:10pt}
 }
 @media(max-width:550px) {
-  .executive[data-presenting=true] h1 {white-space:nowrap}
+  .executive[data-presenting=true] .ex-actions {flex:none;max-width:55%}
   .executive[data-presenting=true] .ev-actions {justify-content:flex-end;gap:4px}
   .executive[data-presenting=true] .ev-actions button {padding:7px 6px}
 }

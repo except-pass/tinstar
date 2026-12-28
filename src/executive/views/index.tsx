@@ -122,7 +122,7 @@ export function ViewControls({ report, selection, unavailable, refreshing, onSco
   }
 
   return <div className="ev-actions">
-    {(current.scope.name !== 'Executive' || current.dirty) &&
+    {!frozen && (current.scope.name !== 'Executive' || current.dirty) &&
       <strong>{current.scope.name}{current.dirty && ' · Unsaved'}</strong>}
     {!frozen && !!unavailable && <span role="status">{unavailable} unavailable</span>}
     {notice && <span role="status">{notice}</span>}
