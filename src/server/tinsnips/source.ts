@@ -8,6 +8,7 @@ import { readFile } from 'node:fs/promises'
 import type { ReviewPacket } from '../../shared/reviewPacket'
 import type { TinsnipsHold, TinsnipsMediaDescriptor } from '../../shared/tinsnipsApi'
 import { buildRelation, sourceBuild } from './chapters/plan'
+import { TinsnipsNotFoundError } from './errors'
 import { holdFromCard, holdFromText } from './hold'
 import { InspectorReader, parseContractReadback, type InspectorCardTarget, type InspectorContractReader } from '../inspector/reader'
 import { JiraWriteError } from '../reconciliation/jira'
@@ -190,6 +191,9 @@ export class JiraCardSource implements CardSource {
   }
 
   async resolveCard(cardKey: string): Promise<InspectorCardTarget | null> {
+    if (this.testCardKeys && !(await this.testCardKeys()).includes(cardKey)) {
+      throw new TinsnipsNotFoundError(`Card ${cardKey} is not in the current queue`)
+    }
     return this.targets.get(cardKey) ?? (await this.listReviewCards()).targets.find(row => row.key === cardKey) ?? null
   }
 

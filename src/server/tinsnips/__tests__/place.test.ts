@@ -18,6 +18,7 @@ import { installToken } from '../../reconciliation/mcp'
 import { log } from '../../logger'
 import { TinsnipsApi } from '../api'
 import { assembleReviewPacket } from '../../inspector/assemblePacket'
+import { JiraCardSource } from '../source'
 import { IsolatedSource } from '../isolated'
 import { TinsnipsStore } from '../store'
 import { mapCardAnswer } from '../../../tinsnips/review/mapAnswer'
@@ -535,6 +536,80 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       })).json).data
       expect(appRes.items.map(i => i.result)).toEqual(['accepted', 'accepted'])
       expect(env.liveCards.writes.sort()).toEqual(['DEMO-902', 'DEMO-903'])
+    } finally {
+      await env.close()
+    }
+  })
+
+  it('rejects a held card with its blocker text before saving anything', async () => {
+    const reason = 'Waiting for DEMO-900'
+    const env = await setupPlaceEnv([makeInventedPacket()], undefined, { 'DEMO-901': reason })
+    try {
+      const result = await env.placeCall({
+        card_key: 'DEMO-901', read_at: '2026-12-27T10:10:00Z', place: 'bulk',
+        topic: 'Battery', line: 'Reserve shown', destination: 'Done',
+      })
+      expect(result.status).toBe(409)
+      expect(tinsnipsErrorSchema.parse(result.json).error).toMatchObject({ code: 'CONFLICT', message: reason })
+      expect(env.liveStore.latestIntakeVerdictForCard('DEMO-901')).toBeNull()
+      expect(env.liveStore.latestVerdict('DEMO-901')).toBeNull()
+    } finally {
+      await env.close()
+    }
+  })
+
+  it('keeps a placement after a comment when the review entry has no date', async () => {
+    const env = await setupPlaceEnv([makeInventedPacket()])
+    try {
+      const result = await env.placeCall({
+        card_key: 'DEMO-901', read_at: '2026-12-27T10:10:00Z', place: 'bulk',
+        topic: 'Battery', line: 'Reserve shown', destination: 'Done',
+      })
+      const placedAt = tinsnipsPlaceOkSchema.parse(result.json).data.logged_at
+      const jira = env.liveCards.jiraTarget
+      vi.spyOn(jira, 'statusHistory').mockResolvedValue({
+        cursor: { total: 1, last: '10' },
+        changes: [{ field: 'status', from: 'Working', to: 'Ready for Review', entryId: '10', occurredAt: null, byService: false }],
+      })
+      vi.spyOn(jira, 'allNotes').mockResolvedValue({
+        complete: true, total: 1, comments: [{ id: '2', body: 'Additional note', created_at: new Date().toISOString() }],
+      })
+      const source = new JiraCardSource(jira, () => env.liveCards.listReviewCards())
+      const target = (await env.liveCards.resolveCard('DEMO-901'))!
+      const edited = await source.readPacket(target)
+      expect(Date.parse(edited.card_updated_at as string)).toBeGreaterThan(Date.parse(placedAt))
+      expect(edited.comment_marks).toHaveLength(1)
+      env.liveCards.replace([edited])
+      const queue = tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live&wait=1')).json).data
+      expect(queue.cards[0]).toMatchObject({ card_key: 'DEMO-901', verdict_at: placedAt, packet_version: 'pkt-901-1' })
+    } finally {
+      await env.close()
+    }
+  })
+
+  it.each([true, false])('does not recover a removed test card with a cached target of %s', async cached => {
+    const env = await setupPlaceEnv([makeInventedPacket()])
+    try {
+      const listed = await env.liveCards.listReviewCards()
+      let keys = ['DEMO-901']
+      const scoped = new JiraCardSource(env.liveCards.jiraTarget, async () => listed, undefined, async () => keys)
+      if (cached) await scoped.listReviewCards()
+      expect((await env.placeCall({
+        card_key: 'DEMO-901', read_at: '2026-12-27T10:10:00Z', place: 'bulk',
+        topic: 'Battery', line: 'Reserve shown', destination: 'Done',
+      })).status).toBe(200)
+      keys = []
+      listed.targets = []
+      listed.expected = 0
+      vi.spyOn(env.liveCards, 'listReviewCards').mockResolvedValue(listed)
+      vi.spyOn(env.liveCards, 'resolveCard').mockImplementation(key => scoped.resolveCard(key))
+      const direct = vi.spyOn(env.liveCards.jiraTarget, 'readCardByKey')
+      env.readPackets.length = 0
+      const queue = tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live&wait=1')).json).data
+      expect(queue.cards).toEqual([])
+      expect(env.readPackets).toEqual([])
+      expect(direct).not.toHaveBeenCalled()
+      expect(env.liveStore.placedCardKeys()).toEqual(['DEMO-901'])
     } finally {
       await env.close()
     }

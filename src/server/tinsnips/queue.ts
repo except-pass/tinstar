@@ -489,7 +489,7 @@ export async function buildQueueAnswer(input: {
     let failed = false
     try {
       [packet, hold, facts] = await withSourceRead(target.key, async () => {
-        const cached = !hasPlacement(saved) && listed.complete && target.lastEdited && previous?.lastEdited === target.lastEdited
+        const cached = listed.complete && target.lastEdited && previous?.lastEdited === target.lastEdited
           && !previous.hold && previous.packet.card_key === target.key
           && (!live || (saved?.packet_version === previous.packet.packet_version && saved.review_cycle_id === previous.packet.review_cycle_id
             && input.store.intakeVerdictForPacket(previous.packet)))

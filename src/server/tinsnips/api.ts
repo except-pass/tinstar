@@ -562,12 +562,11 @@ export class TinsnipsApi {
       return fail(res, 'BACKEND_UNAVAILABLE', 'The card could not be read completely.', { headers })
     }
     const hold = cardHold(packet, ownHold)
-    if (leftReview(hold)) {
-      return fail(res, 'CONFLICT', 'Card is not in review.', { headers })
-    }
     if (!readComplete(packet, hold, facts, this.rawLiveSource) || !hasAllComments(packet)) {
       return fail(res, 'BAD_REQUEST', 'The card could not be read completely.', { headers })
     }
+
+    if (hold) return fail(res, 'CONFLICT', hold.text, { headers })
 
     const readAtMs = Date.parse(data.read_at!)
     const packetExt = packet as ReviewPacket & { card_updated_at?: string }

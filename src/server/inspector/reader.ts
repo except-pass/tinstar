@@ -164,9 +164,7 @@ export class InspectorReader {
       .map(change => ({
         from: change.from,
         to: change.to,
-        occurred_at: change.occurredAt !== null
-          ? new Date(change.occurredAt).toISOString()
-          : card.updated_at,
+        occurred_at: change.occurredAt === null ? null : new Date(change.occurredAt).toISOString(),
         entry_id: change.entryId,
       }))
 

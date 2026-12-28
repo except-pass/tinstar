@@ -88,7 +88,7 @@ export type AttachmentReadState =
 export interface InspectorStatusChange {
   from: string | null
   to: string | null
-  occurred_at: string
+  occurred_at: string | null
   entry_id?: string
 }
 
@@ -476,15 +476,16 @@ function inferPlanFromCard(card: AssembleReviewPacketInput['card'], contract?: I
 function resolveReviewCycle(input: AssembleReviewPacketInput, fallbackTimestamp: string) {
   const reviewEntries = (input.status_history ?? [])
     .filter(change => change.to === 'Ready for Review' || change.to === 'Review')
-    .sort((a, b) => Date.parse(a.occurred_at) - Date.parse(b.occurred_at))
+    .map(change => ({ ...change, submitted: Date.parse(change.occurred_at ?? fallbackTimestamp) }))
+    .sort((a, b) => a.submitted - b.submitted)
   const latest = reviewEntries.at(-1)
   if (latest) {
     const suffix = latest.entry_id ? latest.entry_id : normalizeIsoDateTime(latest.occurred_at, fallbackTimestamp)
     return {
       id: clampLabel(`rc-${input.card.key}-${suffix}`),
-      fromHistory: true,
-      submitted: Date.parse(latest.occurred_at),
-      previous: reviewEntries.length > 1 ? Date.parse(reviewEntries.at(-2)!.occurred_at) : -Infinity,
+      fromHistory: typeof latest.occurred_at === 'string' && Number.isFinite(latest.submitted),
+      submitted: latest.submitted,
+      previous: reviewEntries.at(-2)?.submitted ?? -Infinity,
     }
   }
   const submissions = input.comments.items.filter(comment => isReviewSubmission(comment.body))
