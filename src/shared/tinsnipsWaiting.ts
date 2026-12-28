@@ -5,7 +5,7 @@ export function waitingIds(
 ) {
   const ids = new Set(topics.flatMap(group => group.cards.filter(card => card.liveActionAllowed).map(card => card.id)))
   for (const card of cards) {
-    if (card.snipState === 'preparing') ids.delete(card.id)
+    if (card.group === 'skipped' || card.snipState === 'preparing') ids.delete(card.id)
     else if (card.liveActionAllowed && (card.group !== 'gathering' || card.snipState)) ids.add(card.id)
   }
   return ids

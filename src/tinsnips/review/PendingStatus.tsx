@@ -3,7 +3,7 @@ import { failedDecisions, savingDecisions, savingSummary, type PendingDecision }
 interface PendingStatusProps {
   persisted: boolean
   pending: PendingDecision[]
-  onTryAgain: (entry: PendingDecision) => void
+  onTryAgain?: (entry: PendingDecision) => void
   onLookAgain: (entry: PendingDecision) => void
   omitSavingLine?: boolean
   authRefused?: boolean
@@ -45,21 +45,26 @@ export function PendingStatus({
           </div>
         </div>
       ))}
-      {failed.map(entry => (
-        <div className="pending-fail" key={`${entry.intent.approveOperationId}:${entry.cardId}`}>
-          <div className="pending-fail-text">
-            <strong>{entry.cardTitle}</strong> <small className="card-key">{entry.cardId}</small>
-            <p className="action-error">{entry.error ?? 'Could not save this decision.'}</p>
+      {failed.map(entry => {
+        const lookAgain = entry.failureKind === 'changed' || entry.failureKind === 'gone'
+        const retry = lookAgain ? onLookAgain : onTryAgain
+        return (
+          <div className="pending-fail" key={`${entry.intent.approveOperationId}:${entry.cardId}`}>
+            <div className="pending-fail-text">
+              <strong>{entry.cardTitle}</strong> <small className="card-key">{entry.cardId}</small>
+              <p className="action-error">{entry.error ?? 'Could not save this decision.'}</p>
+            </div>
+            <button
+              className="btn"
+              type="button"
+              disabled={!retry}
+              onClick={() => retry?.(entry)}
+            >
+              {lookAgain ? 'Look again' : 'Try again'}
+            </button>
           </div>
-          <button
-            className="btn"
-            type="button"
-            onClick={() => (entry.failureKind === 'changed' || entry.failureKind === 'gone') ? onLookAgain(entry) : onTryAgain(entry)}
-          >
-            {(entry.failureKind === 'changed' || entry.failureKind === 'gone') ? 'Look again' : 'Try again'}
-          </button>
-        </div>
-      ))}
+        )
+      })}
     </div>
   )
 }

@@ -418,9 +418,15 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     return { ...merged, cards: filteredCards, topics: filteredTopics }
   }, [queue, snipRequests, taken, hiddenIds, pending, frozenOpenTopic])
 
-  const connectionNotice = navigator.onLine === false ? OFFLINE
+  const offline = navigator.onLine === false
+  const connectionNotice = offline ? OFFLINE
     : listReady ? null : queueError ?? 'Checking the list before you can decide.'
-  useAppBadge(listReady && !client.sample ? queue : null, pending, liveQueue ? preparingCards(liveQueue).map(card => card.id) : [])
+  const listNotice = connectionNotice ?? queueError
+  useAppBadge(
+    listReady && !client.sample ? queue : null, pending,
+    liveQueue ? preparingCards(liveQueue).map(card => card.id) : [],
+    authRefused && !client.sample,
+  )
 
   const fromTopic = Boolean(current && taken[current.id])
   const currentTopicCard = fromTopic ? topicCard(queue, current?.id) : undefined
@@ -631,6 +637,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
   const applyAuthClearIfNeeded = (err: unknown, fallback: string) => {
     if (isAuthError(err)) {
       authRefusedRef.current = true
+      setListReady(false)
       setAuthRefused(true)
       clearDeviceReviewState()
     }
@@ -1735,12 +1742,12 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     void sendApproval([frozen], 'send')
   }
 
-  const retryPending = (entry: PendingDecision, fromStartPage = false) => {
+  const retryPending = connectionNotice ? undefined : (entry: PendingDecision) => {
+    if (navigator.onLine === false) return
     const match = pendingRef.current.find(item =>
       item.cardId === entry.cardId && item.intent.approveOperationId === entry.intent.approveOperationId)
     if (!match || inFlightApprovals.current.has(match.intent.approveOperationId)) return
-    if (incompleteRun(match)
-      || (fromStartPage && (match.failureKind === 'changed' || match.failureKind === 'gone'))) {
+    if (incompleteRun(match)) {
       lookAgainPending(match)
       return
     }
@@ -1954,7 +1961,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
         {client.sample && <TestRecordsBand />}
         {warning}
         <article className="empty">
-          {queueError}
+          {listNotice}
           <br />
           <button
             className="mint"
@@ -1974,7 +1981,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           pending={pending}
           omitSavingLine={authRefused}
           authRefused={authRefused}
-          onTryAgain={entry => retryPending(entry, true)}
+          onTryAgain={retryPending}
           onLookAgain={lookAgainPending}
           className="pending-status pending-queue"
         />
@@ -1988,7 +1995,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
         {client.sample && <TestRecordsBand />}
         {warning}
         <div className="queue-loading" role="status">
-          {readingCount === null ? 'Reading the review queue' : `Reading ${readingCount} ${readingCount === 1 ? 'card' : 'cards'}`}
+          {offline ? OFFLINE : readingCount === null ? 'Reading the review queue' : `Reading ${readingCount} ${readingCount === 1 ? 'card' : 'cards'}`}
           <progress aria-label="Reading the review queue" />
         </div>
       </main>
@@ -2017,7 +2024,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       pending={pending}
       omitSavingLine={persisted && savingDecisions(pending).every(entry => !entry.waitingOffline && !entry.lost)}
       authRefused={authRefused}
-      onTryAgain={entry => retryPending(entry, true)}
+      onTryAgain={retryPending}
       onLookAgain={lookAgainPending}
       className="pending-status pending-queue"
     />
@@ -2039,7 +2046,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
         <PendingStatus
           persisted={persisted}
           pending={singlePending}
-          onTryAgain={entry => retryPending(entry, false)}
+          onTryAgain={retryPending}
           onLookAgain={lookAgainPending}
         />
       </div>
@@ -2069,14 +2076,14 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
                 : savedReceipts.length ? `Saved · ${savedReceipts[0]!.text}` : null
         return (
           <main>
-            {queueError ? <p role="alert">{queueError}</p> : null}
+            {listNotice ? <p role="alert">{listNotice}</p> : null}
             {finished.text && <p className="empty" role="status">{finished.text}</p>}
             {finishedStatus && <p className="empty" role="status">{finishedStatus}</p>}
             <PendingStatus
               persisted={persisted}
               pending={pending}
               omitSavingLine
-              onTryAgain={entry => retryPending(entry, false)}
+              onTryAgain={retryPending}
               onLookAgain={lookAgainPending}
               className="pending-status pending-queue"
             />
@@ -2120,7 +2127,8 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
             })
           }}
           onAcceptTopic={group => acceptTopicGroup(group)}
-          acceptLocked={acceptLocked || Boolean(connectionNotice)}
+          acceptLocked={acceptLocked}
+          decisionsPaused={Boolean(connectionNotice)}
           onMakeSnip={card => requestMakeSnip(snipEntryFromTopic(card, newOperationId(), queue?.topics.find(g => g.cards.some(c => c.id === card.id))?.name ?? null), false)}
           onRetrySnip={card => requestMakeSnip(snipEntryFromCard(card, newOperationId()), false)}
           onOpenCard={card => {
@@ -2132,7 +2140,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
             const items = reviewFlow(liveQueue, card.id)
             openFlow(items, items.findIndex(item => item.id === card.id))
           }}
-          queueError={connectionNotice ?? queueError}
+          queueError={listNotice}
           onRetryQueue={() => void refreshQueue()}
           restoring={restoring}
           acceptedThisVisit={acceptedThisVisit}
@@ -2159,6 +2167,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
             </div>
           </nav>
           {detailPendingBanner}
+          {connectionNotice && <p role="alert">{connectionNotice}</p>}
           {messageList}
           <section className="wrap body">
             <h2>{cardDisplayTitle({ line: savedLine ?? current.line, preparedTitle: current.preparedTitle, title: current.title })}</h2>

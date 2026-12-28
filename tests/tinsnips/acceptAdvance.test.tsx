@@ -13,6 +13,7 @@ import { afterDoubleTap } from './taps'
 
 afterEach(() => {
   vi.useRealTimers()
+  vi.unstubAllGlobals()
   sessionStorage.clear()
   localStorage.clear()
 })
@@ -170,6 +171,95 @@ function threeCards() {
     details: { [a.row.id]: a.detail, [b.row.id]: b.detail, [c.row.id]: c.detail },
   }
 }
+
+describe('review connection and badge', () => {
+  const notice = 'No connection. Decisions are paused.'
+
+  it('shows the offline notice while loading and after a failed initial read', async () => {
+    vi.stubGlobal('navigator', { onLine: false })
+    const { queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    let fail!: () => void
+    client.loadQueueImpl = () => new Promise((_, reject) => { fail = () => reject(new Error('Read failed')) })
+    render(<TinSnipsApp client={client} />)
+    expect(screen.getByText(notice)).toBeVisible()
+    await act(async () => fail())
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeEnabled()
+    expect(screen.getByText(notice)).toBeVisible()
+  })
+
+  it('shows the connection loss inside the loading card', async () => {
+    const network = { onLine: true }
+    vi.stubGlobal('navigator', network)
+    const { a, queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    client.loadCardImpl = () => new Promise(() => {})
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: new RegExp(a.row.title) }))
+    const dialog = within(await screen.findByRole('dialog', { name: 'Loading card' }))
+    network.onLine = false
+    fireEvent(window, new Event('offline'))
+    expect(dialog.getByText(notice)).toBeVisible()
+    expect(dialog.queryByRole('button', { name: 'Skip' })).toBeNull()
+  })
+
+  it('keeps a failed decision paused on the finished screen until reconnect confirms the list', async () => {
+    const network = { onLine: true }
+    vi.stubGlobal('navigator', network)
+    const { a, details } = threeCards()
+    const client = new ControlledClient(makeQueue([a.row]), details)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: new RegExp(a.row.title) }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
+    await act(async () => client.approveCalls[0]!.resolve([receipt(a.row.id, 'failed')]))
+    const retry = await screen.findByRole('button', { name: 'Try again' })
+    expect(screen.getByRole('button', { name: 'Back to queue' })).toBeVisible()
+    network.onLine = false
+    fireEvent(window, new Event('offline'))
+    expect(screen.getByText(notice)).toBeVisible()
+    expect(retry).toBeDisabled()
+    fireEvent.click(retry)
+    let confirm!: () => void
+    client.loadQueueImpl = () => new Promise(resolve => { confirm = () => resolve(client.queue) })
+    network.onLine = true
+    fireEvent(window, new Event('online'))
+    expect(retry).toBeDisabled()
+    expect(client.followCalls).toHaveLength(0)
+    expect(client.approveCalls).toHaveLength(1)
+    await act(async () => confirm())
+    expect(retry).toBeEnabled()
+  })
+
+  it.each([false, true])('clears only a live badge on initial refusal (sample %s)', async sample => {
+    const clearAppBadge = vi.fn()
+    vi.stubGlobal('navigator', { onLine: true, clearAppBadge })
+    const { queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    Object.defineProperty(client, 'sample', { value: sample })
+    client.loadQueueImpl = async () => { throw Object.assign(new Error('Access refused'), { status: 401 }) }
+    render(<TinSnipsApp client={client} />)
+    await screen.findByText('Access refused')
+    expect(clearAppBadge).toHaveBeenCalledTimes(sample ? 0 : 1)
+  })
+
+  it.each([401, 403])('leaves an absent total alone and clears the owner badge on %i', async status => {
+    const setAppBadge = vi.fn()
+    const clearAppBadge = vi.fn()
+    vi.stubGlobal('navigator', { onLine: true, setAppBadge, clearAppBadge })
+    const { queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    render(<TinSnipsApp client={client} />)
+    await screen.findByRole('button', { name: /^Individual/ })
+    expect(setAppBadge).not.toHaveBeenCalled()
+    expect(clearAppBadge).not.toHaveBeenCalled()
+    client.queue = { ...queue, counts: { ...queue.counts, waiting: 2 } }
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(setAppBadge).toHaveBeenCalledWith(2)
+    client.loadQueueImpl = async () => { throw Object.assign(new Error('Access refused'), { status, code: 'OWNER_AUTH_REQUIRED' }) }
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(clearAppBadge).toHaveBeenCalledOnce()
+  })
+})
 
 describe('accept and immediate advance', () => {
   it('advances synchronously to a card loaded while the first card was open', async () => {
