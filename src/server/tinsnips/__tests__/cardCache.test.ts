@@ -277,7 +277,7 @@ it('publishes a rechecked topic after a removal while another card is still read
   try {
     const merged = (await keeper.queue(source)).answer
     expect(merged.cards.find(row => row.card_key === 'DEMO-202')).toMatchObject({ bucket: 'gathering', packet_version: null })
-    expect(merged.coverage.read).toBe(1)
+    expect(merged.coverage).toMatchObject({ complete: false, expected: 2, read: 1 })
     await vi.waitFor(async () => {
       const next = (await keeper.queue(source)).answer
       expect(next.topics?.flatMap(group => group.cards.map(card => card.card_key))).toContain('DEMO-202')

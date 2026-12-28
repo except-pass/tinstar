@@ -361,14 +361,16 @@ export class SnapshotKeeper {
     } else listed?.targets.delete(key)
     const delta = cards.length - stored.answer.cards.length
     const coverage = current.answer.coverage
+    const expected = coverage.expected === null ? null : Math.max(0, coverage.expected + delta)
     const read = cards.filter(card => card.read_status === 'found' && card.packet_version).length
+    const complete = coverage.complete && read === cards.length && (expected === null || read === expected)
     const progress = current.answer.topics_reading && read < cards.length ? { done: read, total: cards.length } : undefined
     const updated = this.withRows({
       ...current, valid: true, targets: listed ? [...listed.targets.values()] : current.targets,
       inputs: new Map([...current.inputs, ...inputs]),
       answer: { ...current.answer, refreshing: true, topics_reading: progress, coverage: {
-        ...coverage, read,
-        expected: coverage.expected === null ? null : Math.max(0, coverage.expected + delta),
+        ...coverage, read, expected, complete,
+        reason: complete ? null : (coverage.reason ?? 'Building remaining cards'),
       } },
     }, cards, topics, true)
     this.memory.set('live', updated)
