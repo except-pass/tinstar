@@ -655,7 +655,7 @@ export class TinsnipsApi {
     if (data.place === 'off') {
       this.actions.scopes.live.store.removePlacement(data.card_key)
       this.cards.live.drop([data.card_key])
-      this.snapshots.live.dropList('live', [data.card_key])
+      await this.snapshots.live.updatePlacement(this.liveSource, data.card_key)
       log.info('tinsnips', 'placement', { card_key: data.card_key, place: 'off', caller, logged_at: loggedAt })
       return ok(res, tinsnipsPlaceAnswerSchema.parse({ card_key: data.card_key, place: 'off', logged_at: loggedAt }), { headers })
     }
@@ -759,7 +759,7 @@ export class TinsnipsApi {
       return fail(res, 'CONFLICT', 'The card changed while placing it.', { headers })
     }
     this.cards.live.drop([data.card_key])
-    this.snapshots.live.dropList('live', [data.card_key])
+    await this.snapshots.live.updatePlacement(this.liveSource, data.card_key, target)
     log.info('tinsnips', 'placement', {
       card_key: data.card_key,
       place: data.place,

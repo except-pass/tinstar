@@ -3,7 +3,7 @@ import { LIVE_ACTIONS_OFF_MESSAGE, TINSNIPS_API_SCHEMA, tinsnipsQueueAnswerSchem
 import type { ChapterService } from './chapters/service'
 import type { CardListResult, CardSource } from './source'
 import { hasPlacement, type TinsnipsStore } from './store'
-import { buildCardAnswer, buildQueueAnswer, hiddenTestCard, listCards, localInputs, openFirst, resultVersion, topicAnswer, withSourceRead, type QueueCopy } from './queue'
+import { buildCardAnswer, buildQueueAnswer, hiddenTestCard, listCards, localInputs, openFirst, placedList, resultVersion, topicAnswer, withSourceRead, type QueueCopy } from './queue'
 import { runWithConcurrency } from '../inspector/reader'
 import { TinsnipsNotFoundError } from './errors'
 import { loadTinsnipsConfig, loadTinsnipsConfigSync } from './config'
@@ -79,7 +79,6 @@ export class SnapshotKeeper {
   private readonly early = new Map<TinsnipsScope, Promise<CachedSnapshot>>()
   private readonly latestListed = new Map<TinsnipsScope, { targets: Map<string, CardListResult['targets'][number]>; complete: boolean }>()
   private readonly readyRows = new Map<TinsnipsScope, Map<string, { row: TinsnipsQueueCard; topicEntry?: TopicEntry }>>()
-  private readonly dropped = new Set<TinsnipsScope>()
   private minStartMs = 0
 
   constructor(
@@ -146,9 +145,12 @@ export class SnapshotKeeper {
 
       const target = listed?.targets.get(card.card_key)
       const prior = previous.get(card.card_key)
+      // A restored placement has no prior board timestamp. Keep its checked display until a change is known.
+      const edited = hasPlacement(verdict) ? prior && target?.lastEdited !== prior.lastEdited
+        : !target?.lastEdited || target.lastEdited !== prior?.lastEdited
       const revisionChanged = scope === 'live' && ((!snapshot.valid && !snapshot.inputs.has(card.card_key))
         || (listed && (!target || target.id !== card.target_id
-          || (target !== prior && (!target.lastEdited || target.lastEdited !== prior?.lastEdited)))))
+          || (target !== prior && edited))))
       const ready = readyMap?.get(card.card_key)
       if (verdictChanged || revisionChanged || (ready && (!card.packet_version || !displayed.has(card.card_key)))) {
         if (ready && ready.row.target_id === target?.id && ready.row.verdict_at === (verdict?.logged_at ?? null) && ready.row.result_version === rv) {
@@ -250,6 +252,12 @@ export class SnapshotKeeper {
 
     if (!changed) return snapshot
 
+    return this.withRows(snapshot, mappedCards, replacedTopics, replaced)
+  }
+
+  private withRows(snapshot: CachedSnapshot, mappedCards: TinsnipsQueueCard[], replacedTopics: Map<string, TopicEntry>, replaced: boolean) {
+    const { answer } = snapshot
+    const { scope } = answer
     const visibleTopicIds = new Set(mappedCards.filter(card => Boolean(card.topic)).map(card => card.card_key))
     const topicGroups = new Map((answer.topics ?? []).map(group => [group.name, {
       ...group,
@@ -285,13 +293,11 @@ export class SnapshotKeeper {
 
   async queue(source: CardSource, options: { fresh?: boolean; wait?: boolean; onListed?: (count: number) => void } = {}): Promise<CachedSnapshot> {
     const scope = source.kind
-    const last = this.dropped.has(scope) ? null : this.restore(scope)
+    const last = this.restore(scope)
     if (!options.fresh && !options.wait && last) {
       options.onListed?.(last.answer.cards.length)
       const response = this.withAge(last)
-      if (this.inflight.has(scope)) {
-        response.answer.topics_reading = { done: this.readyRows.get(scope)?.size ?? 0, total: this.latestListed.get(scope)?.targets.size ?? 0 }
-      } else void this.start(source).catch(() => {})
+      if (!this.inflight.has(scope)) void this.start(source).catch(() => {})
       return this.serve(response, true)
     }
     const allowPartial = !options.fresh && !options.wait && !last
@@ -323,10 +329,50 @@ export class SnapshotKeeper {
     })
   }
 
-  dropList(scope: TinsnipsScope, keys: string[] = []) {
-    this.dropped.add(scope)
-    this.memory.delete(scope)
-    this.invalidate(scope, keys)
+  async updatePlacement(source: CardSource, key: string, target?: CardListResult['targets'][number]) {
+    const last = this.restore('live')
+    const placement = target && this.store.placement(key)
+    if (!last && (!placement || this.store.placedCardKeys().length > 1)) {
+      this.invalidate('live', [key])
+      return
+    }
+    const topics = new Map<string, TopicEntry>()
+    const inputs = new Map<string, string>()
+    // The placement already checked and saved this packet. No board read belongs on the display path.
+    const placed = target && placement && await buildQueueAnswer({
+      source, store: this.store, liveActions: last?.answer.live_actions_enabled ?? await this.liveActions(), root: this.root, inputs, clips: this.clips,
+      listed: { targets: [target], complete: true, expected: 1, reason: null },
+      placement,
+      onTargetRow: (_, row, topic) => { if (row.topic && topic) topics.set(key, topic) },
+    })
+    const current = this.memory.get('live')
+    if (target && (!placed || placed.cards[0]?.result_version !== resultVersion(this.store.latestVerdict(key, target.id, true)))) return
+    const valid = current?.valid ?? true
+    this.invalidate('live', [key])
+    if (!current) {
+      if (placed) {
+        this.memory.set('live', { valid: true, answer: placed, inputs, packets: new Map(), copies: new Map() })
+        this.store.saveSnapshot(placed.snapshot_id, 'live', placed)
+      }
+      return
+    }
+    const cards = current.answer.cards.filter(card => card.card_key !== key)
+    if (placed) cards.push(...placed.cards)
+    if (target) {
+      this.latestListed.get('live')?.targets.set(key, target)
+      if (current.built) current.built.listed.targets = [...current.built.listed.targets.filter(row => row.key !== key), target]
+    }
+    const delta = cards.length - current.answer.cards.length
+    const coverage = current.answer.coverage
+    const updated = this.withRows({
+      ...current, valid,
+      inputs: new Map([...current.inputs, ...inputs]),
+      answer: { ...current.answer, coverage: {
+        ...coverage, read: Math.max(0, coverage.read + delta),
+        expected: coverage.expected === null ? null : Math.max(0, coverage.expected + delta),
+      } },
+    }, cards, topics, true)
+    this.memory.set('live', updated)
   }
 
   invalidate(scope: TinsnipsScope, keys: string[] = []) {
@@ -412,7 +458,6 @@ export class SnapshotKeeper {
       onListed?.(count)
     }, emitEarly, () => this.inflight.get(scope) === pending).then(snapshot => {
       if (this.inflight.get(scope) === pending) {
-        this.dropped.delete(scope)
         this.memory.set(scope, snapshot)
         this.store.invalidateSnapshots(scope)
         this.store.saveSnapshot(snapshot.answer.snapshot_id, scope, snapshot.answer)
@@ -441,14 +486,16 @@ export class SnapshotKeeper {
     const config = await loadTinsnipsConfig(this.root ?? getConfigRoot())
     const placed = new Set(source.kind === 'live' ? this.store.placedCardKeys() : [])
     const intakeEnabled = source.kind === 'live' ? (this.isIntakeEnabled?.() ?? config.intake) : false
-    if (source.kind === 'live' && !intakeEnabled) {
+    const placedOnly = source.kind === 'live' && !intakeEnabled
+    if (placedOnly && !placed.size) {
       const answer = await buildQueueAnswer({
         source, store: this.store, liveActions, placed, root: this.root ?? getConfigRoot(), intakeEnabled: false,
         onListed, now: () => startedAt,
       })
       return { valid: true, answer, packets: new Map(), copies: new Map(), inputs: new Map() }
     }
-    const rawListed = await listCards(source)
+    const board = await listCards(source)
+    const rawListed = placedOnly ? placedList(board, placed) : board
     const currentRead = active() && priorListing === this.latestListed.get(source.kind)
     const targets = currentRead ? this.observeListing(source.kind, rawListed) : [...rawListed.targets]
     if (currentRead) this.readyRows.set(source.kind, new Map())
@@ -688,9 +735,7 @@ export class CardKeeper {
       await this.build(card.card_key, snapshotId, false).catch(() => {})
     }
     const { firstIndividual, rest } = prioritizeWarmCards(cards)
-    if (firstIndividual.length) await runWithConcurrency(firstIndividual, 2, warmOne)
-    if (stopped() || !rest.length) return
-    await runWithConcurrency(rest, 2, warmOne)
+    await runWithConcurrency([...firstIndividual, ...rest], 2, warmOne)
   }
 
   private build(cardKey: string, snapshotId: string, opening: boolean): Promise<TinsnipsCardAnswer> {

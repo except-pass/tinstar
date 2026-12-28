@@ -20,7 +20,7 @@ export interface FailedSaveNotice {
 
 interface QueueViewProps {
   answer: QueueAnswer
-  tab: QueueTab
+  tab: QueueTab | null
   onTab: (tab: QueueTab) => void
   acceptedCount: number
   sessionTotalCount?: number
@@ -48,7 +48,7 @@ interface QueueViewProps {
 
 export function QueueView({
   answer,
-  tab,
+  tab: chosenTab,
   onTab,
   acceptedCount,
   sessionTotalCount = 0,
@@ -77,6 +77,7 @@ export function QueueView({
   const bulkList = bulkGroups(answer)
   const bulkCount = bulkList.reduce((sum, group) => sum + group.cards.length, 0)
   const individualList = individualCards(answer)
+  const tab = chosenTab ?? (!bulkCount && individualList.length ? 'single' : 'bulk')
   const preparingList = preparingCards(answer)
   // A remake can outlast approval. Show its progress without counting the card again.
   const progress = [
@@ -132,7 +133,7 @@ export function QueueView({
   const emptyMessage = tab === 'prep'
     ? 'No Snips in progress'
     : tab === 'bulk'
-      ? (answer.refreshing || answer.topicsReading ? 'Reading the review queue'
+      ? (!answer.cards.length && answer.topicsReading && answer.topicsReading.done < answer.topicsReading.total ? 'Reading the review queue'
         : acceptedThisVisit ? 'Bulk review complete' : 'Nothing to accept right now')
       : 'No individual reviews waiting'
   const emptyTarget: QueueTab = tab !== 'single' && individualList.length > 0 ? 'single' : 'bulk'

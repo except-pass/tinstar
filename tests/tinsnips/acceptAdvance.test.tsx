@@ -1031,7 +1031,7 @@ describe('accept and immediate advance', () => {
     expect(client.approveCalls).toHaveLength(1)
   })
 
-  it('preloads three successive details serially and allows leaving a slow card', async () => {
+  it('preloads three successive details independently and allows leaving a slow card', async () => {
     const cards = Array.from({ length: 5 }, (_, i) => makeCard(`DEMO-${501 + i}`, `Sample ${i + 1}`))
     const client = new ControlledClient(makeQueue(cards.map(c => c.row)), Object.fromEntries(cards.map(c => [c.row.id, c.detail])))
     const read = client.loadCardImpl
@@ -1050,8 +1050,8 @@ describe('accept and immediate advance', () => {
       fireEvent.click(screen.getByRole('button', { name: /^Individual/ }))
       fireEvent.click(screen.getByRole('button', { name: /Sample 1/ }))
       await act(async () => { await vi.advanceTimersByTimeAsync(999) })
-      expect(reads).toEqual(['DEMO-502'])
-      await act(async () => { await vi.advanceTimersByTimeAsync(2001) })
+      expect(reads).toEqual(['DEMO-502', 'DEMO-503', 'DEMO-504'])
+      await act(async () => { await vi.advanceTimersByTimeAsync(1) })
       expect(reads).toEqual(['DEMO-502', 'DEMO-503', 'DEMO-504'])
       for (const title of ['Sample 2', 'Sample 3', 'Sample 4']) {
         fireEvent.click(screen.getByRole('button', { name: 'Accept card' }))

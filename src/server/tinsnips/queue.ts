@@ -386,6 +386,12 @@ export const listCards = (source: CardSource): Promise<CardListResult> => source
   targets: [], complete: false, expected: null, reason: 'Queue search failed',
 }))
 
+export function placedList(listed: CardListResult, placed: ReadonlySet<string>): CardListResult {
+  const targets = listed.targets.filter(target => placed.has(target.key))
+  const excluded = listed.targets.length - targets.length
+  return { ...listed, targets, expected: listed.expected === null ? null : Math.max(0, listed.expected - excluded) }
+}
+
 export const hiddenTestCard = (title: string, key: string, placed: ReadonlySet<string>) =>
   title.startsWith('TEST CARD') && !placed.has(key)
 
@@ -405,6 +411,7 @@ export async function buildQueueAnswer(input: {
   inputs?: Map<string, string>
   packets?: Map<string, ReviewPacket>
   root?: string
+  placement?: NonNullable<ReturnType<TinsnipsStore['placement']>>
   placed?: ReadonlySet<string>
   /** The board as it was listed before. Without it the board is listed now. */
   listed?: CardListResult
@@ -449,11 +456,7 @@ export async function buildQueueAnswer(input: {
   const intakeTopics = new Map<string, TopicEntry>()
   const hiddenIntakeKeys = new Set<string>()
   let listed = input.listed ?? await listCards(input.source)
-  if (placedOnly) {
-    const targets = listed.targets.filter(target => placed.has(target.key))
-    const excluded = listed.targets.length - targets.length
-    listed = { ...listed, targets, expected: listed.expected === null ? null : Math.max(0, listed.expected - excluded) }
-  }
+  if (placedOnly) listed = placedList(listed, placed)
   input.onListed?.(listed.targets.length)
   const carriedTargets = placedOnly
     ? (input.carried ?? []).filter(target => placed.has(target.key))
@@ -512,8 +515,9 @@ export async function buildQueueAnswer(input: {
     const previous = input.previous?.get(target.id)
     const inputs = JSON.stringify([target.lastEdited, localInputs(target.key, input.store, root)])
     let failed = false
+    const placement = input.placement?.packet.card_key === target.key ? input.placement : null
     try {
-      [packet, hold, facts] = await withSourceRead(target.key, async () => {
+      [packet, hold, facts] = placement ? [placement.packet, null, placement.facts] : await withSourceRead(target.key, async () => {
         const cached = listed.complete && target.lastEdited && previous?.lastEdited === target.lastEdited
           && !previous.hold && previous.packet.card_key === target.key
           && (!live || (saved?.packet_version === previous.packet.packet_version && saved.review_cycle_id === previous.packet.review_cycle_id
@@ -581,8 +585,8 @@ export async function buildQueueAnswer(input: {
       && item.access.status === 'available' && item.media.some(media => media.kind === 'image')
       && (item.build_revision === 'unreported' || revision === 'unreported' || item.build_revision === revision))
     const prepared = live ? preparedClip(target.key, verdict?.logged_at, root) : null
-    const clipMedia = !prepared && packet && verdict && input.clips && input.source.listMedia
-      ? await withSourceRead(target.key, () => input.source.listMedia!(target, packet!)).catch(() => null) : []
+    const clipMedia = placement?.media ?? (!prepared && packet && verdict && input.clips && input.source.listMedia
+      ? await withSourceRead(target.key, () => input.source.listMedia!(target, packet!)).catch(() => null) : [])
     if (!clipMedia) {
       const row = shownRow()
       if (row) {

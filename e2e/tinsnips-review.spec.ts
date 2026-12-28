@@ -1,0 +1,76 @@
+import { expect, test } from '@playwright/test'
+import { createServer } from 'vite'
+import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../src/shared/tinsnipsApi.fixture'
+
+test.use({ viewport: { width: 390, height: 844 }, hasTouch: true })
+
+test('opens all twelve individual reviews while a picture is pending and after it fails', async ({ page }) => {
+  const server = await createServer({ server: { host: '127.0.0.1', port: 0, hmr: false } })
+  const cards = Array.from({ length: 12 }, (_, i) => ({
+    ...fixture.queue.cards[0]!,
+    card_key: `DEMO-${i + 1}`,
+    card_title: `Review sample layout ${i + 1}`,
+    poster_url: i === 0 ? '/api/tinsnips/media/slow-picture' : null,
+  }))
+  const queue = {
+    ...fixture.queue, cards, topics: [], refreshing: true, age_ms: 100, topics_reading: { done: 0, total: 0 },
+    counts: { needs_input: cards.length, recommended: 0, gathering: 0 },
+    coverage: { complete: true, expected: cards.length, read: cards.length, reason: null },
+  }
+  let release!: () => void
+  const picture = new Promise<void>(resolve => { release = resolve })
+  const reads: number[] = []
+  let waited = false
+  await page.route('**/api/**', async route => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/slow-picture')) {
+      await picture
+      return route.fulfill({ status: 503 })
+    }
+    if (path.endsWith('/queue')) {
+      if (route.request().method() === 'GET') {
+        reads.push(Date.now())
+        waited ||= new URL(route.request().url()).searchParams.has('wait')
+      }
+      return route.fulfill({ json: { ok: true, data: queue } })
+    }
+    const row = cards.find(card => path.endsWith('/card/' + card.card_key))
+    if (!row) return route.fulfill({ status: 404 })
+    const detail = structuredClone(fixture.cards[0]!)
+    detail.packet.card_key = row.card_key
+    detail.packet.card_title = row.card_title
+    return route.fulfill({ json: { ok: true, data: detail } })
+  })
+  try {
+    await server.listen()
+    const requested = page.waitForRequest('**/slow-picture')
+    const failed = page.waitForResponse('**/slow-picture')
+    await page.goto(server.resolvedUrls!.local[0] + 'tinsnips.html?scope=isolated', { waitUntil: 'domcontentloaded' })
+    const rows = page.getByRole('button', { name: /Review sample layout/ })
+    await expect(rows).toHaveCount(12, { timeout: 1000 })
+    await requested
+    for (const [index, card] of cards.entries()) {
+      await rows.nth(index).click()
+      const dialog = page.getByRole('dialog', { name: card.card_title, exact: true })
+      await expect(dialog).toBeVisible()
+      await dialog.getByRole('button', { name: 'Close', exact: true }).click()
+      if (index === 5) {
+        release()
+        expect((await failed).status()).toBe(503)
+      }
+    }
+    await page.getByRole('button', { name: /^Bulk/ }).click()
+    await expect(page.getByText('Nothing to accept right now')).toBeVisible()
+    await expect(page.getByText('Reading the review queue')).toHaveCount(0)
+    const before = reads.length
+    await expect.poll(() => reads.length, { timeout: 7000 }).toBeGreaterThanOrEqual(before + 2)
+    expect(reads[before + 1]! - reads[before]!).toBeGreaterThanOrEqual(1500)
+    expect(waited).toBe(false)
+    await expect(page.getByText('Nothing to accept right now')).toBeVisible()
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await expect(page.getByText('Nothing to accept right now')).toBeVisible()
+  } finally {
+    release()
+    await server.close()
+  }
+})

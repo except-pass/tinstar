@@ -396,6 +396,8 @@ describe('Bulk review queue (Part A points 3-6)', () => {
     const client = new BulkTestClient(queue, { 'DEMO-201': written })
     const { unmount } = render(<TinSnipsApp client={client} />)
 
+    expect(await screen.findByText('DEMO-201 · Written review')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /^Bulk/ }))
     // Empty Bulk state offers Review individual cards without saying Bulk review complete before accepting.
     expect(await screen.findByText('Nothing to accept right now')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Review individual cards' }))
