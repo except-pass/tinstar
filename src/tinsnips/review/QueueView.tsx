@@ -1,4 +1,7 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { VoiceInbox } from './VoiceFeedback'
+import { FeedbackContext } from './Feedback'
+import { displayedVersion, Feedback } from './Feedback'
+import { useContext, useEffect, useState, type ReactNode } from 'react'
 import { ProtoIcon } from './icons'
 import { acceptedVersionKey } from './pendingDecisions'
 import { bulkGroups, cardDisplayTitle, individualCards, preparingCards, topicVisual } from './queue'
@@ -80,6 +83,7 @@ export function QueueView({
   acceptedThisVisit = false,
   pendingNotice = null,
 }: QueueViewProps) {
+  const [ratingCard, setRatingCard] = useState<string>()
   const bulkList = bulkGroups(answer)
   const bulkCount = bulkList.reduce((sum, group) => sum + group.cards.length, 0)
   const individualList = individualCards(answer)
@@ -138,6 +142,7 @@ export function QueueView({
   const emptyActionLabel = tab !== 'single' && individualList.length > 0 ? 'Review individual cards' : 'Back to bulk'
   const showEmptyAction = tab !== 'bulk' || individualList.length > 0
 
+  const feedbackQueue = useContext(FeedbackContext)
   return (
     <main>
       <header>
@@ -145,7 +150,9 @@ export function QueueView({
           <ProtoIcon id="logo" />
           TinSnips
         </div>
+        <a className="mint quality-link" href={answer.sample ? '?scope=isolated&quality' : '?quality'}>Snip quality</a>
       </header>
+      {feedbackQueue && <VoiceInbox queue={feedbackQueue} />}
       <h1>Review queue</h1>
       <p className="dim" id="summary">
         {acceptedCount} of {totalCount} accepted · {savingCount} saving
@@ -227,6 +234,7 @@ export function QueueView({
                     <>
                       {group.cards.map(card => {
                         const ticked = ticks[card.id] !== false
+                        const ratingOpen = ratingCard === card.id
                         return (
                           <div className="row" key={card.id}>
                             <button
@@ -243,7 +251,12 @@ export function QueueView({
                             </button>
                             <div className="grow">
                               <div className="title">{card.line}</div>
-                              <div className="meta">{card.id}</div>
+                              <div className="meta">{card.id}
+                                {feedbackQueue && <button type="button" className="rate-summary" aria-expanded={ratingOpen}
+                                  aria-label={'Rate summary ' + card.id} onClick={() => setRatingCard(ratingOpen ? undefined : card.id)}>
+                                  {ratingOpen ? 'Hide rating' : 'Rate'}
+                                </button>}
+                              </div>
                             </div>
                             <button
                               type="button"
@@ -253,9 +266,13 @@ export function QueueView({
                               <ProtoIcon id="film" />
                               Make Snip
                             </button>
+                            {ratingOpen && <Feedback subject={{ type: 'summary', version: displayedVersion(card, card.line) }} />}
                           </div>
                         )
                       })}
+                      <Feedback subject={{
+                        type: 'group', topic: group.name, members: group.cards.map(card => displayedVersion(card, card.line)),
+                      }} />
                       <div className="base">
                         <small>{tickedCount} of {group.cards.length} selected</small>
                         <button

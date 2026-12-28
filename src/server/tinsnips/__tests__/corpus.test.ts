@@ -1,3 +1,8 @@
+import { saveFeedback } from '../feedback'
+import { finishRemake } from '../remakes'
+import { quality, qualityRows } from '../quality'
+import { voiceModel } from '../../../shared/snipVoice'
+import { tinsnipsPlaceRequestSchema } from '../../../shared/tinsnipsApi'
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -132,9 +137,8 @@ it('excludes secrets before persistence, groups related cards, pairs real correc
   expect(JSON.stringify(bad)).not.toMatch(/hidden|dummy|me@|ghp_/)
   expect(bad.omissions.length).toBeGreaterThan(0)
   await corpus.ingest(bad)
-  store.db.exec('CREATE TABLE snip_feedback_events(seq INTEGER PRIMARY KEY,event_id TEXT,feedback_id TEXT,at TEXT,subject_type TEXT,subject_id TEXT,card_key TEXT,kind TEXT,payload TEXT,schema_version INTEGER)')
   const feedback = (id: string, version: string, kind: string, data: unknown) =>
-    store.db.prepare("INSERT INTO snip_feedback_events VALUES(NULL,?,?,?,'snip',?,'card',?,?,1)").run(id, version, at, version, kind, JSON.stringify(data))
+    store.db.prepare("INSERT INTO snip_feedback_events VALUES(NULL,?,?,?,'owner','snip',?,'card',?,?,1)").run(id, version, at, version, kind, JSON.stringify(data))
   feedback('a', 'first', 'rating', { value: 'down' })
   feedback('b', 'second', 'rating', { value: 'up' })
   feedback('c', 'first', 'remake', { state: 'ready', new_subject_id: 'second' })
@@ -261,6 +265,49 @@ it('cleans prior placement history without changing its sweep position', async (
   } finally { reopened.close() }
 })
 
+it('keeps the displayed ID through feedback, remake placement, corpus sweep and export', async () => {
+  const { store, corpus, root } = await setup()
+  const version = { snip_version: attempt.version!, card_key: attempt.card, review_cycle_id: 'cycle',
+    packet_version: 'revision', result_version: 'result', text: 'Tile', clip_sha256: null }
+  const original = { type: 'summary', version } as const
+  await corpus.ingest(attempt)
+  saveFeedback(store.db, original, [
+    { event_id: 'rating', kind: 'rating', payload: { value: 'down' } },
+    { event_id: 'reason', kind: 'categories', payload: { taxonomy: 1, ids: ['jargon'] } },
+    { event_id: 'comment', kind: 'text', payload: { text: 'Use ordinary words' } },
+    { event_id: 'spoken', kind: 'transcript', payload: { job_id: 'job', state: 'confirmed', text: 'Shorter', model: voiceModel } },
+    { event_id: 'request', kind: 'remake', payload: { state: 'requested' } },
+  ])
+  const result = finishRemake(store.db, tinsnipsPlaceRequestSchema.parse({
+    card_key: attempt.card, place: 'individual', line: 'Red', remake_request_id: 'request',
+  }), at, null)
+  const next = saveFeedback(store.db, original, []).remake!.subject!
+  if (next.type === 'group') throw new Error('Expected individual remake')
+  expect(next.version.snip_version).toBe(result.new_subject_id)
+  expect(next.version.snip_version).not.toBe(version.snip_version)
+  await corpus.ingest({ ...attempt, id: 'after', version: next.version.snip_version,
+    payload: { ...attempt.payload, final: 'Red' } })
+  saveFeedback(store.db, next, [{ event_id: 'positive', kind: 'rating', payload: { value: 'up' } }])
+  saveFeedback(store.db, { type: 'group', topic: 'Tiles', members: [version] },
+    [{ event_id: 'group', kind: 'rating', payload: { value: 'down' } }])
+  await corpus.sweep(store)
+  const events = records(corpus).filter(r => r.kind === 'event')
+  expect(events.filter(r => r.version === version.snip_version).map(r => r.stage))
+    .toEqual(['rating', 'categories', 'text', 'transcript', 'remake', 'remake'])
+  expect(events.find(r => r.stage === 'group_snapshot')?.payload.data)
+    .toMatchObject({ members: [{ snipVersionId: version.snip_version }] })
+  await corpus.ingest({ ...attempt, id: 'another-original', payload: { ...attempt.payload, final: 'Blue' } })
+  const stats = quality(qualityRows(store.db, root), new URLSearchParams('days=0&type=summary'))
+  const exported = await exportDataset(corpus, join(root, 'export'))
+  expect(stats.dataset).toEqual({ examples: 3, pairs: 2 })
+  expect(exported).toMatchObject({ examples: stats.dataset!.examples, preferences: stats.dataset!.pairs })
+  const stale = saveFeedback(store.db, original, [{ event_id: 'again', kind: 'remake', payload: { state: 'requested' } }])
+  expect(stale.remake).toMatchObject({ state: 'ready', subject: next })
+  await corpus.sweep(store)
+  expect(quality(qualityRows(store.db, root), new URLSearchParams('days=0&type=summary')).dataset?.pairs).toBe(2)
+  expect((await exportDataset(corpus, join(root, 'after-stale-request'))).preferences).toBe(2)
+})
+
 const privateText = 'Vexa Q.+ at 42 North Glimmer Lane'
 const sensitive = { ...attempt, payload: { ...attempt.payload,
   messages: [{ role: 'user', content: privateText }], raw: privateText, final: privateText } }
@@ -342,4 +389,23 @@ it('keeps captures in the outbox until the private list is readable', async () =
   expect(corpus.health.outbox).toBe(0)
   expect(records(corpus)[0]).toMatchObject({ payload: { raw: '[omitted] at [omitted]' },
     assets: [{ hash: sha('[omitted] at [omitted]') }] })
+})
+
+it('cleans feedback in the corpus while keeping the original review comment', async () => {
+  const { store, corpus } = await setup()
+  const file = join(corpus.base, 'private-words.txt')
+  await mkdir(file, { recursive: true })
+  const subject = { type: 'summary', version: { card_key: attempt.card, review_cycle_id: 'cycle',
+    result_version: 'result', packet_version: null, text: 'Tile', clip_sha256: null } } as const
+  const comment = { event_id: 'comment', kind: 'text', payload: { text: privateText } } as const
+  saveFeedback(store.db, subject, [comment])
+  await corpus.sweep(store)
+  expect(records(corpus)).toHaveLength(0)
+  await rm(file, { recursive: true })
+  await writeFile(file, 'Vexa Q.+')
+  await corpus.sweep(store)
+  saveFeedback(store.db, subject, [comment])
+  await corpus.sweep(store)
+  expect(records(corpus)).toMatchObject([{ stage: 'text', payload: { data: { text: '[omitted] at [omitted]' } } }])
+  expect(saveFeedback(store.db, subject, []).text).toBe(privateText)
 })

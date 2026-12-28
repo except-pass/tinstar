@@ -1,3 +1,6 @@
+import { QualityPage } from './QualityPage'
+import { FeedbackContext } from './Feedback'
+import { FeedbackQueue } from './feedbackQueue'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { LIVE_ACTIONS_OFF_MESSAGE, snipReadyAt } from '../../shared/tinsnipsApi'
@@ -179,6 +182,14 @@ function MessageLine({ line, dismiss }: { line: Message; dismiss: (line: Message
 }
 
 export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
+  const feedback = useMemo(() => new FeedbackQueue(client.sample), [client.sample])
+  useEffect(() => feedback.start(), [feedback])
+  return <FeedbackContext.Provider value={feedback}>{
+    new URLSearchParams(window.location.search).has('quality') ? <QualityPage sample={client.sample} /> : <Review client={client} />
+  }</FeedbackContext.Provider>
+}
+
+function Review({ client }: { client: TinSnipsClient }) {
   const [queue, setQueue] = useState<QueueAnswer | null>(() => readCachedQueue(client.sample))
   const [taken, setTaken] = useState<TakenOut>(() => readTakenOut(client.sample))
   const takenRef = useRef(taken)
@@ -1125,18 +1136,20 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   }, [finished, pending, savedReceipts, skipping, addMessage])
 
   useEffect(() => {
-    if (!detail || detail.id !== current?.id || detail.reviewRun.state !== 'running') return
+    if (!detail || detail.id !== current?.id) return
+    const waitingForClip = detail.snipVersion === 'unknown' && !client.sample
+    if (!waitingForClip && detail.reviewRun.state !== 'running') return
     let cancelled = false
     let timer: ReturnType<typeof setTimeout>
     const check = async () => {
       try {
-        const answer = await fetchCard(detail.id)
+        const answer = await fetchCard(detail.id, waitingForClip)
         if (cancelled) return
         const card = answer.card
         rememberCard(card)
         if (setDetail(card)) setChangedMeanwhile(true)
-        if (card.reviewRun.state !== 'running') {
-          await refreshQueue()
+        if (card.reviewRun.state !== 'running' && !(waitingForClip && card.snipVersion === 'unknown')) {
+          if (!waitingForClip) await refreshQueue()
           return
         }
       } catch (err) {
@@ -1155,7 +1168,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     }
     timer = setTimeout(check, 3000)
     return () => { cancelled = true; clearTimeout(timer) }
-  }, [client, current?.id, detail?.id, detail?.reviewRun.state, detail?.packetVersion])
+  }, [client, current?.id, detail?.id, detail?.reviewRun.state, detail?.packetVersion, detail?.snipVersion])
 
   useEffect(() => {
     if (!current || modalBusy) return

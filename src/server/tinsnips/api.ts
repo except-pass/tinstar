@@ -1,9 +1,15 @@
+import { clipFiles } from './clipDigest'
+import { finishRemake, remakeHistory } from './remakes'
+import { quality, qualityRows } from './quality'
+import { restoreRecordingExpiry, voiceFeedback } from './voiceFeedback'
 import { Corpus, ContentConflict, recordSchema } from './corpus'
 import { resultVersion } from './queue'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { ZodError } from 'zod'
+import { feedbackRequest } from '../../shared/snipFeedback'
+import { saveFeedback } from './feedback'
 import { ok, fail } from '../api/envelope'
 import { LIVE_ACTIONS_OFF_MESSAGE, snipReadyAt, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsPlaceAnswerSchema, tinsnipsPlaceRequestSchema, tinsnipsQueueQuerySchema, type TinsnipsHold, type TinsnipsMediaDescriptor, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
@@ -141,6 +147,7 @@ export class TinsnipsApi {
   ) {
     if (rawLiveSource.kind !== 'live' || isolatedSource.kind !== 'isolated' || isolatedStore === store)
       throw new Error('Isolated review data must have its own source and store')
+    void restoreRecordingExpiry(root ?? getConfigRoot())
     this.corpus = options.intake?.corpus ?? new Corpus(root)
     this.rawLiveSource = rawLiveSource
     const liveSource = wrapPlacedLiveSource(rawLiveSource, store)
@@ -312,10 +319,55 @@ export class TinsnipsApi {
 
     let responseKey: string | undefined
     try {
+      const route = url.pathname.slice(BASE.length + 1)
+      if (route === 'voice' || route.startsWith('voice/')) {
+        const refused = req.method === 'POST' && await this.refuseWrite(req)
+        if (refused) return fail(res, 'FORBIDDEN', refused, { headers })
+        return voiceFeedback(this.root ?? getConfigRoot(), route, req, res, headers)
+      }
+      const scopeName = url.searchParams.get('scope') === 'isolated' ? 'isolated' : 'live'
+      const feedbackDb = this.actions.scopes[scopeName].store.db
+      const corpusRoot = scopeName === 'live' ? this.root ?? getConfigRoot() : undefined
+      if (req.method === 'GET' && route === 'quality') {
+        return ok(res, quality(qualityRows(feedbackDb, corpusRoot), url.searchParams), { headers })
+      }
+      if (req.method === 'GET' && route === 'remakes') {
+        const clips: Record<string, number> = {}
+        const history = remakeHistory(feedbackDb)
+        if (corpusRoot) for (const subject of history) {
+          const hash = subject.type !== 'group' && subject.version.clip_sha256
+          if (!hash || !/^[a-f0-9]{64}$/.test(hash)) continue
+          clips[hash] = clipFiles(this.corpus, hash).length
+        }
+        return ok(res, { history, clips }, { headers })
+      }
+      if (req.method === 'POST' && route === 'feedback') {
+        const { scope, subject, events } = feedbackRequest.parse(JSON.parse(await readBody(req)))
+        const refused = await this.actions.scopes[scope].refuseWrite(req)
+        if (refused && events.length) return fail(res, 'FORBIDDEN', refused, { headers })
+        const state = saveFeedback(this.actions.scopes[scope].store.db, subject, events, !!refused)
+        return ok(res, state, { headers })
+      }
+      const archived = mediaRead && mediaMatch && /^remake-(\d+)$/.exec(mediaMatch[2]!)
+      if (archived && corpusRoot && /^[a-f0-9]{64}$/.test(mediaMatch![1]!)) {
+        const hash = mediaMatch![1]!
+        const known = feedbackDb.prepare(`SELECT 1 FROM snip_versions WHERE json_extract(subject,'$.version.clip_sha256')=?
+          AND (parent IS NOT NULL OR id IN (SELECT subject_id FROM snip_feedback_events WHERE kind='remake'))`).get(hash)
+        const file = known && clipFiles(this.corpus, hash)[Number(archived[1])]
+        if (!file) return fail(res, 'NOT_FOUND', 'Clip unavailable', { headers })
+        const opened = openPreparedFile(file, 'video/mp4', req.headers.range)
+        if (!opened.body) return fail(res, 'NOT_FOUND', 'Clip unavailable', { headers, status: opened.status })
+        res.writeHead(opened.status, { ...headers, ...opened.headers })
+        if (req.method === 'HEAD') {
+          if (!Buffer.isBuffer(opened.body)) await opened.body.cancel()
+          res.end()
+        } else if (Buffer.isBuffer(opened.body)) res.end(opened.body)
+        else await pipeline(Readable.fromWeb(opened.body as import('node:stream/web').ReadableStream<Uint8Array>), res)
+        return true
+      }
       if (await refreshSavedResults(this.actions.scopes.live.store, this.root ?? getConfigRoot())) {
         this.snapshots.live.invalidate('live')
       }
-      const route = url.pathname.slice(BASE.length + 1)
       if (req.method === 'POST' && (route === 'selection' || route === 'approve' || route === 'skip')) {
         const body = JSON.parse(await readBody(req))
         return ok(res, await this.actions.submit(route, body, owner.login, req), { headers })
@@ -561,6 +613,25 @@ export class TinsnipsApi {
     const caller = typeof rawCaller === 'string' && rawCaller.trim() ? rawCaller.trim().slice(0, 128) : 'MCP Client'
     const loggedAt = new Date().toISOString()
 
+    if (data.remake_request_id) {
+      const db = this.actions.scopes.live.store.db
+      const id = data.remake_request_id
+      const request = db.prepare("SELECT 1 FROM snip_feedback_events WHERE kind='remake' AND event_id=? AND card_key=?")
+        .get(id, data.card_key)
+      if (!request) return fail(res, 'CONFLICT', 'No matching remake request.', { headers })
+      try {
+        let hash = null
+        if (data.remake_clip && !data.remake_failure && !db.prepare('SELECT 1 FROM snip_feedback_events WHERE event_id=?').get('remake:' + id)) {
+          const root = this.root ?? getConfigRoot()
+          hash = await this.corpus.retainClip(join(root, 'prepared-clips', id + '.mp4'))
+        }
+        const result = finishRemake(db, data, loggedAt, hash)
+        if (!result) return fail(res, 'CONFLICT', 'No matching remake request.', { headers })
+        return ok(res, { card_key: data.card_key, place: data.place, ...result }, { headers })
+      } catch {
+        return fail(res, 'BACKEND_UNAVAILABLE', 'Could not save the remake. Check the supplied media and retry.', { headers })
+      }
+    }
     if (data.place === 'off') {
       this.actions.scopes.live.store.removePlacement(data.card_key)
       this.cards.live.drop([data.card_key])

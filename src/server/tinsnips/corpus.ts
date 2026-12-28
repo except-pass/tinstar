@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, closeSync, createReadStream, createWriteStream, mkdirSync, openSync, readFileSync, statSync, unlinkSync } from 'node:fs'
+import { chmodSync, closeSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { fork } from 'node:child_process'
 import { Writable } from 'node:stream'
@@ -175,9 +175,9 @@ export async function fileHash(path: string) {
 }
 
 export async function copyAsset(file: string, dir?: string, expected?: string, options: {
-  fd?: number, filename?: string, words?: RegExp | null, reclean?: boolean
+  fd?: number, filename?: string, words?: RegExp | null, root?: string, reclean?: boolean
 } = {}) {
-  const { fd, filename, words = privateWords(), reclean } = options
+  const { fd, filename, words, reclean } = options
   const stream = createReadStream(file, { fd })
   const hash = createHash('sha256')
   const tmp = dir && join(dir, randomUUID() + '.tmp')
@@ -193,7 +193,7 @@ export async function copyAsset(file: string, dir?: string, expected?: string, o
     if (!binary) {
       const bytes = Buffer.concat(text)
       if (expected && sha(bytes) !== expected) throw new ContentConflict('Invalid asset')
-      const safe = safeObject(bytes, words)
+      const safe = safeObject(bytes, words === undefined ? privateWords(options.root) : words)
       if (!safe) throw new ContentConflict('Unrecognized binary asset')
       omitted = !safe.equals(bytes)
       hash.update(safe)
@@ -240,6 +240,9 @@ export class Corpus {
         CREATE TABLE IF NOT EXISTS records (
         id TEXT PRIMARY KEY, kind TEXT, stage TEXT, parent TEXT, card TEXT, version TEXT,
         at TEXT, schema INTEGER, payload TEXT, hash TEXT);
+        CREATE TABLE IF NOT EXISTS snip_clip_sources (
+          digest TEXT PRIMARY KEY, hashes TEXT NOT NULL, paths TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS pending (pos INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS cursors (source TEXT PRIMARY KEY, position INTEGER);`)
       return db
@@ -249,6 +252,23 @@ export class Corpus {
   async object(hash: string, bytes: Buffer) {
     if (sha(bytes) !== hash || !safeObject(bytes, privateWords(this.root))?.equals(bytes)) throw new ContentConflict('Object digest mismatch')
     await publish(this.objects, hash, bytes)
+  }
+
+  async retainClip(path: string, expected?: string) {
+    await mkdir(this.objects, { recursive: true, mode: 0o700 })
+    const { hash, omitted } = await copyAsset(path, this.objects, expected, { root: this.root })
+    if (omitted) throw new ContentConflict('Clip changed')
+    if (!expected) this.indexClip(hash, [hash], [path])
+    return hash
+  }
+
+  indexClip(digest: string, hashes: string[], paths: string[]) {
+    const db = this.open()
+    try {
+      db.prepare(`INSERT INTO snip_clip_sources VALUES (?,?,?)
+        ON CONFLICT(digest) DO UPDATE SET paths=excluded.paths WHERE paths<>excluded.paths`)
+        .run(digest, JSON.stringify(hashes), JSON.stringify(paths))
+    } finally { db.close() }
   }
 
   private prepare(input: Capture, words: RegExp | null | false) {
@@ -393,6 +413,9 @@ export class Corpus {
     const child = fork(new URL(dev ? './corpusWorker.ts' : './corpusWorker.js', import.meta.url),
       [this.root, store.path], { execArgv: dev ? ['--import', 'tsx'] : [] })
     const clips = new Map<string, { stamp: string; hash?: string }>()
+    store.clipParts = (digest, hashes, paths) => {
+      if (child.connected) child.send({ digest, hashes, paths })
+    }
     store.clipDigest = path => {
       const stat = statSync(path, { bigint: true })
       const stamp = [stat.dev, stat.ino, stat.size, stat.ctimeNs].join(':')
@@ -501,6 +524,19 @@ export class Corpus {
           sweepActions(db, store, row => this.insert(db, sanitize(row, words)))
           db.exec('COMMIT')
           await this.preparedMedia(db)
+          const lookup = db.prepare('SELECT hashes, paths FROM snip_clip_sources WHERE digest=?')
+          const requested = store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='snip_versions'").get()
+            ? store.db.prepare(`SELECT DISTINCT json_extract(subject,'$.version.clip_sha256') AS digest
+            FROM snip_versions JOIN snip_feedback_events ON subject_id=id WHERE kind='remake'`).all() : []
+          for (const { digest } of requested) {
+            if (!digest) continue
+            const row = lookup.get(digest)
+            if (!row) continue
+            const paths = JSON.parse(String(row.paths))
+            for (const [i, hash] of (JSON.parse(String(row.hashes)) as string[]).entries()) {
+              if (!existsSync(join(this.objects, hash))) await this.retainClip(paths[i], hash).catch(error => this.failure(error))
+            }
+          }
         }
         const counts = db.prepare("SELECT count(*) AS total, count(*) FILTER(WHERE kind='attempt') AS attempts, count(*) FILTER(WHERE stage='placement' AND parent IS NULL) AS missing FROM records").get()!
         this.health.generationMissing = Number(counts.missing)

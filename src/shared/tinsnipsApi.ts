@@ -394,6 +394,7 @@ export const tinsnipsCheckSchema = z.object({
 export type TinsnipsCheck = z.infer<typeof tinsnipsCheckSchema>
 
 export const tinsnipsCardAnswerSchema = z.object({
+  clip_sha256: z.string().nullish(),
   text_version: nonEmptyText.optional(),
   comment_marks: z.array(commentMarkSchema).optional(),
   snip_version: z.string().optional(),
@@ -665,6 +666,9 @@ const blankToNull = <T extends z.ZodTypeAny>(schema: T) =>
   z.preprocess(value => (typeof value === 'string' && !value.trim() ? null : value), schema.nullable().optional().default(null))
 
 export const tinsnipsPlaceRequestSchema = z.object({
+  remake_request_id: z.string().regex(/^[a-zA-Z0-9_-]+$/).optional(),
+  remake_failure: z.string().trim().min(1).max(240).optional(),
+  remake_clip: z.boolean().optional(),
   attempt_id: z.string().optional(),
   card_key: shortLabel,
   read_at: blankToNull(isoDateTime),
@@ -678,6 +682,13 @@ export const tinsnipsPlaceRequestSchema = z.object({
   more: blankToNull(reviewText),
   destination: blankToNull(tinsnipsDestinationSchema),
 }).passthrough().superRefine((val, ctx) => {
+  if (val.remake_request_id) {
+    if (val.place === 'off' || !(val.remake_failure || val.line)) {
+      ctx.addIssue({ code: 'custom', message: 'A remake needs a result or a failure reason.' })
+    }
+    return
+  }
+  if (val.remake_failure || val.remake_clip) ctx.addIssue({ code: 'custom', message: 'Missing remake request.' })
   if (val.place === 'off') return
   if (!val.read_at) ctx.addIssue({ code: 'custom', path: ['read_at'], message: 'read_at is required.' })
   if (!val.destination) ctx.addIssue({ code: 'custom', path: ['destination'], message: 'destination is required.' })

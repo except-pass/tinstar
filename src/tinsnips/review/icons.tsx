@@ -1,4 +1,6 @@
 const shapes = {
+  microphone: <path d="M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0zM5 10v1a7 7 0 0 0 14 0v-1M12 18v4M9 22h6" />,
+  thumb: <path d="M7 10v11H3V10h4l5-8c2 0 3 1.5 2.5 4L14 9h5a2 2 0 0 1 2 2.5l-1.7 7.7A2.4 2.4 0 0 1 17 21H7" />,
   search: (
     <>
       <circle cx="10.5" cy="10.5" r="7.5" />

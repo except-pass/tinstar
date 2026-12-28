@@ -374,7 +374,8 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     const apiWithIntake = new TinsnipsApi(source, new MemoryCardSource('isolated', []), store1, dir, new TinsnipsStore(join(dir, 'isolated.sqlite')), undefined, {
       whois,
       intake: {
-        retryDelaysMs: [15, 25, 35],
+        // Keep all three retries runnable in the same drain before waitForIdle resolves.
+        retryDelaysMs: [0, 0, 0],
         runInspector: async (_src, _target, packet, opts) => {
           inspectorCalls++
           seenTopicsPrompts.push(opts?.existingTopics)
@@ -408,8 +409,6 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     expect(q1Data.cards).toEqual([])
     expect(q1Data.counts.gathering).toBe(0)
 
-    // Let intake drain retries as well
-    await new Promise(resolve => setTimeout(resolve, 250))
     await apiWithIntake.intake!.waitForIdle()
 
     // DEMO-302 attempted 1 initial + 3 retries = 4 attempts, then moved to follow-up

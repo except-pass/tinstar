@@ -1,3 +1,4 @@
+import { combinedHash } from './clipDigest'
 import { snipVersionId } from '../../shared/snipVersion'
 import { cardDisplayTitle } from '../../shared/snipText'
 import { ownerOnlyCriterion } from '../../shared/ownerReservation'
@@ -221,12 +222,20 @@ function shownVersion(store: TinsnipsStore, packet: ReviewPacket, result: string
   try {
     const paths = prepared ? [prepared.videoPath] : chapters.filter(item => item.current && item.media_url)
       .map(item => item.media_id && clips?.clipPath(packet.card_key, item.media_id))
-    const hashes = paths.map(path => path && store.clipDigest?.(path))
-    if (hashes.some(hash => !hash)) return 'unknown'
-    return snipVersionId({ card_key: packet.card_key, review_cycle_id: packet.review_cycle_id,
-      packet_version: packet.packet_version, result_version: result, text,
-      clip_sha256: hashes.length > 1 ? createHash('sha256').update(JSON.stringify(hashes)).digest('hex') : hashes[0] })
-  } catch { return 'unknown' }
+    const files: string[] = []
+    const hashes: string[] = []
+    for (const path of paths) {
+      const hash = path && store.clipDigest?.(path)
+      if (!path || !hash) return { snip_version: 'unknown' }
+      files.push(path)
+      hashes.push(hash)
+    }
+    const clip_sha256 = files.length ? combinedHash(hashes) : null
+    if (clip_sha256 && hashes.length > 1) store.clipParts?.(clip_sha256, hashes, files)
+    return { clip_sha256, snip_version: snipVersionId({ card_key: packet.card_key,
+      review_cycle_id: packet.review_cycle_id, packet_version: packet.packet_version,
+      result_version: result, text, clip_sha256 }) }
+  } catch { return { snip_version: 'unknown' } }
 }
 
 export function resultVersion(verdict: ReviewerVerdictRef | null) {
@@ -792,7 +801,7 @@ export async function buildQueueAnswer(input: {
     if (packet) builtRow.snip_version = shownVersion(input.store, packet, rv, cardDisplayTitle({
       line: intakeTopics.get(target.key)?.line ?? effectiveReviewLine,
       preparedTitle: inTopic ? null : prepared?.title, title: builtRow.card_title,
-    }), prepared, queueChapters, input.clips)
+    }), prepared, queueChapters, input.clips).snip_version
     input.onTargetRow?.(target, builtRow, intakeTopics.get(target.key), hiddenIntakeKeys.has(target.key))
     return builtRow
   })
@@ -1025,7 +1034,7 @@ export async function buildCardAnswer(input: {
     text_version: textVersion(packet),
     comment_marks: packet.comment_marks ?? [],
     result_version: rv,
-    snip_version: shownVersion(input.store, packet, rv, cardDisplayTitle({
+    ...shownVersion(input.store, packet, rv, cardDisplayTitle({
       line: effectiveReviewLine, preparedTitle: prepared?.title, title: packet.card_title,
     }), prepared, storedChapters, input.clips),
     approval_text: ranked.approvalText,

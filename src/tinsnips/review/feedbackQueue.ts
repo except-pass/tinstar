@@ -1,0 +1,239 @@
+import { VoiceQueue } from './voiceQueue'
+import { apiFetch } from '../../apiClient'
+import { TINSNIPS_API_BASE } from '../../shared/tinsnipsApi'
+import {
+  applyFeedback, emptyFeedback, feedbackRequest, feedbackState,
+  type FeedbackChange, type FeedbackEvent, type FeedbackState, type FeedbackSubject,
+} from '../../shared/snipFeedback'
+import { newOperationId } from './operationId'
+
+export const feedbackTextLimit = 100_000
+const maxBytes = 1_000_000
+const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length
+type Pending = { subject: FeedbackSubject; event?: FeedbackEvent; at: number; storageId: string; onSaved?: () => void }
+type View = FeedbackState & { status: '' | 'Saving…' | 'Error' | 'Feedback too large' }
+
+export class FeedbackQueue {
+  readonly voice = new VoiceQueue()
+  private readonly scope: 'isolated' | 'live'
+  private readonly prefix: string
+  private pending: Pending[] = []
+  private saved = new Map<string, FeedbackState>()
+  private listeners = new Set<() => void>()
+  private failed = new Set<string>()
+  private rejected = new Map<string, Pending>()
+  private oversized = new Set<string>()
+  private active = false
+  private sending = false
+  private timer?: number
+  private draft?: Pending
+
+  constructor(sample: boolean) {
+    this.scope = sample ? 'isolated' : 'live'
+    this.prefix = 'tinsnips.feedback.' + this.scope + '.'
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i)
+        if (!key?.startsWith(this.prefix)) continue
+        try {
+          const record = JSON.parse(localStorage.getItem(key)!)
+          const parsed = feedbackRequest.safeParse(record)
+          if (parsed.success && parsed.data.scope === this.scope) {
+            this.pending.push({ subject: parsed.data.subject, event: parsed.data.events[0], at: record.at, storageId: key.slice(this.prefix.length) })
+          }
+        } catch { /* A corrupt entry must not strand other cards. */ }
+      }
+    } catch { /* The browser may disallow storage. Still try the network. */ }
+    this.pending.sort((a, b) => a.at - b.at)
+  }
+
+  start() {
+    const stopVoice = 'indexedDB' in globalThis || typeof MediaRecorder !== 'undefined'
+      ? this.voice.start(this.scope) : undefined
+    this.active = true
+    window.addEventListener('online', this.flush)
+    this.flush()
+    return () => {
+      stopVoice?.()
+      this.active = false
+      window.clearTimeout(this.timer)
+      window.removeEventListener('online', this.flush)
+    }
+  }
+
+  watch(subject: FeedbackSubject, notify: () => void) {
+    this.listeners.add(notify)
+    const controller = new AbortController()
+    const read = () => {
+      void this.request(subject, [], controller.signal).catch(() => {
+        if (!controller.signal.aborted) this.error(subject)
+      })
+    }
+    const display = { subject, storageId: newOperationId(), at: Date.now() }
+    if (this.fits(subject, [])) {
+      this.persist(display)
+      void this.request(subject, []).then(() => this.remove(display), () => {
+        this.pending.push(display)
+        this.flush()
+      })
+    } else this.tooLarge(subject)
+    const timer = window.setInterval(() => {
+      if (this.view(subject).remake?.state === 'requested' && !document.hidden) read()
+    }, 10000)
+    window.addEventListener('online', read)
+    return () => {
+      window.clearInterval(timer)
+      controller.abort()
+      this.listeners.delete(notify)
+      window.removeEventListener('online', read)
+      this.flush()
+    }
+  }
+
+  view(subject: FeedbackSubject): View {
+    const key = JSON.stringify(subject)
+    let state = this.saved.get(key) ?? emptyFeedback
+    let dirty = false
+    for (const item of this.pending) {
+      if (!item.event || JSON.stringify(item.subject) !== key) continue
+      state = applyFeedback(state, item.event)
+      dirty = true
+    }
+    const rejected = this.rejected.get(key)?.event
+    if (rejected) state = applyFeedback(state, rejected)
+    return { ...state, status: this.oversized.has(key) ? 'Feedback too large' : this.failed.has(key) ? 'Error' : dirty ? 'Saving…' : '' }
+  }
+
+  oversizedTranscript(subject: FeedbackSubject) {
+    const event = this.rejected.get(JSON.stringify(subject))?.event
+    return event?.kind === 'transcript' ? event.payload : undefined
+  }
+
+  private notify() {
+    this.listeners.forEach(listener => listener())
+  }
+
+  private error(subject: FeedbackSubject) {
+    this.failed.add(JSON.stringify(subject))
+    this.notify()
+  }
+
+  private async request(subject: FeedbackSubject, events: FeedbackEvent[], signal?: AbortSignal) {
+    const response = await apiFetch(TINSNIPS_API_BASE + '/feedback', {
+      method: 'POST',
+      headers: { 'X-Tinstar-UI': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: this.scope, subject, events }),
+      signal: signal ?? AbortSignal.timeout(15000),
+    })
+    if (!response.ok) throw new Error(response.statusText)
+    const state = feedbackState.parse((await response.json()).data)
+    const key = JSON.stringify(subject)
+    // A mount read can finish after a newer write.
+    if (state.seq >= (this.saved.get(key)?.seq ?? 0)) this.saved.set(key, state)
+    this.failed.delete(key)
+    this.notify()
+  }
+
+  private fits(subject: FeedbackSubject, events: FeedbackEvent[]) {
+    return bytes({ scope: this.scope, subject, events }) <= maxBytes
+  }
+
+  private tooLarge(subject: FeedbackSubject) {
+    this.oversized.add(JSON.stringify(subject))
+    this.notify()
+  }
+
+  private persist(item: Pending) {
+    try {
+      localStorage.setItem(this.prefix + item.storageId, JSON.stringify({
+        scope: this.scope, subject: item.subject, events: item.event ? [item.event] : [], at: item.at,
+      }))
+      return true
+    } catch {
+      this.error(item.subject)
+      return false
+    }
+  }
+
+  private remove(item: Pending) {
+    try { localStorage.removeItem(this.prefix + item.storageId) } catch { /* Replay is idempotent. */ }
+  }
+
+  add(subject: FeedbackSubject, change: FeedbackChange, onSaved?: () => void) {
+    const key = JSON.stringify(subject)
+    const rejected = this.rejected.get(key)
+    const draft = rejected?.event?.kind === change.kind ? rejected :
+      change.kind === 'text' && this.draft?.subject === subject ? this.draft : undefined
+    const id = newOperationId()
+    const event: FeedbackEvent = { ...change, event_id: id }
+    if (event.kind === 'text' && draft?.event?.kind === 'text') {
+      const edit = draft.event.payload.edit
+      event.payload = { text: event.payload.text, edit: {
+        id: edit?.id ?? draft.event.event_id, revision: (edit?.revision ?? 0) + 1,
+      } }
+    }
+    if (((change.kind === 'text' || change.kind === 'transcript') && change.payload.text.length > feedbackTextLimit) ||
+        !this.fits(subject, [event])) return this.tooLarge(subject)
+    if (rejected && draft === rejected) this.rejected.delete(key)
+    if (!this.rejected.has(key)) this.oversized.delete(key)
+    const item: Pending = { subject, storageId: id, event, at: draft?.at ?? Math.max(Date.now(), (this.pending.at(-1)?.at ?? 0) + 1) }
+    if (draft) this.pending[this.pending.indexOf(draft)] = item
+    else this.pending.push(item)
+    if (this.persist(item)) {
+      if (draft) this.remove(draft)
+      onSaved?.()
+    } else {
+      if (draft) item.storageId = draft.storageId
+      item.onSaved = onSaved
+    }
+    this.notify()
+    if (change.kind === 'text') {
+      this.draft = item
+      window.clearTimeout(this.timer)
+      this.timer = window.setTimeout(this.flush, 400)
+    } else this.flush()
+  }
+
+  // One outstanding write leaves the browser's other connections free for review.
+  flush = () => {
+    this.draft = undefined
+    if (this.sending || !this.pending.length) return
+    window.clearTimeout(this.timer)
+    const start = this.pending.findIndex(item => !this.rejected.has(JSON.stringify(item.subject)))
+    if (start < 0) return
+    const { subject } = this.pending[start]!
+    const events: FeedbackEvent[] = []
+    const key = JSON.stringify(subject)
+    let size = bytes({ scope: this.scope, subject, events })
+    let count = 0
+    for (let i = start; i < this.pending.length; i++) {
+      const item = this.pending[i]!
+      if (JSON.stringify(item.subject) !== key) break
+      const extra = item.event ? bytes(item.event) + Number(events.length > 0) : 0
+      if (size + extra > maxBytes) break
+      size += extra
+      if (item.event) events.push(item.event)
+      count++
+    }
+    if (!count) {
+      this.rejected.set(key, this.pending[start]!)
+      this.tooLarge(subject)
+      queueMicrotask(this.flush)
+      return
+    }
+    this.sending = true
+    void this.request(subject, events).then(() => {
+      for (const item of this.pending.splice(start, count)) {
+        this.remove(item)
+        item.onSaved?.()
+      }
+      this.sending = false
+      this.notify()
+      this.flush()
+    }, () => {
+      this.sending = false
+      this.error(subject)
+      if (this.active) this.timer = window.setTimeout(this.flush, 5000)
+    })
+  }
+}

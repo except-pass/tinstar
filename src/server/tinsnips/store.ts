@@ -151,6 +151,7 @@ function placementRecord(packet: ReviewPacket, facts: CardFacts | undefined, ver
 export class TinsnipsStore {
   readonly db: SqliteDatabase
   clipDigest?: (path: string) => string | undefined
+  clipParts?: (digest: string, hashes: string[], paths: string[]) => void
   manualSnips = false
   private snapshotsRemovedAt = 0
 
@@ -160,6 +161,16 @@ export class TinsnipsStore {
     this.db.exec(`
       PRAGMA busy_timeout = 100;
       PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS snip_versions (
+        id TEXT PRIMARY KEY, subject TEXT NOT NULL, created TEXT NOT NULL, shown TEXT, parent TEXT
+      );
+      CREATE TABLE IF NOT EXISTS snip_feedback_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL,
+        feedback_id TEXT NOT NULL, at TEXT NOT NULL, actor TEXT NOT NULL,
+        subject_type TEXT NOT NULL, subject_id TEXT NOT NULL, card_key TEXT,
+        kind TEXT NOT NULL, payload TEXT NOT NULL, schema_version INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS snip_feedback_current ON snip_feedback_events(feedback_id, kind, seq);
       CREATE TABLE IF NOT EXISTS posters (version TEXT PRIMARY KEY, bytes BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS verdicts (
         card_key TEXT NOT NULL,

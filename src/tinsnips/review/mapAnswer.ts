@@ -308,6 +308,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   const chapterNotes = [...new Set((answer.chapter_notes ?? []).map(supplied).filter((note): note is string => Boolean(note)))]
   const observationText = independentCurrent ? reason : testerSaw
   const detail: CardDetail = {
+    clipSha256: answer.clip_sha256,
     id: packet.card_key,
     topicName: (answer as { topic_label?: string | null }).topic_label ?? null,
     line: supplied((answer as { review_line?: string | null }).review_line ??
