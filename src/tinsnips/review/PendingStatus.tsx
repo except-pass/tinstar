@@ -20,8 +20,8 @@ export function PendingStatus({
   className = 'pending-status',
 }: PendingStatusProps) {
   const saving = savingDecisions(pending)
-  const failed = failedDecisions(pending)
-  const waiting = authRefused ? saving : saving.filter(entry => entry.waitingOffline || entry.lost)
+  const failed = authRefused ? [] : failedDecisions(pending)
+  const waiting = authRefused ? pending : saving.filter(entry => entry.waitingOffline || entry.lost)
   if ((omitSavingLine || saving.length === 0) && waiting.length === 0 && failed.length === 0) return null
 
   return (
@@ -32,10 +32,12 @@ export function PendingStatus({
       {waiting.map(entry => (
         <div className="pending-fail" key={`${entry.intent.approveOperationId}:${entry.cardId}`}>
           <div className="pending-fail-text">
-            <strong>{entry.cardTitle}</strong> <small className="card-key">{entry.cardId}</small>
+            {!authRefused && <strong>{entry.cardTitle}</strong>} <small className="card-key">{entry.cardId}</small>
             <p className="pending-line">
               {authRefused
-                ? 'Not sent.'
+                ? entry.state === 'failed' && entry.failureKind !== 'uncertain'
+                  ? 'Not saved yet.'
+                  : entry.sent ? 'The result is not known yet.' : 'Not sent.'
                 : entry.lost
                   ? 'No connection. Still checking what was done.'
                   : 'Not sent yet. It goes out when you are online.'}

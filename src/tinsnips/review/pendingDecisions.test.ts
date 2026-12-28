@@ -133,6 +133,30 @@ it('migrates legacy sessionStorage pendingDecisions and topicRuns once into loca
   expect(readPendingDecisions(false)).toEqual([])
 })
 
+it('keeps runs without selection identity visible without scheduling replay', () => {
+  const cards = [{ ...sampleItem, title: 'Battery' }]
+  sessionStorage.setItem('tinsnips.topicRuns', JSON.stringify([
+    { id: 'one', cards, snapshotId: 'snap' },
+    { id: 'two', cards, selectionOperationId: 'sel' },
+  ]))
+  expect(readPendingDecisions(false)).toMatchObject([
+    { state: 'failed', error: 'Not saved yet.' },
+    { state: 'failed', error: 'Not saved yet.' },
+  ])
+})
+
+it('survives denied access to both storage objects', () => {
+  for (const key of ['localStorage', 'sessionStorage'] as const) {
+    vi.spyOn(window, key, 'get').mockImplementation(() => { throw new DOMException('Denied', 'SecurityError') })
+  }
+  try {
+    expect(readPendingDecisions(false)).toEqual([])
+    expect(writePendingDecisions(false, [makeApprove()])).toBe(false)
+  } finally {
+    vi.restoreAllMocks()
+  }
+})
+
 it('reports storage refusal and keeps open accepts on auth clear', () => {
   const open = makeApprove()
   const failed = makeApprove({
@@ -155,7 +179,7 @@ it('reports storage refusal and keeps open accepts on auth clear', () => {
   sessionStorage.setItem('tinsnips.acceptedToday', JSON.stringify({ day: '2026-12-28', keys: ['DEMO-999'], total: 1, goneIds: [] }))
   clearPendingAndAccepted(false, true)
   expect(sessionStorage.getItem('tinsnips.acceptedToday')).toBeNull()
-  expect(readPendingDecisions(false).map(e => e.cardId)).toEqual(['DEMO-901'])
+  expect(readPendingDecisions(false).map(e => e.cardId)).toEqual(['DEMO-901', 'DEMO-904'])
 })
 
 it('formats offline and lost saving summaries without claiming nothing was changed', () => {

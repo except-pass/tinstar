@@ -3,7 +3,8 @@ import { createServer } from 'node:http'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { StrictMode } from 'react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../shared/tinsnipsApi.fixture'
 import { TinsnipsApi } from '../../server/tinsnips/api'
@@ -255,7 +256,7 @@ describe('TinSnips review Accept tap persistence (real server)', () => {
       srv.setInterceptor(null)
 
       const firstSel = srv.calls.find(c => c.path.endsWith('/selection'))!.body!
-      render(<TinSnipsApp client={new LiveTinSnipsClient('isolated')} />)
+      render(<StrictMode><TinSnipsApp client={new LiveTinSnipsClient('isolated')} /></StrictMode>)
 
       await waitFor(() => expect(srv.source.writes).toEqual(['DEMO-202']), { timeout: 5000 })
       const selections = srv.calls.filter(c => c.path.endsWith('/selection'))
@@ -326,6 +327,29 @@ describe('TinSnips review Accept tap persistence (real server)', () => {
       await waitFor(() => expect(screen.getByText((_, node) => node?.id === 'summary' && /1 of \d+ accepted/.test(node.textContent ?? ''))).toBeVisible(), { timeout: 5000 })
       expect(srv.calls.filter(c => c.path.endsWith('/approve'))).toHaveLength(approveCountBefore)
       expect(srv.source.writes).toEqual(['DEMO-202'])
+    } finally {
+      await srv.close()
+    }
+  }, 15_000)
+
+  it('keeps different offline accepts from two tabs before storage events arrive', async () => {
+    const keys = ['DEMO-202', 'DEMO-203']
+    const srv = await startRealServer({ singleKeys: keys })
+    try {
+      const buttons = []
+      for (const key of keys) {
+        const view = render(<TinSnipsApp client={new LiveTinSnipsClient('isolated')} />)
+        const tab = within(view.container)
+        fireEvent.click(await tab.findByRole('button', { name: /^Individual\b/i }))
+        fireEvent.click(await tab.findByRole('button', { name: new RegExp(key) }))
+        buttons.push(await tab.findByRole('button', { name: 'Accept card' }))
+      }
+      onlineState = false
+      for (const button of buttons) fireEvent.click(button)
+      cleanup()
+      sessionStorage.clear()
+      const stored = JSON.parse(localStorage.getItem('tinsnips.pendingDecisions.sample') ?? '[]')
+      expect(stored.map((entry: { cardId: string }) => entry.cardId).sort()).toEqual(keys)
     } finally {
       await srv.close()
     }
@@ -560,7 +584,8 @@ describe('TinSnips review Accept tap persistence (real server)', () => {
       fireEvent.click(acceptBtn)
 
       await waitFor(() => expect(screen.getByText('DEMO-202')).toBeVisible())
-      expect(screen.getByText('Not sent.')).toBeVisible()
+      expect(screen.getByText('The result is not known yet.')).toBeVisible()
+      expect(screen.queryByText('Single card DEMO-202')).toBeNull()
       expect(sessionStorage.getItem('tinsnips.acceptedToday.sample')).toBeNull()
       expect(localStorage.getItem('tinsnips.pendingDecisions.sample')).toContain('DEMO-202')
 
