@@ -398,3 +398,37 @@ it('does not treat a persisted draft as memory-only when reads fail', async () =
     expect(screen.getByLabelText('Transcript draft')).toHaveValue('Stored')
   } finally { stop() }
 })
+
+it('uses the last confirmation for a remake when two tabs edit with full storage', async () => {
+  const store = memory(() => true)
+  await store.put({ id: Date.now() + '-' + crypto.randomUUID(), subject: first, draft: 'Original' })
+  const server = new TinsnipsStore(':memory:')
+  const a = new FeedbackQueue(false)
+  const b = new FeedbackQueue(false)
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (!url.endsWith('/feedback')) return Response.json({ data: { enabled: true } })
+    const { subject, events } = feedbackRequest.parse(JSON.parse(String(init.body)))
+    return Response.json({ data: saveFeedback(server.db, subject, events) })
+  })
+  const stopA = a.voice.start('live', store)
+  const stopB = b.voice.start('live', store)
+  try {
+    const view = render(<VoiceInbox queue={a} />)
+    const change = (value: string) => fireEvent.change(screen.getByLabelText('Transcript draft'), { target: { value } })
+    await screen.findByLabelText('Transcript draft')
+    change('Partial')
+    change('First correction')
+    fireEvent.click(screen.getByText('Confirm transcript'))
+    await waitFor(() => expect(a.view(first).seq).toBe(1))
+    view.rerender(<VoiceInbox queue={b} />)
+    change('Last correction')
+    fireEvent.click(screen.getByText('Confirm transcript'))
+    await waitFor(() => expect(b.view(first).seq).toBe(2))
+    const state = saveFeedback(server.db, first, [{ event_id: 'remake', kind: 'remake', payload: { state: 'requested' } }])
+    expect(state.transcript?.text).toBe('Last correction')
+  } finally {
+    stopA()
+    stopB()
+    server.close()
+  }
+})

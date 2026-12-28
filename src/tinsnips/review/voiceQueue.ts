@@ -121,6 +121,13 @@ export class VoiceQueue {
     this.notify()
   }
 
+  confirmationRevision(job: VoiceJob, confirmedAt: number) {
+    const revision = job.draftRevision ?? 0
+    // Quota failures leave tabs editing independent copies. Order those edits by
+    // confirmation time, keeping an unchanged stored draft at its old revision.
+    return revision && this.unsaved.has(job) ? confirmedAt : revision
+  }
+
   isCurrent(job: VoiceJob) {
     return this.change(job, job, true)
   }

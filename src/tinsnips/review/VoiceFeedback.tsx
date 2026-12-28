@@ -92,9 +92,10 @@ function Draft({ queue, job }: { queue: FeedbackQueue; job: VoiceJob }) {
   const { voice } = queue
   const { draft, subject } = job
   async function confirm() {
+    const confirmedAt = Date.now()
     if (!draft?.trim() || !await voice.isCurrent(job)) return
     queue.add(subject, { kind: 'transcript', payload: {
-      text: draft.trim(), state: 'confirmed', job_id: job.id, model: voiceModel, revision: job.draftRevision ?? 0,
+      text: draft.trim(), state: 'confirmed', job_id: job.id, model: voiceModel, revision: voice.confirmationRevision(job, confirmedAt),
     } }, () => {
       const current = voice.jobs.find(item => item.id === job.id)
       if (current && current.draft === draft) voice.cancel(current)

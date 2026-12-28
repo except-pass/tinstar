@@ -24,7 +24,7 @@ Send an authenticated `POST /api/tinsnips/place` with the same `card_key`, `plac
 
 ## Interpreting quality
 
-Select clips, written summaries or groups separately. The period uses the linked writing time when available. Otherwise it uses the first display for an original or the completion time for a remake. The instruction and model filters use linked generation records. A chart point represents the current votes on that week's versions (Monday UTC). Weeks without votes have no point. **Positive ratings** counts thumbs up among rated versions. **Rated** counts rated versions among shown versions. Each selected complaint counts once per current thumbs-down rating. Opening a group records its displayed summaries separately. Group votes apply only to the group.
+Select clips, written summaries or groups separately. The period uses the linked writing time when valid. Otherwise it uses the first display for an original or the completion time for a remake. The instruction and model filters use linked generation records. A chart point represents the current votes on that week's versions (Monday UTC). Weeks without votes have no point. **Positive ratings** counts thumbs up among rated versions. **Rated** shows the share of generated versions matching the filters that have a current rating. A successful placement counts once, even before its first display. Each selected complaint counts once per current thumbs-down rating. Opening a group records its displayed summaries separately. Group votes apply only to the group.
 
 The dataset section counts eligible attempts in the optional generation store. A pair belongs to the new version's period and filters. The [dataset export rules](features/snip-corpus.md#dataset) determine which examples and pairs qualify.
 
