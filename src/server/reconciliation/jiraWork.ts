@@ -1504,7 +1504,8 @@ export class JiraWork extends JiraClient {
         for (const item of entry.items) {
           const fieldId = item.fieldId ?? item.field
           if (fieldId === 'description') {
-            descriptions.push({ occurred_at: entry.created ?? '', description: typeof item.toString === 'string' ? item.toString : null })
+            const description: unknown = item.toString
+            descriptions.push({ occurred_at: entry.created ?? '', description: typeof description === 'string' ? description : null })
             continue
           }
           const field = fieldId === this.config.fields.owner ? 'owner' : fieldId
