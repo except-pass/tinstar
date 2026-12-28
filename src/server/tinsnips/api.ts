@@ -610,11 +610,10 @@ export class TinsnipsApi {
       const progress = tinsnipsStepSchema.safeParse(rawBody)
       if (!progress.success) return fail(res, 'BAD_REQUEST', 'Send a card key, a step of 1–60 characters and, for a remake, its request ID.', { headers })
       const { card_key, step, remake_request_id } = progress.data
-      const step_at = new Date().toISOString()
-      if (!saveSnipStep(this.actions.scopes.live.store.db, card_key, step, step_at, remake_request_id)) {
+      if (!saveSnipStep(this.actions.scopes.live.store.db, card_key, step, remake_request_id)) {
         return fail(res, 'CONFLICT', 'No matching open Snip request for this card.', { headers })
       }
-      return ok(res, { card_key, step, step_at }, { headers })
+      return ok(res, { card_key, step }, { headers })
     }
     const parsed = tinsnipsPlaceRequestSchema.safeParse(rawBody)
     if (!parsed.success) {

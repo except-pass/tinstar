@@ -1,5 +1,5 @@
 import { navigateReview } from './links'
-import { SnipTime } from './SnipTime'
+import { SnipTime, waitingStep } from './SnipTime'
 import { VoiceInbox } from './VoiceFeedback'
 import { FeedbackContext } from './Feedback'
 import { displayedVersion, Feedback } from './Feedback'
@@ -80,9 +80,11 @@ export function QueueView({
   const preparingList = preparingCards(answer)
   // A remake can outlast approval. Show its progress without counting the card again.
   const progress = [
-    ...preparingList.map(card => ({ ...card, key: card.id, title: cardDisplayTitle(card) })),
-    ...(answer.pendingRemakes ?? []).map(row => ({ ...row, key: 'remake:' + row.requestId, title: 'Remake Snip' })),
+    ...preparingList.map(card => ({ ...card, key: card.id, title: cardDisplayTitle(card),
+      snipStep: answer.manualSnips ? card.snipStep ?? waitingStep : undefined })),
+    ...(answer.pendingRemakes ?? []).map(row => ({ ...row, snipStep: row.snipStep ?? waitingStep, key: 'remake:' + row.requestId, title: 'Remake Snip' })),
   ]
+  const details = progress.filter(row => row.snipStep || row.snipReadyAt)
   const savingSet = savingCardIds ?? new Set<string>()
   const acceptedIdSet = acceptedCardIds ?? new Set<string>()
   const acceptedVerSet = acceptedVersionKeys ?? new Set<string>()
@@ -184,7 +186,7 @@ export function QueueView({
           <div className="notice flex">
             <span className="grow">
               Making {progress.length} {progress.length === 1 ? 'Snip' : 'Snips'}
-              {answer.manualSnips || progress.some(row => row.snipReadyAt) ? <>: {progress.map((row, i) => (
+              {details.length > 0 ? <>: {details.map((row, i) => (
                 <Fragment key={row.key}>
                   {progress.length > 1 && `${i ? ' ' : ''}${row.id} · `}
                   <SnipTime step={row.snipStep} readyAt={row.snipReadyAt} />
@@ -337,14 +339,14 @@ export function QueueView({
         ) : tab === 'prep' && progress.length > 0 ? (
           progress.map(card => (
             <article key={card.key}>
-              <button type="button" className={card.snipReadyAt ? 'top manual-snip' : 'top'} disabled>
+              <button type="button" className={card.snipReadyAt || card.snipStep ? 'top manual-snip' : 'top'} disabled>
                 <span className="tile" style={{ color: 'var(--m)' }}>
                   <ProtoIcon id="play" />
                 </span>
                 <span className="grow">
                   {card.title}
                   <br />
-                  <small>{card.id} · {card.snipReadyAt || answer.manualSnips
+                  <small>{card.id} · {card.snipReadyAt || card.snipStep
                     ? <SnipTime readyAt={card.snipReadyAt} step={card.snipStep} /> : 'Preparing…'}</small>
                 </span>
               </button>

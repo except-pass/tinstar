@@ -226,7 +226,7 @@ export const tinsnipsQueueAnswerSchema = z.object({
   counts: tinsnipsQueueCountsSchema,
   manual_snips: z.boolean().optional(),
   pending_remakes: z.array(z.object({
-    request_id: shortLabel, card_key: shortLabel, snip_ready_at: isoDateTime, snip_step: z.string().optional(),
+    request_id: shortLabel, card_key: shortLabel, snip_ready_at: isoDateTime.optional(), snip_step: z.string().optional(),
   })).optional(),
   live_actions_enabled: z.boolean(),
   live_actions_notice: nullableText,

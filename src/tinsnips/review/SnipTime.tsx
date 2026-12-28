@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 
-export function SnipTime({ readyAt, step = 'Waiting to start' }: {
+export const waitingStep = 'Waiting to start'
+
+export function SnipTime({ readyAt, step }: {
   readyAt?: string; step?: string
 }) {
   const deadline = readyAt ? Date.parse(readyAt) : 0
@@ -10,9 +12,9 @@ export function SnipTime({ readyAt, step = 'Waiting to start' }: {
     const timer = window.setTimeout(() => refresh(n => n + 1), deadline - Date.now())
     return () => window.clearTimeout(timer)
   }, [deadline])
-  const status = step + (/[.!?]$/.test(step) ? '' : '.')
+  const status = step ? step + (/[.!?]$/.test(step) ? '' : '.') : ''
   if (!deadline) return <>{status}</>
-  if (Date.now() >= deadline) return <>{status} Taking longer than usual.</>
+  if (Date.now() >= deadline) return <>{status && status + ' '}Taking longer than usual.</>
   const time = new Date(deadline).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
-  return <>{status} Ready about {time}.</>
+  return <>{status && status + ' '}Ready about {time}.</>
 }

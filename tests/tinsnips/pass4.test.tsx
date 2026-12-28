@@ -233,6 +233,22 @@ describe('Pass 4 playback autoplay, sound memory, and AC-05 flow', () => {
     expect(screen.getByText(`${topic.id} · Writing and filming. Taking longer than usual.`)).toBeVisible()
   })
 
+  it('shows only the time for automatic makes alongside a remake with only a step', async () => {
+    const client = new Pass4Client({
+      ...SAMPLE_QUEUE, sample: false, manualSnips: false, topics: [],
+      cards: [{
+        ...makeClipCard('DEMO-919', 'Automatic', null).row, group: 'gathering', hasClip: false,
+        snipState: 'preparing', snipReadyAt: new Date(Date.now() + 240_000).toISOString(),
+      }],
+      pendingRemakes: [{ id: 'DEMO-920', requestId: 'request', snipStep: 'Last check' }],
+    }, {})
+    render(<TinSnipsApp client={client} />)
+    expect(await screen.findByText(/Making 2 Snips: DEMO-919 · Ready about .* DEMO-920 · Last check\.$/)).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /^Preparing\s*2$/ }))
+    expect(screen.getByText(/^DEMO-919 · Ready about/)).toBeVisible()
+    expect(screen.getByText('DEMO-920 · Last check.')).toBeVisible()
+  })
+
   it('refreshes a remake step in the notice and Preparing after the card leaves review', async () => {
     const remake = { id: 'card', requestId: 'request', snipReadyAt: new Date(Date.now() + 240_000).toISOString() }
     const client = new Pass4Client({

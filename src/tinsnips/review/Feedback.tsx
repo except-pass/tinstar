@@ -1,4 +1,4 @@
-import { SnipTime } from './SnipTime'
+import { SnipTime, waitingStep } from './SnipTime'
 import { apiUrl } from '../../apiClient'
 import { TINSNIPS_API_BASE } from '../../shared/tinsnipsApi'
 import { VoiceFeedback } from './VoiceFeedback'
@@ -90,8 +90,8 @@ function Rating({ queue, subject }: { queue: FeedbackQueue; subject: FeedbackSub
           <button type="button" className="dismiss" onClick={() => { choose(false); setOpen(false) }}>Dismiss</button>
         </div>
       </>}
-      {remake?.state === 'requested' && <small role="status">Remake pending{remake.expected_at &&
-        <> · <SnipTime step={remake.step} readyAt={remake.expected_at} /></>}</small>}
+      {remake?.state === 'requested' && <small role="status">Remake pending · <SnipTime
+        step={remake.step ?? waitingStep} readyAt={remake.expected_at} /></small>}
       {remake?.state === 'failed' && <small role="status">Remake failed · {remake.reason}</small>}
       {remake?.state === 'ready' && remake.subject && <Ready subject={remake.subject} />}
     </div>

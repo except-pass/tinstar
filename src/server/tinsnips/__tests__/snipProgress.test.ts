@@ -22,7 +22,17 @@ it('uses only the five latest successful completions across makes and remakes', 
       insert.run(String(end), at(end - duration), JSON.stringify({ state: 'requested' }))
       insert.run('remake:' + end, at(end), JSON.stringify({ state }))
     }
-    expect(estimate()).toBe(at(110))
+    expect(estimate()).toBeUndefined()
+    const placement = (end: number, answered: boolean) => {
+      db.prepare('INSERT OR IGNORE INTO snip_history(operation_id, requested_at) VALUES (?, ?)').run(String(end), at(10))
+      db.prepare('INSERT INTO placement_history(payload) VALUES (?)').run(JSON.stringify({
+        at: at(end), payload: { request: String(end), final: { placement: { snip_requested: answered } } },
+      }))
+    }
+    placement(95, false)
+    expect(estimate()).toBeUndefined()
+    placement(30, true)
+    expect(estimate()).toBe(at(120))
     make(30, 20)
     expect(estimate()).toBe(at(120))
     remake(40, 2, 'ready')
@@ -46,13 +56,13 @@ it('opens an older store without inventing completion times or losing rows', () 
       card_key: 'card', review_cycle_id: 'cycle', result_version: 'version', operation_id: 'original',
       requested_at: at(1), state: 'ready',
     })
-    for (const column of ['ready_at', 'expected_at', 'step', 'step_at']) {
+    for (const column of ['ready_at', 'expected_at', 'step']) {
       store.db.exec(`ALTER TABLE snip_requests DROP COLUMN ${column}`)
     }
     store.close()
     store = new TinsnipsStore(path)
     expect(store.snipRequestByOperation('original')).toMatchObject({ state: 'ready', requested_at: at(1) })
-    expect(expectedSnipTime(store.db, at(20))).toBe(at(30))
+    expect(expectedSnipTime(store.db, at(20))).toBeUndefined()
   } finally {
     store.close()
     rmSync(root, { recursive: true, force: true })

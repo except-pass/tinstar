@@ -388,7 +388,7 @@ export class TinsnipsStore {
     const usageCols = this.db.prepare('PRAGMA table_info(ai_usage)').all() as Array<{ name: string }>
     if (!usageCols.some(c => c.name === 'prompt_chars')) this.db.exec('ALTER TABLE ai_usage ADD COLUMN prompt_chars INTEGER')
     const snipCols = (this.db.prepare(`PRAGMA table_info(snip_requests)`).all() as Array<{ name: string }>).map(c => c.name)
-    for (const column of ['ready_at', 'expected_at', 'step', 'step_at']) {
+    for (const column of ['ready_at', 'expected_at', 'step']) {
       if (!snipCols.includes(column)) this.db.exec(`ALTER TABLE snip_requests ADD COLUMN ${column} TEXT`)
     }
     if (!snipCols.includes('packet_version')) this.db.exec(`ALTER TABLE snip_requests ADD COLUMN packet_version TEXT;`)
@@ -1101,7 +1101,7 @@ export class TinsnipsStore {
       const answer = this.updateSnipRequest(record)
       if (answer.state === 'preparing' && answer.operation_id === record.operation_id) {
         this.db.prepare('UPDATE snip_requests SET expected_at=? WHERE operation_id=? AND expected_at IS NULL')
-          .run(expectedSnipTime(this.db, answer.requested_at), answer.operation_id)
+          .run(expectedSnipTime(this.db, answer.requested_at) ?? null, answer.operation_id)
       }
       this.db.prepare(`INSERT OR IGNORE INTO snip_history
         (operation_id,card_key,review_cycle_id,snip_version,packet_version,requested_at)
@@ -1130,7 +1130,7 @@ export class TinsnipsStore {
         || ((existing.state === 'fallback' || stalePacket) && record.state === 'preparing')) {
         this.db.prepare(`
           UPDATE snip_requests SET state = ?, fallback_line = NULL, requested_at = ?,
-            ready_at = NULL, expected_at = NULL, step = NULL, step_at = NULL,
+            ready_at = NULL, expected_at = NULL, step = NULL,
             packet_version = COALESCE(?, packet_version), operation_id = ?
           WHERE card_key = ? AND review_cycle_id = ? AND result_version = ?
         `).run(record.state, record.requested_at, record.packet_version ?? null, record.operation_id, record.card_key, record.review_cycle_id, record.result_version)

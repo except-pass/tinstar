@@ -68,7 +68,7 @@ export interface TopicGroup {
 
 export interface QueueAnswer {
   manualSnips?: boolean
-  pendingRemakes?: { id: string; requestId: string; snipReadyAt: string; snipStep?: string }[]
+  pendingRemakes?: { id: string; requestId: string; snipReadyAt?: string; snipStep?: string }[]
   snapshotId: string
   takenAt?: string
   complete?: boolean
