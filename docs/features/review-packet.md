@@ -148,26 +148,36 @@ with the reason “too long for the automatic check”. There are no further
 model calls or retries for that version. A card that exceeds the ceiling
 before the first model call leaves the hourly slot available.
 
-Inspector recommends a decision for each card version. A second reviewer
-checks the evidence independently. A comment labelled `[independent check]`
-counts only as reported evidence. Only verified recommendations without an
-open question, hold, missing proof or concern qualify for Bulk. TinSnips
-groups them automatically. Neither check accepts a card.
+For both waiting cards and new submissions, TinSnips requires acceptance
+criteria recorded in the card's contract or listed in its description.
+Without either, intake stops before inspection and records a `no_criteria`
+follow-up asking for the list. Cards judged under the previous rule get
+one recheck at the same priority as changed cards.
 
-When the plan reserves exactly one criterion for the owner and Inspector
+Inspector and a second reviewer must independently confirm each of the
+card's explicit criteria against proof they open. A comment labelled
+`[independent check]` counts only as reported evidence. Only the owner
+can accept a card.
+
+When exactly one explicit criterion is reserved for the owner and Inspector
 asks the owner that exact question (ignoring whitespace differences), the
-second reviewer can leave that criterion unconfirmed. Every other criterion
-still needs both checks. The card appears only in **Individual**, with the
-question on one line in the queue and on the opened card.
+second reviewer can leave that criterion unconfirmed. The card appears only
+in **Individual**, with the question on one line in the queue and on the
+opened card.
 
-If the second reviewer confirms every required point and supports the one-line
-summary, side remarks alone keep the card in **Individual** and out of **Bulk**.
-The card shows all remarks in one plain-text line above **more**. A missing
-required confirmation or an unsupported summary sends the card to follow-up.
-If Inspector recorded a non-passing finding for the first criterion missing
-required confirmation, the follow-up is `missing_proof`. A passing finding that the
-second reviewer cannot confirm is a `disagreement`, as are duplicate
-second-review entries for that criterion.
+A failed explicit criterion goes to follow-up as `fault`. If the second
+reviewer misses or cannot confirm a required criterion, the follow-up is
+`missing_proof` for a non-passing finding and `disagreement` for a pass.
+Duplicate second-review entries for an explicit criterion count as
+`disagreement`, even for the reserved criterion.
+
+Points the checks add do not become acceptance criteria. If either check
+cannot verify an added point, the second reviewer questions the summary,
+or the second reviewer raises another concern, an otherwise ready card
+appears in **Individual**. Look for **Additional remarks** in the queue.
+Open the card to read each remark in full on its own line above **more**.
+Only verified recommendations without open questions, holds, missing
+proof or remarks qualify for automatic grouping in **Bulk**.
 
 For optional Inspector imports, set `tinsnips.results` to the absolute path
 of the folder containing `results.jsonl` and the corresponding
