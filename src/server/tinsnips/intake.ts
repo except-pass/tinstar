@@ -11,10 +11,11 @@ import { ChapterService } from './chapters/service'
 import type { Speak } from './chapters/voice'
 import { inspect, type InspectOptions } from './review'
 import { openSecondLookProof, runSecondLook, type RunSecondLookOptions, type SecondLookInvoker, type SecondLookResult } from './secondLook'
-import { evaluateBulkRule } from './bulkRule'
+import { evaluateBulkRule, NO_CRITERIA_FOLLOW_UP } from './bulkRule'
+import { isOwnCriterion } from './inspectorPlan'
 import { cardHold, hiddenTestCard, isCardReadComplete, resultVersion, reviewedPacket, withSourceRead } from './queue'
 import type { CardListResult, CardSource } from './source'
-import { commentsMarksHash, intakeVersionKey, type ClipJobRecord, type IntakeJobRecord, type TinsnipsStore } from './store'
+import { commentsMarksHash, intakeVersionKey, isCurrentIntakeVersion, type ClipJobRecord, type IntakeJobRecord, type TinsnipsStore } from './store'
 import { textVersion } from './savedInput'
 import { getConfigRoot } from '../configRoot'
 import { log } from '../logger'
@@ -276,7 +277,7 @@ export class IntakeWorker {
       const seen = this.store.getIntakeSeen(cardKey)
       const seenJob = seen?.version_key ? this.store.intakeJob(seen.version_key) : null
       const seenTracked = Boolean(
-        seen?.version_key
+        seen?.version_key && isCurrentIntakeVersion(seen.version_key)
         && ((seenJob && seenJob.state !== 'superseded') || this.store.intakeVerdict(seen.version_key)),
       )
       if (!cached && seen && seenTracked && target.lastEdited && seen.last_edited === target.lastEdited
@@ -328,6 +329,10 @@ export class IntakeWorker {
       if (this.store.hasOwnActionOnPacket(freshPacket.card_key, freshPacket.review_cycle_id, freshPacket.packet_version)) {
         continue
       }
+      // Previously judged cards go ahead of new arrivals, including cards already waiting in the queue.
+      const prior = seen ? this.store.intakeVerdict(seen.version_key) : this.store.latestIntakeVerdictForCard(cardKey)
+      const earlierResult = prior && !isCurrentIntakeVersion(prior.version_key)
+      const priority = earlierResult ? 3 : seen ? 2 : hadBaseline ? 1 : undefined
       const { inserted } = this.store.enqueueIntakeJob({
         version_key: versionKey,
         card_key: freshPacket.card_key,
@@ -336,8 +341,8 @@ export class IntakeWorker {
         text_version: textVersion(freshPacket),
         comments_hash: commentsMarksHash(freshPacket),
         last_edited: target.lastEdited ?? null,
-        ...(seen || hadBaseline ? { priority: seen ? 2 : 1 } : {}),
-        recheck: Boolean(seen && !sameVersionAsSeen),
+        priority,
+        recheck: Boolean(earlierResult || (seen && !sameVersionAsSeen)),
         nowIso,
       })
       if (inserted) enqueued++
@@ -771,6 +776,16 @@ export class IntakeWorker {
           inspectorTokens: null,
           followUp: { kind: 'unreadable', reason: 'The card could not be read completely.' },
           nowIso: new Date(this.nowMs()).toISOString(),
+        })
+        this.store.dropPendingClipJobsInCycle(packet.card_key, packet.review_cycle_id)
+        this.options.onResult?.(job.card_key)
+        return
+      }
+
+      if (!packet.plan.some(isOwnCriterion)) {
+        this.store.failIntakeJobToFollowUp({
+          versionKey: job.version_key, cardKey: packet.card_key, reviewCycleId: packet.review_cycle_id,
+          packetVersion: packet.packet_version, ...NO_CRITERIA_FOLLOW_UP, nowIso: new Date(this.nowMs()).toISOString(),
         })
         this.store.dropPendingClipJobsInCycle(packet.card_key, packet.review_cycle_id)
         this.options.onResult?.(job.card_key)

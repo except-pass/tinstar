@@ -64,6 +64,7 @@ function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     verdictAt: card.verdict_at ?? null,
     ownerQuestion: card.owner_question ?? null,
     ownerReserved: card.owner_reserved,
+    hasRemarks: card.has_remarks,
     liveActionAllowed: card.live_action_allowed !== false,
     topic: card.topic ?? null,
     topicName: (card as { topic_label?: string | null }).topic_label ?? card.topic ?? null,

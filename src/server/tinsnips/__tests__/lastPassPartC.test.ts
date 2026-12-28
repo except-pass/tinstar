@@ -56,6 +56,7 @@ function makePacket(cardKey: string, packetVersion: string, title = `Raw Jira ti
     related_cards: [],
     plan: [{
       criterion_id: 'AC-01',
+      source_kind: 'listed' as const,
       outcome: { given: 'Given', when: 'When', expect: 'Works cleanly', fails_if: 'Fails' },
       method: 'independent_check',
       setup: { environment: 'isolated', role: 'inspector', data: 'sample', equipment: 'read-only', steps: ['Check'] },

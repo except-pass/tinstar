@@ -47,6 +47,7 @@ function makePacket(overrides: Partial<ReviewPacket> = {}): ReviewPacket {
     plan: [
       {
         criterion_id: 'AC-01',
+        source_kind: 'listed' as const,
         outcome: { given: 'List sorted', when: 'Reload page', expect: 'Sort order persists', fails_if: 'Resets' },
         method: 'independent_check',
         setup: { environment: 'isolated', role: 'inspector', data: 'sample', equipment: 'read-only', steps: ['Reload'] },

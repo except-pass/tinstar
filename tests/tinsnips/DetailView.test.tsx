@@ -148,7 +148,7 @@ describe('TinSnips detail screen', () => {
     }
   })
 
-  it('shows the second check remark as one line in view without expanding more', async () => {
+  it('shows each additional finding as a plain line in view without expanding more', async () => {
     const client = new SampleTinSnipsClient()
     const base = (await client.loadCard('DEMO-202')).card
     const props = {
@@ -159,15 +159,16 @@ describe('TinSnips detail screen', () => {
       onLeaveForEvidence: vi.fn(), onRestoreUsed: vi.fn(),
     }
     const { rerender } = render(
-      <DetailView {...props} card={{ ...base, secondLookRemark: 'See https://example.org/log and https://example.org/note.' }} />,
+      <DetailView {...props} card={{ ...base, secondLookRemark: 'See https://example.org/log.\nSee https://example.org/note.' }} />,
     )
-    const remarkLine = screen.getByText(/Second check remark:/)
+    expect(screen.getByRole('heading', { name: /Additional findings from the checks \(not acceptance criteria\)/ })).toBeVisible()
+    const remarkLine = screen.getByText('See https://example.org/log.')
     expect(remarkLine).toBeVisible()
-    expect(remarkLine).toHaveTextContent('Second check remark: See https://example.org/log and https://example.org/note.')
+    expect(screen.getByText('See https://example.org/note.')).toBeVisible()
     expect(remarkLine.querySelector('a')).toBeNull()
     expect(remarkLine.closest('details')).toBeNull()
 
     rerender(<DetailView {...props} card={{ ...base, secondLookRemark: null }} />)
-    expect(screen.queryByText(/Second check remark:/)).toBeNull()
+    expect(screen.queryByText(/Additional findings from the checks/)).toBeNull()
   })
 })

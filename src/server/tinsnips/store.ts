@@ -105,8 +105,12 @@ export function commentsMarksHash(packet: ReviewPacket): string {
     .digest('hex')
 }
 
+// A result from the all-points rule needs the normal changed-card recheck, even on an unchanged card.
+const INTAKE_VERSION = 'explicit:'
+export const isCurrentIntakeVersion = (key: string) => key.startsWith(INTAKE_VERSION)
+
 export function intakeVersionKey(packet: ReviewPacket): string {
-  return createHash('sha256').update(JSON.stringify([
+  return INTAKE_VERSION + createHash('sha256').update(JSON.stringify([
     packet.card_key,
     packet.review_cycle_id,
     packet.packet_version,
@@ -1359,7 +1363,7 @@ export class TinsnipsStore {
   syncRenamedIntakeVerdict(cardKey: string, loggedAt: string, packet: ReviewPacket) {
     const existing = this.db.prepare('SELECT version_key FROM intake_verdicts WHERE card_key = ? AND logged_at = ? LIMIT 1')
       .get(cardKey, loggedAt) as { version_key: string } | undefined
-    if (!existing) return
+    if (!existing || !isCurrentIntakeVersion(existing.version_key)) return
     const nextKey = intakeVersionKey(packet)
     if (existing.version_key === nextKey) return
     this.db.prepare(`
@@ -1390,7 +1394,8 @@ export class TinsnipsStore {
       ? this.db.prepare(`
         SELECT v.payload FROM verdicts v
         WHERE v.card_key = ?
-          AND EXISTS (SELECT 1 FROM intake_verdicts iv WHERE iv.card_key = v.card_key AND iv.logged_at = v.logged_at)
+          AND EXISTS (SELECT 1 FROM intake_verdicts iv WHERE iv.card_key = v.card_key AND iv.logged_at = v.logged_at
+            AND iv.version_key LIKE '${INTAKE_VERSION}%')
         ORDER BY v.logged_at DESC LIMIT 1
       `)
       : this.db.prepare(`

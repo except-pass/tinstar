@@ -106,6 +106,7 @@ export const tinsnipsQueueCardSchema = z.object({
   result_version: shortLabel.optional(),
   owner_question: nullableText.optional(),
   owner_reserved: z.boolean().optional(),
+  has_remarks: z.boolean().optional(),
   approval_text: nullableText.optional(),
   /** What stays open when the owner accepts this card. */
   open_text: nullableText.optional(),
@@ -162,6 +163,7 @@ export const tinsnipsFollowUpKindSchema = z.enum([
   'comments_cut',
   'run_failed',
   'too_long',
+  'no_criteria',
 ])
 export type TinsnipsFollowUpKind = z.infer<typeof tinsnipsFollowUpKindSchema>
 

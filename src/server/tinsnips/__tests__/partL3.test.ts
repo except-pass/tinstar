@@ -38,6 +38,7 @@ function makePacket(overrides: Partial<ReviewPacket> = {}): ReviewPacket {
     related_cards: [],
     plan: [{
       criterion_id: 'AC-01',
+      source_kind: 'listed' as const,
       outcome: { given: 'Open', when: 'Save', expect: 'Clean save', fails_if: 'Err' },
       method: 'independent_check',
       setup: { environment: 'isolated', role: 'inspector', data: 'sample', equipment: 'read-only', steps: ['Save'] },

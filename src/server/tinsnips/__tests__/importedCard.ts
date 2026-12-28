@@ -15,7 +15,7 @@ import { seedAutomaticResult } from './liveApi'
 
 export const checkedAt = '2026-01-02T00:00:00.000Z'
 const id = 'jira:demo.atlassian.net:10001:51'
-export const point = (criterion_id: string) => ({ source_kind: 'inspector_found', criterion_id, method: 'automated_check',
+export const point = (criterion_id: string) => ({ source_kind: 'listed', criterion_id, method: 'automated_check',
   outcome: { given: 'A timer.', when: 'It is opened.', expect: `Point ${criterion_id} works.`, fails_if: 'It does not.' },
   setup: { environment: 'lab', role: 'tester', data: 'sample', equipment: 'A phone', steps: [] }, proof_required: 'A picture', reviewer: 'inspector',
   owner_reserved: null as string | null, release_checks: [] })
@@ -27,7 +27,7 @@ export async function importedCard() {
   const root = await mkdtemp(join(tmpdir(), 'review-imported-'))
   const files = [{ id: '71', filename: 'log.txt', size: 9, mimeType: 'text/plain', created: '2026-01-01T09:30:00.000Z', author: { accountId: 'demo' } }]
   const jira = {
-    status: 'Ready for Review', title: 'Timer', description: 'Show the timer in full.', reads: 0, fails: '', moved: [] as string[], files,
+    status: 'Ready for Review', title: 'Timer', description: '## Acceptance criteria\n- AC-01: Show the timer in full.\n- AC-02: Update every second.', reads: 0, fails: '', moved: [] as string[], files,
     comments: [{ id: '1', body: 'Submit for Review via Tin Star (demo-mate)\nEvidence: Build: abc1234. Tested on the phone.',
       created: '2026-01-01T10:00:00.000Z', updated: '2026-01-01T10:00:00.000Z', author: { accountId: 'demo' } }] as Array<Record<string, unknown>>,
     history: [{ id: '900', created: '2026-01-01T10:00:00.000Z', to: 'Ready for Review' }],
@@ -83,7 +83,7 @@ export async function importedCard() {
     const packet = packetFromCopy(JSON.parse(JSON.stringify(copy)))
     const opened_evidence = [{
       evidence_id: 'opened-comment-1',
-      criterion_ids: ['P-01', 'P-02'],
+      criterion_ids: ['AC-01', 'AC-02'],
       role: 'inspector',
       environment: 'isolated',
       reported_by: 'inspector:sample',
@@ -95,7 +95,7 @@ export async function importedCard() {
     }]
     const verdict = { schema: INSPECTOR_VERDICT_SCHEMA, card_key: 'DEMO-51', review_cycle_id: packet.review_cycle_id, logged_at: checkedAt,
       recommendation: { action: 'accept', eligible: true, intent: 'Accept', destination: 'Done', blockers: [], remaining_question: null, unmet_criterion_ids: [] },
-      plan: [point('P-01'), point('P-02')], findings: [pass('P-01'), pass('P-02')], proposed_verb: 'Accept Final', proposed_next_status: 'Done',
+      plan: [point('AC-01'), point('AC-02')], findings: [pass('AC-01'), pass('AC-02')], proposed_verb: 'Accept Final', proposed_next_status: 'Done',
       short_reason: 'Both points work.', exact_consequence: 'Done.', proof_links: [], falsifying_tests: [], effort_saved_estimate: 'None',
       owner_note: { asked_for: 'A timer.', got: 'The timer shows.', not_perfect: null, question: 'Accept this?', more: 'Seen on the phone.' },
       exception_record: { needed: false, key_question: null, proposed_next_action: null }, model: 'sample', sandbox: 'read-only',

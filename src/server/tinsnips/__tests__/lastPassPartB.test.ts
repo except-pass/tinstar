@@ -45,6 +45,7 @@ function makePacket(overrides: Partial<ReviewPacket> = {}): ReviewPacket {
     plan: [
       {
         criterion_id: 'AC-01',
+        source_kind: 'listed' as const,
         outcome: { given: 'Board updates', when: 'Sync runs', expect: 'Card is queued once per version', fails_if: 'Skipped or duplicated' },
         method: 'independent_check',
         setup: { environment: 'isolated', role: 'inspector', data: 'sample', equipment: 'read-only', steps: ['Check sync'] },

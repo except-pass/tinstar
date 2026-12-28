@@ -130,6 +130,11 @@ export class SnapshotKeeper {
 
       let card = baseCard
       const verdict = fastLast ? this.store.latestVerdict(card.card_key, String(card.target_id), scope === 'live') : null
+      // After a rule change a saved list can still contain results that need a new check.
+      if (fastLast && scope === 'live' && card.verdict_at && !verdict) {
+        changed = true
+        continue
+      }
       const rv = fastLast ? resultVersion(verdict) : card.result_version
       const verdictChanged = fastLast && (card.verdict_at !== (verdict?.logged_at ?? null) || card.result_version !== rv)
 

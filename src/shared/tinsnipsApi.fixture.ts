@@ -27,6 +27,7 @@ const NOT_RECORDED = 'Not recorded'
 function criterion(id: string, ownerReserved: string | null = null) {
   return {
     criterion_id: id,
+    source_kind: 'listed' as const,
     outcome: {
       given: 'A sample checkout card is ready for review',
       when: 'The independent reviewer inspects the recorded proof',

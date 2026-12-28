@@ -11,6 +11,7 @@ import { TinsnipsApi } from '../api'
 import { evaluateBulkRule, secondLookPassed } from '../bulkRule'
 import { loadTinsnipsConfigSync, tinsnipsConfigSchema } from '../config'
 import { IntakeWorker, TOO_LONG_FOLLOW_UP_REASON, measureFirstCheckReviewMaterialChars } from '../intake'
+import { buildQueueAnswer } from '../queue'
 import { runSecondLook, type SecondLookResult } from '../secondLook'
 import { MemoryCardSource, type CardSource } from '../source'
 import { TinsnipsStore, intakeVersionKey } from '../store'
@@ -50,6 +51,7 @@ function makePacket(overrides: Partial<ReviewPacket> = {}): ReviewPacket {
     plan: [
       {
         criterion_id: 'AC-01',
+        source_kind: 'listed' as const,
         outcome: { given: 'Card ready', when: 'Checked', expect: 'Passes check', fails_if: 'Fails check' },
         method: 'independent_check',
         setup: { environment: 'isolated', role: 'inspector', data: 'sample', equipment: 'read-only', steps: ['Check'] },
@@ -111,6 +113,7 @@ function makePlaceholderPacket(overrides: Partial<ReviewPacket> = {}): ReviewPac
     plan: [
       {
         criterion_id: NO_CRITERIA_ID,
+        source_kind: 'placeholder',
         outcome: { given: 'Card ready', when: 'Planned', expect: 'Extract criteria', fails_if: 'Unclear' },
         method: 'inferred_review',
         setup: { environment: 'isolated', role: 'inspector', data: 'sample', equipment: 'read-only', steps: [] },
@@ -246,6 +249,101 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     store.close()
   })
 
+  it.each(['title', 'free_text', 'placeholder', 'inspector_found'] as const)('returns a %s-only card before either check until criteria are listed', async source_kind => {
+    const root = makeRoot()
+    const store = new TinsnipsStore(join(root, 'review.sqlite'))
+    const packet = makePlaceholderPacket()
+    packet.plan[0]!.source_kind = source_kind
+    if (source_kind !== 'placeholder') packet.plan[0]!.criterion_id = 'F1'
+    const source = new MemoryCardSource('live', [packet], null, {}, { 'DEMO-951:ev-1-1': TINY_PNG })
+    const calls: string[] = []
+    const worker = new IntakeWorker(source, store, {
+      root, reviewsPerHour: 1,
+      invokePlanner: async () => { calls.push('plan'); throw new Error('Unexpected planning call') },
+      runInspector: async (_source, _target, current) => { calls.push('first'); return makeVerdict(current) },
+      invokeSecondLook: async () => {
+        calls.push('second')
+        return { criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'OK' }], line_supported: true, line_concern: null, concerns: [], summary: 'OK' }
+      },
+    })
+    const observe = async () => {
+      worker.observeListed((await source.listReviewCards()).targets)
+      await worker.waitForIdle()
+    }
+    try {
+      await observe()
+      expect(calls).toEqual([])
+      expect(store.nextHourlySlotAt(1)).toBeNull()
+      expect(store.followUps()).toMatchObject([{ kind: 'no_criteria', reason: 'no acceptance criteria on the card: please add the list, then it is checked' }])
+      const queue = await buildQueueAnswer({ source, store, root, liveActions: false, intakeEnabled: true })
+      expect(queue.cards).toEqual([])
+      source.replace([makePacket({ packet_version: 'with-list' })])
+      await observe()
+      expect(calls).toEqual(['first', 'second'])
+      expect(store.followUps()).toEqual([])
+      const updated = await buildQueueAnswer({ source, store, root, liveActions: false, intakeEnabled: true })
+      expect(updated.cards).toMatchObject([{ card_key: packet.card_key, eligible: true }])
+    } finally {
+      worker.stop()
+      store.close()
+    }
+  })
+
+  it('checks earlier results once before new cards within the hourly allowance across restarts', async () => {
+    const root = makeRoot()
+    const path = join(root, 'review.sqlite')
+    const old = makePacket()
+    const empty = makePlaceholderPacket({ card_key: 'DEMO-EMPTY' })
+    const fresh = makePacket({ card_key: 'DEMO-NEW' })
+    const source = new MemoryCardSource('live', [fresh, old, empty], null, {}, {
+      'DEMO-951:ev-1-1': TINY_PNG, 'DEMO-NEW:ev-1-1': TINY_PNG,
+    })
+    const targets = (await source.listReviewCards()).targets.map(target => ({
+      ...target, lastEdited: target.key === fresh.card_key ? '2026-12-27T13:00:00Z' : '2026-12-27T10:00:00Z',
+    }))
+    const earlier = new TinsnipsStore(path)
+    for (const packet of [empty, old]) {
+      // The previous version key was the bare packet digest.
+      const versionKey = intakeVersionKey(packet).slice(-64)
+      earlier.enqueueIntakeJob({
+        version_key: versionKey, card_key: packet.card_key, review_cycle_id: packet.review_cycle_id,
+        packet_version: packet.packet_version, text_version: packet.card_title, comments_hash: 'original',
+      })
+      earlier.saveIntakeSeen({ cardKey: packet.card_key, lastEdited: '2026-12-27T10:00:00Z', versionKey })
+      earlier.completeIntakeResult({ versionKey, packet, verdict: makeVerdict(packet), secondLook: null, inspectorTokens: null })
+      expect(earlier.intakeVerdictForPacket(packet)).toBeNull()
+      expect(earlier.latestVerdict(packet.card_key, undefined, true)).toBeNull()
+    }
+    earlier.close()
+    const checked: string[] = []
+    const start = async (hour: number) => {
+      const store = new TinsnipsStore(path)
+      const worker = new IntakeWorker(source, store, {
+        root, reviewsPerHour: 1, now: () => Date.UTC(2026, 11, 27, hour),
+        runInspector: async (_source, _target, current) => { checked.push(current.card_key); return makeVerdict(current) },
+        invokeSecondLook: async () => ({
+          criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'OK' }], line_supported: true, line_concern: null, concerns: [], summary: 'OK',
+        }),
+      })
+      try {
+        worker.observeListed(targets)
+        await worker.waitForIdle()
+        expect(store.intakeVerdict(intakeVersionKey(old).slice(-64))).not.toBeNull()
+        return store.followUps()
+      } finally {
+        worker.stop()
+        store.close()
+      }
+    }
+    await start(14)
+    expect(checked).toEqual([old.card_key])
+    await start(14)
+    expect(checked).toEqual([old.card_key])
+    expect(await start(16)).toMatchObject([{ card_key: empty.card_key, kind: 'no_criteria' }])
+    await start(18)
+    expect(checked).toEqual([old.card_key, fresh.card_key])
+  })
+
   it('defaults missing or invalid ceilings to 40000 and accepts positive integers', () => {
     expect(loadTinsnipsConfigSync(makeRoot()).reviewSizeCeiling).toBe(40_000)
     expect(loadTinsnipsConfigSync(makeRoot({ tinsnips: { review_size_ceiling: 15_000 } })).reviewSizeCeiling).toBe(15_000)
@@ -264,8 +362,8 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     const store = new TinsnipsStore(join(dir, 'live.sqlite'))
     const isoStore = new TinsnipsStore(join(dir, 'iso.sqlite'))
 
-    // Case 1: Placeholder card (would trigger planning call before first check) whose description pushes it over ceiling.
-    const longPkt = makePlaceholderPacket({
+    // Case 1: A listed card whose description pushes it over the ceiling.
+    const longPkt = makePacket({
       card_key: 'DEMO-951',
       packet_version: 'pkt-951-1',
     })

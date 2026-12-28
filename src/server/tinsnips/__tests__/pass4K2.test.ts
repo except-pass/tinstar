@@ -50,6 +50,7 @@ function makePacket(cardKey: string, title = `Sample ${cardKey}`, overrides: Par
     related_cards: [],
     plan: [{
       criterion_id: 'AC-01',
+      source_kind: 'listed' as const,
       outcome: { given: 'Initial view', when: 'Action runs', expect: 'Matches spec', fails_if: 'Does not match' },
       method: 'independent_check',
       setup: { environment: 'isolated', role: 'inspector', data: 'sample', equipment: 'read-only', steps: ['Run'] },
