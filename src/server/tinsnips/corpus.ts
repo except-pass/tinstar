@@ -6,6 +6,7 @@ import { createRequire } from 'node:module'
 import { z } from 'zod'
 import { getConfigRoot } from '../configRoot'
 import { redactJiraText } from '../reconciliation/workReadback'
+import { snipVersionId } from '../../shared/snipVersion'
 import { preparedClip } from './prepared'
 import type { TinsnipsStore } from './store'
 
@@ -44,6 +45,14 @@ export function sanitize(input: Capture): Entry {
     }
     if (Array.isArray(value)) return value.map((v, i) => walk(v, path + '/' + i))
     if (!value || typeof value !== 'object') return value
+    if ('type' in value && ['thinking', 'redacted_thinking', 'reasoning'].includes(String(value.type))) {
+      missing.add(path)
+      return '[omitted]'
+    }
+    if ('type' in value && value.type === 'base64' && 'data' in value) {
+      missing.add(path)
+      return { omitted: true, hash: sha(Buffer.from(String(value.data), 'base64')) }
+    }
     return Object.fromEntries(Object.entries(value).map(([k, v]) => {
       const key = clean(k)
       const field = path + '/' + key
@@ -56,8 +65,9 @@ export function sanitize(input: Capture): Entry {
   }
   const safe = walk(entry, '') as Entry
   const p = safe.payload
+  if (safe.kind === 'attempt' && safe.stage === 'correction' && !safe.parent) missing.add('missing original')
   if (safe.assets.some(a => a.restricted)) missing.add('restricted media')
-  if (p.partial || p.restricted) missing.add('partial or restricted provenance')
+  if (p.partial || p.restricted || (safe.stage === 'transcript' && (p.state ?? (p.data as { state?: string })?.state) !== 'confirmed')) missing.add('partial or restricted provenance')
   if (safe.kind === 'attempt' && (!Array.isArray(p.messages) || !p.messages.length || !p.model || !p.provider ||
     !p.parameters || !p.template || !p.outputSchema || !p.revision || p.raw == null || p.final == null || !safe.end)) missing.add('incomplete generation')
   safe.omissions = [...new Set([...safe.omissions, ...missing])]
@@ -116,6 +126,7 @@ export class Corpus {
   open() {
     mkdirSync(this.base, { recursive: true, mode: 0o700 })
     const path = join(this.base, 'corpus.sqlite')
+    closeSync(openSync(path, 'a', 0o600))
     const db = new DatabaseSync(path)
     try {
       chmodSync(path, 0o600)
@@ -135,6 +146,15 @@ export class Corpus {
 
   async ingest(input: Capture) {
     const entry = sanitize(input)
+    // A writer may only know the result version after placement. Keep the two
+    // identifiers separate so a rating can never attach to a different clip.
+    const shown = entry.payload
+    if (entry.kind === 'attempt' && typeof shown.displayedText === 'string' && typeof shown.cycle === 'string'
+      && typeof shown.resultVersion === 'string' && !entry.omissions.length) {
+      entry.version = snipVersionId({ card_key: entry.card, review_cycle_id: shown.cycle,
+        packet_version: typeof shown.revision === 'string' ? shown.revision : null, result_version: shown.resultVersion,
+        text: shown.displayedText, clip_sha256: entry.assets.find(a => a.role === 'clip')?.hash })
+    }
     for (const a of entry.assets) {
       if (sha(await readFile(join(this.objects, a.hash))) !== a.hash) throw new ContentConflict('Invalid asset')
     }
@@ -145,10 +165,11 @@ export class Corpus {
   private insert(db: InstanceType<typeof DatabaseSync>, row: Entry) {
     const payload = canonical(row)
     const hash = sha(payload)
-    const previous = db.prepare('SELECT hash FROM records WHERE id=?').get(row.id)
-    if (previous && previous.hash !== hash) throw new ContentConflict('Attempt ID already used')
-    if (!previous) db.prepare('INSERT INTO records VALUES (?,?,?,?,?,?,?,?,?,?)')
+    const inserted = db.prepare('INSERT OR IGNORE INTO records VALUES (?,?,?,?,?,?,?,?,?,?)')
       .run(row.id, row.kind, row.stage, row.parent, row.card, row.version, row.at, 1, payload, hash)
+    if (!inserted.changes && db.prepare('SELECT hash FROM records WHERE id=?').get(row.id)?.hash !== hash) {
+      throw new ContentConflict('Attempt ID already used')
+    }
     return { id: row.id, hash }
   }
 
@@ -165,6 +186,7 @@ export class Corpus {
         try { return { role: clean(role), bytes: safeObject(await pin(path)) } }
         catch (e) { this.failure(e); return { role: clean(role), bytes: null } }
       })
+      await new Promise<void>(resolve => setImmediate(resolve))
       const entry = sanitize(input)
       await mkdir(dir, { recursive: true, mode: 0o700 })
       for (const { role, bytes } of await Promise.all(pinned)) {
@@ -297,7 +319,7 @@ function sweepActions(db: InstanceType<typeof DatabaseSync>, store: TinsnipsStor
         const { answer, request } = JSON.parse(String(row.payload))
         if (answer.kind === 'approve' || answer.kind === 'skip') {
           if (!answer.reconciled) db.prepare('INSERT OR IGNORE INTO pending VALUES (?)').run(row.pos!)
-          else db.prepare('DELETE FROM pending WHERE pos=?').run(row.pos!)
+          else if (Number(row.pos) <= cursor) db.prepare('DELETE FROM pending WHERE pos=?').run(row.pos!)
           for (const item of answer.items) {
             if (item.result === 'uncertain') continue
             const approve = answer.kind === 'approve'

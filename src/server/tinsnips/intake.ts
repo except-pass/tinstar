@@ -460,7 +460,7 @@ export class IntakeWorker {
         if (nextClip) {
           this.lastJobKind = 'clip'
           this.store.markClipJobRunning(nextClip.job_key, nowIso)
-          await captureJob(this.corpus, nextClip, () => this.processClipJob(nextClip))
+          await captureJob(this.corpus, { ...nextClip, attempts: nextClip.attempts + 1 }, () => this.processClipJob(nextClip))
           continue
         }
         const fallbackReview = reviewsEnabled ? (nextReview ?? this.store.claimNextIntakeJob(nowIso, hourlyLimit)) : null

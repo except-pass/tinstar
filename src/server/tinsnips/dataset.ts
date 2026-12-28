@@ -27,7 +27,10 @@ export async function exportDataset(corpus: Corpus, dir: string) {
   const groups = new Map<string, string>()
   function root(key: string): string {
     const parent = groups.get(key)
-    return parent ? root(parent) : key
+    if (!parent) return key
+    const representative = root(parent)
+    groups.set(key, representative)
+    return representative
   }
   function unite(a: string, b: string) {
     const [first, second] = [root(a), root(b)].sort()
@@ -35,9 +38,12 @@ export async function exportDataset(corpus: Corpus, dir: string) {
   }
   for (const r of rows) {
     if (r.group) unite(r.card, r.group)
+    if (Array.isArray(r.payload.related)) for (const key of r.payload.related) {
+      if (typeof key === 'string' && key) unite(r.card, key)
+    }
     if (r.parent && byId.has(r.parent)) unite(r.card, byId.get(r.parent)!.card)
     if (r.kind === 'attempt' && r.version !== 'unknown') versions.set(r.version, r)
-    if (r.payload.subject === 'group') continue
+    if (r.kind !== 'event' || !r.id.startsWith('feedback:') || r.payload.subject === 'group') continue
     if (r.stage === 'rating') ratings.set(r.version, r)
     if (r.stage === 'remake') remakes.set(r.version, r)
   }
@@ -56,7 +62,7 @@ export async function exportDataset(corpus: Corpus, dir: string) {
     const common = { schema: 1, id: row.id, card: row.card, stage: row.stage, version: row.version,
       parent: row.parent, at: row.at, eligible: true, omissions: row.omissions, quality: rating(row.version) ?? row.quality,
       assets: row.assets, split: split === 0 ? 'test' : split === 1 ? 'validation' : 'train',
-      provenance: { hash: sha(canonical(row)), model: row.payload.model, provider: row.payload.provider,
+      provenance: { group: root(row.card), hash: sha(canonical(row)), model: row.payload.model, provider: row.payload.provider,
         parameters: row.payload.parameters, revision: row.payload.revision, template: row.payload.template,
         outputSchema: row.payload.outputSchema }, messages, system, tools }
     for (const asset of row.assets) assets.add(asset.hash)
@@ -69,7 +75,7 @@ export async function exportDataset(corpus: Corpus, dir: string) {
     const data = remake.payload.data as { state: string; new_subject_id: string }
     const after = versions.get(data.new_subject_id)
     if (data.state === 'ready' && after?.eligible && after.card === row.card && rating(after.version) === 'up' &&
-        canonical(messages) === canonical(after.payload.messages) && canonical(final) !== canonical(after.payload.final)) {
+        canonical([system, tools, messages]) === canonical([after.payload.system, after.payload.tools, after.payload.messages]) && canonical(final) !== canonical(after.payload.final)) {
       preferences.push({ ...common, chosen: after.payload.final, chosenId: after.id, rejected: final })
     }
   }

@@ -294,6 +294,8 @@ export class TinsnipsApi {
           return ok(res, { hash: object[1] }, { headers })
         }
         const entry = recordSchema.parse(JSON.parse(bytes.toString()))
+        // Reserve server event IDs so a writer cannot impersonate reviewer feedback.
+        if (/^(?:feedback|action|make|placement|prepared):/.test(entry.id)) return fail(res, 'BAD_REQUEST', 'Reserved event ID', { headers })
         return ok(res, await this.corpus.ingest(entry), { headers })
       } catch (e) {
         if (e instanceof ContentConflict) return fail(res, 'CONFLICT', e.message, { headers })
@@ -668,7 +670,7 @@ export class TinsnipsApi {
         this.corpus.enqueue({ schema: 1, id: 'placement:' + version, kind: 'event', card: target.key, version,
           at: loggedAt, stage: 'placement', outcome: 'placed', parent: data.attempt_id,
           payload: { revision: packet.packet_version, cycle: packet.review_cycle_id, final: verdict,
-            request: requested ? requested.operation_id : null, facts, evidence: packet.evidence } })
+            request: requested ? requested.operation_id : null, facts, evidence: packet.evidence, related: packet.related_cards?.map(card => card.key) } })
       } catch (e) { this.corpus.failure(e) }
     })
     if (requested) store.closeSnipRequest(target.key, packet.review_cycle_id)
@@ -685,6 +687,7 @@ export class TinsnipsApi {
       card_key: data.card_key,
       place: data.place,
       logged_at: loggedAt,
+      result_version: resultVersion(verdict),
     }), { headers })
   }
 }

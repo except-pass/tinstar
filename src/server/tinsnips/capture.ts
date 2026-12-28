@@ -6,6 +6,8 @@ interface Job {
   corpus: Corpus
   card: string
   revision: string
+  attempts: number
+  stages: Set<string>
   version?: string
   parent?: string
   context?: unknown
@@ -14,10 +16,9 @@ interface Job {
 const current = new AsyncLocalStorage<Job>()
 const now = () => new Date().toISOString()
 
-
-export function captureJob<T>(corpus: Corpus, job: { card_key: string; packet_version: string; result_version?: string }, run: () => T) {
+export function captureJob<T>(corpus: Corpus, job: { card_key: string; packet_version: string; result_version?: string; attempts?: number }, run: () => T) {
   return current.run({ corpus, card: job.card_key, revision: job.packet_version,
-    version: job.result_version, parent: corpus.previous.get(job.card_key) }, run)
+    attempts: job.attempts ?? 0, stages: new Set(), version: job.result_version, parent: corpus.previous.get(job.card_key) }, run)
 }
 
 export function sources(context: unknown, files?: Record<string, string>) {
@@ -48,7 +49,7 @@ interface Request {
   timeoutMs?: number
   command?: string
 }
-type Response = { raw?: string; usage?: unknown }
+type Response = { raw?: string }
 const response = new AsyncLocalStorage<Response>()
 export function wireOutput(raw: string) {
   const active = response.getStore()
@@ -60,6 +61,8 @@ export function recorded<I extends Request, O>(stage: string, invoke: (input: I)
     const job = current.getStore()
     if (!job) return invoke(input)
     const attempt = next(job)
+    const generation = job.stages.has(stage) ? 'regeneration' : job.attempts > 1 ? 'retry' : 'initial'
+    job.stages.add(stage)
     const wire: Response = {}
     const files = { ...job.source }
     input.images?.forEach((image, i) => { files['image-' + i] = image.path })
@@ -79,10 +82,10 @@ export function recorded<I extends Request, O>(stage: string, invoke: (input: I)
         outcome: error ? /refus|quota|rate.limit/i.test(error) ? 'refusal' : 'failure' : 'success',
         eligible: provider !== 'custom command',
         omissions: provider === 'custom command' ? ['provider settings unavailable'] : [],
-        payload: { revision: job.revision, context: job.context, model: wrapped && 'model' in wrapped ? wrapped.model : input.model,
+        payload: { generation, jobAttempt: job.attempts, revision: job.revision, context: job.context, model: wrapped && 'model' in wrapped ? wrapped.model : input.model,
           provider, parameters: { timeoutMs: input.timeoutMs, ...(provider === 'codex' ? { sandbox: 'read-only', ephemeral: true, ignoreUserConfig: true } : {}) }, template: stage + '/1',
           outputSchema: sha(canonical(input.schema)), schema: input.schema, messages: [{ role: 'user', content: input.prompt }],
-          raw: wire.raw ?? parsed, parsed, final: parsed, error, usage: wrapped?.tokens ?? wire.usage } }, files)
+          raw: wire.raw ?? parsed, parsed, final: parsed, error, usage: wrapped?.tokens } }, files)
     }
   }
 }
