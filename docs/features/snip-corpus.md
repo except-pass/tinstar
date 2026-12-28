@@ -6,7 +6,7 @@ Recording runs alongside the existing review service. It does not enable inspect
 
 Under the server configuration root (`TINSTAR_CONFIG_HOME` or the normal Tin Star configuration directory), `tinsnips/corpus.sqlite` holds the append-only `records` table. The indexed identity is `id`. Each row has kind, stage, parent, card, version, at, schema, the canonical JSON record in payload, and its SHA-256 in hash. An identical replay succeeds. An ID conflict returns 409. Objects live in `tinsnips/corpus/objects/<sha256>`. Read them by digest and verify the bytes against it. Keep these files, backups and datasets with the service account (directories 0700 and files 0600). There is no HTTP download API.
 
-Schema 1 uses the following fields.
+See the [record and generation schemas](../../src/server/tinsnips/corpus.ts) for the accepted shapes. Schema 1 uses the following fields.
 
 | Field | Meaning |
 | --- | --- |
@@ -14,7 +14,7 @@ Schema 1 uses the following fields.
 | card, group | Card key and optional stable related-work identifier. List other keys in payload.related. |
 | kind, stage | attempt for a model call, event for actions and processing. Use separate task names for inspection, writing, narration and planning. |
 | at, end, outcome | ISO times and success, failure, refusal or partial, or the recorded action result. |
-| version | Displayed text and clip hash for review actions and ratings. Older clients record `unknown`. |
+| version | Review actions carry the [displayed Snip version](../../src/shared/snipVersion.ts) or `unknown`. Placement and prepared media events carry the verdict’s `result_version`. |
 | payload | Actual messages, system/developer instructions, tool definitions and results, context, revision, provider, model, parameters, template, outputSchema, usage, raw, parsed, edited and final values as available. Keep tool results in message order. |
 | assets | Array of role, hash and restricted. Include source evidence, transcript, storyboard, captions, poster and clip as applicable. Restricted defaults to true. |
 | eligible, omissions, quality | Explicit export permission, missing or redacted fields and quality label. Defaults are excluded and unrated. |
@@ -23,7 +23,7 @@ The installation checks strings and structured fields for credentials and person
 
 ## Writer workflow
 
-Run from the repository with Node and the installed development dependencies. Use a private configuration root on the writer machine. Keep the installation token in the process environment as `TINSTAR_INSTALL_TOKEN`. Never put it in the record or arguments.
+Run from the repository with Node and the installed development dependencies. Use a private configuration root on the writer machine. For `send`, use the installation’s HTTPS origin (HTTP is allowed only for `localhost`, `127.0.0.1` and `[::1]`) and keep the installation token in the process environment as `TINSTAR_INSTALL_TOKEN`. Never put it in the record or arguments.
 
 ```sh
 npx tsx scripts/snip-corpus.ts object clip.mp4
@@ -31,7 +31,7 @@ npx tsx scripts/snip-corpus.ts stage attempt.json
 npx tsx scripts/snip-corpus.ts send "$TINSTAR_ORIGIN"
 ```
 
-Use the printed object digest in assets. Stage prints the attempt ID. Send posts the referenced bytes to `/api/tinsnips/corpus/objects/<sha256>` and JSON to `/api/tinsnips/corpus` using the same bearer as placement. Re-run send after an interruption. Acknowledged records leave `tinsnips/agent-outbox`. The local command drains to the configured local database instead, with no network calls.
+Use the printed object digest in `assets`. A restricted asset excludes the whole attempt from export. Set `restricted: false` only for assets approved for export. Stage prints the attempt ID. Send posts the referenced bytes to `/api/tinsnips/corpus/objects/<sha256>` and JSON to `/api/tinsnips/corpus` using the same bearer as placement. Re-run send after an interruption. Acknowledged records leave `tinsnips/agent-outbox`. The local command drains to the configured local database instead, with no network calls.
 
 An example complete text attempt follows.
 
@@ -51,7 +51,7 @@ An example complete text attempt follows.
 
 Hand in the attempt before placing the card. Wait for `Recorded writer-call-a` from send or local, then include `"attempt_id": "writer-call-a"` in the placement body. Stage only acknowledges the durable writer queue. If submission fails, resend the same ID and content. A placement without an attempt still works and counts as **generation missing** in manifest quality and as `generationMissing` in owner clip usage.
 
-The review store journals cleaned placement identifiers, final review fields, facts and evidence. SQLite WAL lets review writes commit while the worker reads an earlier snapshot. The child process matches prepared clips by card and result_at. Keep the files available through the sweep or submit objects explicitly. The page returns the server's `snip_version` for Accept, Skip, Send back and Make Snip. Supply an authentic version when available, or the exact displayedText, cycle, revision, resultVersion and clip asset for the shared hash. A correction names the original attempt in parent and its displayed version in payload.originalVersion. Only matching, changed pairs are exported. Give regenerations fresh IDs and record their known parent and payload.generation.
+The review store journals cleaned placement identifiers, final review fields, facts and evidence. SQLite WAL lets review writes commit while the worker reads an earlier snapshot. The child process matches prepared clips by card and result_at. Keep the files available through the sweep or submit objects explicitly. The placement response’s `result_version` identifies the verdict. The page returns the server's `snip_version` for Accept, Skip, Send back and Make Snip. Supply an authentic version when available, or the exact displayedText, cycle, revision, resultVersion and clip asset for the shared hash. A correction names the original attempt in parent and its displayed version in payload.originalVersion. Only matching, changed pairs are exported. Give regenerations fresh IDs and record their known parent and payload.generation.
 
 For authorized historical session files dedicated to a Snip, use the following commands.
 
@@ -86,7 +86,7 @@ The command snapshots SQLite with VACUUM INTO and then copies immutable objects.
 npx tsx scripts/snip-corpus.ts export "$NEW_DATASET_DIR"
 ```
 
-The local command writes schema 1 examples.jsonl with messages and target, provenance, split, quality, asset references and eligibility. It also writes corrections.jsonl for changed, explicitly linked corrections and preferences.jsonl for a down-rated original and up-rated completed remake with the same inputs. Only complete eligible successes are exported. The manifest lists hashes, counts by stage, outcome, eligibility and quality, and partial and omitted coverage. Related cards and parent chains share a split determined by SHA-256 of the connected group's representative. Re-export the whole dataset when relationships change. The tool prints the manifest and copies only referenced eligible objects. Keep raw events in the protected database.
+All three schema 1 JSONL files preserve `messages` and any supplied `system`, `instructions` and `tools`, along with provenance, split, quality, asset references and eligibility. `examples.jsonl` uses the final output as the target. `corrections.jsonl` contains changed, explicitly linked corrections. `preferences.jsonl` pairs a down-rated original with an up-rated completed remake on the same card only when all four input fields match and the final outputs differ. Only complete eligible successes are exported. The manifest lists file hashes and exported row counts. Its stage, outcome, eligibility, quality, partial and omission counts cover all stored records, including events. Related cards and parent chains share a split determined by SHA-256 of the connected group's representative. Re-export the whole dataset when relationships change. The tool prints the manifest and copies only referenced eligible objects. Keep raw events in the protected database.
 
 ## Review measurements and known limits
 
