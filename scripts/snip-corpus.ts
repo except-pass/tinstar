@@ -43,7 +43,9 @@ async function drain(base?: URL) {
 }
 
 async function main() {
-  if (command === 'trace' && file && card && stage) {
+  if (command === 'reclean' && (!file || file === '--dry-run') && !card) {
+    console.log(canonical(await corpus.reclean(file === '--dry-run')))
+  } else if (command === 'trace' && file && card && stage) {
     const ids = []
     for (const entry of traceAttempts(await readFile(file, 'utf8'), { card, stage, group })) ids.push(await stageRecord(entry))
     console.log(JSON.stringify({ count: ids.length, ids }))
@@ -68,12 +70,12 @@ async function main() {
     try { db.prepare('VACUUM INTO ?').run(join(file, 'corpus.sqlite')) } finally { db.close() }
     await mkdir(corpus.objects, { recursive: true, mode: 0o700 })
     await cp(corpus.objects, join(file, 'corpus/objects'), { recursive: true })
-  } else throw new Error('Use trace FILE CARD STAGE [GROUP], stage FILE, object FILE, send ORIGIN, local, export DIR or backup DIR')
+  } else throw new Error('Use trace FILE CARD STAGE [GROUP], stage FILE, object FILE, send ORIGIN, local, reclean [--dry-run], export DIR or backup DIR')
 }
 
 process.umask(0o077)
 main().catch(error => {
   // A parser error can contain the input itself.
-  console.error(error instanceof SyntaxError || error.name === 'ZodError' ? 'Invalid input' : error.message)
+  console.error(command === 'reclean' ? 'Reclean failed' : error instanceof SyntaxError || error.name === 'ZodError' ? 'Invalid input' : error.message)
   process.exitCode = 1
 })

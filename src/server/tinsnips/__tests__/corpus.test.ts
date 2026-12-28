@@ -18,6 +18,7 @@ const attempt: Capture = {
 }
 
 it.each([
+  ['3 Critical Drive Tests failed', '3 Critical Drive Tests failed'],
   ['postgresql://svc:examplePassword@127.0.0.1:5432/app', 'postgresql://127.0.0.1:5432/app'],
   ['redis://:examplePassword@localhost:6379', 'redis://localhost:6379'],
   ['Git+SSH.v2-test://user:p%40ss:word@host.example/path', 'Git+SSH.v2-test://host.example/path'],
@@ -251,4 +252,71 @@ it('cleans prior placement history without changing its sweep position', async (
     await corpus.sweep(reopened)
     expect(records(corpus)[0]).toMatchObject({ stage: 'placement', card: 'c', parent: 'attempt', version: 'v' })
   } finally { reopened.close() }
+})
+
+const privateText = 'Vexa Q.+ at 42 North Glimmer Lane'
+const sensitive = { ...attempt, payload: { ...attempt.payload,
+  messages: [{ role: 'user', content: privateText }], raw: privateText, final: privateText } }
+
+it('omits literal private phrases and addresses before storage and excludes the attempt', async () => {
+  const { corpus, root } = await setup()
+  await mkdir(corpus.base)
+  const file = join(corpus.base, 'private-words.txt')
+  await writeFile(file, '\nVexa Q.+\n')
+  await corpus.ingest(sensitive)
+  const db = corpus.open()
+  try {
+    const row = JSON.parse(String(db.prepare('SELECT payload FROM records').get()!.payload))
+    expect(row.payload).toMatchObject({ messages: [{ content: '[omitted] at [omitted]' }],
+      raw: '[omitted] at [omitted]', final: '[omitted] at [omitted]' })
+    expect(row.omissions).toEqual(expect.arrayContaining(['/payload/messages/0/content', '/payload/raw', '/payload/final']))
+    expect(row.eligible).toBe(false)
+  } finally { db.close() }
+  expect((await exportDataset(corpus, join(root, 'export'))).examples).toBe(0)
+  await writeFile(file, 'May Quibble\n')
+  const text = 'May we continue? may Quibble, éMay Quibble, May Quibble2.'
+  await corpus.ingest({ ...attempt, id: 'sentence', payload: { ...attempt.payload, final: text, raw: 'May Quibble' } })
+  expect(records(corpus)[1]!.payload).toMatchObject({ final: text, raw: '[omitted]' })
+})
+
+it('recleans shared text objects once and accepts an original replay without the old bytes', async () => {
+  const { corpus } = await setup()
+  const bytes = Buffer.from('Vexa Quibble')
+  const hash = sha(bytes)
+  await corpus.object(hash, bytes)
+  const input = { ...attempt, assets: [{ role: 'caption', hash, restricted: false }],
+    payload: { ...attempt.payload, raw: bytes.toString(), final: '42 North Glimmer Lane' } }
+  await corpus.ingest(input)
+  await corpus.ingest({ ...input, id: 'second' })
+  await writeFile(join(corpus.base, 'private-words.txt'), bytes)
+  expect(await corpus.reclean(true)).toEqual({ scanned: 2, records: 2, objects: 1 })
+  expect(records(corpus)[0]!.payload.raw).toBe(bytes.toString())
+  expect(await corpus.reclean()).toEqual({ scanned: 2, records: 2, objects: 1 })
+  expect(await corpus.reclean()).toEqual({ scanned: 2, records: 0, objects: 0 })
+  await expect(readFile(join(corpus.objects, hash))).rejects.toMatchObject({ code: 'ENOENT' })
+  expect(await readFile(join(corpus.objects, sha('[omitted]')), 'utf8')).toBe('[omitted]')
+  await corpus.ingest(input)
+  for (const row of records(corpus)) {
+    expect(row).toMatchObject({ eligible: false, payload: { raw: '[omitted]' }, assets: [{ hash: sha('[omitted]') }] })
+    expect(row.omissions).toContain('omitted asset data caption')
+  }
+})
+
+it('keeps captures in the outbox until the private list is readable', async () => {
+  const { corpus, root } = await setup()
+  const file = join(corpus.base, 'private-words.txt')
+  await mkdir(file, { recursive: true })
+  const caption = join(root, 'caption')
+  await writeFile(caption, privateText)
+  corpus.enqueue(sensitive, { caption })
+  await corpus.sweep()
+  expect(corpus.health.outbox).toBe(1)
+  expect(corpus.health.lastFailure).toContain('EISDIR')
+  expect(records(corpus)).toHaveLength(0)
+  await rm(file, { recursive: true })
+  await writeFile(file, 'Vexa Q.+')
+  await corpus.sweep()
+  expect(corpus.health.outbox).toBe(0)
+  expect(records(corpus)[0]).toMatchObject({ payload: { raw: '[omitted] at [omitted]' },
+    assets: [{ hash: sha('[omitted] at [omitted]') }] })
 })

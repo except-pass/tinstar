@@ -4,7 +4,7 @@ Recording runs alongside the existing review service. It does not enable inspect
 
 ## Data and access
 
-Under the server configuration root (`TINSTAR_CONFIG_HOME` or the normal Tin Star configuration directory), `tinsnips/corpus.sqlite` holds the append-only `records` table. The indexed identity is `id`. Each row has kind, stage, parent, card, version, at, schema, the canonical JSON record in payload, and its SHA-256 in hash. An identical replay succeeds. An ID conflict returns 409. Objects live in `tinsnips/corpus/objects/<sha256>`. Read them by digest and verify the bytes against it. Keep these files, backups and datasets with the service account (directories 0700 and files 0600). There is no HTTP download API.
+Under the server configuration root (`TINSTAR_CONFIG_HOME` or the normal Tin Star configuration directory), `tinsnips/corpus.sqlite` holds the `records` table. The indexed identity is `id`. Each row has kind, stage, parent, card, version, at, schema, the canonical JSON record in payload, and its SHA-256 in hash. An identical replay succeeds. An ID conflict returns 409. Objects live in `tinsnips/corpus/objects/<sha256>`. Read them by digest and verify the bytes against it. Keep these files, backups and datasets with the service account (directories 0700 and files 0600). There is no HTTP download API.
 
 See the [record and generation schemas](../../src/server/tinsnips/corpus.ts) for the accepted shapes. Schema 1 uses the following fields.
 
@@ -20,6 +20,21 @@ See the [record and generation schemas](../../src/server/tinsnips/corpus.ts) for
 | eligible, omissions, quality | Explicit export permission, missing or redacted fields and quality label. Defaults are excluded and unrated. |
 
 The installation checks strings and structured fields for credentials and personal information before queuing and again before export. Never submit unrelated sessions, account details, secrets, private reasoning, unapproved media or raw environment variables. Inspect binary assets before submission. Text assets must already be sanitized. If material cannot be shared, omit the affected part, name it in omissions and leave eligible false. A digest identifies bytes, it does not grant access.
+
+## Private phrases and street addresses
+
+Keep an optional UTF-8 file named `tinsnips/private-words.txt` under the configuration root on each installation that captures records. Keep it private and out of version control. Put one literal name or phrase per line, for example `Vexa Quibble`. Blank lines are ignored. Matching is case-sensitive and requires no adjacent letter or digit. List the full phrase when a first name is also an ordinary word. Capitalization alone never identifies a person.
+
+The service rereads the list without a restart. A missing file disables phrase matching. If the file cannot be read, pending captures stay in the private outbox and `lastFailure` reports the error. Restore access and the next sweep retries them. Even without a list, the cleaner removes a house number followed by one to three capitalized words and a street suffix such as `Lane` or `Rd`. Matches become `[omitted]` and the record is excluded from training exports.
+
+After installing the cleaner or extending the list, preview and then apply it to existing records and their referenced text objects on the installation that stores them.
+
+```sh
+npx tsx scripts/snip-corpus.ts reclean --dry-run
+npx tsx scripts/snip-corpus.ts reclean
+```
+
+Both commands print counts of scanned records, changed records and distinct changed objects. The service can keep running. Each record keeps its ID and receives a new digest when changed. Shared objects remain until their last reference moves. Repeat the command after an interruption. Binary media, previous exports and backups are unchanged.
 
 ## Writer workflow
 
