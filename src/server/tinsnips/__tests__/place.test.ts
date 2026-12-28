@@ -1,0 +1,819 @@
+import { createServer } from 'node:http'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { ReviewPacket, ReviewerVerdictRef } from '../../../shared/reviewPacket'
+import {
+  tinsnipsCardOkSchema,
+  tinsnipsErrorSchema,
+  tinsnipsOperationOkSchema,
+  tinsnipsPlaceOkSchema,
+  tinsnipsPlaceRequestSchema,
+  tinsnipsQueueOkSchema,
+  tinsnipsSelectionOkSchema,
+} from '../../../shared/tinsnipsApi'
+import { installToken } from '../../reconciliation/mcp'
+import { log } from '../../logger'
+import { TinsnipsApi } from '../api'
+import { IsolatedSource } from '../isolated'
+import { TinsnipsStore } from '../store'
+import { seedAutomaticResult } from './liveApi'
+
+const tempRoots: string[] = []
+
+afterEach(async () => {
+  vi.restoreAllMocks()
+  for (const root of tempRoots.splice(0)) {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+function makeInventedPacket(overrides: Partial<ReviewPacket> = {}): ReviewPacket {
+  return {
+    schema: 'tinstar.review-packet.v1',
+    card_key: 'DEMO-901',
+    card_title: 'Show battery reserve on summary tile',
+    review_cycle_id: 'rc-901-1',
+    submitted_at: '2026-12-27T10:00:00Z',
+    contract_version: null,
+    build: { kind: 'app', revision: 'rev-901', url: null },
+    packet_version: 'pkt-901-1',
+    assembled_at: '2026-12-27T10:05:00Z',
+    import_kind: 'live',
+    related_cards: [],
+    plan: [
+      {
+        criterion_id: 'AC-01',
+        source_kind: 'listed',
+        outcome: { given: 'Reserve set', when: 'Open dashboard', expect: 'Reserve percentage shows', fails_if: 'Blank' },
+        method: 'independent_check',
+        setup: { environment: 'isolated', role: 'tester', data: 'sample', equipment: 'browser', steps: ['Open dashboard'] },
+        proof_required: 'Screenshot',
+        reviewer: 'inspector:sample',
+        owner_reserved: null,
+        release_checks: [],
+      },
+    ],
+    evidence: [
+      {
+        evidence_id: 'ev-1',
+        criterion_ids: ['AC-01'],
+        role: 'worker',
+        environment: 'isolated',
+        reported_by: 'worker:sample',
+        captured_at: '2026-12-27T10:02:00Z',
+        build_revision: 'rev-901',
+        source: { kind: 'jira_attachment', id: 'att-1', url: null },
+        access: { status: 'available', reason: null },
+        media: [{ kind: 'image', url: 'https://example.invalid/shot.png', caption: 'shot.png' }],
+      },
+    ],
+    findings: [
+      {
+        criterion_id: 'AC-01',
+        state: 'pass',
+        basis: 'reported',
+        verifier: null,
+        checked_at: null,
+        evidence_ids: ['ev-1'],
+        note: 'Looks fine.',
+      },
+    ],
+    recommendation: {
+      action: 'gathering',
+      destination: null,
+      eligible: false,
+      blockers: ['Needs independent check.'],
+      remaining_question: null,
+      intent: 'Gather proof.',
+      unmet_criterion_ids: ['AC-01'],
+    },
+    tin_snip: null,
+    owner_choice: null,
+    playback_position_s: 0,
+    evidence_requests: [],
+    comment_marks: [{ id: 'c-1', at: '2026-12-27T09:50:00Z', hash: 'h-1' }],
+    coverage_notes: { comments_complete: true, attachments_status: 'available' },
+    ...overrides,
+  }
+}
+
+async function setupPlaceEnv(packets: ReviewPacket[]) {
+  const root = await mkdtemp(join(tmpdir(), 'tinsnips-place-'))
+  tempRoots.push(root)
+  const token = installToken(root)
+  const liveStore = new TinsnipsStore(join(root, 'live.sqlite'))
+  const isolatedStore = new TinsnipsStore(join(root, 'isolated.sqlite'))
+  const liveCards = new IsolatedSource(join(root, 'live'), liveStore, packets)
+  await writeFile(join(root, 'config.json'), JSON.stringify({
+    ask: { ownerLogins: ['owner'] },
+    tinsnips: {
+      liveActions: true,
+      intake: false,
+      no_write_hosts: ['demo-computer'],
+      live_action_cards: packets.map(p => p.card_key),
+    },
+  }))
+  const readPackets: string[] = []
+  let listCalls = 0
+  const api = new TinsnipsApi(
+    {
+      kind: 'live',
+      label: null,
+      jiraTarget: liveCards.jiraTarget,
+      resolveCard: key => liveCards.resolveCard(key),
+      listReviewCards: () => {
+        listCalls++
+        return liveCards.listReviewCards()
+      },
+      readPacket: target => {
+        readPackets.push(target.key)
+        return liveCards.readPacket(target)
+      },
+    },
+    new IsolatedSource(root, isolatedStore, packets),
+    liveStore,
+    root,
+    isolatedStore,
+    undefined,
+    {
+      intake: { reviewsEnabled: false },
+      whois: async () => ({ Node: { ComputedName: 'owner-phone', Name: 'owner-phone.ts.net.' } }),
+    },
+  )
+  const server = createServer((req, res) => {
+    void api.handle(req, res).then(handled => {
+      if (!handled) { res.writeHead(404); res.end() }
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/tinsnips/`
+
+  const close = async () => {
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    liveStore.close()
+    isolatedStore.close()
+  }
+
+  const ownerCall = async (route: string, body?: unknown) => {
+    const res = await fetch(base + route, {
+      method: body ? 'POST' : 'GET',
+      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: {
+        'Tailscale-User-Login': 'owner',
+        'X-Forwarded-For': '100.64.0.1',
+        'X-Tinstar-UI': '1',
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+      },
+    })
+    return { status: res.status, json: await res.json() }
+  }
+
+  const placeCall = async (body: unknown, opts: { token?: string | null; caller?: string; ownerHeaders?: boolean } = {}) => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (opts.token !== null) headers.Authorization = `Bearer ${opts.token ?? token}`
+    if (opts.caller !== undefined) headers['X-Tinstar-Caller'] = opts.caller
+    if (opts.ownerHeaders) {
+      headers['Tailscale-User-Login'] = 'owner'
+      headers['X-Tinstar-UI'] = '1'
+    }
+    const res = await fetch(`${base}place`, { method: 'POST', body: JSON.stringify(body), headers })
+    return { status: res.status, json: await res.json() }
+  }
+
+  return { root, token, liveStore, liveCards, base, api, readPackets, getListCalls: () => listCalls, ownerCall, placeCall, close }
+}
+
+describe('TinSnips way in (POST /api/tinsnips/place)', () => {
+  it('validates shape rules: bulk requires topic/line <= 20 words and refuses doubt; individual requires asked_for/got/more', () => {
+    const withDoubt = tinsnipsPlaceRequestSchema.safeParse({
+      card_key: 'DEMO-901',
+      read_at: '2026-12-27T10:10:00Z',
+      place: 'bulk',
+      topic: 'Tiles',
+      line: 'Shows reserve on tile.',
+      doubt: 'Font looks tight.',
+      destination: 'Done',
+    })
+    expect(withDoubt.success).toBe(false)
+    if (!withDoubt.success) expect(withDoubt.error.issues[0]?.message).toMatch(/doubt/i)
+
+    const tooManyWords = tinsnipsPlaceRequestSchema.safeParse({
+      card_key: 'DEMO-901',
+      read_at: '2026-12-27T10:10:00Z',
+      place: 'bulk',
+      topic: 'Tiles',
+      line: Array.from({ length: 31 }, (_, i) => `word${i + 1}`).join(' '),
+      destination: 'Done',
+    })
+    expect(tooManyWords.success).toBe(false)
+
+    const maxBulkWords = tinsnipsPlaceRequestSchema.safeParse({
+      card_key: 'DEMO-901',
+      read_at: '2026-12-27T10:10:00Z',
+      place: 'bulk',
+      topic: 'Tiles',
+      line: Array.from({ length: 30 }, (_, i) => `w${i + 1}`).join(' '),
+      destination: 'Done',
+    })
+    expect(maxBulkWords.success).toBe(true)
+
+    const missingLookingAt = tinsnipsPlaceRequestSchema.safeParse({
+      card_key: 'DEMO-901',
+      read_at: '2026-12-27T10:10:00Z',
+      place: 'individual',
+      asked_for: 'Show reserve.',
+      got: 'Shows reserve.',
+      more: 'Checked shot.png.',
+      doubt: null,
+      destination: 'Done',
+    })
+    expect(missingLookingAt.success).toBe(false)
+
+    const bulkWithLookingAt = tinsnipsPlaceRequestSchema.safeParse({
+      card_key: 'DEMO-901',
+      read_at: '2026-12-27T10:10:00Z',
+      place: 'bulk',
+      topic: 'Tiles',
+      line: 'Shows reserve on tile.',
+      looking_at: 'Top corner.',
+      doubt: null,
+      destination: 'Done',
+    })
+    expect(bulkWithLookingAt.success).toBe(false)
+
+    expect(tinsnipsPlaceRequestSchema.safeParse({
+      card_key: 'DEMO-901',
+      read_at: '2026-12-27T10:10:00Z',
+      place: 'individual',
+      asked_for: 'a'.repeat(401),
+      got: 'ok',
+      looking_at: 'ok',
+      more: 'ok',
+      destination: 'Done',
+    }).success).toBe(false)
+
+    expect(tinsnipsPlaceRequestSchema.safeParse({
+      card_key: 'DEMO-901',
+      read_at: '2026-12-27T10:10:00Z',
+      place: 'individual',
+      asked_for: 'ok',
+      got: 'a'.repeat(401),
+      looking_at: 'ok',
+      more: 'ok',
+      destination: 'Done',
+    }).success).toBe(false)
+
+    expect(tinsnipsPlaceRequestSchema.safeParse({
+      card_key: 'DEMO-901',
+      read_at: '2026-12-27T10:10:00Z',
+      place: 'individual',
+      asked_for: 'ok',
+      got: 'ok',
+      looking_at: 'a'.repeat(301),
+      more: 'ok',
+      destination: 'Done',
+    }).success).toBe(false)
+
+    expect(tinsnipsPlaceRequestSchema.safeParse({
+      card_key: 'DEMO-901',
+      read_at: '2026-12-27T10:10:00Z',
+      place: 'individual',
+      asked_for: 'ok',
+      got: 'ok',
+      looking_at: 'ok',
+      doubt: 'a'.repeat(301),
+      more: 'ok',
+      destination: 'Done',
+    }).success).toBe(false)
+
+    expect(tinsnipsPlaceRequestSchema.safeParse({
+      card_key: 'DEMO-901',
+      read_at: '2026-12-27T10:10:00Z',
+      place: 'bulk',
+      topic: 'Tiles',
+      line: 'a'.repeat(251),
+      destination: 'Done',
+    }).success).toBe(false)
+
+    const missingMore = tinsnipsPlaceRequestSchema.safeParse({
+      card_key: 'DEMO-901',
+      read_at: '2026-12-27T10:10:00Z',
+      place: 'individual',
+      asked_for: 'Show reserve.',
+      got: 'Shows reserve.',
+      looking_at: 'Summary tile top corner.',
+      doubt: null,
+      destination: 'Done',
+    })
+    expect(missingMore.success).toBe(false)
+
+    expect(tinsnipsPlaceRequestSchema.safeParse({ card_key: 'DEMO-901', place: 'off' }).success).toBe(true)
+  })
+
+  it('places an individual card with doubt, shows the doubt, and accepts through the owner path; off removes it', async () => {
+    const pkt = makeInventedPacket()
+    const env = await setupPlaceEnv([pkt])
+    try {
+      const logSpy = vi.spyOn(log, 'info')
+      const placed = await env.placeCall({
+        card_key: 'DEMO-901',
+        read_at: '2026-12-27T10:10:00Z',
+        place: 'individual',
+        topic: null,
+        line: null,
+        asked_for: 'Display the reserve percentage on the summary tile.',
+        got: 'Summary tile displays 20% reserve in the top corner.',
+        looking_at: 'Screenshot shot.png showing the dashboard summary tile.',
+        doubt: 'The percentage label wraps onto two lines on narrow phones.',
+        more: 'Checked screenshot shot.png on rev-901.',
+        destination: 'Done',
+      }, { caller: 'agent-reader' })
+
+      expect(placed.status).toBe(200)
+      const placedData = tinsnipsPlaceOkSchema.parse(placed.json).data
+      expect(placedData).toMatchObject({ card_key: 'DEMO-901', place: 'individual' })
+      expect(env.liveStore.latestIntakeVerdictForCard('DEMO-901')?.model).toBe('agent-reader')
+      expect(logSpy).toHaveBeenCalledWith('tinsnips', 'placement', expect.objectContaining({
+        card_key: 'DEMO-901',
+        place: 'individual',
+        caller: 'agent-reader',
+      }))
+
+      // Queue (even without wait=1) immediately returns the placed card in Individual
+      const q = tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live')).json).data
+      expect(q.cards).toHaveLength(1)
+      expect(q.cards[0]).toMatchObject({
+        card_key: 'DEMO-901',
+        bucket: 'needs_input',
+        eligible: false,
+        destination: 'Done',
+        open_text: 'The percentage label wraps onto two lines on narrow phones.',
+        approval_text: null,
+      })
+      expect(q.counts).toEqual({ needs_input: 1, recommended: 0, gathering: 0 })
+
+      // Single card endpoint shows owner_note with doubt and open_text without duplicating approval_text
+      const cardRes = tinsnipsCardOkSchema.parse((await env.ownerCall('card/DEMO-901?scope=live')).json).data
+      expect(cardRes).toMatchObject({
+        bucket: 'needs_input',
+        destination: 'Done',
+        open_text: 'The percentage label wraps onto two lines on narrow phones.',
+        approval_text: null,
+        owner_note: {
+          asked_for: 'Display the reserve percentage on the summary tile.',
+          got: 'Summary tile displays 20% reserve in the top corner.',
+          looking_at: 'Screenshot shot.png showing the dashboard summary tile.',
+          not_perfect: 'The percentage label wraps onto two lines on narrow phones.',
+          question: 'Accept this?',
+          more: 'Checked screenshot shot.png on rev-901.',
+        },
+      })
+
+      // Placing accepts nothing
+      expect(env.liveCards.writes).toEqual([])
+
+      // Test `off` removes placement immediately before accepting
+      const removed = await env.placeCall({ card_key: 'DEMO-901', place: 'off' }, { caller: 'agent-reader' })
+      expect(removed.status).toBe(200)
+      expect(tinsnipsPlaceOkSchema.parse(removed.json).data.place).toBe('off')
+      expect(logSpy).toHaveBeenCalledWith('tinsnips', 'placement', expect.objectContaining({
+        card_key: 'DEMO-901',
+        place: 'off',
+        caller: 'agent-reader',
+      }))
+
+      const qAfterOff = tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live')).json).data
+      expect(qAfterOff.cards).toEqual([])
+      expect(qAfterOff.counts).toEqual({ needs_input: 0, recommended: 0, gathering: 0 })
+
+      // Re-place and accept via owner path
+      const rePlaced = await env.placeCall({
+        card_key: 'DEMO-901',
+        read_at: '2026-12-27T10:10:00Z',
+        place: 'individual',
+        asked_for: 'Display the reserve percentage on the summary tile.',
+        got: 'Summary tile displays 20% reserve in the top corner.',
+        looking_at: 'Screenshot shot.png showing the dashboard summary tile.',
+        doubt: 'The percentage label wraps onto two lines on narrow phones.',
+        more: 'Checked screenshot shot.png on rev-901.',
+        destination: 'Waiting for Prod Release',
+      }, { caller: 'agent-reader' })
+      expect(rePlaced.status).toBe(200)
+
+      const q2 = tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live')).json).data
+      const row = q2.cards[0]!
+      const selRes = tinsnipsSelectionOkSchema.parse((await env.ownerCall('selection', {
+        operation_id: 'sel-ind-1',
+        scope: 'live',
+        snapshot_id: q2.snapshot_id,
+        purpose: 'single',
+        items: [{
+          card_key: 'DEMO-901',
+          packet_version: row.packet_version,
+          verdict_at: row.verdict_at,
+          text_version: row.text_version,
+          result_version: row.result_version,
+          comment_marks: row.comment_marks,
+          question: null,
+        }],
+      })).json).data
+      const appRes = tinsnipsOperationOkSchema.parse((await env.ownerCall('approve', {
+        operation_id: 'app-ind-1',
+        selection_id: selRes.selection_id,
+        confirmed: true,
+      })).json).data
+      expect(appRes.items[0]).toMatchObject({ card_key: 'DEMO-901', result: 'accepted', destination: 'Waiting for Prod Release' })
+      expect(env.liveCards.writes).toEqual(['DEMO-901'])
+    } finally {
+      await env.close()
+    }
+  })
+
+  it('places a bulk pair in one topic with correct count and accepts both by one tap; refuses bulk with doubt', async () => {
+    const pktA = makeInventedPacket({ card_key: 'DEMO-902', card_title: 'Export CSV header', review_cycle_id: 'rc-902-1', packet_version: 'pkt-902-1' })
+    const pktB = makeInventedPacket({ card_key: 'DEMO-903', card_title: 'Export CSV date format', review_cycle_id: 'rc-903-1', packet_version: 'pkt-903-1' })
+    const pktUnplaced = makeInventedPacket({ card_key: 'DEMO-904', card_title: 'Unplaced board card', review_cycle_id: 'rc-904-1', packet_version: 'pkt-904-1' })
+    const env = await setupPlaceEnv([pktA, pktB, pktUnplaced])
+    try {
+      const bulkDoubtRefused = await env.placeCall({
+        card_key: 'DEMO-902',
+        read_at: '2026-12-27T10:10:00Z',
+        place: 'bulk',
+        topic: 'Exports',
+        line: 'CSV header matches column names.',
+        doubt: 'One column looks narrow.',
+        destination: 'Done',
+      })
+      expect(bulkDoubtRefused.status).toBe(400)
+      expect(tinsnipsErrorSchema.parse(bulkDoubtRefused.json).error.message).toMatch(/doubt/i)
+
+      expect((await env.placeCall({
+        card_key: 'DEMO-902',
+        read_at: '2026-12-27T10:10:00Z',
+        place: 'bulk',
+        topic: 'Exports',
+        line: 'CSV header matches column names.',
+        doubt: null,
+        destination: 'Done',
+      }, { caller: 'agent-bulk' })).status).toBe(200)
+
+      expect((await env.placeCall({
+        card_key: 'DEMO-903',
+        read_at: '2026-12-27T10:10:00Z',
+        place: 'bulk',
+        topic: 'Exports',
+        line: 'CSV dates use ISO format.',
+        doubt: null,
+        destination: 'Done',
+      }, { caller: 'agent-bulk' })).status).toBe(200)
+
+      // Reads only placed cards, not the unplaced board card
+      env.readPackets.length = 0
+      const q = tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live')).json).data
+      expect([...new Set(env.readPackets)].sort()).toEqual(['DEMO-902', 'DEMO-903'])
+      expect(env.getListCalls()).toBe(0)
+      expect(q.cards.map(c => c.card_key).sort()).toEqual(['DEMO-902', 'DEMO-903'])
+      expect(q.topics).toHaveLength(1)
+      expect(q.topics![0]!.name).toBe('Exports')
+      expect(q.topics![0]!.cards).toHaveLength(2)
+      // Bulk topic cards are excluded from the single-card counts per tinsnipsQueueAnswerSchema
+      expect(q.counts).toEqual({ needs_input: 0, recommended: 0, gathering: 0 })
+
+      const selRes = tinsnipsSelectionOkSchema.parse((await env.ownerCall('selection', {
+        operation_id: 'sel-topic-1',
+        scope: 'live',
+        snapshot_id: q.snapshot_id,
+        purpose: 'topic',
+        items: q.topics![0]!.cards.map(card => ({
+          card_key: card.card_key,
+          packet_version: card.packet_version!,
+          verdict_at: card.verdict_at ?? null,
+          text_version: card.text_version,
+          result_version: card.result_version,
+          comment_marks: card.comment_marks,
+          question: null,
+        })),
+      })).json).data
+      const appRes = tinsnipsOperationOkSchema.parse((await env.ownerCall('approve', {
+        operation_id: 'app-topic-1',
+        selection_id: selRes.selection_id,
+        confirmed: true,
+      })).json).data
+      expect(appRes.items.map(i => i.result)).toEqual(['accepted', 'accepted'])
+      expect(env.liveCards.writes.sort()).toEqual(['DEMO-902', 'DEMO-903'])
+    } finally {
+      await env.close()
+    }
+  })
+
+  it('invalidates placement when card changes after placing (comment, text, file, or leaves review)', async () => {
+    const pktComment = makeInventedPacket({ card_key: 'DEMO-910', review_cycle_id: 'rc-910-1', packet_version: 'pkt-910-1' })
+    const pktText = makeInventedPacket({ card_key: 'DEMO-911', review_cycle_id: 'rc-911-1', packet_version: 'pkt-911-1' })
+    const pktFile = makeInventedPacket({ card_key: 'DEMO-912', review_cycle_id: 'rc-912-1', packet_version: 'pkt-912-1' })
+    const pktLeft = makeInventedPacket({ card_key: 'DEMO-913', review_cycle_id: 'rc-913-1', packet_version: 'pkt-913-1' })
+    const packets = [pktComment, pktText, pktFile, pktLeft]
+    const env = await setupPlaceEnv(packets)
+    try {
+      for (const key of ['DEMO-910', 'DEMO-911', 'DEMO-912', 'DEMO-913']) {
+        expect((await env.placeCall({
+          card_key: key,
+          read_at: '2026-12-27T10:10:00Z',
+          place: 'bulk',
+          topic: 'Checks',
+          line: 'Ready for release.',
+          destination: 'Done',
+        })).status).toBe(200)
+      }
+
+      const qBefore = tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live')).json).data
+      expect(qBefore.topics?.[0]?.cards.map(c => c.card_key).sort()).toEqual(['DEMO-910', 'DEMO-911', 'DEMO-912', 'DEMO-913'])
+
+      // Mutate all four cards after placing:
+      pktComment.comment_marks = [...(pktComment.comment_marks ?? []), { id: 'c-new', at: '2026-12-27T10:20:00Z', hash: 'h-new' }]
+      pktText.card_title = 'Updated title after placing'
+      pktFile.packet_version = 'pkt-912-2' // new attachment changes packet_version
+      env.liveStore.db.prepare('INSERT OR REPLACE INTO demo_status VALUES (?, ?)').run('DEMO-913', 'In Progress')
+
+      // Snapshot from before the changes cannot select or approve any of them
+      const selChanged = await env.ownerCall('selection', {
+        operation_id: 'sel-changed-all',
+        scope: 'live',
+        snapshot_id: qBefore.snapshot_id,
+        purpose: 'topic',
+        items: qBefore.topics![0]!.cards.map(card => ({
+          card_key: card.card_key,
+          packet_version: card.packet_version!,
+          verdict_at: card.verdict_at ?? null,
+          text_version: card.text_version,
+          result_version: card.result_version,
+          comment_marks: card.comment_marks,
+          question: null,
+        })),
+      })
+      const selData = tinsnipsSelectionOkSchema.parse(selChanged.json).data
+      const appChanged = tinsnipsOperationOkSchema.parse((await env.ownerCall('approve', {
+        operation_id: 'app-changed-all',
+        selection_id: selData.selection_id,
+        confirmed: true,
+      })).json).data
+      expect(appChanged.items.every(i => i.result === 'skipped')).toBe(true)
+      expect(env.liveCards.writes).toEqual([])
+
+      // All four leave the queue
+      const qAfter = tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live&wait=1')).json).data
+      expect(qAfter.cards).toEqual([])
+      expect(qAfter.topics).toEqual([])
+    } finally {
+      await env.close()
+    }
+  })
+
+  it('refuses placing without token, with only owner network login, or with stale read_at; token cannot accept, skip, or select', async () => {
+    const pkt = makeInventedPacket({
+      card_key: 'DEMO-920',
+      comment_marks: [{ id: 'c-1', at: '2026-12-27T10:00:00Z', hash: 'h-1' }],
+      evidence: [{
+        evidence_id: 'ev-1',
+        criterion_ids: ['AC-01'],
+        role: 'worker',
+        environment: 'isolated',
+        reported_by: 'worker:sample',
+        captured_at: '2026-12-27T10:02:00Z',
+        build_revision: 'rev-901',
+        source: { kind: 'jira_attachment', id: 'att-1', url: null },
+        access: { status: 'available', reason: null },
+        media: [],
+      }],
+    })
+    const env = await setupPlaceEnv([pkt])
+    try {
+      const validBody = {
+        card_key: 'DEMO-920',
+        read_at: '2026-12-27T10:10:00Z',
+        place: 'bulk',
+        topic: 'Auth',
+        line: 'Card works.',
+        destination: 'Done',
+      }
+
+      // 1. Without token
+      const noToken = await env.placeCall(validBody, { token: null })
+      expect(noToken.status).toBe(401)
+
+      // 2. With only owner network login + UI handshake (no bearer token)
+      const ownerOnly = await env.placeCall(validBody, { token: null, ownerHeaders: true })
+      expect(ownerOnly.status).toBe(401)
+
+      // 3. Wrong bearer token
+      const badToken = await env.placeCall(validBody, { token: 'wrong-token' })
+      expect(badToken.status).toBe(401)
+
+      // 4. Stale read_at (before comment at 10:00:00Z)
+      const staleRead = await env.placeCall({ ...validBody, read_at: '2026-12-27T09:55:00Z' })
+      expect(staleRead.status).toBe(409)
+      expect(tinsnipsErrorSchema.parse(staleRead.json).error.message).toMatch(/comment/i)
+
+      // 5. Card not in review
+      const missingCard = await env.placeCall({ ...validBody, card_key: 'DEMO-999' })
+      expect(missingCard.status).toBe(409)
+
+      // Place legitimately so we can verify token cannot read/select/accept/skip
+      expect((await env.placeCall(validBody)).status).toBe(200)
+      const bearerOnlyHeaders = {
+        Authorization: `Bearer ${env.token}`,
+        'Content-Type': 'application/json',
+        'X-Tinstar-UI': '1',
+      }
+      for (const [method, path, body] of [
+        ['GET', 'queue?scope=live'],
+        ['GET', 'card/DEMO-920?scope=live'],
+        ['POST', 'selection', { operation_id: 's1', scope: 'live', snapshot_id: 'snap-1', purpose: 'batch', items: [{ card_key: 'DEMO-920', packet_version: 'pkt-901-1', verdict_at: null, question: null }] }],
+        ['POST', 'approve', { operation_id: 'a1', selection_id: 'sel-1', confirmed: true }],
+        ['POST', 'skip', { operation_id: 'k1', scope: 'live', card_key: 'DEMO-920', review_cycle_id: 'rc-901-1', packet_version: 'pkt-901-1', path: 'later' }],
+      ] as const) {
+        const res = await fetch(env.base + path, {
+          method,
+          headers: bearerOnlyHeaders,
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        })
+        expect(res.status).toBe(403)
+        expect(tinsnipsErrorSchema.parse(await res.json()).error.code).toBe('OWNER_AUTH_REQUIRED')
+      }
+    } finally {
+      await env.close()
+    }
+  })
+
+  it('hides old results without placement while the check is off, and honors placed cards that old rules would turn back', async () => {
+    const pktOldAuto = makeInventedPacket({
+      card_key: 'DEMO-930',
+      review_cycle_id: 'rc-930-1',
+      packet_version: 'pkt-930-1',
+      recommendation: {
+        action: 'accept',
+        destination: 'Done',
+        eligible: true,
+        blockers: [],
+        remaining_question: null,
+        intent: 'Old auto result.',
+        unmet_criterion_ids: [],
+      },
+      findings: [
+        { criterion_id: 'AC-01', state: 'pass', basis: 'independent', verifier: 'inspector:old', checked_at: '2026-12-27T10:06:00Z', evidence_ids: ['ev-1'], note: 'Verified.' },
+      ],
+    })
+    // A card whose proof the old rules would turn back: no criteria (`plan: []`) and a worker fail finding, no second look
+    const pktOldWouldTurnBack = makeInventedPacket({
+      card_key: 'DEMO-931',
+      review_cycle_id: 'rc-931-1',
+      packet_version: 'pkt-931-1',
+      plan: [
+        {
+          criterion_id: 'no-criteria',
+          source_kind: 'placeholder',
+          outcome: { given: 'None', when: 'None', expect: 'None', fails_if: 'None' },
+          method: 'independent_check',
+          setup: { environment: 'isolated', role: 'tester', data: 'sample', equipment: 'none', steps: [] },
+          proof_required: 'None',
+          reviewer: 'inspector:sample',
+          owner_reserved: null,
+          release_checks: [],
+        },
+      ],
+      findings: [
+        { criterion_id: 'no-criteria', state: 'fail', basis: 'reported', verifier: null, checked_at: null, evidence_ids: [], note: 'Old rule would turn back.' },
+      ],
+      recommendation: {
+        action: 'return',
+        destination: 'Queued',
+        eligible: false,
+        blockers: ['Missing criteria'],
+        remaining_question: null,
+        intent: 'Return card.',
+        unmet_criterion_ids: ['no-criteria'],
+      },
+    })
+
+    const env = await setupPlaceEnv([pktOldAuto, pktOldWouldTurnBack])
+    try {
+      // Seed an old automatic result (without `placement`) for DEMO-930
+      const oldVerdict: ReviewerVerdictRef = {
+        review_cycle_id: pktOldAuto.review_cycle_id,
+        packet_version: pktOldAuto.packet_version,
+        logged_at: '2026-12-27T10:08:00Z',
+        recommendation: pktOldAuto.recommendation,
+      }
+      seedAutomaticResult(env.liveStore, pktOldAuto, oldVerdict, 'Legacy', 'Old auto line.')
+
+      // While intake is off, queue is empty and does not read DEMO-930
+      const qEmpty = tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live')).json).data
+      expect(qEmpty.cards).toEqual([])
+      expect(qEmpty.topics).toEqual([])
+      expect(env.readPackets).toEqual([])
+
+      // Old card is also hidden and un-approvable on /card
+      const oldCard = tinsnipsCardOkSchema.parse((await env.ownerCall('card/DEMO-930?scope=live')).json).data
+      expect(oldCard.verdict).toBeNull()
+      expect(oldCard.destination).toBeNull()
+      expect(oldCard.eligible).toBe(false)
+
+      // Now place DEMO-931 (which old rules would turn back due to no criteria + reported fail + no second look)
+      const placed = await env.placeCall({
+        card_key: 'DEMO-931',
+        read_at: '2026-12-27T10:10:00Z',
+        place: 'bulk',
+        topic: 'Judgment',
+        line: 'Agent verified the change directly.',
+        doubt: null,
+        destination: 'Done',
+      })
+      expect(placed.status).toBe(200)
+
+      const q = tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live')).json).data
+      expect(q.cards.map(c => c.card_key)).toEqual(['DEMO-931'])
+      expect(q.topics).toHaveLength(1)
+      expect(q.topics![0]!.cards[0]).toMatchObject({ card_key: 'DEMO-931', destination: 'Done' })
+
+      const sel = tinsnipsSelectionOkSchema.parse((await env.ownerCall('selection', {
+        operation_id: 'sel-931',
+        scope: 'live',
+        snapshot_id: q.snapshot_id,
+        purpose: 'topic',
+        items: [{
+          card_key: 'DEMO-931',
+          packet_version: pktOldWouldTurnBack.packet_version,
+          verdict_at: q.cards[0]!.verdict_at ?? null,
+          text_version: q.cards[0]!.text_version,
+          result_version: q.cards[0]!.result_version,
+          comment_marks: q.cards[0]!.comment_marks,
+          question: null,
+        }],
+      })).json).data
+      const app = tinsnipsOperationOkSchema.parse((await env.ownerCall('approve', {
+        operation_id: 'app-931',
+        selection_id: sel.selection_id,
+        confirmed: true,
+      })).json).data
+      expect(app.items[0]?.result).toBe('accepted')
+      expect(env.liveCards.writes).toEqual(['DEMO-931'])
+    } finally {
+      await env.close()
+    }
+  })
+
+  it('keeps full-length individual texts (400/400/300/300/600) and 30-word bulk lines intact', async () => {
+    const pktInd = makeInventedPacket({ card_key: 'DEMO-940', review_cycle_id: 'rc-940-1', packet_version: 'pkt-940-1' })
+    const pktBulk = makeInventedPacket({ card_key: 'DEMO-941', review_cycle_id: 'rc-941-1', packet_version: 'pkt-941-1' })
+    const env = await setupPlaceEnv([pktInd, pktBulk])
+    try {
+      const askedFor400 = 'A'.repeat(400)
+      const got400 = 'G'.repeat(400)
+      const lookingAt300 = 'L'.repeat(300)
+      const doubt300 = 'D'.repeat(300)
+      const more600 = 'M'.repeat(600)
+      const bulkLine30 = Array.from({ length: 30 }, (_, i) => `item${String(i + 1).padStart(2, '0')}`).join(' ')
+      expect(bulkLine30.length).toBeLessThanOrEqual(250)
+
+      expect((await env.placeCall({
+        card_key: 'DEMO-940',
+        read_at: '2026-12-27T10:10:00Z',
+        place: 'individual',
+        asked_for: askedFor400,
+        got: got400,
+        looking_at: lookingAt300,
+        doubt: doubt300,
+        more: more600,
+        destination: 'Done',
+      })).status).toBe(200)
+
+      expect((await env.placeCall({
+        card_key: 'DEMO-941',
+        read_at: '2026-12-27T10:10:00Z',
+        place: 'bulk',
+        topic: 'Long lines',
+        line: bulkLine30,
+        looking_at: null,
+        doubt: null,
+        destination: 'Done',
+      })).status).toBe(200)
+
+      const cardRes = tinsnipsCardOkSchema.parse((await env.ownerCall('card/DEMO-940?scope=live')).json).data
+      expect(cardRes.owner_note).toEqual({
+        asked_for: askedFor400,
+        got: got400,
+        looking_at: lookingAt300,
+        not_perfect: doubt300,
+        question: 'Accept this?',
+        more: more600,
+      })
+
+      const q = tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live')).json).data
+      expect(q.topics?.[0]?.cards[0]?.line).toBe(`${bulkLine30}.`)
+    } finally {
+      await env.close()
+    }
+  })
+})

@@ -3,14 +3,19 @@ import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { ZodError } from 'zod'
 import { ok, fail } from '../api/envelope'
-import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsQueueQuerySchema, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
+import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsPlaceAnswerSchema, tinsnipsPlaceRequestSchema, tinsnipsQueueQuerySchema, type TinsnipsHold, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
+import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders } from './identity'
+import { authorizeMcpBearer, installToken } from '../reconciliation/mcp'
+import { log } from '../logger'
 import { faultLine, TinsnipsNotFoundError, TinsnipsReadError } from './errors'
-import { cardHasReadyClip, clipResult, playbackMedia, resolveCardTarget } from './queue'
+import { cardHasReadyClip, cardHold, clipResult, isCardReadComplete, playbackMedia, resolveCardTarget } from './queue'
+import { textVersion } from './savedInput'
+import { hasAllComments } from './topics'
 import type { CardSource } from './source'
 import { IsolatedSource } from './isolated'
 import { CardKeeper, SnapshotKeeper, prioritizeWarmCards } from './snapshot'
-import { TinsnipsStore } from './store'
+import { intakeVersionKey, TinsnipsStore } from './store'
 import { loadTinsnipsConfig, loadTinsnipsConfigSync, liveActionAllowed } from './config'
 import type { TestIdentity } from './config'
 import { IntakeWorker, type IntakeWorkerOptions } from './intake'
@@ -183,6 +188,12 @@ export class TinsnipsApi {
     const headers = tinsnipsHeaders(req)
     if (!originAllowed(req)) return fail(res, 'FORBIDDEN', 'Origin not allowed', { headers })
     if (req.method === 'OPTIONS') { res.writeHead(204, headers); res.end(); return true }
+    if (url.pathname === `${BASE}/place`) {
+      if (req.method !== 'POST') return fail(res, 'BAD_REQUEST', 'Use POST', { headers, status: 405 })
+      const token = (() => { try { return installToken(this.root ?? getConfigRoot()) } catch { return null } })()
+      if (!authorizeMcpBearer(req, res, token, headers)) return true
+      return await this.handlePlace(req, res, headers)
+    }
     const owner = await authorizeTinsnipsOwner(req, this.root)
     if (!owner) return fail(res, 'OWNER_AUTH_REQUIRED', 'Authorized tailnet owner required for TinSnips', { headers })
     const mediaMatch = url.pathname.match(/^\/api\/tinsnips\/media\/([^/]+)\/([^/]+)$/)
@@ -412,5 +423,129 @@ export class TinsnipsApi {
       if (!res.destroyed) console.error('TinSnips could not answer', responseKey ?? url.pathname, faultLine(error))
       return fail(res, 'BACKEND_UNAVAILABLE', 'The card could not be read.', { headers })
     }
+  }
+
+  private async handlePlace(req: IncomingMessage, res: ServerResponse, headers: Record<string, string>): Promise<boolean> {
+    let rawBody: unknown
+    try {
+      rawBody = JSON.parse(await readBody(req))
+    } catch {
+      return fail(res, 'BAD_REQUEST', 'The request is not valid', { headers })
+    }
+    const parsed = tinsnipsPlaceRequestSchema.safeParse(rawBody)
+    if (!parsed.success) {
+      return fail(res, 'BAD_REQUEST', parsed.error.issues[0]?.message ?? 'The request is not valid', { headers })
+    }
+    const data = parsed.data
+    const rawCaller = req.headers['x-tinstar-caller']
+    const caller = typeof rawCaller === 'string' && rawCaller.trim() ? rawCaller.trim().slice(0, 128) : 'MCP Client'
+    const loggedAt = new Date().toISOString()
+
+    if (data.place === 'off') {
+      this.actions.scopes.live.store.removePlacement(data.card_key)
+      this.cards.live.drop([data.card_key])
+      this.snapshots.live.dropList('live', [data.card_key])
+      log.info('tinsnips', 'placement', { card_key: data.card_key, place: 'off', caller, logged_at: loggedAt })
+      return ok(res, tinsnipsPlaceAnswerSchema.parse({ card_key: data.card_key, place: 'off', logged_at: loggedAt }), { headers })
+    }
+
+    const target = await resolveCardTarget(this.liveSource, data.card_key).catch(() => undefined)
+    if (target === undefined) {
+      return fail(res, 'BACKEND_UNAVAILABLE', 'The card could not be read completely.', { headers })
+    }
+    if (!target) {
+      const listed = await this.liveSource.listReviewCards().catch(() => null)
+      if (!listed || !listed.complete) {
+        return fail(res, 'BACKEND_UNAVAILABLE', 'The card could not be read completely.', { headers })
+      }
+      return fail(res, 'CONFLICT', 'Card is not in review.', { headers })
+    }
+
+    let packet: ReviewPacket
+    let ownHold: TinsnipsHold | null | undefined
+    try {
+      packet = await this.liveSource.readPacket(target)
+      ownHold = await this.liveSource.readHold?.(target)
+    } catch {
+      return fail(res, 'BACKEND_UNAVAILABLE', 'The card could not be read completely.', { headers })
+    }
+    const hold = cardHold(packet, ownHold)
+    if (hold?.kind === 'other' && /left review/i.test(hold.text)) {
+      return fail(res, 'CONFLICT', 'Card is not in review.', { headers })
+    }
+    if (!isCardReadComplete(packet, hold) || !hasAllComments(packet)) {
+      return fail(res, 'BAD_REQUEST', 'The card could not be read completely.', { headers })
+    }
+
+    const readAtMs = Date.parse(data.read_at!)
+    const packetExt = packet as ReviewPacket & { card_updated_at?: string }
+    const newerComment = (packet.comment_marks ?? []).some(mark => Date.parse(mark.at) > readAtMs)
+    const targetLastEdited = (target as { lastEdited?: string | null }).lastEdited
+    const newerChange = Boolean(
+      (targetLastEdited && Date.parse(targetLastEdited) > readAtMs)
+      || (packetExt.card_updated_at && Date.parse(packetExt.card_updated_at) > readAtMs)
+      || (packet.submitted_at && Date.parse(packet.submitted_at) > readAtMs)
+      || packet.evidence.some(item => Date.parse(item.captured_at) > readAtMs),
+    )
+    if (newerComment || newerChange) {
+      return fail(res, 'CONFLICT', newerComment ? 'The card has a comment newer than read_at.' : 'The card changed after read_at.', { headers })
+    }
+
+    const line = data.line ? data.line.replace(/\s+/g, ' ').trim() : undefined
+    const verdict: ReviewerVerdictRef & Record<string, unknown> = {
+      review_cycle_id: packet.review_cycle_id,
+      packet_version: packet.packet_version,
+      text_version: textVersion(packet),
+      comments_read: packet.comment_marks ?? [],
+      logged_at: loggedAt,
+      model: caller,
+      ...(data.topic ? { topic: data.topic } : {}),
+      ...(line ? { line } : {}),
+      owner_note: {
+        asked_for: data.asked_for ?? null,
+        got: data.got ?? null,
+        looking_at: data.looking_at ?? null,
+        not_perfect: data.doubt ?? null,
+        question: 'Accept this?',
+        more: data.more ?? null,
+      },
+      recommendation: {
+        action: 'accept',
+        destination: data.destination!,
+        eligible: data.place === 'bulk',
+        blockers: [],
+        remaining_question: null,
+        intent: line ?? data.got ?? packet.card_title,
+        unmet_criterion_ids: [],
+      },
+      plan: [],
+      findings: [],
+      placement: { place: data.place, doubt: data.doubt ?? null },
+    }
+    const saved = this.actions.scopes.live.store.completeIntakeResult({
+      versionKey: intakeVersionKey(packet),
+      packet,
+      verdict,
+      secondLook: null,
+      inspectorTokens: null,
+      nowIso: loggedAt,
+    })
+    if (!saved) {
+      return fail(res, 'CONFLICT', 'The card changed while placing it.', { headers })
+    }
+    this.cards.live.drop([data.card_key])
+    this.snapshots.live.dropList('live', [data.card_key])
+    log.info('tinsnips', 'placement', {
+      card_key: data.card_key,
+      place: data.place,
+      destination: data.destination,
+      caller,
+      logged_at: loggedAt,
+    })
+    return ok(res, tinsnipsPlaceAnswerSchema.parse({
+      card_key: data.card_key,
+      place: data.place,
+      logged_at: loggedAt,
+    }), { headers })
   }
 }

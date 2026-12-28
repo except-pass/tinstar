@@ -192,6 +192,84 @@ export function secondLookPassed(
 export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
   const { packet, hold, verdict, secondLook, skip, snipState } = input
 
+  const notes = packet?.coverage_notes as { attachments_status?: string; comments_complete?: boolean } | undefined
+  const inaccessibleAttachment = packet?.evidence.some(item => item.source.kind === 'jira_attachment' && item.access.status !== 'available')
+  const packetReadable = Boolean(
+    packet
+    && input.readStatus === 'found'
+    && packet.read_failed !== true
+    && hold?.kind !== 'unreadable'
+    && input.readComplete
+    && (notes?.attachments_status === undefined || notes.attachments_status === 'available')
+    && !inaccessibleAttachment,
+  )
+
+  const verdictExt = (verdict ?? {}) as ReviewerVerdictRef & {
+    topic?: string
+    line?: string
+    card_kind?: 'visual' | 'hard' | 'simple'
+    open_question?: string | null
+    model_draft?: { question_for?: unknown; needs_release?: boolean }
+    doubt?: boolean
+    placement?: { place: 'individual' | 'bulk'; doubt?: string | null }
+  }
+
+  const holdBlocking = Boolean(hold && hold.kind !== 'decision' && hold.kind !== 'unreadable')
+
+  if (verdictExt.placement && (verdictExt.placement.place === 'individual' || verdictExt.placement.place === 'bulk')) {
+    if (holdBlocking) {
+      return {
+        bucket: 'follow_up', eligible: false, destination: null,
+        followUp: { kind: 'hold', reason: oneSentence(hold?.text, 'The card is on hold and cannot move yet.') },
+      }
+    }
+    if (snipState === 'preparing') return { bucket: 'preparing', eligible: false, destination: null, followUp: null }
+    if (skip?.path === 'later') return { bucket: 'skipped', eligible: false, destination: null, followUp: null }
+    if (!packetReadable || !packet) {
+      return {
+        bucket: 'follow_up', eligible: false, destination: null,
+        followUp: { kind: 'unreadable', reason: oneSentence(hold?.text, 'The card or its proof files could not be read completely.') },
+      }
+    }
+    if (!hasAllComments(packet)) {
+      return {
+        bucket: 'follow_up', eligible: false, destination: null,
+        followUp: { kind: 'comments_cut', reason: 'Comment history was cut off before every comment could be read.' },
+      }
+    }
+    if (!verdict || reviewerVerdictCurrency(packet, verdict) !== 'current' || textChanged(packet, verdict) || commentAddedSince(packet, verdict)) {
+      return {
+        bucket: 'follow_up', eligible: false, destination: null,
+        followUp: { kind: 'missing_proof', reason: 'The card changed after review and needs a current check.' },
+      }
+    }
+    const destination = approvalDestination(verdict?.recommendation.destination) as 'Done' | 'Waiting for Prod Release' | null
+    if (!destination) {
+      return {
+        bucket: 'follow_up', eligible: false, destination: null,
+        followUp: { kind: 'missing_proof', reason: 'The placement is missing a destination.' },
+      }
+    }
+    if (verdictExt.placement.place === 'bulk' && snipState !== 'ready' && snipState !== 'fallback' && !input.priorSnipRequested) {
+      const topic = verdictExt.topic?.trim()
+      const rawLine = verdictExt.line?.replace(/\s+/g, ' ').trim() ?? ''
+      if (topic && rawLine) {
+        const line = /[.!?]$/.test(rawLine) ? rawLine : `${rawLine}.`
+        return { bucket: 'bulk', eligible: true, destination, topic, line, followUp: null }
+      }
+    }
+    return {
+      bucket: 'individual',
+      eligible: false,
+      destination,
+      ownerQuestion: null,
+      openText: verdictExt.placement.doubt ?? null,
+      reason: oneSentence(verdict?.recommendation.intent, packet.card_title),
+      secondLookRemark: null,
+      followUp: null,
+    }
+  }
+
   const own = packet?.plan.filter(isOwnCriterion) ?? []
   if (packet && !packet.read_failed && !own.length) {
     return { bucket: 'follow_up', eligible: false, destination: null, followUp: NO_CRITERIA_FOLLOW_UP }
@@ -206,17 +284,6 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
     }
   }
 
-  const notes = packet?.coverage_notes as { attachments_status?: string; comments_complete?: boolean } | undefined
-  const inaccessibleAttachment = packet?.evidence.some(item => item.source.kind === 'jira_attachment' && item.access.status !== 'available')
-  const packetReadable = Boolean(
-    packet
-    && input.readStatus === 'found'
-    && packet.read_failed !== true
-    && hold?.kind !== 'unreadable'
-    && input.readComplete
-    && (notes?.attachments_status === undefined || notes.attachments_status === 'available')
-    && !inaccessibleAttachment,
-  )
   const packetCurrent = Boolean(
     packetReadable
     && packet
@@ -226,17 +293,6 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
     && !textChanged(packet, verdict)
     && !commentAddedSince(packet, verdict),
   )
-
-  const verdictExt = (verdict ?? {}) as ReviewerVerdictRef & {
-    topic?: string
-    line?: string
-    card_kind?: 'visual' | 'hard' | 'simple'
-    open_question?: string | null
-    model_draft?: { question_for?: unknown; needs_release?: boolean }
-    doubt?: boolean
-  }
-
-  const holdBlocking = Boolean(hold && hold.kind !== 'decision' && hold.kind !== 'unreadable')
   const decision = reviewDecision(verdict, own)
   const ownerQuestionText = decision?.question ?? (hold?.kind === 'decision' ? hold.text : verdictExt.open_question ?? verdict?.recommendation.remaining_question ?? null)
   const withQuestionSuffix = (reason: string) => {

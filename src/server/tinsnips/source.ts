@@ -217,10 +217,14 @@ export class JiraCardSource implements CardSource {
 
   async readPacket(target: InspectorCardTarget): Promise<ReviewPacket> {
     let text_version: string | undefined
+    let card_updated_at: string | undefined
     const packet = await this.reader.readCard(target.id, { readAttachmentPreviews: true, trustIndependentComments: false,
-      onCard: card => { text_version = textHash({ name: card.title, description: card.description, status: card.status }) } })
+      onCard: card => {
+        text_version = textHash({ name: card.title, description: card.description, status: card.status })
+        card_updated_at = card.updated_at
+      } })
     if (packet.card_key !== target.key) throw new Error('Card identity changed')
-    return { ...packet, text_version }
+    return { ...packet, text_version, ...(card_updated_at ? { card_updated_at } : {}) }
   }
 
   async readFacts(target: InspectorCardTarget): Promise<CardFacts> {

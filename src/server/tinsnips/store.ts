@@ -109,6 +109,13 @@ export function commentsMarksHash(packet: ReviewPacket): string {
 const INTAKE_VERSION = 'explicit:'
 export const isCurrentIntakeVersion = (key: string) => key.startsWith(INTAKE_VERSION)
 
+export function hasPlacement(verdict: unknown): boolean {
+  const place = verdict && typeof verdict === 'object'
+    ? (verdict as { placement?: { place?: unknown } }).placement?.place
+    : undefined
+  return place === 'individual' || place === 'bulk'
+}
+
 export function intakeVersionKey(packet: ReviewPacket): string {
   return INTAKE_VERSION + createHash('sha256').update(JSON.stringify([
     packet.card_key,
@@ -746,6 +753,35 @@ export class TinsnipsStore {
 
   intakeVerdictForPacket(packet: ReviewPacket): IntakeVerdictRecord | null {
     return this.intakeVerdict(intakeVersionKey(packet))
+  }
+
+  placedCardKeys(): string[] {
+    const rows = this.db.prepare(`
+      SELECT card_key, json_extract(verdict_json, '$.placement.place') AS place
+      FROM intake_verdicts
+      WHERE version_key LIKE 'explicit:%'
+      ORDER BY logged_at DESC, rowid DESC
+    `).all() as Array<{ card_key: string; place: string | null }>
+    const seen = new Set<string>()
+    const keys: string[] = []
+    for (const row of rows) {
+      if (seen.has(row.card_key)) continue
+      seen.add(row.card_key)
+      if (row.place === 'individual' || row.place === 'bulk') keys.push(row.card_key)
+    }
+    return keys
+  }
+
+  removePlacement(cardKey: string): number {
+    const a = this.db.prepare(`
+      DELETE FROM intake_verdicts
+      WHERE card_key = ? AND json_extract(verdict_json, '$.placement') IS NOT NULL
+    `).run(cardKey)
+    const b = this.db.prepare(`
+      DELETE FROM verdicts
+      WHERE card_key = ? AND json_extract(payload, '$.placement') IS NOT NULL
+    `).run(cardKey)
+    return Number(a.changes) + Number(b.changes)
   }
 
   completedIntakeTopics(): string[] {

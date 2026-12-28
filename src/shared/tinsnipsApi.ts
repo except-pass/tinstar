@@ -642,6 +642,77 @@ export const tinsnipsOperationOkSchema = tinsnipsOkSchema(tinsnipsOperationAnswe
 export const tinsnipsReelOkSchema = tinsnipsOkSchema(tinsnipsReelAnswerSchema)
 export const tinsnipsSnipOkSchema = tinsnipsOkSchema(tinsnipsSnipAnswerSchema)
 
+export const tinsnipsPlaceSchema = z.enum(['individual', 'bulk', 'off'])
+export type TinsnipsPlace = z.infer<typeof tinsnipsPlaceSchema>
+
+export const tinsnipsDestinationSchema = z.enum(['Done', 'Waiting for Prod Release'])
+export type TinsnipsDestination = z.infer<typeof tinsnipsDestinationSchema>
+
+const blankToNull = <T extends z.ZodTypeAny>(schema: T) =>
+  z.preprocess(value => (typeof value === 'string' && !value.trim() ? null : value), schema.nullable().optional().default(null))
+
+export const tinsnipsPlaceRequestSchema = z.object({
+  card_key: shortLabel,
+  read_at: blankToNull(isoDateTime),
+  place: tinsnipsPlaceSchema,
+  topic: blankToNull(shortLabel),
+  line: blankToNull(nonEmptyText),
+  asked_for: blankToNull(nonEmptyText),
+  got: blankToNull(nonEmptyText),
+  looking_at: blankToNull(nonEmptyText),
+  doubt: blankToNull(nonEmptyText),
+  more: blankToNull(nonEmptyText),
+  destination: blankToNull(tinsnipsDestinationSchema),
+}).passthrough().superRefine((val, ctx) => {
+  if (val.place === 'off') return
+  if (!val.read_at) ctx.addIssue({ code: 'custom', path: ['read_at'], message: 'read_at is required.' })
+  if (!val.destination) ctx.addIssue({ code: 'custom', path: ['destination'], message: 'destination is required.' })
+  if (val.asked_for && val.asked_for.length > 400) {
+    ctx.addIssue({ code: 'custom', path: ['asked_for'], message: 'asked_for must be at most 400 characters.' })
+  }
+  if (val.got && val.got.length > 400) {
+    ctx.addIssue({ code: 'custom', path: ['got'], message: 'got must be at most 400 characters.' })
+  }
+  if (val.looking_at && val.looking_at.length > 300) {
+    ctx.addIssue({ code: 'custom', path: ['looking_at'], message: 'looking_at must be at most 300 characters.' })
+  }
+  if (val.doubt && val.doubt.length > 300) {
+    ctx.addIssue({ code: 'custom', path: ['doubt'], message: 'doubt must be at most 300 characters.' })
+  }
+  if (val.place === 'bulk') {
+    if (val.doubt) {
+      ctx.addIssue({ code: 'custom', path: ['doubt'], message: 'A bulk card cannot have a doubt; place it in individual instead.' })
+    }
+    if (val.looking_at) {
+      ctx.addIssue({ code: 'custom', path: ['looking_at'], message: 'looking_at must be null for bulk.' })
+    }
+    if (!val.topic) ctx.addIssue({ code: 'custom', path: ['topic'], message: 'topic is required for bulk.' })
+    if (!val.line) ctx.addIssue({ code: 'custom', path: ['line'], message: 'line is required for bulk.' })
+    else {
+      if (val.line.length > 250) {
+        ctx.addIssue({ code: 'custom', path: ['line'], message: 'line must be at most 250 characters.' })
+      }
+      if (val.line.replace(/\s+/g, ' ').trim().split(' ').filter(Boolean).length > 30) {
+        ctx.addIssue({ code: 'custom', path: ['line'], message: 'line must be at most 30 words.' })
+      }
+    }
+  } else {
+    if (!val.asked_for) ctx.addIssue({ code: 'custom', path: ['asked_for'], message: 'asked_for is required for individual.' })
+    if (!val.got) ctx.addIssue({ code: 'custom', path: ['got'], message: 'got is required for individual.' })
+    if (!val.looking_at) ctx.addIssue({ code: 'custom', path: ['looking_at'], message: 'looking_at is required for individual.' })
+    if (!val.more) ctx.addIssue({ code: 'custom', path: ['more'], message: 'more is required for individual.' })
+  }
+})
+export type TinsnipsPlaceRequest = z.infer<typeof tinsnipsPlaceRequestSchema>
+
+export const tinsnipsPlaceAnswerSchema = z.object({
+  card_key: shortLabel,
+  place: tinsnipsPlaceSchema,
+  logged_at: isoDateTime,
+}).passthrough()
+export type TinsnipsPlaceAnswer = z.infer<typeof tinsnipsPlaceAnswerSchema>
+export const tinsnipsPlaceOkSchema = tinsnipsOkSchema(tinsnipsPlaceAnswerSchema)
+
 export const tinsnipsTokenCountsSchema = z.object({
   input: z.number().int().min(0),
   output: z.number().int().min(0),
