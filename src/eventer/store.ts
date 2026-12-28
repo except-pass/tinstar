@@ -1063,6 +1063,7 @@ export interface ActivePathModel {
   missUncertain: boolean
   headline: string
   outcomeLabel: string
+  timedOut?: boolean
   outcomeTone: 'hot' | 'mid' | 'blue' | 'dim' | 'err'
 }
 
@@ -1110,21 +1111,36 @@ export function deliveryCardRef(state: EventerMonitorState, delivery: EventerDel
   return delivery.card_key ?? binding?.card_key ?? delivery.card_id
 }
 
-function isMatchedOrPartial(outcome: EventerListenerOutcome): boolean {
-  return outcome.result === 'matched' || outcome.result === 'partial'
+const TIME_RAN_OUT = 'time ran out'
+
+function routeLabel(origin: string, destination: string, timedOut: boolean) {
+  return `${timedOut ? TIME_RAN_OUT + ' · ' : ''}${origin} → ${destination}`
 }
 
-export function resolveOutcome(state: EventerMonitorState, entry: EventerHistoryEntry, outcome: EventerListenerOutcome) {
+function entryRoutes(state: EventerMonitorState, entry: EventerHistoryEntry) {
+  const deliveries = entryDeliveriesFor(state, entry)
+  const routes = entry.outcomes.map(outcome => resolveOutcome(state, entry, outcome, deliveries))
+    .filter(route => route.routed)
+  return { routes, deliveries, timedOut: routes.some(route => route.delivery?.cause === 'timeout') }
+}
+
+export function resolveOutcome(
+  state: EventerMonitorState,
+  entry: EventerHistoryEntry,
+  outcome: EventerListenerOutcome,
+  deliveries = entryDeliveriesFor(state, entry),
+) {
   const listener = resolveListenerForOutcome(state, outcome.listener_id, outcome.listener_revision)
   const binding = listener?.card_binding
-  if (!isMatchedOrPartial(outcome)) {
-    return { outcome, listener, cardKey: outcome.card_key ?? binding?.card_key, card: null, delivery: undefined }
-  }
-  const delivery = outcome.delivery_id ? state.deliveries[outcome.delivery_id] : entryDeliveriesFor(state, entry)
+  const delivery = outcome.delivery_id ? state.deliveries[outcome.delivery_id] : deliveries
     .find(d => d.listener_id === outcome.listener_id && d.listener_revision === outcome.listener_revision)
+  const routed = outcome.result === 'matched' || outcome.result === 'partial' || delivery?.cause === 'timeout'
+  if (!routed) {
+    return { routed, outcome, listener, cardKey: outcome.card_key ?? binding?.card_key, card: null, delivery: undefined }
+  }
   const card = resolveCardByKeyOrId(state.cards, outcome.card_key ?? delivery?.card_id ?? delivery?.card_key ?? binding?.card_id ?? null)
   const cardKey = outcome.card_key ?? delivery?.card_key ?? binding?.card_key ?? card?.card_key ?? delivery?.card_id
-  return { outcome, delivery, listener, card, cardKey }
+  return { routed, outcome, delivery, listener, card, cardKey }
 }
 
 function evaluationLabel(entry: EventerHistoryEntry): string {
@@ -1339,7 +1355,7 @@ export function deriveActivePathAtProgress(activePath: ActivePathModel, progress
   if (progressSeconds < 1 || activePath.activeEdges.length === 0) {
     stageStatusText = 'Incoming'
   } else if (progressSeconds < 2) {
-    stageStatusText = 'Listener matched'
+    stageStatusText = activePath.timedOut ? TIME_RAN_OUT : 'Listener matched'
   } else {
     stageStatusText = 'Card reached'
   }
@@ -1733,9 +1749,9 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
 
   const uncertain = selectedEvent.evaluation_status !== 'complete'
 
-  const matchedOrPartial = selectedEvent.outcomes.filter(isMatchedOrPartial)
+  const { routes, timedOut } = entryRoutes(state, selectedEvent)
 
-  if (matchedOrPartial.length === 0) {
+  if (routes.length === 0) {
     return {
       entry: selectedEvent,
       isReplay,
@@ -1757,7 +1773,7 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
   const partialCards = new Set<string>()
   const reachedTargets = new Set<string>()
 
-  for (const outcome of matchedOrPartial) {
+  for (const { outcome, delivery, card, cardKey } of routes) {
     const isPartial = outcome.result === 'partial'
     const liKey = listenerNodeKey(outcome.listener_id)
     if (isPartial) halfKeys.push(liKey)
@@ -1772,7 +1788,6 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
       active: true,
     })
 
-    const { delivery, card, cardKey } = resolveOutcome(state, selectedEvent, outcome)
     if (cardKey) {
       if (isPartial) partialCards.add(cardKey)
       else matchedCards.add(cardKey)
@@ -1816,7 +1831,7 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
     outcomeTone = 'mid'
   } else if (reachedTargets.size > 0) {
     const cardsLabel = matchedCards.size > 0 ? [...matchedCards].join(', ') : 'Direct'
-    outcomeLabel = `${cardsLabel} → ${[...reachedTargets].join(', ')}`
+    outcomeLabel = routeLabel(cardsLabel, [...reachedTargets].join(', '), timedOut)
     outcomeTone = 'hot'
   } else {
     outcomeLabel = `${[...matchedCards].join(', ') || 'Listener'} matched`
@@ -1835,6 +1850,7 @@ export function deriveActivePath(state: EventerMonitorState): ActivePathModel {
     missGroupId: null,
     missUncertain: false,
     headline: eventDisplaySummary(evt),
+    timedOut,
     outcomeLabel: uncertain ? `${outcomeLabel} · ${evaluationLabel(selectedEvent)}` : outcomeLabel,
     outcomeTone: uncertain ? 'blue' : outcomeTone,
   }
@@ -1848,40 +1864,43 @@ export function formatEntryVerdict(
     const text = entry.gap?.reason.replaceAll('_', ' ') ?? 'Coverage gap'
     return { text, routePart: text, statusPart: null, tone: 'err' }
   }
-  if (entry.evaluation_status === 'complete') return routeVerdict(entry, state)
+  const routing = entryRoutes(state, entry)
+  if (entry.evaluation_status === 'complete') return routeVerdict(entry, state, routing)
   const label = evaluationLabel(entry)
-  if (!entry.outcomes.some(isMatchedOrPartial)) {
+  if (!routing.routes.length) {
     return { text: label, routePart: label, statusPart: null, tone: 'blue' }
   }
-  const route = routeVerdict(entry, state)
+  const route = routeVerdict(entry, state, routing)
   return { ...route, text: `${route.text} · ${label}`, statusPart: `${route.statusPart ?? ''} · ${label}`.trim(), tone: 'blue' }
 }
 
 type EntryVerdict = { text: string; routePart: string; statusPart: string | null; tone: 'hot' | 'mid' | 'blue' | 'none' | 'err' }
 
-function routeVerdict(entry: EventerHistoryEntry, state: EventerMonitorState): EntryVerdict {
-  if (entry.outcome_summary === 'no_match') {
+function routeVerdict(
+  entry: EventerHistoryEntry,
+  state: EventerMonitorState,
+  { routes, deliveries: entryDeliveries, timedOut }: ReturnType<typeof entryRoutes>,
+): EntryVerdict {
+  if (entry.outcome_summary === 'no_match' && !timedOut) {
     return { text: 'No match', routePart: 'No match', statusPart: null, tone: 'none' }
   }
 
-  const matched = entry.outcomes.filter(o => o.result === 'matched')
-  const partial = entry.outcomes.filter(o => o.result === 'partial')
-  const entryDeliveries = entryDeliveriesFor(state, entry)
-  const cardKey = (outcome: EventerListenerOutcome) => resolveOutcome(state, entry, outcome).cardKey
+  const matched = routes.filter(r => r.outcome.result === 'matched')
+  const partial = routes.filter(r => r.outcome.result === 'partial')
 
   if (partial.length > 0 && matched.length > 0) {
-    const hitCards = matched.map(o => cardKey(o) ?? 'direct').join(', ')
-    const heldCards = partial.map(o => cardKey(o) ?? 'gate').join(', ')
+    const hitCards = matched.map(o => o.cardKey ?? 'direct').join(', ')
+    const heldCards = partial.map(o => o.cardKey ?? 'gate').join(', ')
     const routePart = `${hitCards} matched · ${heldCards}`
     return { text: `${routePart} held`, routePart, statusPart: 'held', tone: 'mid' }
   }
   if (partial.length > 0) {
-    const routePart = partial.map(o => cardKey(o) ?? 'gate').join(', ')
+    const routePart = partial.map(o => o.cardKey ?? 'gate').join(', ')
     return { text: `${routePart} partial`, routePart, statusPart: 'partial', tone: 'mid' }
   }
 
   const targets = [...new Set(entryDeliveries.map(d => d.recipient.display_name))]
-  const cards = [...new Set(matched.map(cardKey).filter((k): k is string => !!k))]
+  const cards = [...new Set(routes.map(r => r.cardKey).filter((k): k is string => !!k))]
   if (!cards.length) {
     for (const delivery of entryDeliveries) {
       const key = deliveryCardRef(state, delivery)
@@ -1890,7 +1909,7 @@ function routeVerdict(entry: EventerHistoryEntry, state: EventerMonitorState): E
   }
   const prefix = cards.length > 0 ? cards.join(', ') : 'Direct'
   const dest = targets.length > 0 ? targets.join(', ') : 'matched'
-  const routePart = `${prefix} → ${dest}`
+  const routePart = routeLabel(prefix, dest, timedOut)
 
   if (entryDeliveries.some(d => d.status === 'parked')) {
     return { text: `${routePart} · parked`, routePart, statusPart: '· parked', tone: 'err' }

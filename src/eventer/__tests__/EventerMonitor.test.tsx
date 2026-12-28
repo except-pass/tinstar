@@ -1575,6 +1575,30 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     expect(within(container.querySelector('.ev-detail') as HTMLElement).getByText(`evt-published-state · ${rawType}:fixture`)).toBeInTheDocument()
   })
 
+  it.each(['no_match', 'unknown'] as const)('shows the receiver for a %s timeout in the picture and log', result => {
+    const base = bundle.snapshot.recent_history[1]!
+    if (base.event?.kind !== 'fact') throw new Error('Expected a fact in the replay fixture')
+    const delivery = { ...bundle.snapshot.deliveries[0]!, cause: 'timeout' as const, match_event_id: null }
+    const snapshot: EventerSnapshot = {
+      ...bundle.snapshot,
+      deliveries: [delivery],
+      recent_history: [{
+        ...base,
+        event: { ...base.event, source_id: 'eventer:timer', family: 'timer', event_type: 'timer.deadline_missed', summary: 'Deploy deadline' },
+        evaluation_status: result === 'unknown' ? 'partial_coverage' : 'complete',
+        outcome_summary: result,
+        outcomes: [{ ...base.outcomes[0]!, result, reason: 'Deadline passed', satisfied_parts: [] }],
+      }],
+    }
+    const { container } = render(<StaticEventerMonitor snapshot={snapshot} />)
+    for (const selector of ['.ev-ev-route', '.ev-verdict']) {
+      const label = container.querySelector(selector)?.textContent
+      expect(label).toContain('time ran out')
+      expect(label).toContain(delivery.recipient.display_name)
+      expect(label).not.toMatch(/match/i)
+    }
+  })
+
   it('shows a due reminder in the picture (event, listener, card, receiver) and in the log with time, label and receiver', () => {
     const dueAt = '2026-10-15T14:04:30.000Z'
     const observedAt = '2026-10-15T14:04:31.000Z'

@@ -928,6 +928,38 @@ describe('EventerMonitor pure store', () => {
     expect(summary).toBe(`Release status is not available since ${localTime}`)
   })
 
+  it.each(['no_match', 'unknown'] as const)('routes a notified %s timeout without reporting a match', result => {
+    const base = makeEntry(7, true)
+    const delivery = { ...bundle.snapshot.deliveries[0]!, cause: 'timeout' as const, match_event_id: null }
+    const entry: EventerHistoryEntry = {
+      ...base,
+      evaluation_status: result === 'unknown' ? 'partial_coverage' : 'complete',
+      outcome_summary: result,
+      outcomes: [{
+        ...base.outcomes[0]!,
+        result,
+        reason: 'Deadline passed',
+        satisfied_parts: [],
+        delivery_id: result === 'unknown' ? delivery.delivery_id : null,
+      }],
+      delivery_ids: result === 'unknown' ? [] : [delivery.delivery_id],
+    }
+    const state = { ...initial, history: [entry], deliveries: { [delivery.delivery_id]: delivery } }
+    const path = deriveActivePath(state)
+    expect(path.hitKeys).toContain(targetNodeKey(delivery.recipient.target_id))
+    expect(deriveActivePathAtProgress(path, 1.5).stageStatusText).toBe('time ran out')
+    for (const label of [path.outcomeLabel, formatEntryVerdict(entry, state).text]) {
+      expect(label).toContain('time ran out')
+      expect(label).toContain(delivery.recipient.display_name)
+      expect(label).not.toMatch(/match/i)
+      if (result === 'unknown') expect(label).toContain('partial coverage')
+    }
+    const silent = { ...state, deliveries: {} }
+    const expected = result === 'unknown' ? 'partial coverage' : 'No match'
+    expect(deriveActivePath(silent).outcomeLabel).toBe(expected)
+    expect(formatEntryVerdict(entry, silent).text).toBe(expected)
+  })
+
   it('turns a reminder history entry into a log line with receiver and a drawn route', () => {
     const dueAt = '2026-10-15T14:06:00.000Z'
     const observedAt = '2026-10-15T14:06:01.000Z'
