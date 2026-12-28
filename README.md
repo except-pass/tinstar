@@ -41,7 +41,7 @@ Open [TinSnips](docs/features/review-packet.md#private-tinsnips-review) at `/tin
 
 - **Bulk** opens the first topic with its cards checked. Untick any you want to review separately. One tap on **Accept N cards** confirms just the checked cards and opens the next topic while the decision saves. Unchecked cards move to Individual when you accept.
 - **Individual** shows the agent’s note even without a clip. For cards placed here, read **You asked**, **You got**, **You are looking at**, any **Doubt**, then **Accept this?** Expand **more** for evidence. **Accept card** moves on immediately. **Skip** puts the card at the end of Individual. **Send Back** requires a written reason.
-- **Preparing** tracks clip requests. Tap **Make Snip** to take a card out of Bulk and request a narrated clip. The request survives a reload. When the clip is ready, the card moves to Individual.
+- **Preparing** tracks clip requests. Tap **Make Snip** to take a card out of Bulk and request a narrated clip. The request survives a reload. With automatic clips, the card moves to Individual when the clip is ready. When the review team makes clips manually, the card shows an estimated ready time in your time zone. If the estimate passes, the card stays in Preparing with a delay notice. When the team places it again, look in Individual for the updated note and any clip.
 
 **Saving** means a decision is still pending, even after the last card. TinSnips keeps **Accept** taps in your browser, including offline. If you close the page, reopen it in the same browser on the same device. When online, TinSnips checks what reached the server and sends any missing Accepts. If asked, keep the page open until the decision saves.
 
