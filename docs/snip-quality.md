@@ -1,6 +1,6 @@
 # Snip revisions and quality
 
-Open **Snip quality** from the review queue. Expand **Remake history** to find a request after leaving or accepting a card. Open the new version to rate it independently. A failed request can be retried from the original feedback panel.
+Open **Snip quality** from the review queue. Expand **Remake history** to find a request after leaving or accepting a card. You can retry from the original feedback panel only if the request fails. Once the remake is ready, choose **View new version** to rate it independently or request another remake from its feedback panel.
 
 If [spoken feedback](../scripts/tinsnips-voice/README.md) is enabled and a transcript is pending, choose **Wait**, review the text, select **Confirm transcript** and tap **Remake Snip** again. **Use current feedback** sends the request without the unconfirmed draft. Later edits do not change a pending request.
 
