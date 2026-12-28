@@ -19,6 +19,12 @@ See the [Eventer service guide](eventer-service.md) for persistence, MCP and CLI
 
 Predicate filters may address `environment`, `subject.type`, `subject.id`, `source_id`, and the keys inside `fields` or `state`.
 
+## Reminders and deadlines in history
+
+When Eventer reserves a delivery for a reminder, a missing expected event or a deadline timeout, it records one fact from `eventer:timer` in the same transaction. Reminders use `timer.fired`. Both deadline cases use `timer.deadline_missed`. These history entries do not trigger other listeners.
+
+Use `delivery_ids` or the outcome’s `delivery_id` to find the delivery. A timeout preserves the evaluator’s result and has no `match_event_id`.
+
 ## State observations in history
 
 Eventer records the first observation for a topic and each change to its state values. A newer observation with unchanged values refreshes the current state and still goes through listener evaluation. It produces no history row or `event_evaluated` change unless it matches a listener. If registration, resume or deferred evaluation later matches an unrecorded observation, Eventer records it then so the delivery’s `match_event_id` points to its history entry.
