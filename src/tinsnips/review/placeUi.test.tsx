@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_SCHEMA, tinsnipsCardAnswerSchema, tinsnipsQueueAnswerSchema } from '../../shared/tinsnipsApi'
 import { DetailView } from './DetailView'
@@ -225,5 +225,296 @@ describe('TinSnips review page placement rendering', () => {
     expect(screen.getByText('You are looking at')).toBeVisible()
     expect(screen.queryByText('Doubt')).toBeNull()
     expect(screen.getByText('Accept this?')).toBeVisible()
+  })
+})
+
+function makeMediaCardAnswer({
+  chapters = [],
+  media = [],
+}: {
+  chapters?: Record<string, unknown>[]
+  media?: Record<string, unknown>[]
+}) {
+  const base = makePlacedCardAnswer(null)
+  return tinsnipsCardAnswerSchema.parse({
+    ...base,
+    chapters,
+    media,
+  })
+}
+
+function makePreparedChapter(overrides: Record<string, unknown> = {}) {
+  return {
+    chapter_id: 'prepared',
+    card_key: 'DEMO-950',
+    title: 'Clip',
+    start_s: 0,
+    end_s: 6,
+    duration_s: 6,
+    criterion_ids: [],
+    open_question: null,
+    proposed_action: null,
+    request: 'Watch the clip.',
+    decisive_moment: 'Prepared clip',
+    media_url: '/api/tinsnips/media/DEMO-950/prepared',
+    original_url: null,
+    original_start_s: null,
+    media_id: 'prepared',
+    poster_url: '/api/tinsnips/media/DEMO-950/prepared-poster',
+    captions: [{ start_s: 0, end_s: 6, text: 'Toast appears after save.' }],
+    narration_cues: [],
+    silent_stretches: [],
+    voice_available: true,
+    current: true,
+    fallback_reason: null,
+    ...overrides,
+  }
+}
+
+function renderCardDetail(mapped: ReturnType<typeof mapCardAnswer>) {
+  return render(
+    <DetailView
+      card={mapped.card}
+      gathering={false}
+      sample={false}
+      actionsEnabled={true}
+      changedMeanwhile={false}
+      stagedApproval={false}
+      restore={null}
+      busy={false}
+      actionError={null}
+      receiptMessage={null}
+      onClose={vi.fn()}
+      onSkip={vi.fn()}
+      onApprove={vi.fn()}
+      onStageApproval={vi.fn()}
+      onLeaveForEvidence={vi.fn()}
+      onRestoreUsed={vi.fn()}
+    />,
+  )
+}
+
+describe('prepared clip availability and framing', () => {
+  it('shows a prepared clip as available without stale text when attachments are all non-current', () => {
+    const mapped = mapCardAnswer(makeMediaCardAnswer({
+      chapters: [makePreparedChapter()],
+      media: [{
+        media_id: 'att-old',
+        card_key: 'DEMO-950',
+        filename: 'old-recording.mp4',
+        mime_type: 'video/mp4',
+        size_bytes: 12000,
+        duration_s: 12,
+        access: 'inaccessible',
+        access_reason: 'Superseded recording',
+        current: false,
+        media_url: '/api/tinsnips/media/DEMO-950/att-old',
+      }],
+    }))
+
+    expect(mapped.card.media.clipSrc).toBe('/api/tinsnips/media/DEMO-950/prepared')
+    expect(mapped.card.media.originalSrc).toBeNull()
+    expect(mapped.card.media.sourceState).toBe('available')
+    expect(mapped.card.media.sourceNote).toBeNull()
+    expect(mapped.card.media.kind).toBe('video')
+    expect(mapped.card.media.label).toBe('Clip')
+
+    renderCardDetail(mapped)
+    const video = document.querySelector('video')
+    expect(video).not.toBeNull()
+    expect(video?.getAttribute('src')).toBe('/api/tinsnips/media/DEMO-950/prepared')
+    expect(screen.queryByText('This source is stale.')).toBeNull()
+    expect(screen.queryByText('This source is closed.')).toBeNull()
+    expect(screen.queryByText('Superseded recording')).toBeNull()
+    expect(screen.queryByRole('link', { name: /Open original/i })).toBeNull()
+  })
+
+  it('shows a prepared clip without offering a current attachment as its original', () => {
+    const mapped = mapCardAnswer(makeMediaCardAnswer({
+      chapters: [makePreparedChapter()],
+      media: [
+        {
+          media_id: 'att-old',
+          card_key: 'DEMO-950',
+          filename: 'old-shot.png',
+          mime_type: 'image/png',
+          size_bytes: 1000,
+          duration_s: null,
+          access: 'available',
+          access_reason: 'Old shot',
+          current: false,
+          media_url: '/api/tinsnips/media/DEMO-950/att-old',
+        },
+        {
+          media_id: 'att-cur',
+          card_key: 'DEMO-950',
+          filename: 'current-shot.png',
+          mime_type: 'image/png',
+          size_bytes: 2000,
+          duration_s: null,
+          access: 'available',
+          access_reason: null,
+          current: true,
+          media_url: '/api/tinsnips/media/DEMO-950/att-cur',
+        },
+      ],
+    }))
+
+    expect(mapped.card.media.clipSrc).toBe('/api/tinsnips/media/DEMO-950/prepared')
+    expect(mapped.card.media.originalSrc).toBeNull()
+    expect(mapped.card.media.sourceState).toBe('available')
+    expect(mapped.card.media.sourceNote).toBeNull()
+    expect(mapped.card.media.kind).toBe('video')
+    expect(mapped.card.media.label).toBe('Clip')
+
+    renderCardDetail(mapped)
+    expect(document.querySelector('video')?.getAttribute('src')).toBe('/api/tinsnips/media/DEMO-950/prepared')
+    expect(screen.queryByText('This source is stale.')).toBeNull()
+    expect(screen.queryByRole('link', { name: /Open original/i })).toBeNull()
+  })
+
+  it('keeps stale state for chapters tied to an outdated attachment by original_url or source_media_ids', () => {
+    const byOriginalUrl = mapCardAnswer(makeMediaCardAnswer({
+      chapters: [makePreparedChapter({
+        chapter_id: 'ch-1',
+        original_url: '/api/tinsnips/media/DEMO-950/att-old',
+        source_media_id: 'att-old',
+      })],
+      media: [{
+        media_id: 'att-old',
+        card_key: 'DEMO-950',
+        filename: 'old-recording.mp4',
+        mime_type: 'video/mp4',
+        size_bytes: 12000,
+        duration_s: 12,
+        access: 'available',
+        access_reason: null,
+        current: false,
+        media_url: '/api/tinsnips/media/DEMO-950/att-old',
+      }],
+    }))
+    expect(byOriginalUrl.card.media.sourceState).toBe('stale')
+    expect(byOriginalUrl.card.media.clipSrc).toBeNull()
+
+    const bySourceIds = mapCardAnswer(makeMediaCardAnswer({
+      chapters: [makePreparedChapter({
+        chapter_id: 'ch-2',
+        original_url: null,
+        source_media_ids: ['att-old'],
+      })],
+      media: [{
+        media_id: 'att-old',
+        card_key: 'DEMO-950',
+        filename: 'old-shot.png',
+        mime_type: 'image/png',
+        size_bytes: 1000,
+        duration_s: null,
+        access: 'available',
+        access_reason: null,
+        current: false,
+        media_url: '/api/tinsnips/media/DEMO-950/att-old',
+      }],
+    }))
+    expect(bySourceIds.card.media.sourceState).toBe('stale')
+    expect(bySourceIds.card.media.clipSrc).toBeNull()
+
+    renderCardDetail(bySourceIds)
+    expect(screen.getByText('This source is stale.')).toBeVisible()
+    expect(document.querySelector('video')).toBeNull()
+  })
+
+  it('keeps cards without a clip unchanged', () => {
+    const withCurrentImage = mapCardAnswer(makeMediaCardAnswer({
+      chapters: [],
+      media: [{
+        media_id: 'att-cur',
+        card_key: 'DEMO-950',
+        filename: 'proof.png',
+        mime_type: 'image/png',
+        size_bytes: 2000,
+        duration_s: null,
+        access: 'available',
+        access_reason: null,
+        current: true,
+        media_url: '/api/tinsnips/media/DEMO-950/att-cur',
+      }],
+    }))
+    expect(withCurrentImage.card.media.clipSrc).toBeNull()
+    expect(withCurrentImage.card.media.originalSrc).toBe('/api/tinsnips/media/DEMO-950/att-cur')
+    expect(withCurrentImage.card.media.kind).toBe('image')
+    expect(withCurrentImage.card.media.sourceState).toBe('available')
+
+    const withStaleAttachment = mapCardAnswer(makeMediaCardAnswer({
+      chapters: [],
+      media: [{
+        media_id: 'att-old',
+        card_key: 'DEMO-950',
+        filename: 'old.png',
+        mime_type: 'image/png',
+        size_bytes: 2000,
+        duration_s: null,
+        access: 'available',
+        access_reason: null,
+        current: false,
+        media_url: '/api/tinsnips/media/DEMO-950/att-old',
+      }],
+    }))
+    expect(withStaleAttachment.card.media.clipSrc).toBeNull()
+    expect(withStaleAttachment.card.media.sourceState).toBe('stale')
+
+    renderCardDetail(withStaleAttachment)
+    expect(screen.getByText('This source is stale.')).toBeVisible()
+  })
+
+  it('measures tall and wide prepared clips from video metadata without changing non-prepared clips', () => {
+    const preparedMapped = mapCardAnswer(makeMediaCardAnswer({
+      chapters: [makePreparedChapter()],
+      media: [],
+    }))
+    renderCardDetail(preparedMapped)
+    const video = document.querySelector('video')!
+    expect(video.style.aspectRatio).toBe('16 / 10')
+    expect(video.classList.contains('tall')).toBe(false)
+
+    Object.defineProperty(video, 'videoWidth', { configurable: true, value: 1080 })
+    Object.defineProperty(video, 'videoHeight', { configurable: true, value: 1350 })
+    fireEvent.loadedMetadata(video)
+    expect(video.style.aspectRatio).toBe('1080 / 1350')
+    expect(video.classList.contains('tall')).toBe(true)
+
+    Object.defineProperty(video, 'videoWidth', { configurable: true, value: 1920 })
+    Object.defineProperty(video, 'videoHeight', { configurable: true, value: 1080 })
+    fireEvent.loadedMetadata(video)
+    expect(video.style.aspectRatio).toBe('1920 / 1080')
+    expect(video.classList.contains('tall')).toBe(false)
+
+    cleanup()
+
+    const attachmentClip = mapCardAnswer(makeMediaCardAnswer({
+      chapters: [makePreparedChapter({
+        chapter_id: 'ch-1',
+        media_url: '/api/tinsnips/media/DEMO-950/clip-1',
+        original_url: '/api/tinsnips/media/DEMO-950/att-1',
+      })],
+      media: [{
+        media_id: 'att-1',
+        card_key: 'DEMO-950',
+        filename: 'rec.mp4',
+        mime_type: 'video/mp4',
+        size_bytes: 12000,
+        duration_s: 12,
+        access: 'available',
+        access_reason: null,
+        current: true,
+        media_url: '/api/tinsnips/media/DEMO-950/att-1',
+      }],
+    }))
+    renderCardDetail(attachmentClip)
+    const nonPreparedVideo = document.querySelector('video')!
+    Object.defineProperty(nonPreparedVideo, 'videoWidth', { configurable: true, value: 1080 })
+    Object.defineProperty(nonPreparedVideo, 'videoHeight', { configurable: true, value: 1350 })
+    fireEvent.loadedMetadata(nonPreparedVideo)
+    expect(nonPreparedVideo.style.aspectRatio).toBe('16 / 10')
+    expect(nonPreparedVideo.classList.contains('tall')).toBe(false)
   })
 })

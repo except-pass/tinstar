@@ -195,6 +195,7 @@ dialog.reading{width:100%;max-width:none;max-height:none;height:100dvh;padding:0
   .reading .body{padding-block:12px calc(18px + 7rem + env(safe-area-inset-bottom))}
   .reading .card-layout{gap:10px}
   .reading video{max-height:min(34dvh,280px)}
+  .reading video.tall{max-height:58dvh}
   .reading .story,.reading .demo{grid-template-columns:1fr;gap:14px}
   .reading .story{margin-bottom:16px}
   .reading .story strong{display:inline;margin-right:6px}
