@@ -317,10 +317,11 @@ describe('Part G4 background polling, visibility, and stale-clip single-card vie
     })
     await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
     expect(loadSpy).toHaveBeenCalledTimes(3)
-    expect(screen.queryByText(/Could not refresh the list\./i)).toBeNull()
+    expect(screen.getByText(/Could not refresh the list\./i)).toBeVisible()
 
     await act(async () => { await vi.advanceTimersByTimeAsync(3_000) })
     expect(loadSpy).toHaveBeenCalledTimes(4)
+    expect(screen.queryByText(/Could not refresh the list\./i)).toBeNull()
     expect(screen.getByRole('button', { name: /^Individual\s*1$/i })).toBeInTheDocument()
   })
 

@@ -372,7 +372,7 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
         open_text: 'The percentage label wraps onto two lines on narrow phones.',
         approval_text: null,
       })
-      expect(q.counts).toEqual({ needs_input: 1, recommended: 0, gathering: 0 })
+      expect(q.counts).toEqual({ waiting: 1, needs_input: 1, recommended: 0, gathering: 0 })
 
       // Single card endpoint shows owner_note with doubt and open_text without duplicating approval_text
       const cardRes = tinsnipsCardOkSchema.parse((await env.ownerCall('card/DEMO-901?scope=live')).json).data
@@ -414,7 +414,7 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       })
       expect(refused.status).toBe(403)
       expect(env.liveCards.writes).toEqual([])
-      expect(qAfterOff.counts).toEqual({ needs_input: 0, recommended: 0, gathering: 0 })
+      expect(qAfterOff.counts).toEqual({ waiting: 0, needs_input: 0, recommended: 0, gathering: 0 })
 
       vi.stubEnv('TINSTAR_CONFIG_HOME', env.root)
       const list = join(env.root, 'tinsnips', 'private-words.txt')
@@ -521,7 +521,7 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       expect(q.topics![0]!.cards).toHaveLength(2)
       expect(q.topics![0]!.cards.every(card => card.live_action_allowed)).toBe(true)
       // Bulk topic cards are excluded from the single-card counts per tinsnipsQueueAnswerSchema
-      expect(q.counts).toEqual({ needs_input: 0, recommended: 0, gathering: 0 })
+      expect(q.counts).toEqual({ waiting: 2, needs_input: 0, recommended: 0, gathering: 0 })
 
       const selRes = tinsnipsSelectionOkSchema.parse((await env.ownerCall('selection', {
         operation_id: 'sel-topic-1',
