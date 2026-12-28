@@ -211,7 +211,7 @@ it.each([200, 404, 503, 403])('handles a pending sentence response with status %
     fireEvent.change(screen.getByRole('textbox'), { target: { value: sentence } })
     fireEvent.click(screen.getByText('Save update'))
     draft(reply({ sentence: 'Draft arrived.', update: { revision: 'current', kind: 'draft' } }))
-    expect(await screen.findByText('Draft arrived.')).toBeInTheDocument()
+    expect(await screen.findByText('Draft arrived.', { selector: '.ex-hero p' })).toBeInTheDocument()
     save(reply({ sentence, update: { revision: 'current', kind: 'owner' } }))
     expect(await screen.findByText(sentence, { selector: '.ex-hero p' })).toBeVisible()
     return
