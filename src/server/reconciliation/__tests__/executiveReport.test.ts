@@ -50,6 +50,12 @@ it('shows label provenance, flags competing mappings and limits sentence evidenc
   const full = project(issues).initiatives[0]!
   expect(full.metrics.total).toBe(2)
   expect(full.epics[1]?.mapping).toBe('label')
+  expect(full.sentence).toBe('One task is in the Review stage.')
+  const stages = ['Ready for Review', 'Waiting for Prod Release', 'Verify in Prod', 'Verify in Prod', 'Ready for Review']
+  const reviews = stages.map((status, i) => row(String(9500 + i), '9000', status))
+  expect(project([epic('9000'), ...reviews]).initiatives[0]).toMatchObject({
+    sentence: '5 tasks are in the Review stage.', supportingIds: reviews.map(task => task.id),
+  })
   expect(full.supportingIds).toEqual(['9051'])
   const partial = reportInitiative(full, full.epics.slice(0, 1), '2031-03-14')
   expect(partial.metrics.total).toBe(1)
@@ -124,8 +130,8 @@ it('keeps the complete projection through failed pages and mapping errors, then 
   expect(JSON.stringify(jira.observation.peek())).not.toContain('parentId')
   for (const batch of [[page, 503], [page, { issues: [child], isLast: false }],
     [{ issues: [first], isLast: true, total: 2 }],
-    [{ issues: [raw('9300', { parent: {} })], isLast: true }],
-    [{ issues: [raw('9300', { status: { name: 'Unknown' } })], isLast: true }]]) {
+    [{ issues: [first, raw('9300', { parent: {} })], isLast: true }],
+    [{ issues: [first, raw('9300', { status: { name: 'Unknown' } })], isLast: true }]]) {
     pages.push(...batch)
     const stale = await jira.executiveReport(true)
     expect(stale).toEqual({ ...fresh, stale: true, warnings: [expect.any(String)] })
@@ -137,12 +143,42 @@ it('keeps the complete projection through failed pages and mapping errors, then 
   await expect(jira.executiveReport()).rejects.toThrow()
 })
 
-it('drops old parent names if an epic disappears from an otherwise complete authorized read', async () => {
+it('prunes a dated fallback when the board accepts a complete census before a failed report refresh', async () => {
+  const { jira, pages } = await adapter()
+  const loose = raw('9301')
+  pages.push({ issues: [first, child, loose], isLast: true }, { issues: [loose], isLast: true }, 503)
+  const fresh = await jira.executiveReport()
+  expect(fresh.initiatives[0]?.metrics.total).toBe(1)
+  expect(await jira.observation.get(true)).toMatchObject({ status: 'fresh', coverage: 'complete' })
+  const stale = await jira.executiveReport(true)
+  expect(stale).toMatchObject({ stale: true, observedAt: fresh.observedAt,
+    initiatives: [{ epics: [], metrics: { total: 0 }, supportingIds: [] }],
+    ungrouped: { openCount: 1, noEpic: [{ id: loose.id }] } })
+})
+
+it('omits an unavailable parent and its still-visible child from stale reports', async () => {
   const { jira, pages } = await adapter()
   pages.push({ issues: [first, child], isLast: true }, { issues: [child], isLast: true }, 503)
-  expect((await jira.executiveReport()).stale).toBe(false)
-  await expect(jira.executiveReport(true)).rejects.toThrow('Parent unavailable')
-  await expect(jira.executiveReport(true)).rejects.toThrow('read failed')
+  await jira.executiveReport()
+  for (const warning of ['Parent unavailable', 'read failed']) {
+    const report = await jira.executiveReport(true)
+    expect(report).toMatchObject({ stale: true, initiatives: [{ epics: [] }], ungrouped: { openCount: 0 } })
+    expect(report.warnings[0]).toContain(warning)
+  }
+})
+
+it('removes missing tasks on inventory errors and missing parents on failed registry projections', async () => {
+  const { jira, pages } = await adapter()
+  pages.push({ issues: [first, child, raw('9301')], isLast: true },
+    { issues: [first, raw('9301', { labels: null })], isLast: true }, { issues: [child], isLast: true }, 503)
+  await jira.executiveReport()
+  expect(await jira.executiveReport(true)).toMatchObject({ stale: true,
+    initiatives: [{ epics: [{ tasks: [] }], metrics: { total: 0 } }], ungrouped: { openCount: 1 } })
+  await jira.observation.get(true)
+  await expect(jira.updateReportRegistry({ revision: registry.revision,
+    changes: [{ op: 'rename', initiativeId: 'orchard', name: 'Nursery' }] })).rejects.toThrow('Parent unavailable')
+  expect(await jira.executiveReport(true)).toMatchObject({ stale: true,
+    initiatives: [{ name: 'Orchard', epics: [] }], ungrouped: { openCount: 0 } })
 })
 
 it('stops at the existing page budget and never reports a truncated census as empty', async () => {
@@ -195,8 +231,12 @@ it('serializes owner registry edits, rejects stale revisions and never mutates t
   const edits = [rename, unmap, { op: 'create', name: 'Ponds', purpose: 'Water samples', icon: 'drop' }]
   const responses = await Promise.all([patch(registry.revision, edits), patch(registry.revision, edits)])
   expect(responses.map(response => response.status).sort()).toEqual([200, 409])
-  const { report } = await responses.find(response => response.ok)!.json()
-  expect(await responses.find(response => !response.ok)!.json()).toEqual({ revision: report.registryRevision })
+  const success = await responses.find(response => response.ok)!.json()
+  expect(success.ok).toBe(true)
+  const { report } = success.data
+  const conflict = { ok: false, error: { code: 'CONFLICT', message: expect.any(String), details: { revision: report.registryRevision } } }
+  expect(await responses.find(response => !response.ok)!.json()).toEqual(conflict)
+  expect(await (await patch(registry.revision, edits)).json()).toEqual(conflict)
   expect(report.ungrouped.openCount).toBe(1)
   expect(report.initiatives.map((group: { name: string }) => group.name)).toEqual(['Nursery', 'Ponds'])
   const map = { op: 'map', epicId: first.id, initiativeId: report.initiatives[1].id }
@@ -204,7 +244,7 @@ it('serializes owner registry edits, rejects stale revisions and never mutates t
   expect(await jira.executiveReport()).toEqual(report)
   const updated = await patch(report.registryRevision, [map])
   expect(updated.status).toBe(200)
-  const saved = (await updated.json()).report
+  const saved = (await updated.json()).data.report
   expect(saved.initiatives[1].metrics.total).toBe(1)
   expect(saved.ungrouped.openCount).toBe(0)
   expect(await jira.executiveReport()).toEqual(saved)

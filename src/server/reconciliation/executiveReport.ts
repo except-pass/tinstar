@@ -23,8 +23,6 @@ export const registrySchema = z.object({
 export type ReportRegistry = z.infer<typeof registrySchema>
 
 export class ReportUnavailable extends Error {}
-// A dangling ID can mean the caller lost access. Do not replay the old parent's title.
-export class ParentUnavailable extends ReportUnavailable {}
 
 export const registryPath = () => join(getConfigRoot(), 'executive-report.json')
 
@@ -90,7 +88,7 @@ export function projectReport(source: ReportInventory, registry: ReportRegistry)
       continue
     }
     const tasks = children.get(parentId)
-    if (!tasks) throw new ParentUnavailable(`Parent unavailable for ${row.key}.`)
+    if (!tasks) throw new ReportUnavailable(`Parent unavailable for ${row.key}.`)
     tasks.push(task)
   }
   for (const epic of issues) {

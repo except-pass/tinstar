@@ -1,5 +1,5 @@
 import { commitRegistry, type RegistryPatch } from './reportRegistry'
-import { ParentUnavailable, projectReport, readRegistry, registryPath, ReportUnavailable, type InventoryIssue, type ReportInventory } from './executiveReport'
+import { type ReportRegistry, projectReport, readRegistry, registryPath, ReportUnavailable, type InventoryIssue, type ReportInventory } from './executiveReport'
 import type { ExecutiveReport } from '../../shared/executiveReport'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
@@ -578,7 +578,7 @@ export class JiraWork extends JiraClient {
   // Bind report-only fields to the exact accepted census, never to merged or
   // superseded rows. WorkData and its consumers keep the ordinary card shape.
   private readonly inventories = new WeakMap<WorkData, InventoryIssue[] | string>()
-  private lastReport?: ExecutiveReport
+  private lastReport?: { source: ReportInventory; registry: ReportRegistry }
 
   async reportInventory(refresh = false): Promise<ReportInventory> {
     if (!this.epicIssueTypeId) throw new ReportUnavailable('Epic issue type is not configured.')
@@ -591,32 +591,37 @@ export class JiraWork extends JiraClient {
     return { siteId: this.cloudId, projectId: this.projectId, observedAt: observation.observedAt, issues }
   }
 
+  private checkReportSource(source: ReportInventory) {
+    const data = this.observation.peek()?.data
+    if (!data || this.inventories.get(data) !== source.issues) throw new ReportUnavailable('Work project changed. Refresh the report.')
+  }
+
   async executiveReport(refresh = false): Promise<ExecutiveReport> {
-    const access = this.accessRevision, eviction = this.issueEvictionRevision
     try {
       const source = await this.reportInventory(refresh)
-      if (access !== this.accessRevision || eviction !== this.issueEvictionRevision) throw new ReportUnavailable('Work access changed.')
-      const report = projectReport(source, readRegistry())
-      this.lastReport = report
+      this.checkReportSource(source)
+      const registry = readRegistry()
+      const report = projectReport(source, registry)
+      this.lastReport = { source, registry }
       return report
     } catch (error) {
-      if (error instanceof ParentUnavailable) this.lastReport = undefined
       if (!(error instanceof ReportUnavailable) || !this.lastReport) throw error
-      return { ...this.lastReport, stale: true, warnings: [...this.lastReport.warnings, error.message] }
+      const report = projectReport(this.lastReport.source, this.lastReport.registry)
+      return { ...report, stale: true, warnings: [...report.warnings, error.message] }
     }
   }
 
   async updateReportRegistry(patch: RegistryPatch) {
     const { revision } = readRegistry()
     if (revision !== patch.revision) return { revision }
-    const access = this.accessRevision, eviction = this.issueEvictionRevision
     const source = await this.reportInventory()
     const release = await acquireLock(registryPath())
     try {
-      if (access !== this.accessRevision || eviction !== this.issueEvictionRevision) throw new ReportUnavailable('Work access changed.')
+      this.checkReportSource(source)
       const result = commitRegistry(source, patch)
-      if (result.report) this.lastReport = result.report
-      return result
+      if (!result.report) return { revision: result.revision }
+      this.lastReport = { source, registry: result.registry }
+      return { report: result.report }
     } finally { await release() }
   }
 
@@ -691,9 +696,9 @@ export class JiraWork extends JiraClient {
           for (const row of result.issues) {
             try { addRow(row, true) } catch { invalidRow = true }
           }
-          if (typeof result.isLast !== 'boolean' || (result.isLast && result.nextPageToken) ||
-            (!result.isLast && !result.issues.length) || (result.isLast && typeof result.total === 'number' && result.total !== rows.size)) {
-            problem = 'Incomplete work project page.'
+          if (!scope && (typeof result.isLast !== 'boolean' || (result.isLast && result.nextPageToken) ||
+            (!result.isLast && !result.issues.length) || (result.isLast && typeof result.total === 'number' && result.total !== rows.size))) {
+            invalidRow = true
           }
           if (result.isLast === true) { censusComplete = !invalidRow; break }
           cursor = result.nextPageToken
@@ -761,7 +766,17 @@ export class JiraWork extends JiraClient {
       return { observedAt: new Date().toISOString(), coverage: censusComplete ? 'complete' : 'partial',
         retainPrevious: !censusComplete, data }
     }, 60_000, 120_000, 'Jira work project read failed; verify project access', Date.now,
-      (previous, current) => ({ ...current, cards: retainMissing(previous.cards.filter(card => !this.confirmed.has(card.id) && !this.issueEvictions.has(card.id)), current.cards, card => card.id) }))
+      (previous, current) => ({ ...current, cards: retainMissing(previous.cards.filter(card => !this.confirmed.has(card.id) && !this.issueEvictions.has(card.id)), current.cards, card => card.id) }),
+      (_previous, current, coverage) => {
+        if (!scope && coverage === 'complete' && this.lastReport) {
+          const visible = new Set(current.cards.map(card => card.id))
+          const { source } = this.lastReport
+          const issues = source.issues.filter(issue => visible.has(this.qualified(issue.id)) &&
+            (issue.parentId === null || visible.has(this.qualified(issue.parentId))))
+          this.lastReport.source = { ...source, issues }
+        }
+        return current
+      })
   }
 
   private nextDecisionHistoryOffset(offset: number, count: number) {

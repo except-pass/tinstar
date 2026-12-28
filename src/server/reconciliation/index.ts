@@ -1063,9 +1063,8 @@ export async function handleReconciliationRequest(sources: ReconciliationSources
       const patch = registryPatch.safeParse(JSON.parse(await readBody(req)))
       if (!patch.success) return fail(res, 'INVALID_PARAMS', 'Invalid registry changes.', { headers })
       const result = await sources.jiraWork.updateReportRegistry(patch.data)
-      res.writeHead('report' in result ? 200 : 409, { ...headers, 'Content-Type': 'application/json' })
-      res.end(JSON.stringify(result))
-      return true
+      if (result.report) return ok(res, { report: result.report }, { headers })
+      return fail(res, 'CONFLICT', 'Registry revision changed.', { headers, details: { revision: result.revision } })
     } catch (error) {
       if (error instanceof SyntaxError || error instanceof InvalidRegistryChange) return fail(res, 'BAD_REQUEST', error.message, { headers })
       return fail(res, 'BACKEND_UNAVAILABLE', error instanceof ReportUnavailable ? error.message : 'Registry update unavailable.', { headers })

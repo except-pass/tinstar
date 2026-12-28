@@ -132,7 +132,7 @@ export function reportInitiative(info: InitiativeInfo, epics: ReportEpic[], asOf
     sentence = `The team completed ${latest} task${latest === 1 ? '' : 's'} in the last seven days, ${comparison} ${previous} the week before.`
     supportingIds = metrics.days.flatMap(day => day.taskIds)
   } else if (counts.review) {
-    sentence = counts.review === 1 ? 'One task is in review.' : `${counts.review} tasks are in review.`
+    sentence = counts.review === 1 ? 'One task is in the Review stage.' : `${counts.review} tasks are in the Review stage.`
     supportingIds = tasks.filter(task => task.bucket === 'review').map(task => task.id)
   } else {
     sentence = total ? `${counts.done} of ${total} task${total === 1 ? '' : 's'} completed.` : 'There are no tasks.'

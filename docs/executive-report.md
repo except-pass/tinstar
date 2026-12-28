@@ -13,7 +13,8 @@ membership or display order and change `revision` with each edit. The
 Conflicting assignments appear in Ungrouped until corrected.
 
 The application envelope contains an ExecutiveReport on success. Keep
-`observedAt` and warnings visible for stale data. A missing resolution instant
+`observedAt` and warnings visible for stale data. Each complete project read removes missing
+issues and children of missing epics from the dated fallback. A missing resolution instant
 affects completion history only. Use `reportInitiative` with the selected epics
 and snapshot date to recalculate metrics and sentence evidence. Ungrouped is
 owner-only and independent of those selections. Discard data on loss of access.
@@ -23,6 +24,7 @@ current `revision` and a `changes` array. Supported changes are `create`
 (name, purpose, icon), `rename` (initiativeId, name), `map` (epicId,
 initiativeId) and `unmap` (epicId), each identified by its `op` field.
 The server replaces the private file atomically after projecting the batch.
-Success returns `{ report }`. A concurrent edit returns HTTP 409 with
-`{ revision }`. Refresh before trying again. Unmapping removes explicit
+Success returns `{ ok: true, data: { report } }`. A concurrent edit returns HTTP 409 with
+`{ ok: false, error: { code, message, details: { revision } } }`. Refresh before trying
+again. Unmapping removes explicit
 assignments only. Jira labels remain authoritative.
