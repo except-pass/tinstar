@@ -2,7 +2,7 @@ import { clipFiles } from './clipDigest'
 import { pendingRemakes, saveSnipStep, snipProgress } from './snipProgress'
 import { finishRemake, remakeHistory } from './remakes'
 import { quality, qualityRows } from './quality'
-import { restoreRecordingExpiry, voiceFeedback } from './voiceFeedback'
+import { watchRecordings, voiceFeedback } from './voiceFeedback'
 import { Corpus, ContentConflict, recordSchema } from './corpus'
 import { resultVersion } from './queue'
 import { pipeline } from 'node:stream/promises'
@@ -10,7 +10,7 @@ import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { ZodError } from 'zod'
 import { feedbackRequest } from '../../shared/snipFeedback'
-import { saveFeedback } from './feedback'
+import { recentTranscripts, saveFeedback } from './feedback'
 import { ok, fail } from '../api/envelope'
 import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsStepSchema, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsPlaceAnswerSchema, tinsnipsPlaceRequestSchema, tinsnipsQueueQuerySchema, type TinsnipsHold, type TinsnipsMediaDescriptor, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
@@ -148,7 +148,7 @@ export class TinsnipsApi {
   ) {
     if (rawLiveSource.kind !== 'live' || isolatedSource.kind !== 'isolated' || isolatedStore === store)
       throw new Error('Isolated review data must have its own source and store')
-    void restoreRecordingExpiry(root ?? getConfigRoot())
+    watchRecordings(root ?? getConfigRoot(), { live: store.db, isolated: isolatedStore.db })
     this.corpus = options.intake?.corpus ?? new Corpus(root)
     this.rawLiveSource = rawLiveSource
     const liveSource = wrapPlacedLiveSource(rawLiveSource, store)
@@ -327,6 +327,9 @@ export class TinsnipsApi {
       const scopeName = url.searchParams.get('scope') === 'isolated' ? 'isolated' : 'live'
       const feedbackDb = this.actions.scopes[scopeName].store.db
       const corpusRoot = scopeName === 'live' ? this.root ?? getConfigRoot() : undefined
+      if (req.method === 'GET' && route === 'transcripts') {
+        return ok(res, recentTranscripts(feedbackDb), { headers })
+      }
       if (req.method === 'GET' && route === 'quality') {
         return ok(res, quality(qualityRows(feedbackDb, corpusRoot), url.searchParams), { headers })
       }

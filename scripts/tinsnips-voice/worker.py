@@ -88,9 +88,6 @@ def serve():
                 continue
             if not job.name[:13].isdigit():
                 continue
-            expired = time.time() * 1000 >= int(job.name[:13]) + 86400000
-            if job.suffix == ".closed" and expired:
-                job.unlink(missing_ok=True)
             if not job.is_dir():
                 continue
             if (job / "ready").exists():
@@ -98,8 +95,6 @@ def serve():
                 for path in job.glob("*"):
                     if path.name not in ("ready", "subject.json"):
                         path.unlink(missing_ok=True)
-            elif expired:
-                shutil.rmtree(job, ignore_errors=True)
             elif child is None and (job / "audio").exists() and not (job / "failed").exists():
                 current = job
                 child = subprocess.Popen([sys.executable, __file__, str(job)],

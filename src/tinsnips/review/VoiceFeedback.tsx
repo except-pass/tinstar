@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { FeedbackSubject } from '../../shared/snipFeedback'
 import { voiceBytes, voiceModel } from '../../shared/snipVoice'
-import { feedbackTextLimit, type FeedbackQueue } from './feedbackQueue'
+import type { FeedbackQueue } from './feedbackQueue'
 import { Icon } from './icons'
 import type { VoiceJob } from './voiceQueue'
 
@@ -88,62 +88,54 @@ function Recorder({ queue, subject, onRecording }: Props) {
   </div>
 }
 
-function Draft({ queue, job }: { queue: FeedbackQueue; job: VoiceJob }) {
-  const { voice } = queue
-  const { draft, subject } = job
-  async function confirm() {
-    const confirmedAt = Date.now()
-    if (!draft?.trim() || !await voice.isCurrent(job)) return
-    queue.add(subject, { kind: 'transcript', payload: {
-      text: draft.trim(), state: 'confirmed', job_id: job.id, model: voiceModel, revision: voice.confirmationRevision(job, confirmedAt),
-    } }, () => {
-      const current = voice.jobs.find(item => item.id === job.id)
-      if (current && current.draft === draft) voice.cancel(current)
-    })
+function Pending({ queue, job }: { queue: FeedbackQueue; job: VoiceJob }) {
+  const silent = job.draft !== undefined && !job.draft.trim()
+  async function discard() {
+    if (!await queue.voice.cancel(job) || silent) return
+    queue.add(job.subject, { kind: 'transcript', payload: {
+      job_id: job.id, model: voiceModel, text: '', state: 'deleted', revision: Date.now(),
+    } })
   }
   return <div className="voice-actions">
-    {draft === undefined ? <>
-      <small role="status">{job.failed ? 'Transcription failed' : 'Waiting for transcript…'}</small>
-      {job.failed && <button type="button" onClick={() => voice.retry(job)}>Retry</button>}
-    </> : <>
-      <label><strong>Transcript draft</strong>
-        <textarea maxLength={feedbackTextLimit} rows={3} value={draft} onChange={event => voice.edit(job, event.target.value)} />
-      </label>
-      <small role="status">{draft ? 'Ready for review' : 'No speech detected'}</small>
-      {draft.length > feedbackTextLimit && <small role="alert">Shorten the transcript before confirming.</small>}
-      <button type="button" disabled={!draft.trim() || draft.length > feedbackTextLimit} onClick={confirm}>Confirm transcript</button>
-    </>}
-    <button type="button" onClick={() => voice.cancel(job)}>Cancel</button>
+    <small role="status">{job.failed ? 'Transcription failed. Recording kept until retry succeeds or you delete it.'
+      : silent ? 'No speech detected' : 'Waiting for transcript…'}</small>
+    {job.failed && <button type="button" onClick={() => queue.voice.retry(job)}>Retry</button>}
+    <button type="button" onClick={discard}>{silent ? 'Dismiss' : 'Delete'}</button>
   </div>
 }
 
-function ShortenTranscript({ queue, subject, transcript }: Props & {
-  transcript: NonNullable<ReturnType<FeedbackQueue['oversizedTranscript']>>
-}) {
-  const [text, setText] = useState(transcript.text)
-  return <label>Shorten the transcript to send it
-    <textarea rows={3} value={text} onChange={event => setText(event.target.value)} />
-    <button type="button" disabled={!text.trim() || text.length > feedbackTextLimit}
-      onClick={() => queue.add(subject, { kind: 'transcript', payload: {
-        ...transcript, text: text.trim(), revision: Date.now(),
-      } })}>
-      Confirm transcript
-    </button>
-  </label>
+function Transcript({ queue, subject }: Props) {
+  const { transcript, status } = queue.view(subject)
+  if (!transcript || transcript.state === 'deleted') return null
+  function edit(text: string, remove = false) {
+    if (!transcript) return
+    queue.add(subject, { kind: 'transcript', payload: {
+      ...transcript, text, state: remove ? 'deleted' : 'confirmed',
+      revision: Math.max(Date.now(), (transcript.revision ?? 0) + 1),
+    } })
+  }
+  return <div className="voice-actions">
+    <label>Transcript
+      <textarea rows={3} value={transcript.text} onChange={event => edit(event.target.value)} onBlur={queue.flush} />
+    </label>
+    <small role="status">{status || (queue.recentlySaved(subject) ? 'Saved' : '')}</small>
+    <button type="button" onClick={() => edit('', true)}>Delete transcript</button>
+  </div>
+}
+
+function pending(job: VoiceJob) {
+  return job.action !== 'cancel' && (job.draft === undefined ? job.action !== 'ack' : !job.draft.trim())
 }
 
 export function VoiceFeedback({ queue, subject, onRecording }: Props) {
   const { voice } = queue
   useSyncExternalStore(voice.subscribe, voice.snapshot)
-  const jobs = voice.jobs.filter(job => job.action !== 'cancel' && JSON.stringify(job.subject) === JSON.stringify(subject))
-  const rejected = queue.oversizedTranscript(subject)
-  const confirmed = queue.view(subject).transcript
+  const jobs = voice.jobs.filter(job => pending(job) && JSON.stringify(job.subject) === JSON.stringify(subject))
   return <>
-    {jobs.length ? jobs.map(job => <Draft key={job.id} queue={queue} job={job} />) :
+    {jobs.length ? jobs.map(job => <Pending key={job.id} queue={queue} job={job} />) :
       <Recorder subject={subject} queue={queue} onRecording={onRecording} />}
     {voice.storageError && <small role="alert">Browser storage unavailable. Keep this page open.</small>}
-    {rejected && <ShortenTranscript key={rejected.job_id} queue={queue} subject={subject} transcript={rejected} />}
-    {confirmed && !rejected && <small>Confirmed transcript · {confirmed.text}</small>}
+    <Transcript queue={queue} subject={subject} />
   </>
 }
 
@@ -151,13 +143,24 @@ export function VoiceFeedback({ queue, subject, onRecording }: Props) {
 export function VoiceInbox({ queue }: { queue: FeedbackQueue }) {
   const { voice } = queue
   useSyncExternalStore(voice.subscribe, voice.snapshot)
-  const jobs = voice.jobs.filter(job => job.action !== 'cancel')
-  if (!jobs.length) return null
+  useEffect(queue.watchInbox, [queue])
+  const jobs = voice.jobs.filter(pending)
+  const subjects = [...voice.subjects.values()].filter(subject => {
+    const transcript = queue.view(subject).transcript
+    return transcript && transcript.state !== 'deleted'
+  })
+  const count = jobs.length + subjects.length
+  if (!count) return null
+  const title = (subject: FeedbackSubject) => subject.type === 'group' ? subject.topic : subject.version.card_key
   return <details className="feedback">
-    <summary>Spoken feedback ({jobs.length})</summary>
+    <summary>Spoken feedback ({count})</summary>
     {jobs.map(job => <div key={job.id}>
-      <strong>{job.subject.type === 'group' ? job.subject.topic : job.subject.version.card_key}</strong>
-      <Draft queue={queue} job={job} />
+      <strong>{title(job.subject)}</strong>
+      <Pending queue={queue} job={job} />
+    </div>)}
+    {subjects.map(subject => <div key={JSON.stringify(subject)}>
+      <strong>{title(subject)}</strong>
+      <Transcript queue={queue} subject={subject} />
     </div>)}
   </details>
 }

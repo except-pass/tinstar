@@ -180,3 +180,14 @@ it.each(['offline', 'in flight'])('keeps a completed comment at the remake cutof
     expect(row?.text).toBe('Complete')
   } finally { store.close() }
 })
+
+it('rejects oversized typed text without blocking a rating', async () => {
+  const queue = new FeedbackQueue(false)
+  const send = vi.fn().mockResolvedValue(Response.json({ data: { ...emptyFeedback, rating: 'up', seq: 1 } }))
+  vi.stubGlobal('fetch', send)
+  queue.add(subject, { kind: 'text', payload: { text: 'x'.repeat(100_001) } })
+  expect(queue.view(subject).text).toBe('')
+  queue.add(subject, { kind: 'rating', payload: { value: 'up' } })
+  await vi.waitFor(() => expect(queue.view(subject).seq).toBe(1))
+  expect(JSON.parse(send.mock.calls[0]![1].body).events).toMatchObject([{ kind: 'rating' }])
+})

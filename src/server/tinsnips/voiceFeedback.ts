@@ -1,34 +1,74 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
-import { feedbackSubject } from '../../shared/snipFeedback'
+import type { DatabaseSync } from 'node:sqlite'
+import { saveFeedback } from './feedback'
+import { automaticTranscript, feedbackSubject } from '../../shared/snipFeedback'
 import { voiceBytes, voiceDay, type VoiceResult } from '../../shared/snipVoice'
 import { fail, ok } from '../api/envelope'
 
-// Clean up even when the speech service is stopped. The worker independently
-// expires jobs while the web server is down. Neither discards an unread result.
-function expire(dir: string, created: number): NodeJS.Timeout | undefined {
-  const remaining = created + voiceDay - Date.now()
-  if (remaining > 0) {
-    return setTimeout(() => expire(dir, created), remaining).unref()
-  }
-  if (!existsSync(join(dir, 'ready'))) void rm(dir, { recursive: true, force: true }).catch(() => {})
-  void rm(dir + '.closed', { force: true }).catch(() => {})
+type Stores = { live: DatabaseSync; isolated: DatabaseSync }
+
+function receipt(dir: string) {
+  return existsSync(dir + '.closed') && readFileSync(dir + '.closed', 'utf8')
 }
 
-export async function restoreRecordingExpiry(root: string) {
+async function closeJob(dir: string, result: 'saved' | 'silent' | 'expired') {
+  const temp = dir + '.' + randomUUID()
+  await writeFile(temp, result, { mode: 0o600 })
+  await rename(temp, dir + '.closed')
+  await rm(dir, { recursive: true, force: true })
+}
+
+export async function collectRecordings(root: string, stores: Stores) {
   const jobs = join(root, 'tinsnips-voice', 'jobs')
   for (const id of await readdir(jobs).catch(() => [])) {
-    const match = /^(?:\.upload-)?(\d{13})-[a-f0-9-]{36}$/.exec(id)
-    if (match) expire(join(jobs, id), Number(match[1]))
+    // Only incomplete HTTP uploads expire. Published recordings can be retried indefinitely.
+    const staging = /^\.upload-(\d{13})-[a-f0-9-]{36}$/.exec(id)
+    if (staging && Date.now() >= Number(staging[1]) + voiceDay) {
+      await rm(join(jobs, id), { recursive: true, force: true }).catch(() => {})
+    }
+    if (!/^\d{13}-[a-f0-9-]{36}$/.test(id)) continue
+    const dir = join(jobs, id)
+    try {
+      if (receipt(dir)) {
+        await rm(dir, { recursive: true, force: true })
+        continue
+      }
+      if (!existsSync(join(dir, 'ready')) || !existsSync(join(dir, 'subject.json'))) continue
+      const raw = JSON.parse(await readFile(join(dir, 'subject.json'), 'utf8'))
+      if (raw.scope !== 'live' && raw.scope !== 'isolated') continue
+      const subject = feedbackSubject.parse(raw)
+      const text = await readFile(join(dir, 'ready'), 'utf8')
+      if (receipt(dir)) continue
+      if (text.trim()) saveFeedback(raw.scope === 'live' ? stores.live : stores.isolated, subject, [automaticTranscript(id, text)])
+      await closeJob(dir, text.trim() ? 'saved' : 'silent')
+    } catch { /* Keep unread results for the next pass. Never log private inputs. */ }
   }
+}
+
+export function watchRecordings(root: string, stores: Stores) {
+  async function scan() {
+    if (stores.live.isOpen === false) return
+    await collectRecordings(root, stores)
+    setTimeout(scan, 2000).unref()
+  }
+  void scan()
 }
 
 async function state(dir: string): Promise<VoiceResult> {
-  if (existsSync(dir + '.closed')) return { state: 'expired' }
-  if (existsSync(join(dir, 'ready'))) return { state: 'ready', text: await readFile(join(dir, 'ready'), 'utf8') }
+  const result = receipt(dir)
+  if (result === 'saved' || result === 'silent' || result === 'expired') return { state: result }
+  if (existsSync(join(dir, 'ready'))) {
+    const file = join(dir, 'subject.json')
+    if (existsSync(file)) {
+      const { scope } = JSON.parse(await readFile(file, 'utf8'))
+      if (scope === 'live' || scope === 'isolated') return { state: 'waiting' }
+    }
+    return { state: 'ready', text: await readFile(join(dir, 'ready'), 'utf8') }
+  }
   if (existsSync(join(dir, 'failed'))) return { state: 'failed' }
   return { state: existsSync(join(dir, 'audio')) ? 'waiting' : 'missing' }
 }
@@ -36,7 +76,7 @@ async function state(dir: string): Promise<VoiceResult> {
 // Match the feedback request budget without charging metadata against audio.
 const maxSubjectBytes = 1_000_000
 
-async function upload(req: IncomingMessage, dir: string, created: number) {
+async function upload(req: IncomingMessage, dir: string) {
   const length = req.headers['x-voice-subject-bytes']
   const size = length === undefined ? 0 : Number(length)
   if (length !== undefined && (!Number.isSafeInteger(size) || size < 1)) return 400
@@ -44,9 +84,8 @@ async function upload(req: IncomingMessage, dir: string, created: number) {
 
   // Workers only pick up timestamp-prefixed names. Rename the complete pair
   // together so even simultaneous uploads cannot mix subjects and recordings.
-  const temp = join(dir, '..', '.upload-' + created + '-' + randomUUID())
+  const temp = join(dir, '..', '.upload-' + Date.now() + '-' + randomUUID())
   await mkdir(temp, { recursive: true, mode: 0o700 })
-  const stagingExpiry = expire(temp, created)
   try {
     const subject = Buffer.alloc(size)
     let offset = 0
@@ -75,13 +114,14 @@ async function upload(req: IncomingMessage, dir: string, created: number) {
       } catch {
         return 400
       }
-      await writeFile(join(temp, 'subject.json'), JSON.stringify(parsed), { mode: 0o600 })
+      const scope = req.headers['x-voice-scope']
+      if (scope !== undefined && scope !== 'live' && scope !== 'isolated') return 400
+      await writeFile(join(temp, 'subject.json'), JSON.stringify({ ...parsed, scope }), { mode: 0o600 })
     }
     for (let attempt = 0; ; attempt++) {
-      if (created + voiceDay <= Date.now() || existsSync(dir + '.closed')) return
+      if (receipt(dir)) return
       try {
         await rename(temp, dir)
-        expire(dir, created)
         break
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code
@@ -95,9 +135,8 @@ async function upload(req: IncomingMessage, dir: string, created: number) {
         }
       }
     }
-    if (existsSync(dir + '.closed')) await rm(dir, { recursive: true, force: true })
+    if (receipt(dir)) await rm(dir, { recursive: true, force: true })
   } finally {
-    clearTimeout(stagingExpiry)
     await rm(temp, { recursive: true, force: true })
   }
 }
@@ -116,19 +155,18 @@ export async function voiceFeedback(root: string, route: string, req: IncomingMe
   const created = Number(id!.slice(0, 13))
   try {
     if (action === 'cancel' || action === 'ack') {
-      // Keep only a short-lived tombstone so a delayed POST cannot resurrect audio.
-      await writeFile(dir + '.closed', '', { mode: 0o600 })
-      await rm(dir, { recursive: true, force: true })
+      // Keep a receipt without audio or text so a delayed POST cannot resurrect audio.
+      await closeJob(dir, 'expired')
       return ok(res, { state: 'expired' }, { headers })
     }
     const prior = await state(dir)
-    if (prior.state === 'ready') return ok(res, prior, { headers })
-    if (created > Date.now() + 60000 || created + voiceDay <= Date.now()) {
+    if (['ready', 'expired', 'saved', 'silent'].includes(prior.state)) return ok(res, prior, { headers })
+    if (created > Date.now() + 60000) {
       return ok(res, { state: 'expired' }, { headers })
     }
     if (action === 'retry') await rm(join(dir, 'failed'), { force: true })
     else if (req.method === 'POST' && prior.state === 'missing') {
-      const status = await upload(req, dir, created)
+      const status = await upload(req, dir)
       if (status) return fail(res, 'BAD_REQUEST', status === 400 ? 'Invalid recording subject' : 'Empty or oversized upload', { headers, status })
     }
     return ok(res, await state(dir), { headers })

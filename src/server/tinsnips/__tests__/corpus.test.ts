@@ -478,3 +478,8 @@ it.each(['invalid', '2026-01-01T10:00:00+99:99'])('uses display time for invalid
   expect(quality(rows, filters, later).rated).toBe(0)
   expect(proposal(rows, 7, 1, later).proposals).toHaveLength(0)
 })
+
+it.each(['automatic', 'deleted', 'confirmed'])('checks training eligibility for %s transcript provenance', state => {
+  const row = sanitize({ ...attempt, stage: 'transcript', payload: { ...attempt.payload, data: { state } } })
+  expect(row.eligible).toBe(state === 'confirmed')
+})

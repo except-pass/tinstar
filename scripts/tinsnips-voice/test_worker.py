@@ -32,3 +32,17 @@ class WorkerTest(unittest.TestCase):
                 self.assertFalse((job / "audio").exists())
                 self.assertFalse((job / "partial").exists())
             self.assertEqual((current / "subject.json").read_text(), '{"type":"summary"}')
+
+    def test_failed_recording_survives_until_retry_or_delete(self):
+        with tempfile.TemporaryDirectory() as folder:
+            jobs = Path(folder)
+            job = jobs / "1700000000000-example"
+            job.mkdir()
+            (job / "audio").touch()
+            (job / "failed").touch()
+            with patch.object(worker, "JOBS", jobs), patch.object(worker.time, "time", return_value=1700000000 + 25 * 3600), \
+                    patch.object(worker.time, "sleep", side_effect=StopIteration), patch.object(worker.subprocess, "Popen") as start:
+                with self.assertRaises(StopIteration):
+                    worker.serve()
+                start.assert_not_called()
+            self.assertTrue((job / "audio").exists())
