@@ -67,6 +67,7 @@ export class VoiceQueue {
   enabled = false
   storageError = false
   private store?: ReturnType<typeof voiceStore>
+  private edited = new WeakSet<VoiceJob>()
   private unsaved = new WeakMap<VoiceJob, Pick<VoiceJob, 'id' | 'revision'> | undefined>()
   private busy = new Map<string, AbortController>()
   private uploading = false
@@ -121,6 +122,10 @@ export class VoiceQueue {
     this.notify()
   }
 
+  confirmationRevision(job: VoiceJob, confirmedAt: number) {
+    return this.edited.has(job) ? confirmedAt : job.draftRevision ?? 0
+  }
+
   isCurrent(job: VoiceJob) {
     return this.change(job, job, true)
   }
@@ -173,7 +178,9 @@ export class VoiceQueue {
   }
 
   edit(job: VoiceJob, draft: string) {
-    void this.change(job, { ...job, draft, draftRevision: (job.draftRevision ?? 0) + 1 })
+    const next = { ...job, draft, draftRevision: (job.draftRevision ?? 0) + 1 }
+    this.edited.add(next)
+    void this.change(job, next)
   }
 
   private tick = () => {
@@ -199,8 +206,11 @@ export class VoiceQueue {
       const result: VoiceResult = await request('/' + job.id + (job.action ? '/' + job.action : ''), job.audio, !!job.action, controller.signal)
       if (!this.jobs.includes(job)) return
       if (job.action === 'cancel' || result.state === 'expired') {
-        if (job.action === 'ack') await this.change(job, { ...job, action: undefined })
-        else await this.change(job, undefined)
+        if (job.action === 'ack') {
+          const next = { ...job, action: undefined }
+          if (this.edited.has(job)) this.edited.add(next)
+          await this.change(job, next)
+        } else await this.change(job, undefined)
       } else if (result.state === 'ready') {
         await this.change(job, { id: job.id, subject: job.subject, draft: result.text, action: 'ack' })
       } else if (result.state !== 'waiting' || job.audio || job.action) {

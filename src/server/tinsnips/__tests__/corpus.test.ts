@@ -1,3 +1,4 @@
+import { proposal } from '../qualityReport'
 import { saveFeedback } from '../feedback'
 import { finishRemake } from '../remakes'
 import { quality, qualityRows } from '../quality'
@@ -408,4 +409,72 @@ it('cleans feedback in the corpus while keeping the original review comment', as
   await corpus.sweep(store)
   expect(records(corpus)).toMatchObject([{ stage: 'text', payload: { data: { text: '[omitted] at [omitted]' } } }])
   expect(saveFeedback(store.db, subject, []).text).toBe(privateText)
+})
+
+const display = { type: 'summary', version: { card_key: attempt.card, review_cycle_id: 'cycle',
+  packet_version: 'revision', result_version: 'placed', text: 'A blue tile.', clip_sha256: null } } as const
+
+it('counts a placed writing attempt once before and after display', async () => {
+  const { store, corpus, root } = await setup()
+  await corpus.ingest({ ...attempt, version: 'unknown' })
+  await corpus.ingest({ schema: 1, kind: 'event', id: 'placement', parent: attempt.id, card: attempt.card,
+    stage: 'placement', outcome: 'placed', version: display.version.result_version, at, payload: {} })
+  const read = () => quality(qualityRows(store.db, root), new URLSearchParams('days=0&type=summary&model=test'))
+  expect(read()).toMatchObject({ generated: 1, shown: 0, rated: 0, dataset: { examples: 1 } })
+  saveFeedback(store.db, display, [{ kind: 'rating', event_id: 'vote', payload: { value: 'up' } }])
+  expect(read()).toMatchObject({ generated: 1, shown: 1, rated: 1 })
+})
+
+it('counts a placement without a writer once alongside a rated version', async () => {
+  const { store, corpus, root } = await setup()
+  saveFeedback(store.db, { ...display, version: { ...display.version, result_version: 'other' } },
+    [{ kind: 'rating', event_id: 'vote', payload: { value: 'up' } }])
+  await corpus.ingest({ schema: 1, kind: 'event', id: 'placement', card: attempt.card,
+    stage: 'placement', outcome: 'placed', version: display.version.result_version, at, payload: {} })
+  const read = () => quality(qualityRows(store.db, root), new URLSearchParams('days=0&type=summary'))
+  expect(read()).toMatchObject({ generated: 2, shown: 1, rated: 1 })
+  saveFeedback(store.db, display, [])
+  expect(read()).toMatchObject({ generated: 2, shown: 2, rated: 1 })
+})
+
+it('matches a later writer to a placement before and after display', async () => {
+  const { store, corpus, root } = await setup()
+  await corpus.ingest({ schema: 1, kind: 'event', id: 'placement', card: attempt.card,
+    stage: 'placement', outcome: 'placed', version: display.version.result_version, at, payload: {} })
+  await corpus.ingest({ ...attempt, payload: { ...attempt.payload, displayedText: display.version.text,
+    cycle: display.version.review_cycle_id, resultVersion: display.version.result_version } })
+  const read = () => quality(qualityRows(store.db, root), new URLSearchParams('days=0&type=summary'))
+  expect(read()).toMatchObject({ generated: 1, shown: 0, models: ['test'] })
+  saveFeedback(store.db, display, [{ kind: 'rating', event_id: 'vote', payload: { value: 'up' } }])
+  expect(read()).toMatchObject({ generated: 1, shown: 1, rated: 1, models: ['test'] })
+})
+
+it('uses placement time until display when the writer date is invalid', async () => {
+  const { store, corpus, root } = await setup()
+  await corpus.ingest({ ...attempt, at: 'invalid', version: 'unknown' })
+  await corpus.ingest({ schema: 1, kind: 'event', id: 'placement', parent: attempt.id, card: attempt.card,
+    stage: 'placement', outcome: 'placed', version: display.version.result_version, at, payload: {} })
+  const read = () => quality(qualityRows(store.db, root), new URLSearchParams('days=7&type=summary&model=test'), Date.parse(at))
+  expect(read().generated).toBe(1)
+  saveFeedback(store.db, display, [])
+  store.db.prepare('UPDATE snip_versions SET shown=?').run('2026-01-10T00:00:00Z')
+  expect(read().generated).toBe(0)
+})
+
+it.each(['invalid', '2026-01-01T10:00:00+99:99'])('uses display time for invalid writing date %s in both quality views', async date => {
+  const { store, corpus, root } = await setup()
+  await corpus.ingest({ ...attempt, version: snipVersionId(display.version), at: date })
+  saveFeedback(store.db, display, [
+    { kind: 'rating', event_id: 'vote', payload: { value: 'down' } },
+    { kind: 'categories', event_id: 'reason', payload: { ids: ['jargon'], taxonomy: 1 } },
+  ])
+  store.db.prepare('UPDATE snip_versions SET created=?').run('2000-01-01T00:00:00Z')
+  const rows = qualityRows(store.db, root)
+  const filters = new URLSearchParams('days=7&type=summary&model=test')
+  const now = Date.now()
+  expect(quality(rows, filters, now).rated).toBe(1)
+  expect(proposal(rows, 7, 1, now).proposals).toHaveLength(1)
+  const later = now + 8 * 86400000
+  expect(quality(rows, filters, later).rated).toBe(0)
+  expect(proposal(rows, 7, 1, later).proposals).toHaveLength(0)
 })

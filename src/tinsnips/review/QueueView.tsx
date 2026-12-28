@@ -1,3 +1,4 @@
+import { navigateReview } from './links'
 import { VoiceInbox } from './VoiceFeedback'
 import { FeedbackContext } from './Feedback'
 import { displayedVersion, Feedback } from './Feedback'
@@ -150,7 +151,7 @@ export function QueueView({
           <ProtoIcon id="logo" />
           TinSnips
         </div>
-        <a className="mint quality-link" href={answer.sample ? '?scope=isolated&quality' : '?quality'}>Snip quality</a>
+        <a onClick={navigateReview} className="mint quality-link" href={answer.sample ? '?scope=isolated&quality' : '?quality'}>Snip quality</a>
       </header>
       {feedbackQueue && <VoiceInbox queue={feedbackQueue} />}
       <h1>Review queue</h1>

@@ -1,5 +1,5 @@
 import { feedbackCategories } from '../../shared/snipFeedback'
-import type { qualityRows } from './quality'
+import { inPeriod, type qualityRows } from './quality'
 
 const edits: Record<keyof typeof feedbackCategories, string> = {
   jargon: 'Expand abbreviations on first use and replace internal labels with familiar words.',
@@ -17,10 +17,11 @@ const edits: Record<keyof typeof feedbackCategories, string> = {
 }
 
 export function proposal({ versions }: ReturnType<typeof qualityRows>, days: number, minimum: number, now = Date.now()) {
+  const within = inPeriod(days, now)
   const groups = new Map<string, { type: string; template: string; model: string; reason: string
     count: number; examples: string[]; edit: string }>()
   for (const v of versions.values()) {
-    if (v.rating !== 'down' || Date.parse(v.at) < now - days * 86400000 || Date.parse(v.at) > now) continue
+    if (v.rating !== 'down' || !within(v.at)) continue
     const a = v.attempt
     const template = typeof a?.payload.template === 'string' ? a.payload.template : 'Unknown'
     const model = typeof a?.payload.model === 'string' ? a.payload.model : 'Unknown'

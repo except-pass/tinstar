@@ -1,3 +1,4 @@
+import { navigateReview } from './links'
 import { useEffect, useState } from 'react'
 import { apiFetch } from '../../apiClient'
 import { feedbackCategories, type FeedbackSubject } from '../../shared/snipFeedback'
@@ -60,7 +61,7 @@ function Summary({ stats, group }: { stats: Stats; group: boolean }) {
     {stats.generated ? <div className="metrics">
       <Metric name={group ? 'Groups' : 'Generated'} value={stats.generated} />
       <Metric name="Positive ratings" value={stats.up} total={stats.rated} />
-      <Metric name="Rated" value={stats.rated} total={stats.shown} />
+      <Metric name="Rated" value={stats.rated} total={stats.generated} />
     </div> : <p className="empty">No versions recorded for these filters.</p>}
     <section>
       <h2>Positive rating trend</h2>
@@ -102,7 +103,7 @@ export function QualityPage({ sample }: { sample: boolean }) {
   const [history, showHistory] = useState(false)
   const stats = useData<Stats>('/quality?' + new URLSearchParams({ scope, days, type, model, template }))
   return <main className="quality">
-    <a className="mint" href={sample ? '?scope=isolated' : '?'}>← Review queue</a>
+    <a onClick={navigateReview} className="mint" href={sample ? '?scope=isolated' : '?'}>← Review queue</a>
     <header>
       <h1>Snip quality</h1>
       <select aria-label="Period" value={days} onChange={e => period(e.target.value)}>
