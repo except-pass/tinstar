@@ -40,6 +40,8 @@ export interface BulkRuleInput {
   inWork?: boolean
   /** True when intake already exhausted retries and moved the run to follow-up. */
   intakeFailedReason?: string | null
+  /** True when the card was checked on a short reading. */
+  shortReading?: boolean
 }
 
 export type BulkRuleClassification =
@@ -234,7 +236,9 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
     open_question?: string | null
     model_draft?: { question_for?: unknown; needs_release?: boolean }
     doubt?: boolean
+    short_reading?: boolean
   }
+  const shortReading = Boolean(input.shortReading || verdictExt.short_reading)
 
   const holdBlocking = Boolean(hold && hold.kind !== 'decision' && hold.kind !== 'unreadable')
   const decision = reviewDecision(verdict, own)
@@ -440,7 +444,7 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
     }
   }
 
-  if (secondLookRemark) {
+  if (secondLookRemark || shortReading) {
     return {
       bucket: 'individual',
       eligible: false,

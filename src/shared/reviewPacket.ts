@@ -618,6 +618,7 @@ export const reviewerVerdictRefSchema = z.object({
   topic: z.string().trim().min(1).optional(),
   line: z.string().trim().min(1).optional(),
   card_kind: z.enum(['visual', 'hard', 'simple']).optional(),
+  short_reading: z.boolean().optional(),
   review_cycle_id: shortLabel,
   packet_version: shortLabel,
   recommendation: reviewRecommendationSchema,

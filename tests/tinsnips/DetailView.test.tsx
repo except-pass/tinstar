@@ -2,6 +2,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react'
 
 import { describe, expect, it, vi } from 'vitest'
 import { DetailView } from '../../src/tinsnips/review/DetailView'
+import { QueueView } from '../../src/tinsnips/review/QueueView'
 import { SampleTinSnipsClient } from './sampleClient'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 
@@ -170,5 +171,50 @@ describe('TinSnips detail screen', () => {
 
     rerender(<DetailView {...props} card={{ ...base, secondLookRemark: null }} />)
     expect(screen.queryByText(/Additional findings from the checks/)).toBeNull()
+  })
+
+  it('shows checked on the short reading on the Individual list row and opened card only when marked', async () => {
+    const client = new SampleTinSnipsClient()
+    const queue = await client.loadQueue()
+    const baseCard = (await client.loadCard('DEMO-202')).card
+    const markedRow = { ...queue.cards.find(c => c.id === 'DEMO-202')!, shortReading: true }
+    const unmarkedRow = { ...queue.cards.find(c => c.id === 'DEMO-201')!, shortReading: false }
+
+    const { rerender } = render(
+      <QueueView
+        answer={{ ...queue, cards: [markedRow, unmarkedRow], topics: [] }}
+        tab="single"
+        onTab={vi.fn()}
+        acceptedCount={0}
+        savingCount={0}
+        failedCards={[]}
+        openTopic={null}
+        onToggleTopic={vi.fn()}
+        topicTicks={{}}
+        onToggleTick={vi.fn()}
+        onAcceptTopic={vi.fn()}
+        acceptLocked={false}
+        onMakeSnip={vi.fn()}
+        onOpenCard={vi.fn()}
+      />,
+    )
+    expect(screen.getAllByText('checked on the short reading')).toHaveLength(1)
+    expect(screen.getByRole('button', { name: /DEMO-202/ })).toHaveTextContent('checked on the short reading')
+    expect(screen.getByRole('button', { name: /DEMO-201/ })).not.toHaveTextContent('checked on the short reading')
+
+    const detailProps = {
+      gathering: false, sample: false, actionsEnabled: true, changedMeanwhile: false,
+      stagedApproval: false, restore: null, busy: false, actionError: null,
+      receiptMessage: null,
+      onClose: vi.fn(), onSkip: vi.fn(), onApprove: vi.fn(), onStageApproval: vi.fn(),
+      onLeaveForEvidence: vi.fn(), onRestoreUsed: vi.fn(),
+    }
+    rerender(<DetailView {...detailProps} card={{ ...baseCard, shortReading: true }} />)
+    const detailLine = screen.getByText('checked on the short reading')
+    expect(detailLine).toBeVisible()
+    expect(detailLine.closest('details')).toBeNull()
+
+    rerender(<DetailView {...detailProps} card={{ ...baseCard, shortReading: false }} />)
+    expect(screen.queryByText('checked on the short reading')).toBeNull()
   })
 })

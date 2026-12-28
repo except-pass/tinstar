@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { criterionMatcher, evidenceItemSchema, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
+import { NO_CRITERIA_ID, criterionMatcher, evidenceItemSchema, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
 import { redactSourceText } from '../../../shared/searchDocuments'
 import { cardProjects, normalizeCommentsChronological, reconstructReviewEpisodes } from './history'
 import type { IndependentCheckHandler } from './runner'
@@ -140,13 +140,27 @@ function splitDiffByFile(diffText: string): DiffFileSection[] {
   return sections
 }
 
-function classifyDiffFile(path: string, namedTextCorpus: string): number {
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function isNamedDiffFile(path: string, namedTextCorpus: string, strictBase = false): boolean {
   const normalized = path.replace(/^\.\//, '')
   const baseName = normalized.split('/').pop() ?? normalized
-  if (
-    namedTextCorpus.includes(normalized)
-    || (baseName.length >= 4 && namedTextCorpus.includes(baseName))
-  ) {
+  if (namedTextCorpus.includes(normalized)) return true
+  if (baseName.length < 4) return false
+  if (!strictBase) return namedTextCorpus.includes(baseName)
+  const re = new RegExp(`(?:^|[^A-Za-z0-9_.-])([A-Za-z0-9_./-]*${escapeRegExp(baseName)})(?=$|[^A-Za-z0-9_./-]|\\.(?=\\s|$))`, 'g')
+  for (const match of namedTextCorpus.matchAll(re)) {
+    const token = match[1]?.replace(/^\.\//, '')
+    if (token && (normalized === token || normalized.endsWith(`/${token}`))) return true
+  }
+  return false
+}
+
+function classifyDiffFile(path: string, namedTextCorpus: string): number {
+  const normalized = path.replace(/^\.\//, '')
+  if (isNamedDiffFile(path, namedTextCorpus)) {
     return 0
   }
   if (/(?:^|\/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|Gemfile\.lock|poetry\.lock|composer\.lock|(?:dist|build|generated)\/)|(?:\.min\.(?:js|css)|\.generated\.[^.]+|\.map)$/i.test(normalized)) {
@@ -168,6 +182,7 @@ function selectPrioritizedDiff(
   diffText: string,
   prBudget: number,
   namedTextCorpus: string,
+  options: { onlyNamedFiles?: boolean } = {},
 ): {
   diff: string
   includedWholeFiles: string[]
@@ -185,6 +200,14 @@ function selectPrioritizedDiff(
   }
   const sections = splitDiffByFile(diffText)
   if (sections.length === 0) {
+    if (options.onlyNamedFiles) {
+      return {
+        diff: '',
+        includedWholeFiles: [],
+        cutFiles: [],
+        omittedFiles: diffText.trim() ? ['<diff>'] : [],
+      }
+    }
     const cut = diffText.length > prBudget
     return {
       diff: cut ? diffText.slice(0, prBudget) : diffText,
@@ -194,9 +217,18 @@ function selectPrioritizedDiff(
     }
   }
 
-  const ordered = sections
-    .map((sec, index) => ({ ...sec, index, priority: classifyDiffFile(sec.path, namedTextCorpus) }))
-    .sort((a, b) => a.priority - b.priority || a.index - b.index)
+  const allSections = sections.map((sec, index) => ({
+    ...sec,
+    index,
+    priority: classifyDiffFile(sec.path, namedTextCorpus),
+  }))
+  const skippedUnmatched = options.onlyNamedFiles
+    ? allSections.filter(sec => !isNamedDiffFile(sec.path, namedTextCorpus, true)).map(sec => sec.path)
+    : []
+  const ordered = (options.onlyNamedFiles
+    ? allSections.filter(sec => isNamedDiffFile(sec.path, namedTextCorpus, true))
+    : allSections
+  ).sort((a, b) => a.priority - b.priority || a.index - b.index)
 
   let remaining = prBudget
   const chosen: Array<{ path: string; text: string }> = []
@@ -236,7 +268,7 @@ function selectPrioritizedDiff(
     diff: chosen.map(c => c.text).join('\n'),
     includedWholeFiles,
     cutFiles,
-    omittedFiles: finalOmitted,
+    omittedFiles: [...finalOmitted, ...skippedUnmatched],
   }
 }
 
@@ -1457,6 +1489,8 @@ function decodeValidUtf8Text(bytes: Uint8Array): string | null {
 
 export interface EvidenceOpenerDeps {
   picturesPrefetched?: boolean
+  shortReading?: boolean
+  pullCache?: Map<string, Promise<PullReadbackResult>>
   checkMaterial?: (packet: ReviewPacket) => void
   allowedProjects?: ReadonlySet<string>
   recentComments?: RawWorkComment[]
@@ -1727,6 +1761,21 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     }
 
     // 1. Open up to MAX_PRS_PER_CARD pull requests
+    const criteriaTextCorpus = packet.plan
+      .filter(p => p.criterion_id !== NO_CRITERIA_ID)
+      .map(p => [
+        p.outcome.given,
+        p.outcome.when,
+        p.outcome.expect,
+        p.outcome.fails_if,
+        p.proof_required,
+        p.setup.data,
+        ...p.setup.steps,
+        ...p.release_checks,
+        p.inspector_source && 'quote' in p.inspector_source ? p.inspector_source.quote : '',
+      ].join('\n'))
+      .join('\n')
+
     const namedFileCorpus = [
       request ?? '',
       packet.card_title,
@@ -1745,7 +1794,12 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     for (let prIdx = 0; prIdx < selectedPrs.length; prIdx++) {
       const pr = selectedPrs[prIdx]!
       try {
-        const readback = await pullReader(pr.repo, pr.number)
+        const cacheKey = `${pr.repo}#${pr.number}`
+        const readbackPromise = deps.pullCache?.get(cacheKey) ?? pullReader(pr.repo, pr.number)
+        if (deps.pullCache && !deps.pullCache.has(cacheKey)) {
+          deps.pullCache.set(cacheKey, readbackPromise)
+        }
+        const readback = await readbackPromise
         const mergeCommit = readback.mergeCommit ?? null
         const mergedAt = readback.mergedAt ?? null
         const lastCommit = readback.lastCommit ?? null
@@ -1759,7 +1813,12 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
 
         const prBudget = Math.floor(remainingTotalDiffBudget / (selectedPrs.length - prIdx))
         const diffSelection = readback.diffText
-          ? selectPrioritizedDiff(readback.diffText, prBudget, namedFileCorpus)
+          ? selectPrioritizedDiff(
+            readback.diffText,
+            prBudget,
+            deps.shortReading ? criteriaTextCorpus : namedFileCorpus,
+            { onlyNamedFiles: deps.shortReading },
+          )
           : { diff: '', includedWholeFiles: [], cutFiles: [], omittedFiles: [] }
         if (diffSelection.diff) {
           remainingTotalDiffBudget = Math.max(0, remainingTotalDiffBudget - diffSelection.diff.length)

@@ -35,6 +35,7 @@ export interface QueueCard {
   topicName?: string | null
   hasClip?: boolean
   snipState?: SnipState | null
+  shortReading?: boolean
 }
 
 export interface TopicCard {
@@ -221,6 +222,7 @@ export interface CardDetail {
   reviewCycleId: string
   snipState?: SnipState | null
   secondLookRemark?: string | null
+  shortReading?: boolean
 }
 
 export interface CardAnswer {

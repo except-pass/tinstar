@@ -286,6 +286,9 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
     packet: context.packet,
     submittedAt: context.submittedAt,
     keepCommentIds,
+    shortReading: context.shortReading,
+    cardOwner: context.cardOwner,
+    cardUrl: context.cardUrl,
   })
   const trimmedPacket = trimPacketForPrompt(context.packet)
   const freeTextOverflow = (context.packet.plan[0] as (ReviewPacket['plan'][number] & {
@@ -423,6 +426,9 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
     '',
     ...(context.cardDescription ? [wrapUntrustedCardData('description', context.cardDescription, nonce)] : []),
     wrapUntrustedCardData('review_packet', trimmedPacket, nonce),
+    ...(context.shortReading
+      ? ['', 'Short reading notice: This card is checked on a short reading. Older comments before the latest hand-in for review (except recorded owner decisions and relayed owner answers) were left out, so do not treat a missing older statement as a contradiction.']
+      : []),
     ...(trimmedComments.length ? ['', wrapUntrustedCardData('recent_comments', trimmedComments, nonce)] : []),
   ].join('\n')
 }

@@ -94,6 +94,7 @@ export interface IntakeVerdictRecord {
   inspector_tokens: { input: number; output: number; cached?: number; total: number } | null
   verdict: ReviewerVerdictRef
   second_look: SecondLookResult | null
+  short_reading: boolean
 }
 
 export function commentsMarksHash(packet: ReviewPacket): string {
@@ -261,7 +262,8 @@ export class TinsnipsStore {
         second_look_logged_at TEXT,
         second_look_model TEXT,
         second_look_tokens_json TEXT,
-        second_look_json TEXT
+        second_look_json TEXT,
+        short_reading INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS intake_verdicts_card ON intake_verdicts (card_key, logged_at);
       CREATE TABLE IF NOT EXISTS intake_seen (
@@ -318,6 +320,8 @@ export class TinsnipsStore {
     const clipCols = (this.db.prepare(`PRAGMA table_info(clip_jobs)`).all() as Array<{ name: string }>).map(c => c.name)
     if (!clipCols.includes('quota_pauses')) this.db.exec(`ALTER TABLE clip_jobs ADD COLUMN quota_pauses INTEGER NOT NULL DEFAULT 0;`)
     if (!clipCols.includes('next_retry_at')) this.db.exec(`ALTER TABLE clip_jobs ADD COLUMN next_retry_at TEXT;`)
+    const verdictCols = (this.db.prepare(`PRAGMA table_info(intake_verdicts)`).all() as Array<{ name: string }>).map(c => c.name)
+    if (!verdictCols.includes('short_reading')) this.db.exec(`ALTER TABLE intake_verdicts ADD COLUMN short_reading INTEGER NOT NULL DEFAULT 0;`)
   }
 
   /** Restarts jobs that were in flight when the server stopped. Also grants one extra try after restart for run_failed jobs. */
@@ -590,6 +594,7 @@ export class TinsnipsStore {
     secondLook: SecondLookResult | null
     inspectorTokens: { input: number; output: number; cached?: number; total: number } | null
     followUp?: { kind: TinsnipsFollowUpKind; reason: string } | null
+    shortReading?: boolean
     nowIso?: string
   }): boolean {
     const nowIso = input.nowIso ?? new Date().toISOString()
@@ -600,7 +605,9 @@ export class TinsnipsStore {
       line?: string
       card_kind?: 'visual' | 'hard' | 'simple'
       model?: string
+      short_reading?: boolean
     }
+    const shortReading = Boolean(input.shortReading || verdictExt.short_reading)
     const slTokens = input.secondLook?.tokens ?? null
     this.db.prepare(`
       UPDATE intake_jobs SET state = 'completed', last_error = NULL, updated_at = ?
@@ -610,8 +617,8 @@ export class TinsnipsStore {
       INSERT INTO intake_verdicts (
         version_key, card_key, review_cycle_id, packet_version, text_version, comments_hash,
         logged_at, model, topic, line, card_kind, inspector_tokens_json, verdict_json,
-        second_look_logged_at, second_look_model, second_look_tokens_json, second_look_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        second_look_logged_at, second_look_model, second_look_tokens_json, second_look_json, short_reading
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(version_key) DO UPDATE SET
         logged_at = excluded.logged_at,
         model = excluded.model,
@@ -623,7 +630,8 @@ export class TinsnipsStore {
         second_look_logged_at = excluded.second_look_logged_at,
         second_look_model = excluded.second_look_model,
         second_look_tokens_json = excluded.second_look_tokens_json,
-        second_look_json = excluded.second_look_json
+        second_look_json = excluded.second_look_json,
+        short_reading = excluded.short_reading
     `).run(
       input.versionKey,
       input.packet.card_key,
@@ -642,6 +650,7 @@ export class TinsnipsStore {
       input.secondLook?.model ?? null,
       slTokens ? JSON.stringify(slTokens) : null,
       input.secondLook ? JSON.stringify(input.secondLook) : null,
+      shortReading ? 1 : 0,
     )
     this.saveVerdict(input.packet.card_key, input.verdict)
     if (input.followUp) {
@@ -675,7 +684,9 @@ export class TinsnipsStore {
     inspector_tokens_json: string | null
     verdict_json: string
     second_look_json: string | null
+    short_reading?: number | null
   }): IntakeVerdictRecord {
+    const verdict = JSON.parse(rewriteVerdictAttachmentLinksJson(row.card_key, row.verdict_json)) as ReviewerVerdictRef
     return {
       version_key: row.version_key,
       card_key: row.card_key,
@@ -689,8 +700,9 @@ export class TinsnipsStore {
       line: row.line,
       card_kind: row.card_kind,
       inspector_tokens: row.inspector_tokens_json ? JSON.parse(row.inspector_tokens_json) : null,
-      verdict: JSON.parse(rewriteVerdictAttachmentLinksJson(row.card_key, row.verdict_json)) as ReviewerVerdictRef,
+      verdict,
       second_look: row.second_look_json ? JSON.parse(row.second_look_json) as SecondLookResult : null,
+      short_reading: Boolean(row.short_reading) || Boolean((verdict as { short_reading?: boolean }).short_reading),
     }
   }
 

@@ -692,7 +692,11 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
   it('stops before judgment for an oversized pull request linked beyond the text preview', async () => {
     const root = makeRoot()
     const store = new TinsnipsStore(join(root, 'linked.sqlite'))
-    const packet = makePacket({ evidence: [], findings: [] })
+    const base = makePacket({ evidence: [], findings: [] })
+    const packet = {
+      ...base,
+      plan: [{ ...base.plan[0]!, outcome: { ...base.plan[0]!.outcome, expect: 'a.ts passes check' } }],
+    }
     const source: CardSource = new MemoryCardSource('live', [packet])
     let reads = 0
     let calls = 0

@@ -564,6 +564,7 @@ export async function buildQueueAnswer(input: {
         skip: skip || null,
         snipState: null,
         priorSnipRequested: input.store.hasSnipInCycle(target.key, packet.review_cycle_id),
+        shortReading: intakeRecord.short_reading,
       })
       input.store.reconcileRemark(intakeRecord, preRule)
       if (preRule.bucket !== 'follow_up' && preRule.bucket !== 'in_work') {
@@ -635,6 +636,7 @@ export async function buildQueueAnswer(input: {
         skip: skip || null,
         snipState,
         priorSnipRequested: priorSnip,
+        shortReading: intakeRecord.short_reading,
       })
       : live
         ? evaluateBulkRule({
@@ -667,6 +669,7 @@ export async function buildQueueAnswer(input: {
     const inTopic = intakeRule?.bucket === 'bulk'
     const effectiveTopicLabel = intakeRecord?.topic ?? verdict?.topic ?? undefined
     const effectiveReviewLine = intakeRecord?.line ?? (verdict as { line?: string | null } | null)?.line ?? undefined
+    const rowShortReading = Boolean(intakeRecord?.short_reading || (verdict as { short_reading?: boolean } | null)?.short_reading)
     const builtRow: TinsnipsQueueCard = {
       card_key: target.key,
       card_title: packet?.card_title ?? target.title,
@@ -676,6 +679,7 @@ export async function buildQueueAnswer(input: {
       topic: inTopic ? intakeTopics.get(target.key)!.topic : null,
       ...(effectiveTopicLabel ? { topic_label: effectiveTopicLabel } : {}),
       ...(effectiveReviewLine ? { line: effectiveReviewLine } : {}),
+      ...(rowShortReading ? { short_reading: true } : {}),
       contract_version: packet?.contract_version ?? null,
       target_id: target.id,
       verdict_at: verdict?.logged_at ?? null,
@@ -905,11 +909,13 @@ export async function buildCardAnswer(input: {
       skip: skip || null,
       snipState,
       priorSnipRequested: priorSnip,
+      shortReading: intakeRecord.short_reading,
     })
     : null
   if (intakeRecord && intakeRule) input.store.reconcileRemark(intakeRecord, intakeRule)
   const effectiveTopicLabel = intakeRecord?.topic ?? verdict?.topic
   const effectiveReviewLine = intakeRecord?.line ?? (verdict as { line?: string | null } | null)?.line ?? null
+  const cardShortReading = Boolean(intakeRecord?.short_reading || (verdict as { short_reading?: boolean } | null)?.short_reading)
   const answer = tinsnipsCardAnswerSchema.parse({
     schema: TINSNIPS_API_SCHEMA,
     snapshot_id: input.snapshotId,
@@ -918,6 +924,7 @@ export async function buildCardAnswer(input: {
     packet,
     ...(effectiveTopicLabel ? { topic_label: effectiveTopicLabel } : {}),
     ...(effectiveReviewLine ? { review_line: effectiveReviewLine } : {}),
+    ...(cardShortReading ? { short_reading: true } : {}),
     area: facts?.area ? cardArea(facts.area) : '',
     presentation: buildPresentationOverlay({
       description: facts?.description,

@@ -1,6 +1,11 @@
 import { attachmentSentences, type EvidenceItem, type ReviewPacket, type ReviewerVerdictRef } from '../../../shared/reviewPacket'
 import { buildRelation } from '../../tinsnips/chapters/plan'
-import { hasReviewConflict, isOwnerAuthoredComment } from './history'
+import {
+  extractRecordedOwnerDecisions,
+  extractRelayedOwnerAnswers,
+  hasReviewConflict,
+  isOwnerAuthoredComment,
+} from './history'
 import type { RawWorkComment } from './types'
 
 const MAX_CURRENT_OBSERVATION_CHARS = 800
@@ -36,9 +41,12 @@ export function trimCommentsForPrompt(
     keepCommentIds?: ReadonlySet<string>
     verdict?: ReviewerVerdictRef
     firstStartedAt?: string
+    shortReading?: boolean
+    cardOwner?: string | null
+    cardUrl?: string | null
   },
 ) {
-  const { packet, verdict } = options
+  const { packet, verdict, shortReading = false } = options
   const keepCommentIds = new Set(options.keepCommentIds)
   const cited = citedEvidence(packet, verdict)
   const notes = new Map(comments.map(c => [c.id, c]))
@@ -56,22 +64,51 @@ export function trimCommentsForPrompt(
     const id = item.source.id
     if (!notes.get(id)?.body && item.observation) notes.set(id, { id, body: item.observation, created_at: item.captured_at })
     if (item.build_revision) revisions.set(id, item.build_revision)
-    if (cited.has(item.evidence_id) || (!verdict && (item === submission
-      || buildRelation(item.build_revision, packet.build.revision) === 'same'))) keepCommentIds.add(id)
+    if (!shortReading && (cited.has(item.evidence_id) || (!verdict && (item === submission
+      || buildRelation(item.build_revision, packet.build.revision) === 'same')))) keepCommentIds.add(id)
   }
   const ordered = [...notes.values()].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))
   const held = new Set(packet.hold_comments?.map(h => h.observation.trim()))
+
+  let handInIndex = -1
+  let handInCutoff = Infinity
+  if (shortReading) {
+    for (const decision of extractRecordedOwnerDecisions(ordered, options.cardUrl)) {
+      keepCommentIds.add(decision.comment_id)
+    }
+    for (const relayed of extractRelayedOwnerAnswers(ordered, { ownerName: options.cardOwner, cardKey: packet.card_key })) {
+      keepCommentIds.add(relayed.comment_id)
+    }
+    for (let i = ordered.length - 1; i >= 0; i--) {
+      if (/^Submit for Review\b/i.test((ordered[i]!.body ?? '').trim())) {
+        handInIndex = i
+        break
+      }
+    }
+    if (handInIndex < 0 && submission?.source.kind === 'jira_comment') {
+      handInIndex = ordered.findIndex(c => c.id === submission.source.id)
+    }
+    if (handInIndex < 0) {
+      handInCutoff = Date.parse(options.submittedAt ?? submission?.captured_at ?? '') || Infinity
+    }
+  }
+
   const omitted: string[] = []
   const kept = ordered.flatMap(({ id, body = '', created_at, updated_at }, index) => {
     const at = Date.parse(created_at)
-    const protectedNote = keepCommentIds.has(id) || cited.has(id) || held.has(body.trim())
-      || isOwnerAuthoredComment(body)
-      || /\?|\b(?:owner|decision|question|answer|D\d+|waiv\w*|approv\w*|reject\w*|hold|blocker|blocked|unblocked|stop|wait|concern|withdrawn|cancelled|do not|don't)\b/i.test(body)
-    const include = protectedNote || !Number.isFinite(at) || at >= cutoff
-      || (updated_at && Date.parse(updated_at) >= cutoff)
-      || (!verdict && (index >= ordered.length - ALWAYS_FULL_TAIL_NOTES || hasReviewConflict(body)
-        || proofNames.some(name => body.toLowerCase().includes(name) && attachmentSentences(body, name).length > 0)
-        || /\b(?:fail\w*|fault\w*|defect\w*|bug\w*|error\w*|crash\w*|broken|breaks|wrong|missing|unresolved|cannot|can't|not|never|still|doesn't|didn't|isn't|won't|unable|issue\w*|problem\w*|timeout\w*|regress\w*|hangs?|hung|freeze\w*|froze|stuck|lost|disappears?|incorrect|unexpected|unusable|unresponsive|denied|refused|unavailable)\b/i.test(body)))
+    const include = shortReading
+      ? (keepCommentIds.has(id) || held.has(body.trim())
+        || (handInIndex >= 0 ? index >= handInIndex : Number.isFinite(handInCutoff) && (!Number.isFinite(at) || at >= handInCutoff)))
+      : (() => {
+          const protectedNote = keepCommentIds.has(id) || cited.has(id) || held.has(body.trim())
+            || isOwnerAuthoredComment(body)
+            || /\?|\b(?:owner|decision|question|answer|D\d+|waiv\w*|approv\w*|reject\w*|hold|blocker|blocked|unblocked|stop|wait|concern|withdrawn|cancelled|do not|don't)\b/i.test(body)
+          return protectedNote || !Number.isFinite(at) || at >= cutoff
+            || (updated_at && Date.parse(updated_at) >= cutoff)
+            || (!verdict && (index >= ordered.length - ALWAYS_FULL_TAIL_NOTES || hasReviewConflict(body)
+              || proofNames.some(name => body.toLowerCase().includes(name) && attachmentSentences(body, name).length > 0)
+              || /\b(?:fail\w*|fault\w*|defect\w*|bug\w*|error\w*|crash\w*|broken|breaks|wrong|missing|unresolved|cannot|can't|not|never|still|doesn't|didn't|isn't|won't|unable|issue\w*|problem\w*|timeout\w*|regress\w*|hangs?|hung|freeze\w*|froze|stuck|lost|disappears?|incorrect|unexpected|unusable|unresponsive|denied|refused|unavailable)\b/i.test(body)))
+        })()
     if (!include) {
       omitted.push(created_at)
       return []
@@ -79,8 +116,13 @@ export function trimCommentsForPrompt(
     held.delete(body.trim())
     return [{ id, created_at, body, build_revision: revisions.get(id) }]
   })
+  const omittedNotice = shortReading
+    ? (omitted.length
+      ? [`${omitted.length} older comments before the latest hand-in for review were left out (from ${omitted[0]} to ${omitted.at(-1)}); only comments from the latest hand-in onward and comments carrying owner decisions or relayed owner answers are shown, so a missing older statement is not a contradiction.`]
+      : [])
+    : (!verdict && omitted.length ? [omitted.length + ' older notes omitted from ' + omitted[0] + ' to ' + omitted.at(-1)] : [])
   return [
-    ...(!verdict && omitted.length ? [omitted.length + ' older notes omitted from ' + omitted[0] + ' to ' + omitted.at(-1)] : []),
+    ...omittedNotice,
     ...kept,
     ...(packet.hold_comments ?? []).filter(h => held.has(h.observation.trim())),
   ]
