@@ -11,7 +11,8 @@ import { tinsnipsOperationOkSchema, tinsnipsQueueOkSchema, tinsnipsSelectionOkSc
 import { makeSegmentedClip, type FfmpegExecutor } from '../../inspector/producer'
 import type { JiraWork } from '../../reconciliation/jiraWork'
 import { TinsnipsApi } from '../api'
-import { evaluateBulkRule } from '../bulkRule'
+import { buildCardAnswer } from '../queue'
+import { evaluateBulkRule, secondLookPassed } from '../bulkRule'
 import { proofBuildProvenance } from '../chapters/plan'
 import { runClipJobForCard, verifyClipPlan } from '../chapters/clipJob'
 import { ChapterService } from '../chapters/service'
@@ -166,6 +167,77 @@ function makeWav(wavPath: string, durationS = 0.7) {
   writeFileSync(wavPath, buf)
   return durationS
 }
+
+describe('Owner-reserved criteria', () => {
+  const question = 'Did you switch on the badge?'
+  function review() {
+    const packet = makePacket()
+    packet.plan.push({ ...packet.plan[0]!, criterion_id: 'AC-02', owner_reserved: question })
+    packet.findings.push({ ...packet.findings[0]!, criterion_id: 'AC-02', state: 'unknown', basis: 'reported', evidence_ids: [] })
+    const verdict = makeVerdict(packet, {
+      recommendation: { ...packet.recommendation, action: 'needs_owner', eligible: false,
+        remaining_question: '  Did you  switch\n on the\tbadge?  ', unmet_criterion_ids: ['AC-02'] },
+    })
+    const secondLook = makeSecondLook(packet, verdict)
+    secondLook.criteria[1]!.confirmed = false
+    return { packet, verdict, secondLook, readStatus: 'found' as const, readComplete: true, hold: null, skip: null, snipState: null }
+  }
+
+  it('shows the same plain question in Individual and the opened card, never in Bulk', async () => {
+    const input = review()
+    const { packet, verdict, secondLook } = input
+    const expected = { bucket: 'individual', eligible: false, ownerQuestion: question }
+    expect(evaluateBulkRule(input)).toMatchObject(expected)
+    expect(evaluateBulkRule({ ...input, priorSnipRequested: true })).toMatchObject(expected)
+    secondLook.criteria.pop()
+    expect(evaluateBulkRule(input)).toMatchObject(expected)
+
+    const root = makeRoot({ tinsnips: { intake: true } })
+    const source = new MemoryCardSource('live', [packet])
+    const store = new TinsnipsStore(join(root, 'review.sqlite'))
+    try {
+      store.completeIntakeResult({ packet, versionKey: intakeVersionKey(packet), verdict, secondLook, inspectorTokens: null })
+      const keeper = new SnapshotKeeper(store, () => true, undefined, root, undefined, undefined, () => true)
+      const { answer } = await keeper.queue(source, { wait: true })
+      expect(answer.cards).toMatchObject([{ bucket: 'needs_input', eligible: false, owner_question: question }])
+      expect(answer.topics ?? []).toEqual([])
+      const opened = await buildCardAnswer({ source, store, root, liveActions: false, cardKey: packet.card_key, snapshotId: answer.snapshot_id })
+      expect(opened.answer.decision?.question).toBe(question)
+    } finally { store.close() }
+  })
+
+  it('uses the first check for an older plan describing the reserved judgment in words', () => {
+    const input = review()
+    input.packet.plan[1]!.owner_reserved = 'Only the owner knows who enabled the badge.'
+    expect(evaluateBulkRule(input)).toMatchObject({ bucket: 'individual', eligible: false, ownerQuestion: question })
+  })
+
+  it('still needs both checks on every other point and refuses missing proof', () => {
+    const input = review()
+    input.secondLook.criteria[0]!.confirmed = false
+    expect(evaluateBulkRule(input).bucket).toBe('follow_up')
+    input.secondLook.criteria[0]!.confirmed = true
+    for (const i of [0, 1]) {
+      input.verdict.findings = input.packet.findings.map((item, index) => i === index ? { ...item, state: 'missing' } : item)
+      expect(evaluateBulkRule(input).bucket).toBe('follow_up')
+    }
+  })
+
+  it('requires confirmation for a different question, a worker request, or a different action', () => {
+    const { packet, verdict, secondLook } = review()
+    const worker = { ...verdict, model_draft: { question_for: 'worker' } }
+    expect(secondLookPassed(packet, worker, secondLook).ok).toBe(false)
+    expect(secondLookPassed(packet, verdict, { ...secondLook, duplicate_criterion_ids: ['AC-02'] }).ok).toBe(false)
+    for (const remaining_question of ['Should we change the color?', 'Could you provide proof?', null]) {
+      verdict.recommendation.remaining_question = remaining_question
+      expect(secondLookPassed(packet, verdict, secondLook).ok).toBe(false)
+    }
+    verdict.recommendation = { ...packet.recommendation, remaining_question: question }
+    expect(secondLookPassed(packet, verdict, secondLook).ok).toBe(false)
+    secondLook.criteria[1]!.confirmed = true
+    expect(secondLookPassed(packet, verdict, secondLook).ok).toBe(true)
+  })
+})
 
 describe('Part L1 server, result and proof fixes', () => {
   it('R4: rejects an unresolved evidence id and keeps the card out of Bulk', () => {

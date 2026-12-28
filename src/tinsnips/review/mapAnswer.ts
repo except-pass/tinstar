@@ -389,6 +389,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
         ? supplied(answer.verdict_stale_reason) ?? 'Checked before the card changed.'
         : reason ?? 'Not checked yet.',
       remainingQuestion: question,
+      reservedQuestion: asked?.asks === 'owner' && packet.plan.some(item => item.owner_reserved) ? question : null,
       toFix: supplied(asked?.to_fix),
       questionDetails: asked?.details ?? [],
       whatWasDone: asked?.what_was_done ?? null,

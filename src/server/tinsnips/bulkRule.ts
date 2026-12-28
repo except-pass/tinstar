@@ -1,4 +1,3 @@
-import { ownerDecision } from '../../shared/ownerDecision'
 import {
   commentAddedSince,
   reviewerVerdictCurrency,
@@ -8,7 +7,7 @@ import {
 } from '../../shared/reviewPacket'
 import type { TinsnipsFollowUpKind, TinsnipsHold, TinsnipsSkipRequest } from '../../shared/tinsnipsApi'
 import { approvalDestination } from './hold'
-import { DUPLICATE_CRITERION_NOTE, indexUniqueSecondLookCriteria, inspectorPlan, inspectorPlanSchema, inspectorProofComplete, inspectorProvedAll } from './inspectorPlan'
+import { DUPLICATE_CRITERION_NOTE, indexUniqueSecondLookCriteria, inspectorPlan, inspectorPlanSchema, inspectorProofComplete, inspectorProvedAll, ownerOnlyCriterion, reviewDecision } from './inspectorPlan'
 import type { SecondLookResult } from './secondLook'
 import { textChanged } from './savedInput'
 import { hasAllComments } from './topics'
@@ -111,6 +110,7 @@ export function secondLookPassed(
       reason: 'The second look returned duplicate entries for a criterion.',
     }
   }
+  const ownerOnly = ownerOnlyCriterion(verdict, plan)
   for (const criterion of plan) {
     const entry = byId.get(criterion.criterion_id)
     if (!entry || !entry.confirmed) {
@@ -120,6 +120,7 @@ export function secondLookPassed(
       const state = findingStateSchema.safeParse(finding?.state)
       const duplicate = secondLook.duplicate_criterion_ids?.includes(criterion.criterion_id)
         ?? (entry?.note === DUPLICATE_CRITERION_NOTE)
+      if (!duplicate && criterion.criterion_id === ownerOnly) continue
       return {
         ok: false,
         kind: state.success && state.data !== 'pass' && !duplicate ? 'missing_proof' : 'disagreement',
@@ -191,7 +192,7 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
   }
 
   const holdBlocking = Boolean(hold && hold.kind !== 'decision' && hold.kind !== 'unreadable')
-  const decision = verdict ? ownerDecision(verdict) : null
+  const decision = reviewDecision(verdict, packet?.plan)
   const ownerQuestionText = decision?.question ?? (hold?.kind === 'decision' ? hold.text : verdictExt.open_question ?? verdict?.recommendation.remaining_question ?? null)
   const withQuestionSuffix = (reason: string) => {
     const base = oneSentence(reason, reason)
@@ -324,7 +325,7 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
       bucket: 'individual',
       eligible: false,
       destination: approvalDestination(verdict.recommendation.destination) as 'Done' | 'Waiting for Prod Release' | null,
-      ownerQuestion: verdict.recommendation.remaining_question ?? null,
+      ownerQuestion: packet.plan.some(c => c.owner_reserved) ? ownerQuestionText : verdict.recommendation.remaining_question ?? null,
       openText: null,
       reason: null,
       secondLookRemark,

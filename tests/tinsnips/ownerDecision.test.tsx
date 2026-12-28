@@ -2,6 +2,8 @@ import { fireEvent, render, screen, within } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
 import { ownerDecision, QUESTION_INCOMPLETE } from '../../src/shared/ownerDecision'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
+import { SampleTinSnipsClient } from './sampleClient'
+import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 import { DetailView } from '../../src/tinsnips/review/DetailView'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
 
@@ -66,4 +68,24 @@ it('shows the reason of a hold instead of the question', () => {
   const box = show('Do you approve the action shown below?', {}, { hold: { kind: 'blocker', text: 'Waits for the paint.' } })!
   expect(box).toHaveTextContent('Waits for the paint.')
   expect(screen.queryByText(QUESTION_INCOMPLETE)).not.toBeInTheDocument()
+})
+
+it('shows the reserved question once on the Individual row and immediately on opening, even without an owner note', async () => {
+  const client = new SampleTinSnipsClient()
+  const load = client.loadCard.bind(client)
+  client.loadCard = async id => {
+    const answer = await load(id)
+    answer.card.ownerNote = null
+    return answer
+  }
+  render(<TinSnipsApp client={client} />)
+  fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+  const question = 'Does the sample spacing feel balanced?'
+  const row = await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ })
+  expect(within(row).getByText(question)).toBeVisible()
+  fireEvent.click(row)
+  const card = within(await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' }))
+  expect(card.getByText(question)).toBeVisible()
+  fireEvent.click(card.getByText('more'))
+  expect(card.getAllByText(question)).toHaveLength(1)
 })

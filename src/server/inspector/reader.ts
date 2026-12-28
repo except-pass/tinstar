@@ -179,6 +179,7 @@ export class InspectorReader {
         url: card.url,
         updated_at: card.updated_at,
         owner: card.owner,
+        owner_reservations: card.owner_reservations,
         assignee: card.assignee,
         description: card.description,
         initiative: card.initiative,

@@ -17,6 +17,8 @@ import { installToken, ReconciliationMcp } from '../mcp'
 import { buildQueue } from '../queue'
 import { editJiraDecisions, formatJiraDecisions, jiraEditSchema, jiraTransitions, jiraVerbs, readJiraDecisions } from '../jiraWorkRules'
 import { JiraWork } from '../jiraWork'
+import { InspectorReader } from '../../inspector/reader'
+import { packetFromCopy } from '../../tinsnips/source'
 import { NotionApi } from '../notionApi'
 import { followOnProperty } from '../jiraFollowOn'
 import { adfText, jiraPropertyKey, jiraText } from '../jira'
@@ -630,6 +632,43 @@ it('keeps the fresh Notion census revision when a scoped refresh retains an olde
     expect.objectContaining({ card: expect.objectContaining({ id: f.notionCard.id }) }))
 })
 
+it('carries owner reservations into local and copied plans without replacing other checks', async () => {
+  const f = await fixture()
+  const issue = f.make('60101', 'WORK-101', config.projectId, {
+    status: { name: 'Ready for Review' }, [config.fields.owner]: { value: 'Mate A' },
+    description: jiraText('Acceptance criteria\n- AC-01: Show the badge\n- AC-02: Identify who enabled it'),
+  })
+  f.issues.set(issue.id, issue)
+  const card_id = `jira:sample.atlassian.net:${config.projectId}:${issue.id}`
+  const jira = f.jira()
+  const reader = new InspectorReader(jira)
+  const original = await reader.readCard(card_id)
+  const question = 'Did you enable the badge?'
+  const added = 'Do you approve the badge color?'
+  for (const [criterion_id, text] of [['AC-02', question], ['AC-03', added]] as const) {
+    expect(await jira.editAsMate({ kind: 'jira_edit', card_id, operation_id: `reserve-${criterion_id}`,
+      reserve_for_owner: { criterion_id, question: text } }, 'Mate A')).toMatchObject({ outcome: 'saved' })
+  }
+  const packet = await reader.readCard(card_id)
+  expect(packet.packet_version).not.toBe(original.packet_version)
+  expect(packet.plan).toMatchObject([
+    { criterion_id: 'AC-01', owner_reserved: null },
+    { criterion_id: 'AC-02', owner_reserved: question, outcome: { expect: 'Identify who enabled it' } },
+    { criterion_id: 'AC-03', owner_reserved: added },
+  ])
+  const copy = packetFromCopy({ ...await jira.get(card_id, true), attachments: [], changelog: [],
+    implementation_contract: { outcome: 'unavailable', reason: 'No completed contract with that version', versions: [] } })
+  expect(copy.plan).toEqual(packet.plan)
+
+  issue.fields.description = jiraText('Show the badge.')
+  const unlisted = await reader.readCard(card_id)
+  expect(unlisted.plan).toMatchObject([
+    { outcome: { expect: 'Show the badge.' }, owner_reserved: null },
+    { criterion_id: 'AC-02', owner_reserved: question },
+    { criterion_id: 'AC-03', owner_reserved: added },
+  ])
+})
+
 it('limits configured mate labels to attributed work edits and reports loss of access without writing', async () => {
   const f = await fixture()
   const issue = f.make('60101', 'WORK-101', config.projectId, { [config.fields.owner]: { value: 'Mate A' } })
@@ -772,6 +811,22 @@ it('limits configured mate labels to attributed work edits and reports loss of a
       card: { status: 'Ready for Review', blocker: null, decision_questions: [] }, comments: [],
     })
     expect(f.requests.slice(beforeReview).every(({ method }) => method === 'GET')).toBe(true)
+    const reserve = { kind: 'jira_edit', ...reviewCard, operation_id: 'reserve-switch',
+      reserve_for_owner: { criterion_id: 'AC-02', question: 'Did you switch on the badge?' } }
+    expect(await data('update_work', reserve, 'Mate B')).toMatchObject({ outcome: 'not-saved' })
+    expect((await call('update_work', { ...reserve, reserve_for_owner: { criterion_id: 'AC-02', question: '  ' } })).isError).toBe(true)
+    expect(await data('update_work', { ...reserve, ...card, operation_id: 'reserve-outside-review' })).toMatchObject({ outcome: 'not-saved' })
+    expect(await data('update_work', { ...reserve, operation_id: 'reserve-proof',
+      reserve_for_owner: { criterion_id: 'AC-02', question: 'Could you supply the missing screenshot?' } }))
+      .toMatchObject({ outcome: 'not-saved' })
+    expect(f.requests.slice(beforeReview).every(({ method }) => method === 'GET')).toBe(true)
+    const saved = await data('update_work', reserve)
+    expect(saved).toMatchObject({ outcome: 'saved', card: { status: 'Ready for Review',
+      owner_reservations: [{ ...reserve.reserve_for_owner, set_by: 'Mate A', set_at: expect.any(String) }] } })
+    expect(Date.parse(saved.card.owner_reservations[0].set_at)).toBeGreaterThan(0)
+    expect(await data('update_work', reserve)).toMatchObject({ code: 'already-saved' })
+    expect((await data('get_work', reviewCard)).card.owner_reservations).toEqual(saved.card.owner_reservations)
+
     const writesBeforeAccessChecks = writes()
     f.access.missing = 'EDIT_ISSUES'
     expect(await data('check_write_access')).toEqual({ outcome: 'denied', code: 'jira-project-permissions', missing: ['EDIT_ISSUES'], caller: 'Mate A' })

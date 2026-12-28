@@ -144,6 +144,37 @@ export function inspectorProvedAll(
     && (packet.owner_choice === null || (packet.owner_choice.kind === 'ship' && packet.owner_choice.destination === recommendation.destination))
 }
 
+/** Join wrapped question text before ownerDecision separates any quotes below it. */
+export function reviewDecision(verdict: ReviewerVerdictRef | null, plan?: ReviewPacket['plan']) {
+  if (!verdict || !plan?.some(item => item.owner_reserved)) return ownerDecision(verdict)
+  const raw = (typeof verdict.open_question === 'string' && verdict.open_question.trim())
+    || verdict.recommendation.remaining_question
+  if (!raw) return ownerDecision(verdict)
+  const [question = '', ...details] = raw.split(/(?<=\?)\s*\n/)
+  return ownerDecision({ ...verdict, open_question: [question.replace(/\s+/g, ' '), ...details].join('\n') })
+}
+
+function ownerOnlyQuestion(verdict: ReviewerVerdictRef, plan: ReviewPacket['plan']) {
+  if (verdict.recommendation.action !== 'needs_owner'
+    || (verdict.model_draft as { question_for?: string } | undefined)?.question_for === 'worker') return null
+  const decision = reviewDecision(verdict, plan)
+  return decision?.asks === 'owner' ? decision.question : null
+}
+
+/** A new reservation records the exact question. Older plans can instead describe the judgment in prose. */
+export function ownerOnlyCriterion(verdict: ReviewerVerdictRef, plan: ReviewPacket['plan']) {
+  const question = ownerOnlyQuestion(verdict, plan)
+  if (!question) return null
+  const matches = plan.filter(item => {
+    const reserved = item.owner_reserved?.replace(/\s+/g, ' ').trim()
+    if (!reserved) return false
+    if (item.owner_reserved_at || reserved.endsWith('?')) return question === reserved
+    const unmet = verdict.recommendation.unmet_criterion_ids
+    return !unmet.length || unmet.includes(item.criterion_id)
+  })
+  return matches.length === 1 ? matches[0]!.criterion_id : null
+}
+
 export function inspectorProofComplete(
   packet: ReviewPacket, verdict: ReviewerVerdictRef, secondLook?: SecondLookCriterionConfirmation | null,
 ): boolean {
@@ -181,10 +212,10 @@ export function inspectorProofComplete(
     }
     return hasUsable
   }
-  const question = ownerDecision(verdict)
-  const ownerOnly = verdict.recommendation.action === 'needs_owner' && question?.asks === 'owner' && question.question
+  const ownerOnly = ownerOnlyQuestion(verdict, packet.plan)
   return plan !== null && plan.plan.length === packet.plan.length
-    && plan.plan.every(item => item.owner_reserved === null || ownerOnly)
+    && plan.plan.every(item => item.owner_reserved === null || (ownerOnly
+      && (!item.owner_reserved_at || item.owner_reserved === ownerOnly)))
     && [...plan.findings, ...packetFindings, ...(verdict.findings as ReviewFinding[])].every(item =>
       (item?.state === 'pass' && item.basis === 'independent' && Array.isArray(item.evidence_ids) && item.evidence_ids.length > 0
         && evidenceSupportsCriterion(item))

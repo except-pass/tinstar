@@ -10,7 +10,7 @@ import { buildRelation, sourceBuild } from './chapters/plan'
 import { holdFromCard, holdFromText } from './hold'
 import { InspectorReader, parseContractReadback, type InspectorCardTarget, type InspectorContractReader } from '../inspector/reader'
 import type { JiraAttachmentSummary, JiraWork } from '../reconciliation/jiraWork'
-import { jiraAttachmentMaxBytes, tinsnipsMediaMaxBytes } from '../reconciliation/jiraWorkRules'
+import { jiraAttachmentMaxBytes, ownerReservationSchema, tinsnipsMediaMaxBytes } from '../reconciliation/jiraWorkRules'
 import type { LoadedTinsnipsConfig } from './config'
 
 export interface OpenedMedia {
@@ -485,6 +485,7 @@ export function packetFromCopy(copy: Record<string, unknown>) {
   const input: AssembleReviewPacketInput = {
     card: { id: card.id, key: card.key, title: card.name ?? card.key, status: card.status, url: card.url,
       updated_at: updated, owner: card.owner, description: card.description,
+      owner_reservations: ownerReservationSchema.array().optional().parse(card.owner_reservations),
       epic: card.epic as AssembleReviewPacketInput['card']['epic'],
       initiative: card.initiative as AssembleReviewPacketInput['card']['initiative'],
       links: card.links as AssembleReviewPacketInput['card']['links'] },

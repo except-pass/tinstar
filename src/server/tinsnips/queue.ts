@@ -21,7 +21,7 @@ import {
   type TinsnipsTopic,
   type TinsnipsTopicCard,
 } from '../../shared/tinsnipsApi'
-import { ownerDecision, QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
+import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { runWithConcurrency, type InspectorCardTarget } from '../inspector/reader'
 import { findHold } from './chapters/written'
 import { buildRelation, evidenceFor, proofBuildProvenance, sourceBuild } from './chapters/plan'
@@ -30,6 +30,7 @@ import { inspectorChecks } from './findings'
 import {
   inspectorPlan,
   inspectorProvedAll,
+  reviewDecision,
   reportedFailClearedByBothLooks,
   type SecondLookCriterionConfirmation,
 } from './inspectorPlan'
@@ -226,7 +227,7 @@ export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0] & {
     rank.eligible = false
   }
   const verdict = rank.verdict_currency === 'current' ? input.verdict : null
-  const decision = ownerDecision(verdict)
+  const decision = reviewDecision(verdict, input.packet?.plan)
   const blocker = input.hold || (decision?.answerable === false ? QUESTION_INCOMPLETE
     : decision ? 'A choice is needed.' : null)
   const destination = rank.eligible && !blocker && !verdict?.doubt && rank.destination === verdict?.recommendation.destination
