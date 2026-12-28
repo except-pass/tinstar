@@ -2,12 +2,13 @@ import { ownerDecision } from '../../shared/ownerDecision'
 import {
   commentAddedSince,
   reviewerVerdictCurrency,
+  findingStateSchema,
   type ReviewPacket,
   type ReviewerVerdictRef,
 } from '../../shared/reviewPacket'
 import type { TinsnipsFollowUpKind, TinsnipsHold, TinsnipsSkipRequest } from '../../shared/tinsnipsApi'
 import { approvalDestination } from './hold'
-import { indexUniqueSecondLookCriteria, inspectorPlan, inspectorProofComplete, inspectorProvedAll } from './inspectorPlan'
+import { DUPLICATE_CRITERION_NOTE, indexUniqueSecondLookCriteria, inspectorPlan, inspectorPlanSchema, inspectorProofComplete, inspectorProvedAll } from './inspectorPlan'
 import type { SecondLookResult } from './secondLook'
 import { textChanged } from './savedInput'
 import { hasAllComments } from './topics'
@@ -84,10 +85,10 @@ function oneSentence(raw: string | null | undefined, fallback: string): string {
 }
 
 export function secondLookPassed(
-  packet: ReviewPacket,
+  packet: ReviewPacket | Pick<ReviewPacket, 'review_cycle_id' | 'packet_version'>,
   verdict: ReviewerVerdictRef,
   secondLook: SecondLookResult | null,
-): { ok: true; remark: string | null } | { ok: false; kind: 'disagreement' | 'concern'; reason: string } {
+): { ok: true; remark: string | null } | { ok: false; kind: 'disagreement' | 'concern' | 'missing_proof'; reason: string } {
   if (!secondLook) {
     return { ok: false, kind: 'disagreement', reason: 'The independent second look has not verified this result yet.' }
   }
@@ -98,7 +99,10 @@ export function secondLookPassed(
   ) {
     return { ok: false, kind: 'disagreement', reason: 'The second look belongs to another review version.' }
   }
-  const plan = inspectorPlan(packet, verdict)?.plan ?? packet.plan
+  const plan = 'plan' in packet
+    ? inspectorPlan(packet, verdict)?.plan ?? packet.plan
+    : inspectorPlanSchema.safeParse(verdict.plan).data
+  if (!plan) return { ok: false, kind: 'disagreement', reason: 'The first check has no valid plan.' }
   const byId = indexUniqueSecondLookCriteria(secondLook.criteria)
   if (!byId) {
     return {
@@ -110,9 +114,15 @@ export function secondLookPassed(
   for (const criterion of plan) {
     const entry = byId.get(criterion.criterion_id)
     if (!entry || !entry.confirmed) {
+      const finding = Array.isArray(verdict.findings)
+        ? verdict.findings.find(item => item?.criterion_id === criterion.criterion_id)
+        : undefined
+      const state = findingStateSchema.safeParse(finding?.state)
+      const duplicate = secondLook.duplicate_criterion_ids?.includes(criterion.criterion_id)
+        ?? (entry?.note === DUPLICATE_CRITERION_NOTE)
       return {
         ok: false,
-        kind: 'disagreement',
+        kind: state.success && state.data !== 'pass' && !duplicate ? 'missing_proof' : 'disagreement',
         reason: oneSentence(entry?.note, 'The second look did not confirm every criterion against the proof.'),
       }
     }

@@ -18,6 +18,8 @@ export interface InspectOptions {
   modelCommand?: string
   invokeModel?: ReviewerRunnerOptions['invokeModel']
   invokePlanner?: ReviewerRunnerOptions['invokePlanner']
+  checkMaterial?: EvidenceOpenerDeps['checkMaterial']
+  onReviewStart?: () => void
   onModelUsage?: (usage: TokenUsage & { call: string }) => void
   prefetchedProof?: OpenedSecondLookProof
   prefetchedReviewerInput?: ReviewerInput
@@ -40,7 +42,10 @@ export const inspect: Reviewer = async (source, target, packet, options = {}) =>
   const { record, deps } = options.prefetchedReviewerInput ?? await source.reviewerInput!(target)
   const card = record?.card
   const contract = record?.implementation_contract
-  const open = createReadOnlyEvidenceOpener({ ...deps, picturesPrefetched: Boolean(options.prefetchedProof), allowedProjects: cardProjects([target.key]) })
+  const open = createReadOnlyEvidenceOpener({
+    ...deps, picturesPrefetched: Boolean(options.prefetchedProof),
+    allowedProjects: cardProjects([target.key]), checkMaterial: options.checkMaterial,
+  })
   const opened: ReviewPacket['evidence'] = []
   const proof = options.prefetchedProof
   const recordingFramesSupplied = Boolean(proof?.images.some(img => typeof img.timeS === 'number'))
@@ -66,6 +71,10 @@ export const inspect: Reviewer = async (source, target, packet, options = {}) =>
     modelCommand: options.modelCommand,
     invokeModel: options.invokeModel,
     invokePlanner: options.invokePlanner,
+    beforeModel: current => {
+      options.checkMaterial?.(current)
+      options.onReviewStart?.()
+    },
     onModelUsage: options.onModelUsage,
     now: options.now,
     independentCheck: async input => {

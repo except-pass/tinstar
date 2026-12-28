@@ -7,6 +7,8 @@ import { ownerDecision } from '../../shared/ownerDecision'
 import { approvalDestination } from './hold'
 import { buildRelation, isUnstatedBuild } from './chapters/plan'
 
+export const DUPLICATE_CRITERION_NOTE = 'Second look returned duplicate entries for this criterion.'
+
 export interface SecondLookCriterionConfirmation {
   review_cycle_id: string
   packet_version: string
@@ -26,7 +28,7 @@ export function indexUniqueSecondLookCriteria<T extends { criterion_id: string; 
   return byId
 }
 
-const planSchema = z.array(planCriterionSchema).min(1)
+export const inspectorPlanSchema = z.array(planCriterionSchema).min(1)
   .refine(plan => new Set(plan.map(item => item.criterion_id)).size === plan.length)
 const closed: ReviewFinding['state'][] = ['fail', 'waived', 'substitute']
 
@@ -103,7 +105,7 @@ export function inspectorPlan(
   verdict: ReviewerVerdictRef | null,
   secondLook?: SecondLookCriterionConfirmation | null,
 ): Pick<ReviewPacket, 'plan' | 'findings'> | null {
-  const parsed = planSchema.safeParse(verdict?.plan)
+  const parsed = inspectorPlanSchema.safeParse(verdict?.plan)
   if (!parsed.success || !Array.isArray(verdict?.findings)) return null
   const own = card.plan.filter(item => item.criterion_id !== NO_CRITERIA_ID)
   if (parsed.data.some(item => item.criterion_id === NO_CRITERIA_ID)

@@ -1,7 +1,10 @@
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import type { InspectorCardTarget } from '../inspector/reader'
 import type { ClipJobRunOptions } from '../inspector/producer'
-import { isQuotaRefusalText, QuotaRefusalError, type ReviewerRunnerOptions, type TokenUsage } from '../inspector/reviewer/runner'
+import { isQuotaRefusalText, MAX_CONTRACT_CHARS, QuotaRefusalError, type ReviewerRunnerOptions, type TokenUsage } from '../inspector/reviewer/runner'
+import { extractRecordedOwnerDecisions, extractRelayedOwnerAnswers } from '../inspector/reviewer/history'
+import { trimCommentsForPrompt, trimPacketForPrompt } from '../inspector/reviewer/promptTrim'
+import type { OpenedImageAttachment, OpenedTextAttachment, RawWorkComment } from '../inspector/reviewer/types'
 import { loadTinsnipsConfigSync } from './config'
 import { runClipJobForCard, type ClipPlannerInvoker, type ClipVerifierInvoker } from './chapters/clipJob'
 import { ChapterService } from './chapters/service'
@@ -10,7 +13,7 @@ import { inspect, type InspectOptions } from './review'
 import { openSecondLookProof, runSecondLook, type RunSecondLookOptions, type SecondLookInvoker, type SecondLookResult } from './secondLook'
 import { evaluateBulkRule } from './bulkRule'
 import { cardHold, hiddenTestCard, isCardReadComplete, resultVersion, reviewedPacket, withSourceRead } from './queue'
-import type { CardFacts, CardListResult, CardSource } from './source'
+import type { CardListResult, CardSource } from './source'
 import { commentsMarksHash, intakeVersionKey, type ClipJobRecord, type IntakeJobRecord, type TinsnipsStore } from './store'
 import { textVersion } from './savedInput'
 import { getConfigRoot } from '../configRoot'
@@ -18,6 +21,40 @@ import { log } from '../logger'
 
 export const DEFAULT_INTAKE_RETRY_DELAYS_MS = [10_000, 30_000, 90_000] as const
 export const DEFAULT_INTAKE_QUOTA_DELAYS_MS = [300_000, 1_800_000, 7_200_000] as const
+export const PICTURE_SIZE_EQUIV_CHARS = 2_000
+export const TOO_LONG_FOLLOW_UP_REASON = 'too long for the automatic check'
+
+/** Measures the first check's handed-over review material in characters (with each picture counting as 2,000). */
+export function measureFirstCheckReviewMaterialChars(input: {
+  packet: ReviewPacket
+  cardDescription?: string | null
+  contractText?: string | null
+  recentComments?: RawWorkComment[]
+  cardUrl?: string | null
+  cardOwner?: string | null
+  textFiles?: OpenedTextAttachment[]
+  images?: OpenedImageAttachment[]
+}): number {
+  const descriptionChars = input.cardDescription ? input.cardDescription.length : 0
+  const contractTrimmed = input.contractText?.trim() || null
+  const contractChars = contractTrimmed ? Math.min(contractTrimmed.length, MAX_CONTRACT_CHARS) : 0
+  const packetChars = JSON.stringify(trimPacketForPrompt(input.packet)).length
+  const comments = input.recentComments ?? []
+  const recordedOwnerDecisions = extractRecordedOwnerDecisions(comments, input.cardUrl)
+  const relayedOwnerAnswers = extractRelayedOwnerAnswers(comments, {
+    ownerName: input.cardOwner,
+    cardKey: input.packet.card_key,
+  })
+  const keepCommentIds = new Set<string>([
+    ...recordedOwnerDecisions.map(d => d.comment_id),
+    ...relayedOwnerAnswers.map(r => r.comment_id),
+  ])
+  const trimmedComments = trimCommentsForPrompt(comments, { packet: input.packet, keepCommentIds })
+  const commentChars = trimmedComments.length ? JSON.stringify(trimmedComments).length : 0
+  const attachedTextChars = (input.textFiles ?? []).reduce((sum, tf) => sum + tf.content.length, 0)
+  const pictureChars = (input.images ?? []).length * PICTURE_SIZE_EQUIV_CHARS
+  return descriptionChars + contractChars + packetChars + commentChars + attachedTextChars + pictureChars
+}
 
 export interface IntakeWorkerOptions {
   root?: string
@@ -54,10 +91,6 @@ function hasRequiredModelFields(verdict: IntakeVerdictShape): boolean {
   const lineOk = lineWords > 0 && lineWords <= 20
   const kindOk = verdict.card_kind === 'visual' || verdict.card_kind === 'hard' || verdict.card_kind === 'simple'
   return topicOk && lineOk && kindOk
-}
-
-function readFactsSafe(source: CardSource, target: InspectorCardTarget): Promise<CardFacts | null> {
-  return source.readFacts ? source.readFacts(target).catch(() => null) : Promise.resolve(null)
 }
 
 export class IntakeWorker {
@@ -751,16 +784,43 @@ export class IntakeWorker {
       let afterSecond!: ReviewPacket
       let rawVerdict!: IntakeVerdictShape
       let changedMidRun = false
+      const tooLong = new Error(TOO_LONG_FOLLOW_UP_REASON)
       try {
         const firstStartedAt = new Date(this.nowMs()).toISOString()
-        const reviewerInput = this.source.reviewerInput
-          ? await this.source.reviewerInput(target).catch(() => undefined)
-          : undefined
+        const reviewerInput = await this.source.reviewerInput?.(target)
+        if (!reviewerInput?.record?.card && (this.source.reviewerInput || (this.source.kind === 'live' && !this.options.runInspector))) {
+          throw new Error('Review unavailable')
+        }
+        const record = reviewerInput?.record
+        if (record?.more_comments) throw new Error('Comment history incomplete')
+        const cardDescription = record?.card.description ?? (await this.source.readFacts?.(target))?.description ?? null
+        const ceiling = loadTinsnipsConfigSync(this.options.root ?? getConfigRoot()).reviewSizeCeiling
+        const checkMaterial = (current: ReviewPacket) => {
+          const size = measureFirstCheckReviewMaterialChars({
+            packet: current,
+            cardDescription,
+            contractText: record?.implementation_contract?.chunks?.map(c => c.text).join('') ?? null,
+            recentComments: record?.comments,
+            cardUrl: record?.card.url ?? null,
+            cardOwner: record?.card.owner,
+            textFiles: slProof.textFiles,
+            images: slProof.images,
+          })
+          if (size > ceiling) throw tooLong
+        }
+        checkMaterial(packet)
+        let started = false
+        const onReviewStart = () => {
+          if (!started) this.store.recordIntakeReviewStart(job)
+          started = true
+        }
         const inspectOpts: InspectOptions = {
           existingTopics: this.existingTopicNames(),
           modelCommand: this.options.modelCommand,
           invokeModel: this.options.invokeInspector,
           invokePlanner: this.options.invokePlanner,
+          checkMaterial,
+          onReviewStart,
           prefetchedProof: slProof,
           prefetchedReviewerInput: reviewerInput,
           now: () => new Date(this.nowMs()).toISOString(),
@@ -789,6 +849,7 @@ export class IntakeWorker {
           }
           return raw
         }
+        if (this.options.runInspector || this.source.kind === 'isolated') onReviewStart()
         rawVerdict = await runFirstLook()
         if (!hasRequiredModelFields(rawVerdict)) {
           rawVerdict = await runFirstLook()
@@ -825,14 +886,13 @@ export class IntakeWorker {
               })
             },
           }
-          const facts = await readFactsSafe(this.source, target)
           secondLook = await runSecondLook({
-            packet: afterFirst,
+            packet,
             verdict: rawVerdict,
-            cardDescription: reviewerInput?.record?.card?.description ?? facts?.description ?? null,
+            cardDescription,
             firstStartedAt,
             omittedPictures: slProof.omittedPictures,
-            recentComments: (await this.source.reviewerInput?.(target).catch(() => undefined))?.record?.comments ?? reviewerInput?.record?.comments,
+            recentComments: record?.comments,
             topic: verdictWithTokens.topic ?? null,
             line: verdictWithTokens.line ?? null,
             textFiles: slProof.textFiles,
@@ -857,6 +917,20 @@ export class IntakeWorker {
             changedMidRun = true
           }
         }
+      } catch (error) {
+        if (error !== tooLong) throw error
+        this.store.failIntakeJobToFollowUp({
+          versionKey: job.version_key,
+          cardKey: packet.card_key,
+          reviewCycleId: packet.review_cycle_id,
+          packetVersion: packet.packet_version,
+          kind: 'too_long',
+          reason: TOO_LONG_FOLLOW_UP_REASON,
+          nowIso: new Date(this.nowMs()).toISOString(),
+        })
+        this.store.dropPendingClipJobsInCycle(packet.card_key, packet.review_cycle_id)
+        this.options.onResult?.(job.card_key)
+        return
       } finally {
         slProof.cleanup()
       }

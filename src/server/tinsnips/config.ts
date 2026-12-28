@@ -30,6 +30,7 @@ export const tinsnipsConfigSchema = z.object({
   results: z.string().trim().min(1).optional(),
   intake: z.boolean().default(false),
   reviews_per_hour: z.number().int().min(0).max(1000).default(6),
+  review_size_ceiling: z.number().int().positive().catch(40_000),
   snips_per_day: z.number().int().min(0).max(1000).default(20),
   model_command: z.string().trim().min(1).optional(),
 }).passthrough()
@@ -48,6 +49,7 @@ export interface LoadedTinsnipsConfig {
   results: string | null
   intake: boolean
   reviewsPerHour: number
+  reviewSizeCeiling: number
   snipsPerDay: number
   modelCommand: string | null
 }
@@ -77,6 +79,7 @@ function parseLoadedConfig(raw: Record<string, unknown>): LoadedTinsnipsConfig {
     results: parsed.results ?? null,
     intake: parsed.intake === true,
     reviewsPerHour: parsed.reviews_per_hour,
+    reviewSizeCeiling: parsed.review_size_ceiling,
     snipsPerDay: parsed.snips_per_day,
     modelCommand: parsed.model_command ?? process.env.TINSNIPS_MODEL_COMMAND?.trim() ?? null,
   }

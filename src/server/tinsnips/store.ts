@@ -6,7 +6,7 @@ import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
 import { getConfigRoot } from '../configRoot'
 import type { EvidenceRequest, ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import type { TinsnipsFollowUpItem, TinsnipsFollowUpKind, TinsnipsReviewRun, TinsnipsChapter, TinsnipsOperationAnswer, TinsnipsSkipRequest, TinsnipsSnipAnswer, TinsnipsSnipState } from '../../shared/tinsnipsApi'
-import type { BulkRuleClassification } from './bulkRule'
+import { secondLookPassed, type BulkRuleClassification } from './bulkRule'
 import type { SecondLookResult } from './secondLook'
 import { rewriteVerdictAttachmentLinksJson } from './verdictMedia'
 import { textVersion } from './savedInput'
@@ -506,7 +506,12 @@ export class TinsnipsStore {
     const candidate = this.db.prepare(`
       SELECT * FROM intake_jobs
       WHERE state = 'queued' OR (state = 'retry_wait' AND (next_retry_at IS NULL OR next_retry_at <= ?))
-      ORDER BY priority DESC, created_at ASC, rowid ASC LIMIT 1
+      ORDER BY priority DESC,
+        CASE WHEN last_edited IS NULL OR trim(last_edited) = '' THEN 1 ELSE 0 END ASC,
+        last_edited DESC,
+        created_at ASC,
+        rowid ASC
+      LIMIT 1
     `).get(nowIso) as IntakeJobRecord | undefined
     if (!candidate) return null
     const updated = this.db.prepare(`
@@ -514,9 +519,12 @@ export class TinsnipsStore {
       WHERE version_key = ? AND state IN ('queued', 'retry_wait')
     `).run(nowIso, candidate.version_key)
     if (updated.changes !== 1) return null
-    this.db.prepare('INSERT INTO intake_hourly_log (card_key, version_key, started_at) VALUES (?, ?, ?)')
-      .run(candidate.card_key, candidate.version_key, nowIso)
     return this.intakeJob(candidate.version_key)
+  }
+
+  recordIntakeReviewStart(job: IntakeJobRecord) {
+    this.db.prepare('INSERT INTO intake_hourly_log (card_key, version_key, started_at) VALUES (?, ?, ?)')
+      .run(job.card_key, job.version_key, job.updated_at)
   }
 
   markIntakeJobRunning(versionKey: string, nowIso = new Date().toISOString()): IntakeJobRecord | null {
@@ -769,6 +777,15 @@ export class TinsnipsStore {
       SELECT card_key, version_key, review_cycle_id, packet_version, kind, reason, recorded_at
       FROM follow_ups WHERE resolved_at IS NULL ORDER BY recorded_at DESC, rowid DESC
     `).all() as unknown as TinsnipsFollowUpItem[]
+    for (const row of rows) {
+      if (row.kind !== 'disagreement') continue
+      const stored = this.intakeVerdict(row.version_key)
+      if (!stored?.second_look || stored.card_key !== row.card_key
+        || stored.verdict.packet_version !== row.packet_version
+        || stored.verdict.review_cycle_id !== row.review_cycle_id) continue
+      const check = secondLookPassed(row, stored.verdict, stored.second_look)
+      if (!check.ok && check.kind === 'missing_proof') row.kind = check.kind
+    }
     return rows
   }
 

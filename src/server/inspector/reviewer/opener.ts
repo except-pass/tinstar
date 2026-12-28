@@ -1237,6 +1237,7 @@ function decodeValidUtf8Text(bytes: Uint8Array): string | null {
 
 export interface EvidenceOpenerDeps {
   picturesPrefetched?: boolean
+  checkMaterial?: (packet: ReviewPacket) => void
   allowedProjects?: ReadonlySet<string>
   recentComments?: RawWorkComment[]
   pullReader?: PullReader
@@ -1285,6 +1286,12 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     const linkedEvidence = /\blinked evidence\b/i.test(requestText)
 
     const newEvidence: EvidenceItem[] = []
+    const checkLinkedProof = () => {
+      if (!deps.checkMaterial) return
+      const merged = new Map(packet.evidence.map(item => [item.evidence_id, item]))
+      for (const item of newEvidence) merged.set(item.evidence_id, item)
+      deps.checkMaterial({ ...packet, evidence: [...merged.values()] })
+    }
     const unavailableSources: UnavailableSourceNotice[] = []
     const openedImages: OpenedImageAttachment[] = []
     const openedTextFiles: OpenedTextAttachment[] = []
@@ -1635,6 +1642,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           blocked_action: 'read-only PR inspection',
         })
       }
+      checkLinkedProof()
     }
 
     // 1b. Follow PR merge commits and commits named in comments (at most MAX_COMMITS_PER_CARD)
@@ -1728,6 +1736,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
             blocked_action: 'read-only commit runs inspection',
           })
         }
+        checkLinkedProof()
       }
     }
 
@@ -2123,6 +2132,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           }
           : {}),
       }))
+      checkLinkedProof()
     }
 
     // 2b. Read up to MAX_JOB_LOGS_PER_CARD job logs:
@@ -2184,6 +2194,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
             blocked_action: 'read-only GitHub Actions job log inspection',
           })
         }
+        checkLinkedProof()
       }
     }
 
@@ -2254,6 +2265,7 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
           blocked_action: 'read-only linked card inspection',
         })
       }
+      checkLinkedProof()
     }
 
     // 4. Open up to MAX_PICTURES_PER_CARD (24) PNG/JPEG/WebP attachments up to MAX_TOTAL_PICTURE_BYTES (40 MB)
