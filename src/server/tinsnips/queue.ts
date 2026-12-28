@@ -50,7 +50,7 @@ import { hasPlacement, type IntakeVerdictRecord, type TinsnipsStore } from './st
 import type { ChapterService } from './chapters/service'
 import { cardVoiceState } from './voice'
 import { getConfigRoot } from '../configRoot'
-import { loadTinsnipsConfigSync, liveActionAllowed } from './config'
+import { loadTinsnipsConfigSync } from './config'
 import { preparedChapter, preparedClip } from './prepared'
 import { groupTopics, sameComments, type TopicEntry } from './topics'
 import { evaluateBulkRule } from './bulkRule'
@@ -386,9 +386,8 @@ export const listCards = (source: CardSource): Promise<CardListResult> => source
   targets: [], complete: false, expected: null, reason: 'Queue search failed',
 }))
 
-/** Test cards are left out quietly unless they are named in live_action_cards. */
-export const hiddenTestCard = (title: string, key: string, liveActionCards?: string[] | null) =>
-  title.startsWith('TEST CARD') && !liveActionCards?.includes(key)
+export const hiddenTestCard = (title: string, key: string, placed: ReadonlySet<string>) =>
+  title.startsWith('TEST CARD') && !placed.has(key)
 
 export async function buildQueueAnswer(input: {
   source: CardSource
@@ -406,7 +405,7 @@ export async function buildQueueAnswer(input: {
   inputs?: Map<string, string>
   packets?: Map<string, ReviewPacket>
   root?: string
-  liveActionCards?: string[] | null
+  placed?: ReadonlySet<string>
   /** The board as it was listed before. Without it the board is listed now. */
   listed?: CardListResult
   /** Cards that an incomplete listing did not return. They stay on the page. */
@@ -429,11 +428,11 @@ export async function buildQueueAnswer(input: {
   const live = input.source.kind === 'live'
   const intakeEnabled = input.intakeEnabled ?? (live && loadTinsnipsConfigSync(root).intake)
   const now = input.now ?? (() => new Date().toISOString())
-  const placedKeys = live && !intakeEnabled ? input.store.placedCardKeys() : null
-  if (placedKeys && placedKeys.length === 0) {
+  const placed = input.placed ?? new Set(live ? input.store.placedCardKeys() : [])
+  const placedOnly = live && !intakeEnabled
+  if (placedOnly && placed.size === 0) {
     input.onListed?.(0)
     const takenAt = now()
-    const liveAllowed = input.liveActions && Boolean(input.liveActionCards?.length)
     return tinsnipsQueueAnswerSchema.parse({
       schema: TINSNIPS_API_SCHEMA,
       snapshot_id: input.snapshotId ?? `snap-${input.source.kind}-${takenAt.replace(/[:.]/g, '-')}-${Math.random().toString(36).slice(2, 8)}`,
@@ -442,23 +441,22 @@ export async function buildQueueAnswer(input: {
       coverage: { complete: true, expected: 0, read: 0, reason: null },
       counts: { needs_input: 0, recommended: 0, gathering: 0 },
       topics: [],
-      live_actions_enabled: liveAllowed,
-      live_actions_notice: liveAllowed ? null : LIVE_ACTIONS_OFF_MESSAGE,
+      live_actions_enabled: input.liveActions,
+      live_actions_notice: input.liveActions ? null : LIVE_ACTIONS_OFF_MESSAGE,
       cards: [],
     })
   }
   const intakeTopics = new Map<string, TopicEntry>()
   const hiddenIntakeKeys = new Set<string>()
   let listed = input.listed ?? await listCards(input.source)
-  if (placedKeys) {
-    const placedSet = new Set(placedKeys)
-    const targets = listed.targets.filter(target => placedSet.has(target.key))
+  if (placedOnly) {
+    const targets = listed.targets.filter(target => placed.has(target.key))
     const excluded = listed.targets.length - targets.length
     listed = { ...listed, targets, expected: listed.expected === null ? null : Math.max(0, listed.expected - excluded) }
   }
   input.onListed?.(listed.targets.length)
-  const carriedTargets = placedKeys
-    ? (input.carried ?? []).filter(target => placedKeys.includes(target.key))
+  const carriedTargets = placedOnly
+    ? (input.carried ?? []).filter(target => placed.has(target.key))
     : (input.carried ?? [])
   const cards = await runWithConcurrency([...listed.targets, ...carriedTargets], 6, async (target): Promise<TinsnipsQueueCard> => {
     const kept = input.keptRows?.get(target.key)
@@ -471,9 +469,7 @@ export async function buildQueueAnswer(input: {
     const rawSaved = input.store.latestVerdict(target.key, target.id, live)
     const saved = live && !intakeEnabled && !hasPlacement(rawSaved) ? null : rawSaved
     const ready = live ? Boolean(saved) : true
-    const allowed = input.source.kind === 'isolated' || (input.liveActionCards == null
-      ? input.liveActions
-      : input.liveActions && input.liveActionCards.includes(target.key))
+    const allowed = !live || (input.liveActions && placed.has(target.key))
     if (!ready || input.deferTarget?.(target)) {
       if (live) {
         hiddenIntakeKeys.add(target.key)
@@ -809,7 +805,7 @@ export async function buildQueueAnswer(input: {
   for (const card of cards) input.rows?.set(card.card_key, card)
 
   const visible = cards.filter(card => {
-    if (input.source.kind === 'live' && hiddenTestCard(card.card_title, card.card_key, input.liveActionCards)) return false
+    if (input.source.kind === 'live' && hiddenTestCard(card.card_title, card.card_key, placed)) return false
     if (hiddenIntakeKeys.has(card.card_key)) return false
     return true
   })
@@ -839,10 +835,8 @@ export async function buildQueueAnswer(input: {
       gathering: visible.filter(card => !card.topic && card.bucket === 'gathering').length,
     },
     topics: topicAnswer(topicsMap, visible),
-    live_actions_enabled: input.source.kind === 'isolated' ? input.liveActions
-      : input.liveActions && Boolean(input.liveActionCards?.length),
-    live_actions_notice: (input.source.kind === 'isolated' ? input.liveActions
-      : input.liveActions && Boolean(input.liveActionCards?.length)) ? null : LIVE_ACTIONS_OFF_MESSAGE,
+    live_actions_enabled: input.liveActions,
+    live_actions_notice: input.liveActions ? null : LIVE_ACTIONS_OFF_MESSAGE,
     cards: visible.sort((a, b) => Number(a.bucket === 'skipped') - Number(b.bucket === 'skipped')),
   }
   return tinsnipsQueueAnswerSchema.parse(answer)
@@ -1061,7 +1055,7 @@ export async function buildCardAnswer(input: {
     evidence_requests: packet.evidence_requests,
     skip_path: hidden ? null : skip?.path ?? null,
     live_actions_enabled: !raw.read_failed && input.liveActions && (input.source.kind === 'isolated'
-      || liveActionAllowed(loadTinsnipsConfigSync(root), target.key)),
+      || input.store.placedCardKeys().includes(target.key)),
     voice_available: voice.voice_available,
     voice_notice: voice.voice_notice,
     prepared_title: prepared?.title ?? null,

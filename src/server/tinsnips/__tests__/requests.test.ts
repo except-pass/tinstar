@@ -6,7 +6,7 @@ import { expect, it, onTestFinished } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
 import { COMMENT_ADDED_MESSAGE, type ReviewPacket } from '../../../shared/reviewPacket'
 import { tinsnipsOperationAnswerSchema, tinsnipsOperationOkSchema, tinsnipsQueueOkSchema, tinsnipsSelectionOkSchema, type TinsnipsScope } from '../../../shared/tinsnipsApi'
-import { displayed, seedAutomaticResult } from './liveApi'
+import { displayed, seedPlacedResult } from './liveApi'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
 import type { Reviewer } from '../review'
@@ -28,10 +28,10 @@ async function setup(liveActions = false) {
   const other = new IsolatedSource(join(root, 'control'), live, structuredClone(packets))
   for (const row of fixture.cards) if (row.verdict) {
     store.saveVerdict(row.packet.card_key, row.verdict)
-    seedAutomaticResult(live, row.packet, row.verdict)
+    seedPlacedResult(live, row.packet, row.verdict)
   }
   const switchLive = (on: boolean) => writeFile(join(root, 'config.json'),
-    JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) }, tinsnips: { liveActions: on, intake: true, no_write_hosts: ['demo-computer'], live_action_cards: on ? ['DEMO-202'] : [] } }))
+    JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) }, tinsnips: { liveActions: on, intake: true, no_write_hosts: ['demo-computer'] } }))
   await switchLive(liveActions)
   const servers: Array<ReturnType<typeof createServer>> = []
   onTestFinished(async () => {

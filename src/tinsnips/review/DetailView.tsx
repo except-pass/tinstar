@@ -2,6 +2,7 @@ import { displayedVersion, Feedback } from './Feedback'
 import { cardDisplayTitle } from '../../shared/snipText'
 import type { ReactNode } from 'react'
 import { useEffect, useRef, useState } from 'react'
+import { LIVE_ACTIONS_OFF_MESSAGE } from '../../shared/tinsnipsApi'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import { TestRecordsBand } from './TestRecordsBand'
 import { FindingText } from './FindingText'
@@ -82,7 +83,7 @@ export function DetailView({
   topicLine = null,
   sample,
   actionsEnabled: enabled,
-  actionsNotice = null,
+  actionsNotice: notice = null,
   changedMeanwhile,
   stagedApproval,
   restore,
@@ -106,6 +107,7 @@ export function DetailView({
   onSoundChange,
 }: DetailViewProps) {
   const stalePreparedClip = Boolean(card.stale && card.chapters.some(ch => ch.id === 'prepared'))
+  const actionsNotice = notice === LIVE_ACTIONS_OFF_MESSAGE ? null : notice
   const actionsEnabled = enabled && !stalePreparedClip
   const showStillPreparing = gathering && !fromTopic && !card.stale && !card.fallbackLine && card.snipState !== 'fallback'
   const showArea = card.area && card.area !== 'Not recorded' &&
@@ -890,7 +892,7 @@ export function DetailView({
       <footer>
         <div className="wrap">
           <div className="transit">
-            {showStillPreparing ? 'This card is still being prepared.' : !enabled ? (actionsNotice ? null : 'Live actions are switched off.') : card.stale ? 'Accept card waits until the new check finishes.' : card.destination ? (
+            {showStillPreparing ? 'This card is still being prepared.' : !enabled ? (notice === LIVE_ACTIONS_OFF_MESSAGE ? notice : null) : card.stale ? 'Accept card waits until the new check finishes.' : card.destination ? (
               card.approvalText ?? <>Accepting moves this card to <b>{card.destination}</b></>
             ) : (
               card.approvalBlocker

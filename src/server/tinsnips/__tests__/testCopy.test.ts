@@ -9,7 +9,7 @@ import { loadTinsnipsConfig } from '../config'
 import { IsolatedSource } from '../isolated'
 import { startPilot } from '../pilot'
 import { TinsnipsStore, tinsnipsStorePath } from '../store'
-import { seedAutomaticResult } from './liveApi'
+import { seedPlacedResult } from './liveApi'
 import { openTestCopy, TEST_BANNER } from '../testCopy'
 import { DEVICE_UNKNOWN_MESSAGE } from '../writeGate'
 import { liveApi } from './liveApi'
@@ -104,7 +104,7 @@ it('does not start the test copy without its own Jira access', async () => {
 })
 
 it('shows the banner and reads only the listed cards', async () => {
-  const root = await configured({ source: 'jira', intake: true, liveActions: true, live_action_cards: test.cards, test_identity: test })
+  const root = await configured({ source: 'jira', intake: true, liveActions: true, test_identity: test })
   const asked = new Set<string>()
   const at = '2026-01-06T12:00:00.000Z'
   const fetcher = (async (raw: string, init?: RequestInit) => {
@@ -135,7 +135,7 @@ it('shows the banner and reads only the listed cards', async () => {
   const v201 = { ...sample.verdict!, packet_version: pkt201.packet_version, review_cycle_id: pkt201.review_cycle_id,
     plan: pkt201.plan, findings: sample.packet.findings,
     opened_evidence: sample.packet.evidence.map(item => ({ ...item, build_revision: pkt201.build.revision })) }
-  seedAutomaticResult(initStore, pkt201, v201)
+  seedPlacedResult(initStore, pkt201, v201)
   initStore.close()
   asked.clear()
   const server = await startPilot(root, 0, undefined, root, fetcher)
@@ -154,7 +154,7 @@ it.each([{ ...test, name: 'replacement' }, { ...test, cards: ['DEMO-203'] }])('r
   const { root, select, approve, skip, call, cards } = await liveApi({ test, titles, whois: unasked })
   const selection = await select(null, 'DEMO-202') as { data: { selection_id: string } }
   await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'] },
-    tinsnips: { liveActions: true, live_action_cards: test.cards, test_identity: identity } }))
+    tinsnips: { liveActions: true, test_identity: identity } }))
   expect(await approve(null, selection.data.selection_id)).toMatchObject({ data: { items: [{ result: 'skipped' }] } })
   expect(await skip(null, 'DEMO-201')).toMatchObject({ error: { code: 'FORBIDDEN' } })
   expect(await call(null, 'skip', { ...fixture.requests.skip_later, scope: 'live' })).toMatchObject({ error: { code: 'FORBIDDEN' } })

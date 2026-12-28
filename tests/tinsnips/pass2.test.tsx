@@ -807,7 +807,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(await screen.findByText('Updated card line from worker')).toBeInTheDocument()
   })
 
-  it('findings-2b E: prefetches first two Individual cards in parallel ahead of topic cards, and loading view shows title, sentence, and usable Skip', async () => {
+  it('findings-2b E: prefetches first two Individual cards in parallel ahead of topic cards, and allows continuing without a decision while loading', async () => {
     const t1 = makeTopicCard('DEMO-821', 'Bulk topic card', 'Topic line')
     const i1 = { ...SAMPLE_QUEUE.cards.find(c => c.id === 'DEMO-202')!, id: 'DEMO-822', title: 'First individual card', preparedTitle: 'Summary sentence from the queue.' }
     const i2 = { ...SAMPLE_QUEUE.cards.find(c => c.id === 'DEMO-202')!, id: 'DEMO-823', title: 'Second individual card', preparedTitle: 'Second sentence.' }
@@ -845,9 +845,9 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(within(dialog).getAllByText('Summary sentence from the queue.')).toHaveLength(1)
     expect(within(dialog).queryByRole('button', { name: 'Next card' })).toBeNull()
 
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Skip' }))
-    await waitFor(() => expect(client.skipCalls).toHaveLength(1))
-    expect(client.skipCalls[0]!.cardId).toBe('DEMO-822')
+    expect(within(dialog).queryByRole('button', { name: 'Skip' })).toBeNull()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }))
+    expect(client.skipCalls).toHaveLength(0)
     expect(await screen.findByRole('dialog', { name: 'Second sentence.' })).toBeInTheDocument()
     releaseFirst()
   })
