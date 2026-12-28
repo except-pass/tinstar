@@ -42,7 +42,7 @@ export function ExecutivePage({ report, scope, controls, presenting, onSentence,
         {presenting ? 'Snapshot contains data warnings.' : report.warnings.join(' ')}
       </p>}
       {ungrouped && <Ungrouped onOpen={onOpenInventory} inventory={ungrouped} catalog={catalog ?? report.initiatives} write={onRegistryChange} />}
-      <div className="ex-cards">{groups.map(group => <InitiativeCard onSentence={presenting ? undefined : onSentence} group={group} scope={scope} key={[group.id, scope.depth, scope.trend, presenting].join(':')} />)}</div>
+      <div className="ex-cards">{groups.map(group => <InitiativeCard showSources={!presenting} onSentence={onSentence} group={group} scope={scope} key={[group.id, scope.depth, scope.trend, presenting].join(':')} />)}</div>
       {!groups.length && !report.warnings.length && <p>No initiatives in this view.</p>}
       {!presenting && <footer>
         <button onClick={() => setAbout(true)}>ⓘ About the data</button>

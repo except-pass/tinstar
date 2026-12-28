@@ -110,7 +110,7 @@ export async function handleExecutiveViews(sources: Sources, req: IncomingMessag
           let latest: ExecutiveReport
           try { latest = await sources.jiraWork.executiveReport(false) }
           catch { return fail(res, 'BACKEND_UNAVAILABLE', 'No verified report available.', opts) }
-          if (latest.stale || latest.snapshotId !== source.snapshotId) return conflict()
+          if (!record.matches(latest)) return conflict()
         }
         await record.apply(false)
         const { sentence, supportingIds, update } = group
@@ -120,7 +120,7 @@ export async function handleExecutiveViews(sources: Sources, req: IncomingMessag
       await Promise.all(result.report.initiatives.map(async group => {
         const record = sentenceFor(store, partition, source, view, group)
         const eligible = await record.apply(present)
-        if (input.refresh && eligible) {
+        if (eligible) {
           if (group.update) group.update.pending = true
           drafts.push(() => record.draft(current))
         }

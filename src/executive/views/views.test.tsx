@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { executiveReportFixture as source } from '../../shared/executiveReportFixture'
 import { presets } from '../../shared/executiveViews'
@@ -179,4 +179,47 @@ it('shows sources, accepts a scoped owner edit and keeps late text out of Presen
   expect(document.querySelector('.ex-sources')).toBeNull()
   expect(screen.queryByText('Too late.')).toBeNull()
   fireEvent(window, new Event('afterprint'))
+})
+
+it('keeps stale sources readable without offering edits', async () => {
+  const group = source.initiatives[0]!
+  const report = { ...source, stale: true, initiatives: [{ ...group, update: { revision: 'old', kind: 'computed' } }] }
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ ok: true, data: { report } })))
+  render(<ExecutiveRoute/>)
+  fireEvent.click(await screen.findByRole('button', { name: 'Sources for Orchard' }))
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getAllByRole('link')).toHaveLength(group.supportingIds.length)
+  expect(dialog.queryByRole('textbox')).toBeNull()
+})
+
+it.each([200, 404, 503, 403])('handles a pending sentence response with status %i', async status => {
+  const group = source.initiatives[0]!
+  const update = { revision: 'current', kind: 'computed', pending: true }
+  const report = { ...source, initiatives: [{ ...group, update }] }
+  const reply = (data: unknown) => Response.json({ ok: true, data })
+  let draft!: (value: Response) => void
+  let save!: (value: Response) => void
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(reply({ report }))
+    .mockReturnValueOnce(new Promise<Response>(resolve => { draft = resolve }))
+    .mockReturnValueOnce(new Promise<Response>(resolve => { save = resolve })))
+  render(<ExecutiveRoute/>)
+  const present = await screen.findByRole('button', { name: 'Present' })
+  if (status === 200) {
+    fireEvent.click(screen.getByRole('button', { name: 'Sources and edit for Orchard' }))
+    const sentence = 'Samples are ready.'
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: sentence } })
+    fireEvent.click(screen.getByText('Save update'))
+    draft(reply({ sentence: 'Draft arrived.', update: { revision: 'current', kind: 'draft' } }))
+    expect(await screen.findByText('Draft arrived.')).toBeInTheDocument()
+    save(reply({ sentence, update: { revision: 'current', kind: 'owner' } }))
+    expect(await screen.findByText(sentence, { selector: '.ex-hero p' })).toBeVisible()
+    return
+  }
+  fireEvent.click(present)
+  await act(async () => draft(Response.json({ ok: false, error: { message: 'Unavailable' } }, { status })))
+  if (status === 403) expect(screen.getByText(/Access to this report/)).toBeVisible()
+  else {
+    expect(screen.getByText('Exit presentation')).toBeVisible()
+    expect(screen.getByText(group.sentence, { selector: '.ex-hero p' })).toBeVisible()
+  }
 })

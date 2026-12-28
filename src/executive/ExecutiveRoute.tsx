@@ -13,7 +13,7 @@ interface Page extends ViewResult { selection: Selection }
 function page(result: ViewResult, previous?: Selection): Page {
   const selection = result.view ? { scope: result.view, saved: result.view }
     : result.scope ? { scope: result.scope } : previous ?? { scope: presets(result.report)[0]! }
-  return { ...result, selection }
+  return { ...result, selection: { ...selection } }
 }
 
 export function ExecutiveRoute() {
@@ -61,14 +61,15 @@ export function ExecutiveRoute() {
       const result = await request<Pick<ReportInitiative, 'sentence' | 'supportingIds' | 'update'>>({
         action: 'sentence', scope: projected.selection.scope, groupId: group.id, revision: group.update.revision, text,
       })
-      // A refresh, owner edit or Present replaces the original object. Ignore any late response.
       setActive(previous => {
-        if (!previous || !('report' in previous) || !previous.report.initiatives.includes(group)) return previous
-        const initiatives = previous.report.initiatives.map(item => item === group ? { ...item, ...result } : item)
+        if (!previous || !('report' in previous) || previous.selection !== projected.selection) return previous
+        const initiatives = previous.report.initiatives.map(item =>
+          (text ? item.id === group.id && item.update?.revision === group.update?.revision : item === group)
+            ? { ...item, ...result } : item)
         return { ...previous, report: { ...previous.report, initiatives } }
       })
     } catch (error) {
-      if (error instanceof ViewError && [401, 403, 404, 503].includes(error.status)) unavailable(error.message)
+      if (error instanceof ViewError && [401, 403].includes(error.status)) unavailable(error.message)
       if (text) throw error
     }
   }

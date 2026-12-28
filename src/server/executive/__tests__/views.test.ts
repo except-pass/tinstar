@@ -163,18 +163,17 @@ function calls() {
   return readFileSync(join(root, 'calls'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
 }
 
-it('only drafts after refresh, deduplicates concurrent and repeated requests, and isolates edits', async () => {
+it('drafts once per revision across opening, applying and refreshing, and isolates edits', async () => {
   const initial = await show(whole, true)
   expect(initial.sentence).toBe(orchard!.sentence)
   expect(initial.metrics).toEqual(orchard!.metrics)
   expect(readdirSync(root)).toEqual([])
+  const view = (await save(whole)).data
   fake()
-  await show(whole)
-  expect(readdirSync(root)).toEqual(['writer'])
-  const [first] = await Promise.all([show(whole, true), show(whole, true)])
+  const [first] = await Promise.all([show(whole), show(whole)])
   expect(first.sentence).toBe(initial.sentence)
   const draft = (await sentence(whole, first.update.revision)).data
-  expect(draft.sentence).toBe('6 tasks are in review.')
+  expect(draft.sentence).toBe('6 tasks are in the Review stage.')
   expect(draft.supportingIds).toHaveLength(6)
   expect((await show(whole)).sentence).toBe(draft.sentence)
   expect((await show(whole, true)).sentence).toBe(draft.sentence)
@@ -183,19 +182,38 @@ it('only drafts after refresh, deduplicates concurrent and repeated requests, an
   expect((await sentence(whole, first.update.revision, edit)).data.sentence).toBe(edit)
   expect((await show(whole, false, true))).toMatchObject({ sentence: edit, supportingIds: [] })
   expect((await show(whole, false, true)).update).toBeUndefined()
+  source.registryRevision = 'new-map'
+  source.initiatives[1]!.name = 'New pottery'
+  expect((await show(whole)).sentence).toBe(edit)
+  vi.stubEnv('TINSTAR_EXECUTIVE_DRAFT_COMMAND', '')
   expect((await show(whole, false, false, 'different')).sentence).toBe(initial.sentence)
-  const partial = await show(narrow, true)
+  vi.stubEnv('TINSTAR_EXECUTIVE_DRAFT_COMMAND', join(root, 'writer'))
+  const partial = await show(narrow)
   expect(partial.update.kind).toBe('computed')
-  expect((await sentence(narrow, partial.update.revision)).data.sentence).toBe('3 tasks are in review.')
+  expect((await sentence(narrow, partial.update.revision)).data.sentence).toBe('3 tasks are in the Review stage.')
   expect(calls()).toHaveLength(2)
   source.initiatives[0]!.epics[0]!.tasks[1]!.title = 'Revised specimen'
   expect((await sentence(whole, first.update.revision, edit)).status).toBe(409)
-  const changed = await show(whole, true)
-  expect(changed.update.kind).toBe('computed')
+  const changed = (await send({ action: 'open', id: view.id, present: false, refresh: false })).data.report.initiatives[0]
+  expect(changed.update.pending).toBe(true)
   await sentence(whole, changed.update.revision)
+  expect((await open(view.id)).data.report.initiatives[0].sentence).toBe(draft.sentence)
   expect(calls()).toHaveLength(3)
-  source.registryRevision = 'new-map'
-  expect((await show(whole)).update.kind).toBe('computed')
+})
+
+it('cites only contributing epics and expires edits on same-bucket and same-week changes', async () => {
+  const scope = { ...whole, depth: 'epic' as const }
+  const first = await show(scope)
+  const epic = source.initiatives[0]!.epics[0]!
+  expect(first.supportingIds).toEqual([epic.id])
+  const edit = 'Samples are pending review.'
+  await sentence(scope, first.update.revision, edit)
+  epic.tasks[1]!.status = 'Verify in Prod'
+  const second = await show(scope)
+  expect(second.update.kind).toBe('computed')
+  await sentence(scope, second.update.revision, edit)
+  epic.tasks[0]!.resolvedAt = '2031-03-09T04:00:00Z'
+  expect((await show(scope)).update.kind).toBe('computed')
 })
 
 it.each([
@@ -204,6 +222,8 @@ it.each([
   "answer.sentence = 'Release was approved.'",
   "answer.sentence = 'Certification is complete.'",
   "answer.sentence = 'Ready next Friday.'",
+  "answer.sentence = '{review} tasks are in review.'",
+  "answer.sentence = answer.sentence.slice(0, -1) + ', and ' + input.facts[0].sentence.replace('The', 'the'); answer.ids.push(...input.facts[0].ids)",
   "answer.ids.push('hidden')",
   'answer.ids.pop()',
   "answer.sentence += ' More to come.'",
@@ -220,13 +240,15 @@ it('restricts command inputs and saved answers to the selected depth and members
   const hidden = 'Indigo juniper specimen'
   source.initiatives[0]!.epics[1]!.tasks[0]!.title = hidden
   const task = source.initiatives[0]!.epics[0]!.tasks[0]!
-  task.title = 'https://private.example/token'
+  task.title = 'Personal leave'
   fake()
   for (const depth of ['task', 'epic', 'initiative'] as const) for (const trend of [true, false]) {
     const scope = { ...narrow, depth, trend }
     const group = await show(scope, true)
     const result = await sentence(scope, group.update.revision)
-    const evidence = JSON.stringify(calls().at(-1))
+    const input = calls().at(-1)
+    expect(Object.keys(input).sort()).toEqual(['facts', 'values'])
+    const evidence = JSON.stringify(input)
     expect(evidence).not.toContain(task.title)
     expect(evidence).not.toContain(task.owner)
     expect(evidence.includes(task.id)).toBe(depth === 'task')
@@ -242,9 +264,9 @@ it('drops a late draft after the evidence changes', async () => {
   const group = await show(narrow, true)
   const waiting = sentence(narrow, group.update.revision)
   await vi.waitFor(() => expect(calls()).toHaveLength(1))
-  source.registryRevision = 'changed'
-  await waiting
-  expect((await show(narrow)).update.kind).toBe('computed')
-  source.registryRevision = fixture.registryRevision
+  const task = source.initiatives[0]!.epics[0]!.tasks[1]!
+  task.status = 'Verify in Prod'
+  expect((await waiting).status).toBe(409)
+  task.status = 'Ready for Review'
   expect((await show(narrow)).update.kind).toBe('computed')
 })
