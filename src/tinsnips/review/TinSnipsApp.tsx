@@ -3,7 +3,7 @@ import { FeedbackContext } from './Feedback'
 import { FeedbackQueue } from './feedbackQueue'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
-import { LIVE_ACTIONS_OFF_MESSAGE, snipReadyAt } from '../../shared/tinsnipsApi'
+import { snipReadyAt } from '../../shared/tinsnipsApi'
 import { SelectionChanged, UnknownOutcome, type ApproveIntent, type ApproveProgress, type TinSnipsClient } from './client'
 import { DetailView, type PlaybackSnapshot } from './DetailView'
 import { Icon } from './icons'
@@ -420,8 +420,8 @@ function Review({ client }: { client: TinSnipsClient }) {
     if (liveQueue.sample) return true
     if (!liveQueue.liveActionsEnabled) return false
     if (!card) return false
-    const queued = liveQueue.cards.find(item => item.id === card.id)
-    return queued?.liveActionAllowed !== false
+    const queued = queue?.cards.find(item => item.id === card.id)
+    return (queued ?? topicCard(queue, card.id))?.liveActionAllowed === true
   }
   const actionsEnabled = !current?.skipId && current?.group !== 'skipped' && (!fromTopic || Boolean(currentTopicCard)) && cardActions(current)
   const detailReady = Boolean(detail && current && detail.id === current.id)
@@ -2181,7 +2181,7 @@ function Review({ client }: { client: TinSnipsClient }) {
           topic={current?.topic ?? queue?.topics.find(g => g.cards.some(c => c.id === current?.id))?.name ?? taken[current?.id ?? '']?.topic ?? snipRequests[current?.id ?? '']?.topic ?? current?.topicName ?? detail.topicName ?? null}
           topicLine={current?.line ?? null}
           actionsEnabled={actionsEnabled}
-          actionsNotice={skipBusy ? 'Saving…' : current && restoringCardIds.current.has(current.id) ? 'One moment' : rereadNotice ?? (liveQueue.liveActionsNotice === LIVE_ACTIONS_OFF_MESSAGE ? null : liveQueue.liveActionsNotice)}
+          actionsNotice={skipBusy ? 'Saving…' : current && restoringCardIds.current.has(current.id) ? 'One moment' : rereadNotice ?? (liveQueue.sample || liveQueue.liveActionsEnabled ? null : liveQueue.liveActionsNotice)}
           changedMeanwhile={changedMeanwhile && !hiddenIds.has(detail.id)}
           stagedApproval={stagedApproval}
           restore={restore}

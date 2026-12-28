@@ -54,6 +54,11 @@ export function seedAutomaticResult(
   })
 }
 
+export function seedPlacedResult(store: TinsnipsStore, packet: ReviewPacket, verdict: ReviewerVerdictRef) {
+  const placed = { ...verdict, placement: { place: verdict.recommendation.eligible ? 'bulk' : 'individual' } }
+  seedAutomaticResult(store, packet, placed)
+}
+
 export function displayed<T extends { card_key: string }>(request: T) {
   const row = fixture.cards.find(item => item.packet.card_key === request.card_key)!
   return { ...request, verdict_at: row.verdict!.logged_at, text_version: row.packet.card_title, result_version: resultVersion(row.verdict) }
@@ -69,10 +74,10 @@ export async function liveApi(options: { tinsnips?: object; whois?: Whois; test?
   const cards = new IsolatedSource(join(root, 'live'), live, packets)
   for (const row of fixture.cards) if (row.verdict) {
     const pkt = packets.find(p => p.card_key === row.packet.card_key) ?? row.packet
-    seedAutomaticResult(live, pkt, row.verdict)
+    seedPlacedResult(live, pkt, row.verdict)
   }
   await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'] }, tinsnips: { liveActions: true, intake: true,
-    test_identity: options.test, live_action_cards: packets.map(packet => packet.card_key), ...options.tinsnips } }))
+    test_identity: options.test, ...options.tinsnips } }))
   const api = new TinsnipsApi({ kind: 'live', label: null, jiraTarget: cards.jiraTarget, resolveCard: key => cards.resolveCard(key),
     listReviewCards: () => cards.listReviewCards(), readPacket: target => cards.readPacket(target) },
   new IsolatedSource(root, store, packets), live, root, store, undefined, { whois: options.whois, test: options.test, intake: { reviewsEnabled: false } })

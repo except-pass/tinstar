@@ -283,11 +283,12 @@ review again before saving a decision and refuses decisions on superseded
 versions. For cards placed by an agent, see [Agent placement](#agent-placement).
 
 Live actions default to off. To enable owner decisions, set `tinsnips.liveActions`
-to `true`, list permitted Jira keys in `tinsnips.live_action_cards` and list
+to `true` and list
 devices that may only read in `tinsnips.no_write_hosts`. An empty host list
 or a failed `tailscale whois` lookup blocks owner writes.
-The live list leaves out cards whose title starts with `TEST CARD` unless their
-key is in `tinsnips.live_action_cards`.
+Only placed cards still ready for review with the same review version can be
+decided on. Removing a placement revokes permission immediately. Cards whose
+title starts with `TEST CARD` stay hidden until placed.
 
 For a separate test copy, run `npm run tinsnips` with a built client and a
 separate `TINSTAR_CONFIG_HOME`. The pilot listens on loopback port 8454 by
@@ -295,7 +296,7 @@ default. With intake enabled it lists the board at startup and every two
 minutes. Sample cards use a separate scope that the main server leaves empty.
 Only the pilot uses [`tinsnips.test_identity`](../../src/server/tinsnips/config.ts).
 It makes real Jira transitions under the test name without the owner device
-check. Restrict both card lists to test keys and start each title with
+check. Restrict the test identity to test keys and start each title with
 `TEST CARD`.
 
 ## Inspector reviewer CLI
