@@ -710,8 +710,8 @@ export class TinsnipsStore {
     const rows = this.db.prepare(`
       SELECT f.version_key FROM follow_ups f JOIN intake_verdicts v USING (card_key, version_key)
       WHERE f.resolved_at IS NULL AND f.kind = 'concern'
-        AND json_extract(v.second_look_json, '$.line_supported') = 1
-        AND json_array_length(v.second_look_json, '$.concerns') > 0
+        AND (json_extract(v.second_look_json, '$.line_supported') = 0
+          OR json_array_length(v.second_look_json, '$.concerns') > 0)
     `).all() as Array<{ version_key: string }>
     return new Set(rows.map(row => row.version_key))
   }

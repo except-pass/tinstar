@@ -8,6 +8,7 @@ import {
   type ReviewerVerdictRef,
 } from '../../shared/reviewPacket'
 import type { TinsnipsFollowUpKind, TinsnipsHold, TinsnipsSkipRequest } from '../../shared/tinsnipsApi'
+import { inspectorFindings } from './findings'
 import { approvalDestination } from './hold'
 import {
   DUPLICATE_CRITERION_NOTE, indexUniqueSecondLookCriteria, inspectorPlan, inspectorPlanSchema,
@@ -118,14 +119,16 @@ function additionalFindings(packet: ReviewPacket, verdict: ReviewerVerdictRef, s
       if (!points.has(finding.criterion_id)) points.set(finding.criterion_id, finding.criterion_id)
     }
   }
+  const { draft } = inspectorFindings(verdict, points)
   const remarks: string[] = []
   for (const [id, wording] of points) {
     const finding = findings.get(id)
     const confirmation = confirmations.get(id)
     const notes: string[] = []
     if (!finding || !proved(finding)) {
-      const state = finding?.state === 'pass' ? 'No verified proof' : finding?.state ?? 'missing'
-      notes.push([state, finding?.note, finding?.remaining_gap].filter(Boolean).join(' — '))
+      const detail = draft.find(item => item.criterion_id === id) ?? finding
+      const state = detail?.state === 'pass' ? 'No verified proof' : detail?.state ?? 'missing'
+      notes.push([state, detail?.note, detail?.remaining_gap].filter(Boolean).join(' — '))
     }
     if (!confirmation?.confirmed) {
       notes.push(confirmation === null ? DUPLICATE_CRITERION_NOTE : confirmation?.note || 'The second check did not confirm this point.')
@@ -139,7 +142,7 @@ export function secondLookPassed(
   packet: ReviewPacket | Pick<ReviewPacket, 'review_cycle_id' | 'packet_version'>,
   verdict: ReviewerVerdictRef,
   secondLook: SecondLookResult | null,
-): { ok: true; remark: string | null } | { ok: false; kind: 'disagreement' | 'concern' | 'missing_proof'; reason: string } {
+): { ok: true; remark: string | null } | { ok: false; kind: 'disagreement' | 'missing_proof'; reason: string } {
   if (!secondLook) {
     return { ok: false, kind: 'disagreement', reason: 'The independent second look has not verified this result yet.' }
   }
@@ -174,20 +177,11 @@ export function secondLookPassed(
       }
     }
   }
+  const remarks = secondLook.concerns.map(plainLine)
   if (!secondLook.line_supported) {
-    return {
-      ok: false,
-      kind: 'concern',
-      reason: oneSentence(secondLook.line_concern, 'The summary line claims more than the proof shows.'),
-    }
+    remarks.unshift(plainLine(secondLook.line_concern ?? '') || 'The summary line claims more than the proof shows.')
   }
-  if (secondLook.concerns.length > 0) {
-    return {
-      ok: true,
-      remark: secondLook.concerns.map(plainLine).join('\n'),
-    }
-  }
-  return { ok: true, remark: null }
+  return { ok: true, remark: remarks.join('\n') || null }
 }
 
 /**
@@ -405,7 +399,7 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
   }
 
   // Questions, visual/hard cards and added findings need an individual decision.
-  if (hasOwnerQuestion || needsJudgmentKind || addedPointsOnly) {
+  if (hasOwnerQuestion || needsJudgmentKind || addedPointsOnly || !secondLook.line_supported) {
     return {
       bucket: 'individual',
       eligible: false,

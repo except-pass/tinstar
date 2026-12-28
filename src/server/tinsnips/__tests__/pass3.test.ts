@@ -212,7 +212,6 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
       snipState: null,
     })).toMatchObject({ bucket: 'follow_up', eligible: false, followUp: { kind: 'disagreement' } })
 
-    // Second look side remark (all confirmed + line_supported) -> individual, not eligible; unsupported summary line -> follow_up
     expect(evaluateBulkRule({
       packet,
       readStatus: 'found',
@@ -232,7 +231,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
       secondLook: makeSecondLook(packet, verdict, { line_supported: false, line_concern: 'Summary claims more than proof shows.' }),
       skip: null,
       snipState: null,
-    })).toMatchObject({ bucket: 'follow_up', eligible: false, followUp: { kind: 'concern' } })
+    })).toMatchObject({ bucket: 'individual', eligible: false, secondLookRemark: 'Summary claims more than proof shows.' })
 
     // Blocker hold -> follow_up; decision hold -> individual; never Bulk
     expect(evaluateBulkRule({
@@ -416,14 +415,16 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     const followUpsRes = await invokeApi(apiWithIntake, 'GET', '/api/tinsnips/follow-ups')
     expect(followUpsRes.status).toBe(200)
     const followItems = (followUpsRes.json.data as { items: Array<{ card_key: string; kind: string }> }).items
-    expect(followItems.map(i => `${i.card_key}:${i.kind}`).sort()).toEqual(['DEMO-302:run_failed', 'DEMO-304:concern'])
+    expect(followItems.map(i => `${i.card_key}:${i.kind}`).sort()).toEqual(['DEMO-302:run_failed'])
 
     // Queue shows ONLY DEMO-301 and DEMO-303 v2 in Bulk topic 'Queue sorting', NO released.json/topics.json needed
     const q2 = await invokeApi(apiWithIntake, 'GET', '/api/tinsnips/queue?scope=live&wait=1')
     const q2Data = q2.json.data as TinsnipsQueueAnswer
     expect(q2Data.topics?.map(t => t.name)).toEqual(['Queue sorting'])
     expect(q2Data.topics?.[0]?.cards.map(c => c.card_key).sort()).toEqual(['DEMO-301', 'DEMO-303'])
-    expect(q2Data.cards.some(c => c.card_key === 'DEMO-302' || c.card_key === 'DEMO-304' || c.bucket === 'gathering')).toBe(false)
+    expect(q2Data.cards.some(c => c.card_key === 'DEMO-302' || c.bucket === 'gathering')).toBe(false)
+
+    expect(q2Data.cards.find(c => c.card_key === 'DEMO-304')).toMatchObject({ bucket: 'needs_input', eligible: false })
 
     // Duplicate queue read creates 0 new jobs
     const callsBeforeDup = inspectorCalls

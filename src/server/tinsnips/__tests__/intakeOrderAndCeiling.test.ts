@@ -289,17 +289,20 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     }
   })
 
-  it('checks earlier results once before new cards within the hourly allowance across restarts', async () => {
+  it('orders earlier results with changed cards before new cards across restarts', async () => {
     const root = makeRoot()
     const path = join(root, 'review.sqlite')
     const old = makePacket()
     const empty = makePlaceholderPacket({ card_key: 'DEMO-EMPTY' })
     const fresh = makePacket({ card_key: 'DEMO-NEW' })
-    const source = new MemoryCardSource('live', [fresh, old, empty], null, {}, {
+    const changed = makePacket({ card_key: 'DEMO-CHANGED' })
+    const source = new MemoryCardSource('live', [fresh, old, empty, changed], null, {}, {
+      'DEMO-CHANGED:ev-1-1': TINY_PNG,
       'DEMO-951:ev-1-1': TINY_PNG, 'DEMO-NEW:ev-1-1': TINY_PNG,
     })
     const targets = (await source.listReviewCards()).targets.map(target => ({
-      ...target, lastEdited: target.key === fresh.card_key ? '2026-12-27T13:00:00Z' : '2026-12-27T10:00:00Z',
+      ...target, lastEdited: target.key === fresh.card_key ? '2026-12-27T13:00:00Z'
+        : target.key === changed.card_key ? '2026-12-27T12:00:00Z' : '2026-12-27T10:00:00Z',
     }))
     const earlier = new TinsnipsStore(path)
     for (const packet of [empty, old]) {
@@ -314,6 +317,7 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
       expect(earlier.intakeVerdictForPacket(packet)).toBeNull()
       expect(earlier.latestVerdict(packet.card_key, undefined, true)).toBeNull()
     }
+    earlier.saveIntakeSeen({ cardKey: changed.card_key, lastEdited: '2026-12-27T09:00:00Z', versionKey: 'previous' })
     earlier.close()
     const checked: string[] = []
     const start = async (hour: number) => {
@@ -336,12 +340,14 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
       }
     }
     await start(14)
-    expect(checked).toEqual([old.card_key])
+    expect(checked).toEqual([changed.card_key])
     await start(14)
-    expect(checked).toEqual([old.card_key])
-    expect(await start(16)).toMatchObject([{ card_key: empty.card_key, kind: 'no_criteria' }])
-    await start(18)
-    expect(checked).toEqual([old.card_key, fresh.card_key])
+    expect(checked).toEqual([changed.card_key])
+    await start(16)
+    expect(checked).toEqual([changed.card_key, old.card_key])
+    expect(await start(18)).toMatchObject([{ card_key: empty.card_key, kind: 'no_criteria' }])
+    await start(20)
+    expect(checked).toEqual([changed.card_key, old.card_key, fresh.card_key])
   })
 
   it('defaults missing or invalid ceilings to 40000 and accepts positive integers', () => {
@@ -820,7 +826,7 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     expect(secondLookPassed(packet, verdict, makeSl({
       criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'OK' }],
       line_supported: false, line_concern: 'Summary claims more than proof shows.',
-    }))).toEqual({ ok: false, kind: 'concern', reason: 'Summary claims more than proof shows.' })
+    }))).toEqual({ ok: true, remark: 'Summary claims more than proof shows.' })
 
     const store = new TinsnipsStore(join(makeRoot(), 'stored.sqlite'))
     try {

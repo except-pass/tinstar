@@ -329,10 +329,9 @@ export class IntakeWorker {
       if (this.store.hasOwnActionOnPacket(freshPacket.card_key, freshPacket.review_cycle_id, freshPacket.packet_version)) {
         continue
       }
-      // Previously judged cards go ahead of new arrivals, including cards already waiting in the queue.
       const prior = seen ? this.store.intakeVerdict(seen.version_key) : this.store.latestIntakeVerdictForCard(cardKey)
       const earlierResult = prior && !isCurrentIntakeVersion(prior.version_key)
-      const priority = earlierResult ? 3 : seen ? 2 : hadBaseline ? 1 : undefined
+      const priority = earlierResult || seen ? 2 : hadBaseline ? 1 : undefined
       const { inserted } = this.store.enqueueIntakeJob({
         version_key: versionKey,
         card_key: freshPacket.card_key,
