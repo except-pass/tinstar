@@ -18,10 +18,11 @@ const attempt: Capture = {
 }
 
 it.each([
-  ['postgresql://svc:examplePassword@127.0.0.1:5432/app', '[omitted]127.0.0.1:5432/app'],
-  ['redis://:examplePassword@localhost:6379', '[omitted]localhost:6379'],
-  ['Git+SSH.v2-test://user:p%40ss:word@host.example/path', '[omitted]host.example/path'],
-  ['https://user:examplePassword@host.example', '[omitted]host.example'],
+  ['postgresql://svc:examplePassword@127.0.0.1:5432/app', 'postgresql://127.0.0.1:5432/app'],
+  ['redis://:examplePassword@localhost:6379', 'redis://localhost:6379'],
+  ['Git+SSH.v2-test://user:p%40ss:word@host.example/path', 'Git+SSH.v2-test://host.example/path'],
+  ['https://user:examplePassword@host.example', 'https://host.example'],
+  ['https://user:password@host.example/file?X-Amz-Signature=abc123', 'https://host.example/file'],
   ['postgresql://localhost:5432/app', 'postgresql://localhost:5432/app'],
 ])('cleans address credentials in %s', (address, expected) => {
   const entry = sanitize({ ...attempt, payload: { ...attempt.payload, facts: { description: address } } })

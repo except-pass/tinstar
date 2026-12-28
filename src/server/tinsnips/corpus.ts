@@ -30,7 +30,8 @@ export type Capture = z.input<typeof recordSchema>
 export class ContentConflict extends Error {}
 
 function clean(value: string) {
-  return redactJiraText(value.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@?#]*:[^\s/@?#]+@/gi, '[omitted]'))
+  return redactJiraText(value)
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/:@?#]*:[^\s/@?#]+@/gi, '$1')
     .replace(/\b[\w.-]*(?:token|secret|password|passwd|key|authorization|cookie)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\r\n,}]+)/gi, '[omitted]')
     .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/g, '[omitted]')
     .replace(/\b(?:set-cookie|cookie|authorization)\s*[:=][^\r\n]*/gi, '[omitted]')

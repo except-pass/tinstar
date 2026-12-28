@@ -57,14 +57,14 @@ export async function exportDataset(corpus: Corpus, dir: string) {
   const assets = new Set<string>()
   for (const row of rows) {
     if (!row.eligible) continue
-    const { messages, final, system, tools } = row.payload
+    const { messages, final, system, instructions, tools } = row.payload
     const split = parseInt(sha(root(row.card)).slice(0, 8), 16) % 10
     const common = { schema: 1, id: row.id, card: row.card, stage: row.stage, version: row.version,
       parent: row.parent, at: row.at, eligible: true, omissions: row.omissions, quality: rating(row.version) ?? row.quality,
       assets: row.assets, split: split === 0 ? 'test' : split === 1 ? 'validation' : 'train',
       provenance: { group: root(row.card), hash: sha(canonical(row)), model: row.payload.model, provider: row.payload.provider,
         parameters: row.payload.parameters, revision: row.payload.revision, template: row.payload.template,
-        outputSchema: row.payload.outputSchema }, messages, system, tools }
+        outputSchema: row.payload.outputSchema }, messages, system, instructions, tools }
     for (const asset of row.assets) assets.add(asset.hash)
     examples.push({ ...common, target: final })
     const before = row.parent && byId.get(row.parent)
@@ -76,7 +76,7 @@ export async function exportDataset(corpus: Corpus, dir: string) {
     const data = remake.payload.data as { state: string; new_subject_id: string }
     const after = versions.get(data.new_subject_id)
     if (data.state === 'ready' && after?.eligible && after.card === row.card && rating(after.version) === 'up' &&
-        canonical([system, tools, messages]) === canonical([after.payload.system, after.payload.tools, after.payload.messages]) && canonical(final) !== canonical(after.payload.final)) {
+        canonical([system, instructions, tools, messages]) === canonical([after.payload.system, after.payload.instructions, after.payload.tools, after.payload.messages]) && canonical(final) !== canonical(after.payload.final)) {
       preferences.push({ ...common, chosen: after.payload.final, chosenId: after.id, rejected: final })
     }
   }
