@@ -152,7 +152,7 @@ describe('TinSnips review page placement rendering', () => {
     expect(screen.getByText('Nothing to accept right now')).toBeVisible()
     expect(document.body.textContent).not.toMatch(/check is running|checking this card/i)
 
-    const line = Array.from({ length: 45 }, (_, i) => `change${i}`).join(' ').padEnd(400, 'x')
+    const line = Array.from({ length: 120 }, (_, i) => `change${i}`).join(' ')
     rerender(queue({
       ...emptyQueue,
       topics: [{ name: 'Settings', cards: [{
@@ -164,15 +164,15 @@ describe('TinSnips review page placement rendering', () => {
   })
 
   it('shows the five individual parts in order with doubt once before accept and no empty video box when there is no clip', () => {
-    const doubt = 'D'.repeat(300)
+    const doubt = 'D'.repeat(1500)
     const answer = makePlacedCardAnswer(doubt)
     const note = {
       question: 'Accept this?',
       not_perfect: doubt,
-      asked_for: 'A'.repeat(400),
-      got: 'G'.repeat(400),
-      looking_at: 'L'.repeat(300),
-      more: 'M'.repeat(600),
+      asked_for: 'A'.repeat(1500),
+      got: 'G'.repeat(1500),
+      looking_at: 'L'.repeat(1500),
+      more: 'M'.repeat(1500),
     }
     const mapped = mapCardAnswer({ ...answer, owner_note: note })
     render(

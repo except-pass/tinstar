@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-const line = z.string().trim().min(1).max(12000)
+const line = z.string().trim().min(1)
 
 /** Owner-facing card text. Extra fields from Inspector are ignored. */
 export const ownerNoteSchema = z.object({

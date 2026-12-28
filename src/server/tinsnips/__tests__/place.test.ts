@@ -201,7 +201,7 @@ async function setupPlaceEnv(packets: ReviewPacket[], existingRoot?: string, hol
 }
 
 describe('TinSnips way in (POST /api/tinsnips/place)', () => {
-  it('validates shape rules: bulk requires topic and a line of at most 45 words and refuses doubt; individual requires asked_for/got/more', () => {
+  it('validates shape rules: bulk requires topic and a line and refuses doubt; individual requires asked_for/got/more', () => {
     const withDoubt = tinsnipsPlaceRequestSchema.safeParse({
       card_key: 'DEMO-901',
       read_at: '2026-12-27T10:10:00Z',
@@ -213,27 +213,6 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
     })
     expect(withDoubt.success).toBe(false)
     if (!withDoubt.success) expect(withDoubt.error.issues[0]?.message).toMatch(/doubt/i)
-
-    const tooManyWords = tinsnipsPlaceRequestSchema.safeParse({
-      card_key: 'DEMO-901',
-      read_at: '2026-12-27T10:10:00Z',
-      place: 'bulk',
-      topic: 'Tiles',
-      line: Array.from({ length: 46 }, (_, i) => `word${i + 1}`).join(' '),
-      destination: 'Done',
-    })
-    expect(tooManyWords.success).toBe(false)
-    if (!tooManyWords.success) expect(tooManyWords.error.issues[0]?.message).toBe('line must be at most 45 words.')
-
-    const maxBulkWords = tinsnipsPlaceRequestSchema.safeParse({
-      card_key: 'DEMO-901',
-      read_at: '2026-12-27T10:10:00Z',
-      place: 'bulk',
-      topic: 'Tiles',
-      line: Array.from({ length: 45 }, (_, i) => `w${i + 1}`).join(' '),
-      destination: 'Done',
-    })
-    expect(maxBulkWords.success).toBe(true)
 
     const missingLookingAt = tinsnipsPlaceRequestSchema.safeParse({
       card_key: 'DEMO-901',
@@ -259,60 +238,6 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
     })
     expect(bulkWithLookingAt.success).toBe(false)
 
-    expect(tinsnipsPlaceRequestSchema.safeParse({
-      card_key: 'DEMO-901',
-      read_at: '2026-12-27T10:10:00Z',
-      place: 'individual',
-      asked_for: 'a'.repeat(401),
-      got: 'ok',
-      looking_at: 'ok',
-      more: 'ok',
-      destination: 'Done',
-    }).success).toBe(false)
-
-    expect(tinsnipsPlaceRequestSchema.safeParse({
-      card_key: 'DEMO-901',
-      read_at: '2026-12-27T10:10:00Z',
-      place: 'individual',
-      asked_for: 'ok',
-      got: 'a'.repeat(401),
-      looking_at: 'ok',
-      more: 'ok',
-      destination: 'Done',
-    }).success).toBe(false)
-
-    expect(tinsnipsPlaceRequestSchema.safeParse({
-      card_key: 'DEMO-901',
-      read_at: '2026-12-27T10:10:00Z',
-      place: 'individual',
-      asked_for: 'ok',
-      got: 'ok',
-      looking_at: 'a'.repeat(301),
-      more: 'ok',
-      destination: 'Done',
-    }).success).toBe(false)
-
-    expect(tinsnipsPlaceRequestSchema.safeParse({
-      card_key: 'DEMO-901',
-      read_at: '2026-12-27T10:10:00Z',
-      place: 'individual',
-      asked_for: 'ok',
-      got: 'ok',
-      looking_at: 'ok',
-      doubt: 'a'.repeat(301),
-      more: 'ok',
-      destination: 'Done',
-    }).success).toBe(false)
-
-    expect(tinsnipsPlaceRequestSchema.safeParse({
-      card_key: 'DEMO-901',
-      read_at: '2026-12-27T10:10:00Z',
-      place: 'bulk',
-      topic: 'Tiles',
-      line: 'a'.repeat(401),
-      destination: 'Done',
-    }).success).toBe(false)
-
     const missingMore = tinsnipsPlaceRequestSchema.safeParse({
       card_key: 'DEMO-901',
       read_at: '2026-12-27T10:10:00Z',
@@ -326,25 +251,6 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
     expect(missingMore.success).toBe(false)
 
     expect(tinsnipsPlaceRequestSchema.safeParse({ card_key: 'DEMO-901', place: 'off' }).success).toBe(true)
-  })
-
-  it('refuses more over 600 characters on either placement before reading the card', async () => {
-    const env = await setupPlaceEnv([makeInventedPacket()])
-    try {
-      for (const fields of [
-        { place: 'individual', asked_for: 'Show reserve', got: 'Reserve shown', looking_at: 'Summary tile' },
-        { place: 'bulk', topic: 'Battery', line: 'Reserve shown' },
-      ]) {
-        const response = await env.placeCall({
-          ...fields, card_key: 'DEMO-901', read_at: '2026-12-27T10:10:00Z', destination: 'Done', more: 'M'.repeat(601),
-        })
-        expect(response.status).toBe(400)
-        expect(tinsnipsErrorSchema.parse(response.json).error.message).toMatch(/more.*600/)
-      }
-      expect(env.readPackets).toEqual([])
-    } finally {
-      await env.close()
-    }
   })
 
   it('places an individual card with doubt, shows the doubt, and accepts through the owner path; off removes it', async () => {
@@ -1019,27 +925,27 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
     }
   })
 
-  it('keeps full-length individual texts (400/400/300/300/600) and 45-word bulk lines intact', async () => {
+  it.each([1500, 12001])('keeps %i-character parts and 120-word bulk lines intact', async size => {
     const pktInd = makeInventedPacket({ card_key: 'DEMO-940', review_cycle_id: 'rc-940-1', packet_version: 'pkt-940-1' })
     const pktBulk = makeInventedPacket({ card_key: 'DEMO-941', review_cycle_id: 'rc-941-1', packet_version: 'pkt-941-1' })
     const env = await setupPlaceEnv([pktInd, pktBulk])
     try {
-      const askedFor400 = 'A'.repeat(400)
-      const got400 = 'G'.repeat(400)
-      const lookingAt300 = 'L'.repeat(300)
-      const doubt300 = 'D'.repeat(300)
-      const more600 = 'M'.repeat(600)
-      const bulkLine = Array.from({ length: 45 }, (_, i) => `item${String(i + 1).padStart(2, '0')}`).join(' ').padEnd(400, 'x')
+      const askedFor = 'A'.repeat(size)
+      const got = 'G'.repeat(size)
+      const lookingAt = 'L'.repeat(size)
+      const doubt = 'D'.repeat(size)
+      const more = 'M'.repeat(size)
+      const bulkLine = Array.from({ length: 120 }, (_, i) => `item${i}`).join(' ').padEnd(size, 'x')
 
       expect((await env.placeCall({
         card_key: 'DEMO-940',
         read_at: '2026-12-27T10:10:00Z',
         place: 'individual',
-        asked_for: askedFor400,
-        got: got400,
-        looking_at: lookingAt300,
-        doubt: doubt300,
-        more: more600,
+        asked_for: askedFor,
+        got,
+        looking_at: lookingAt,
+        doubt,
+        more,
         destination: 'Done',
       })).status).toBe(200)
 
@@ -1056,12 +962,12 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
 
       const cardRes = tinsnipsCardOkSchema.parse((await env.ownerCall('card/DEMO-940?scope=live')).json).data
       expect(cardRes.owner_note).toEqual({
-        asked_for: askedFor400,
-        got: got400,
-        looking_at: lookingAt300,
-        not_perfect: doubt300,
+        asked_for: askedFor,
+        got,
+        looking_at: lookingAt,
+        not_perfect: doubt,
         question: 'Accept this?',
-        more: more600,
+        more,
       })
 
       const q = tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live')).json).data

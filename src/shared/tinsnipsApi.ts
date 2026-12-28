@@ -31,6 +31,7 @@ export const REVIEWER_QUOTA_MESSAGE = 'The model allowance is used up. Try again
 export const VOICE_UNAVAILABLE_MESSAGE = 'Spoken narration is unavailable. Captions remain.'
 
 const shortLabel = z.string().trim().min(1).max(256)
+const reviewText = z.string().trim().min(1)
 const nonEmptyText = z.string().trim().min(1).max(12000)
 const nullableText = z.string().trim().min(1).max(12000).nullable()
 const isoDateTime = z.string().datetime({ offset: true })
@@ -98,7 +99,7 @@ export const tinsnipsQueueCardSchema = z.object({
   bucket: reviewQueueBucketSchema.or(z.literal('skipped')),
   eligible: z.boolean(),
   destination: nullableText,
-  remaining_question: nullableText,
+  remaining_question: reviewText.nullable(),
   /** True when the question does not show what it is about. Such a card cannot be approved. */
   question_incomplete: z.boolean().optional(),
   verdict_at: nullableText.optional(),
@@ -109,7 +110,7 @@ export const tinsnipsQueueCardSchema = z.object({
   has_remarks: z.boolean().optional(),
   approval_text: nullableText.optional(),
   /** What stays open when the owner accepts this card. */
-  open_text: nullableText.optional(),
+  open_text: reviewText.nullable().optional(),
   hold: tinsnipsHoldSchema.nullable(),
   skip_path: skipPathSchema.nullable(),
   skip_id: shortLabel.optional(),
@@ -188,7 +189,7 @@ export type TinsnipsFollowUpList = z.infer<typeof tinsnipsFollowUpListSchema>
 export const tinsnipsTopicCardSchema = z.object({
   card_key: shortLabel,
   title: nonEmptyText,
-  line: nonEmptyText,
+  line: reviewText,
   destination: z.enum(['Done', 'Waiting for Prod Release']),
   live_action_allowed: z.boolean().optional(),
   card_url: nullableText,
@@ -412,7 +413,7 @@ export const tinsnipsCardAnswerSchema = z.object({
   decision: ownerDecisionSchema.nullable(),
   approval_blocker: nullableText.optional(),
   approval_text: nullableText.optional(),
-  open_text: nullableText.optional(),
+  open_text: reviewText.nullable().optional(),
   second_look_remark: z.string().trim().min(1).nullish(),
   short_reading: z.boolean().optional(),
   worker_findings: z.array(reviewFindingSchema).optional(),
@@ -662,32 +663,17 @@ export const tinsnipsPlaceRequestSchema = z.object({
   read_at: blankToNull(isoDateTime),
   place: tinsnipsPlaceSchema,
   topic: blankToNull(shortLabel),
-  line: blankToNull(nonEmptyText),
-  asked_for: blankToNull(nonEmptyText),
-  got: blankToNull(nonEmptyText),
-  looking_at: blankToNull(nonEmptyText),
-  doubt: blankToNull(nonEmptyText),
-  more: blankToNull(nonEmptyText),
+  line: blankToNull(reviewText),
+  asked_for: blankToNull(reviewText),
+  got: blankToNull(reviewText),
+  looking_at: blankToNull(reviewText),
+  doubt: blankToNull(reviewText),
+  more: blankToNull(reviewText),
   destination: blankToNull(tinsnipsDestinationSchema),
 }).passthrough().superRefine((val, ctx) => {
   if (val.place === 'off') return
   if (!val.read_at) ctx.addIssue({ code: 'custom', path: ['read_at'], message: 'read_at is required.' })
   if (!val.destination) ctx.addIssue({ code: 'custom', path: ['destination'], message: 'destination is required.' })
-  if (val.asked_for && val.asked_for.length > 400) {
-    ctx.addIssue({ code: 'custom', path: ['asked_for'], message: 'asked_for must be at most 400 characters.' })
-  }
-  if (val.got && val.got.length > 400) {
-    ctx.addIssue({ code: 'custom', path: ['got'], message: 'got must be at most 400 characters.' })
-  }
-  if (val.looking_at && val.looking_at.length > 300) {
-    ctx.addIssue({ code: 'custom', path: ['looking_at'], message: 'looking_at must be at most 300 characters.' })
-  }
-  if (val.more && val.more.length > 600) {
-    ctx.addIssue({ code: 'custom', path: ['more'], message: 'more must be at most 600 characters.' })
-  }
-  if (val.doubt && val.doubt.length > 300) {
-    ctx.addIssue({ code: 'custom', path: ['doubt'], message: 'doubt must be at most 300 characters.' })
-  }
   if (val.place === 'bulk') {
     if (val.doubt) {
       ctx.addIssue({ code: 'custom', path: ['doubt'], message: 'A bulk card cannot have a doubt; place it in individual instead.' })
@@ -697,14 +683,6 @@ export const tinsnipsPlaceRequestSchema = z.object({
     }
     if (!val.topic) ctx.addIssue({ code: 'custom', path: ['topic'], message: 'topic is required for bulk.' })
     if (!val.line) ctx.addIssue({ code: 'custom', path: ['line'], message: 'line is required for bulk.' })
-    else {
-      if (val.line.length > 400) {
-        ctx.addIssue({ code: 'custom', path: ['line'], message: 'line must be at most 400 characters.' })
-      }
-      if (val.line.replace(/\s+/g, ' ').trim().split(' ').filter(Boolean).length > 45) {
-        ctx.addIssue({ code: 'custom', path: ['line'], message: 'line must be at most 45 words.' })
-      }
-    }
   } else {
     if (!val.asked_for) ctx.addIssue({ code: 'custom', path: ['asked_for'], message: 'asked_for is required for individual.' })
     if (!val.got) ctx.addIssue({ code: 'custom', path: ['got'], message: 'got is required for individual.' })
