@@ -17,6 +17,19 @@ const attempt: Capture = {
     raw: 'A blue tile.', final: 'A blue tile.' },
 }
 
+it.each([
+  ['postgresql://svc:examplePassword@127.0.0.1:5432/app', '[omitted]127.0.0.1:5432/app'],
+  ['redis://:examplePassword@localhost:6379', '[omitted]localhost:6379'],
+  ['Git+SSH.v2-test://user:p%40ss:word@host.example/path', '[omitted]host.example/path'],
+  ['https://user:examplePassword@host.example', '[omitted]host.example'],
+  ['postgresql://localhost:5432/app', 'postgresql://localhost:5432/app'],
+])('cleans address credentials in %s', (address, expected) => {
+  const entry = sanitize({ ...attempt, payload: { ...attempt.payload, facts: { description: address } } })
+  expect(entry.payload.facts).toEqual({ description: expected })
+  expect(entry.omissions).toEqual(address === expected ? [] : ['/payload/facts/description'])
+  expect(entry.eligible).toBe(address === expected)
+})
+
 async function setup() {
   const root = await mkdtemp(join(tmpdir(), 'capture-'))
   const store = new TinsnipsStore(join(root, 'store.sqlite'))
