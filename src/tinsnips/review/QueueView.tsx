@@ -280,6 +280,12 @@ export function QueueView({
                         <small>{card.fallbackLine}</small>
                       </>
                     ) : null}
+                    {card.shortReading ? (
+                      <>
+                        <br />
+                        <small>checked on the short reading</small>
+                      </>
+                    ) : null}
                     <br />
                     <small>{card.id} · {hasClip ? 'Narrated Snip' : 'Written review'}</small>
                   </span>

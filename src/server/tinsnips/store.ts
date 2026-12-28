@@ -286,6 +286,12 @@ export class TinsnipsStore {
         PRIMARY KEY (card_key, version_key)
       );
     `)
+    this.db.exec(`
+      UPDATE intake_seen SET version_key = substr(version_key, -64)
+      WHERE version_key IN (SELECT version_key FROM follow_ups WHERE kind = 'too_long' AND resolved_at IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM intake_meta WHERE key = 'short_reading_recheck');
+      INSERT OR IGNORE INTO intake_meta (key, value) VALUES ('short_reading_recheck', '1');
+    `)
     const snipSql = (this.db.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='snip_requests'`).get() as { sql?: string } | undefined)?.sql ?? ''
     if (!snipSql.includes(`'fallback'`) || !snipSql.includes('fallback_line')) {
       this.db.exec(`

@@ -454,6 +454,7 @@ export type RelayedAnswerEvaluation =
 
 export interface ReviewerPacketContext {
   packet: ReviewPacket
+  shortReading?: boolean
   cardId?: string | null
   cardOwner?: string | null
   cardUrl?: string | null

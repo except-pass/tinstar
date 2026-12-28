@@ -440,7 +440,7 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
     }
   }
 
-  if (secondLookRemark) {
+  if (secondLookRemark || verdict?.short_reading) {
     return {
       bucket: 'individual',
       eligible: false,

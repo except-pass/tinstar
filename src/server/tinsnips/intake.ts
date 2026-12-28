@@ -1,6 +1,7 @@
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import type { InspectorCardTarget } from '../inspector/reader'
 import type { ClipJobRunOptions } from '../inspector/producer'
+import type { PullReadbackResult } from '../inspector/reviewer/opener'
 import { isQuotaRefusalText, MAX_CONTRACT_CHARS, QuotaRefusalError, type ReviewerRunnerOptions, type TokenUsage } from '../inspector/reviewer/runner'
 import { extractRecordedOwnerDecisions, extractRelayedOwnerAnswers } from '../inspector/reviewer/history'
 import { trimCommentsForPrompt, trimPacketForPrompt } from '../inspector/reviewer/promptTrim'
@@ -35,6 +36,7 @@ export function measureFirstCheckReviewMaterialChars(input: {
   cardOwner?: string | null
   textFiles?: OpenedTextAttachment[]
   images?: OpenedImageAttachment[]
+  shortReading?: boolean
 }): number {
   const descriptionChars = input.cardDescription ? input.cardDescription.length : 0
   const contractTrimmed = input.contractText?.trim() || null
@@ -50,7 +52,13 @@ export function measureFirstCheckReviewMaterialChars(input: {
     ...recordedOwnerDecisions.map(d => d.comment_id),
     ...relayedOwnerAnswers.map(r => r.comment_id),
   ])
-  const trimmedComments = trimCommentsForPrompt(comments, { packet: input.packet, keepCommentIds })
+  const trimmedComments = trimCommentsForPrompt(comments, {
+    packet: input.packet,
+    keepCommentIds,
+    shortReading: input.shortReading,
+    cardOwner: input.cardOwner,
+    cardUrl: input.cardUrl,
+  })
   const commentChars = trimmedComments.length ? JSON.stringify(trimmedComments).length : 0
   const attachedTextChars = (input.textFiles ?? []).reduce((sum, tf) => sum + tf.content.length, 0)
   const pictureChars = (input.images ?? []).length * PICTURE_SIZE_EQUIV_CHARS
@@ -799,6 +807,8 @@ export class IntakeWorker {
       let rawVerdict!: IntakeVerdictShape
       let changedMidRun = false
       const tooLong = new Error(TOO_LONG_FOLLOW_UP_REASON)
+      let shortReading = false
+      const pullCache = new Map<string, Promise<PullReadbackResult>>()
       try {
         const firstStartedAt = new Date(this.nowMs()).toISOString()
         const reviewerInput = await this.source.reviewerInput?.(target)
@@ -809,8 +819,8 @@ export class IntakeWorker {
         if (record?.more_comments) throw new Error('Comment history incomplete')
         const cardDescription = record?.card.description ?? (await this.source.readFacts?.(target))?.description ?? null
         const ceiling = loadTinsnipsConfigSync(this.options.root ?? getConfigRoot()).reviewSizeCeiling
-        const checkMaterial = (current: ReviewPacket) => {
-          const size = measureFirstCheckReviewMaterialChars({
+        const measureWithMode = (current: ReviewPacket, isShort: boolean) =>
+          measureFirstCheckReviewMaterialChars({
             packet: current,
             cardDescription,
             contractText: record?.implementation_contract?.chunks?.map(c => c.text).join('') ?? null,
@@ -819,10 +829,17 @@ export class IntakeWorker {
             cardOwner: record?.card.owner,
             textFiles: slProof.textFiles,
             images: slProof.images,
+            shortReading: isShort,
           })
-          if (size > ceiling) throw tooLong
+        const checkMaterial = (current: ReviewPacket) => {
+          if (measureWithMode(current, shortReading) > ceiling) throw tooLong
         }
-        checkMaterial(packet)
+        if (measureWithMode(packet, false) > ceiling) {
+          shortReading = true
+          if (measureWithMode(packet, true) > ceiling) {
+            throw tooLong
+          }
+        }
         let started = false
         const onReviewStart = () => {
           if (!started) this.store.recordIntakeReviewStart(job)
@@ -837,6 +854,7 @@ export class IntakeWorker {
           onReviewStart,
           prefetchedProof: slProof,
           prefetchedReviewerInput: reviewerInput,
+          pullCache,
           now: () => new Date(this.nowMs()).toISOString(),
           onModelUsage: usage => {
             inspectorTokens = {
@@ -853,23 +871,34 @@ export class IntakeWorker {
           let seenCallbacks = 0
           const raw = await inspectFn(this.source, target, packet, {
             ...inspectOpts,
+            shortReading,
             onModelUsage: usage => {
               seenCallbacks++
               inspectOpts.onModelUsage?.(usage)
             },
           }) as IntakeVerdictShape
+          if (this.options.runInspector || this.source.kind === 'isolated') onReviewStart()
           if (seenCallbacks === 0 && raw.tokens) {
             inspectOpts.onModelUsage?.({ ...raw.tokens, call: 'inspector' })
           }
           return raw
         }
-        if (this.options.runInspector || this.source.kind === 'isolated') onReviewStart()
-        rawVerdict = await runFirstLook()
+        try {
+          rawVerdict = await runFirstLook()
+        } catch (err) {
+          if (err !== tooLong || started || shortReading) throw err
+          shortReading = true
+          checkMaterial(packet)
+          rawVerdict = await runFirstLook()
+        }
         if (!hasRequiredModelFields(rawVerdict)) {
           rawVerdict = await runFirstLook()
           if (!hasRequiredModelFields(rawVerdict)) {
             throw new Error('Model response omitted required topic, card_kind, or 20-word line.')
           }
+        }
+        if (shortReading) {
+          rawVerdict = { ...rawVerdict, short_reading: true }
         }
         verdictWithTokens = rawVerdict
 
@@ -912,6 +941,9 @@ export class IntakeWorker {
             textFiles: slProof.textFiles,
             images: slProof.images,
             unopenedProof: slProof.unopenedProof,
+            shortReading,
+            cardOwner: record?.card.owner ?? null,
+            cardUrl: record?.card.url ?? null,
           }, secondOptions)
           if (!slUsageRecorded) {
             this.store.recordAiUsage({

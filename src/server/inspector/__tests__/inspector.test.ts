@@ -1360,6 +1360,7 @@ describe('Inspector assembler', () => {
     const packet = assembleReviewPacket({
       card, contract: { verification_plan: plan },
       comments: { complete: true, items: [
+        { id: '4', body: 'Submit for Review failed yesterday', created_at: new Date(Date.parse(recent) + 1000).toISOString() },
         { id: '3', body: 'Submit for Review build: rev-2', created_at: recent },
         { id: '2', body: 'Independent check ui.1+ PASS build: rev-2', created_at: recent },
         { id: '1', body: 'Submit for Review build: rev-1', created_at: old },

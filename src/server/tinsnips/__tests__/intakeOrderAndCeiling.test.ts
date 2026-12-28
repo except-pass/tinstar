@@ -350,12 +350,12 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     expect(checked).toEqual([changed.card_key, old.card_key, fresh.card_key])
   })
 
-  it('defaults missing or invalid ceilings to 40000 and accepts positive integers', () => {
-    expect(loadTinsnipsConfigSync(makeRoot()).reviewSizeCeiling).toBe(40_000)
+  it('defaults missing or invalid ceilings to 120000 and accepts positive integers', () => {
+    expect(loadTinsnipsConfigSync(makeRoot()).reviewSizeCeiling).toBe(120_000)
     expect(loadTinsnipsConfigSync(makeRoot({ tinsnips: { review_size_ceiling: 15_000 } })).reviewSizeCeiling).toBe(15_000)
     for (const review_size_ceiling of [-1, 1.5, 'invalid']) {
       expect(tinsnipsConfigSchema.parse({ review_size_ceiling, intake: true })).toMatchObject({
-        review_size_ceiling: 40_000, intake: true,
+        review_size_ceiling: 120_000, intake: true,
       })
     }
   })
@@ -690,9 +690,13 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
   })
 
   it('stops before judgment for an oversized pull request linked beyond the text preview', async () => {
-    const root = makeRoot()
+    const root = makeRoot({ tinsnips: { review_size_ceiling: 40_000 } })
     const store = new TinsnipsStore(join(root, 'linked.sqlite'))
-    const packet = makePacket({ evidence: [], findings: [] })
+    const base = makePacket({ evidence: [], findings: [] })
+    const packet = {
+      ...base,
+      plan: [{ ...base.plan[0]!, outcome: { ...base.plan[0]!.outcome, expect: 'a.ts passes check' } }],
+    }
     const source: CardSource = new MemoryCardSource('live', [packet])
     let reads = 0
     let calls = 0
@@ -754,7 +758,7 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
   })
 
   it('leaves the hourly slot for the next check after an oversized card', async () => {
-    const root = makeRoot({ tinsnips: { reviews_per_hour: 1 } })
+    const root = makeRoot({ tinsnips: { reviews_per_hour: 1, review_size_ceiling: 40_000 } })
     const store = new TinsnipsStore(join(root, 'hourly.sqlite'))
     const packets = ['DEMO-963', 'DEMO-964', 'DEMO-965'].map(card_key => makePacket({ card_key }))
     const source: CardSource = new MemoryCardSource('live', packets)

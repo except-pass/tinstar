@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { criterionMatcher, evidenceItemSchema, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
+import { NO_CRITERIA_ID, criterionMatcher, evidenceItemSchema, type EvidenceItem, type ReviewPacket } from '../../../shared/reviewPacket'
 import { redactSourceText } from '../../../shared/searchDocuments'
 import { cardProjects, normalizeCommentsChronological, reconstructReviewEpisodes } from './history'
 import type { IndependentCheckHandler } from './runner'
@@ -140,13 +140,21 @@ function splitDiffByFile(diffText: string): DiffFileSection[] {
   return sections
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function isNamedDiffFile(path: string, criteria: string): boolean {
+  const normalized = path.replace(/^\.\//, '')
+  const baseName = normalized.split('/').pop()!
+  const name = normalized === baseName ? escapeRegExp(normalized) : `${escapeRegExp(normalized)}|${escapeRegExp(baseName)}`
+  return new RegExp(String.raw`(?:^|[\s\x60"'([{,:;])(?:\./)?(?:${name})(?=$|[\s\x60"')\]},:;!?]|\.(?=\s|$))`).test(criteria)
+}
+
 function classifyDiffFile(path: string, namedTextCorpus: string): number {
   const normalized = path.replace(/^\.\//, '')
   const baseName = normalized.split('/').pop() ?? normalized
-  if (
-    namedTextCorpus.includes(normalized)
-    || (baseName.length >= 4 && namedTextCorpus.includes(baseName))
-  ) {
+  if (namedTextCorpus.includes(normalized) || (baseName.length >= 4 && namedTextCorpus.includes(baseName))) {
     return 0
   }
   if (/(?:^|\/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|Gemfile\.lock|poetry\.lock|composer\.lock|(?:dist|build|generated)\/)|(?:\.min\.(?:js|css)|\.generated\.[^.]+|\.map)$/i.test(normalized)) {
@@ -168,6 +176,7 @@ function selectPrioritizedDiff(
   diffText: string,
   prBudget: number,
   namedTextCorpus: string,
+  options: { onlyNamedFiles?: boolean } = {},
 ): {
   diff: string
   includedWholeFiles: string[]
@@ -185,6 +194,14 @@ function selectPrioritizedDiff(
   }
   const sections = splitDiffByFile(diffText)
   if (sections.length === 0) {
+    if (options.onlyNamedFiles) {
+      return {
+        diff: '',
+        includedWholeFiles: [],
+        cutFiles: [],
+        omittedFiles: diffText.trim() ? ['<diff>'] : [],
+      }
+    }
     const cut = diffText.length > prBudget
     return {
       diff: cut ? diffText.slice(0, prBudget) : diffText,
@@ -194,7 +211,13 @@ function selectPrioritizedDiff(
     }
   }
 
+  const skippedUnmatched: string[] = []
   const ordered = sections
+    .filter(sec => {
+      if (!options.onlyNamedFiles || isNamedDiffFile(sec.path, namedTextCorpus)) return true
+      skippedUnmatched.push(sec.path)
+      return false
+    })
     .map((sec, index) => ({ ...sec, index, priority: classifyDiffFile(sec.path, namedTextCorpus) }))
     .sort((a, b) => a.priority - b.priority || a.index - b.index)
 
@@ -236,7 +259,7 @@ function selectPrioritizedDiff(
     diff: chosen.map(c => c.text).join('\n'),
     includedWholeFiles,
     cutFiles,
-    omittedFiles: finalOmitted,
+    omittedFiles: [...finalOmitted, ...skippedUnmatched],
   }
 }
 
@@ -1457,6 +1480,8 @@ function decodeValidUtf8Text(bytes: Uint8Array): string | null {
 
 export interface EvidenceOpenerDeps {
   picturesPrefetched?: boolean
+  shortReading?: boolean
+  pullCache?: Map<string, Promise<PullReadbackResult>>
   checkMaterial?: (packet: ReviewPacket) => void
   allowedProjects?: ReadonlySet<string>
   recentComments?: RawWorkComment[]
@@ -1727,6 +1752,21 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     }
 
     // 1. Open up to MAX_PRS_PER_CARD pull requests
+    const criteriaTextCorpus = packet.plan
+      .filter(p => p.criterion_id !== NO_CRITERIA_ID)
+      .map(p => [
+        p.outcome.given,
+        p.outcome.when,
+        p.outcome.expect,
+        p.outcome.fails_if,
+        p.proof_required,
+        p.setup.data,
+        ...p.setup.steps,
+        ...p.release_checks,
+        p.inspector_source && 'quote' in p.inspector_source ? p.inspector_source.quote : '',
+      ].join('\n'))
+      .join('\n')
+
     const namedFileCorpus = [
       request ?? '',
       packet.card_title,
@@ -1745,7 +1785,12 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
     for (let prIdx = 0; prIdx < selectedPrs.length; prIdx++) {
       const pr = selectedPrs[prIdx]!
       try {
-        const readback = await pullReader(pr.repo, pr.number)
+        const cacheKey = `${pr.repo}#${pr.number}`
+        const readbackPromise = deps.pullCache?.get(cacheKey) ?? pullReader(pr.repo, pr.number)
+        if (deps.pullCache && !deps.pullCache.has(cacheKey)) {
+          deps.pullCache.set(cacheKey, readbackPromise)
+        }
+        const readback = await readbackPromise
         const mergeCommit = readback.mergeCommit ?? null
         const mergedAt = readback.mergedAt ?? null
         const lastCommit = readback.lastCommit ?? null
@@ -1759,18 +1804,28 @@ export function createReadOnlyEvidenceOpener(deps: EvidenceOpenerDeps = {}): Ind
 
         const prBudget = Math.floor(remainingTotalDiffBudget / (selectedPrs.length - prIdx))
         const diffSelection = readback.diffText
-          ? selectPrioritizedDiff(readback.diffText, prBudget, namedFileCorpus)
+          ? selectPrioritizedDiff(
+            readback.diffText,
+            prBudget,
+            deps.shortReading ? criteriaTextCorpus : namedFileCorpus,
+            { onlyNamedFiles: deps.shortReading },
+          )
           : { diff: '', includedWholeFiles: [], cutFiles: [], omittedFiles: [] }
         if (diffSelection.diff) {
           remainingTotalDiffBudget = Math.max(0, remainingTotalDiffBudget - diffSelection.diff.length)
         }
 
-        if (readback.diffText && readback.diffUnreadReason) {
+        if (readback.diffText && (deps.shortReading || readback.diffUnreadReason)) {
           const covered = new Set([...diffSelection.includedWholeFiles, ...diffSelection.cutFiles, ...diffSelection.omittedFiles])
           diffSelection.omittedFiles.push(...readback.changedFiles.filter(path => !covered.has(path)))
         }
-        const hasDiffAndChecks = Boolean(readback.diffText && !readback.diffUnreadReason && readback.checksText)
-        const openedScope = hasDiffAndChecks ? 'pr_full_readback' : 'pr_metadata_only'
+        const hasDiffAndChecks = Boolean(diffSelection.diff.trim() && !readback.diffUnreadReason && readback.checksText?.trim())
+        const completeCoverage = !deps.shortReading || (
+          !readback.changedFilesPartial
+          && !diffSelection.omittedFiles.length && !diffSelection.cutFiles.length
+          && (readback.changedFileCount == null || diffSelection.includedWholeFiles.length === readback.changedFileCount)
+        )
+        const openedScope = hasDiffAndChecks && completeCoverage ? 'pr_full_readback' : 'pr_metadata_only'
         const boundedViewText = clip(readback.viewText, MAX_PR_VIEW_CHARS)
         const media: EvidenceItem['media'] = [
           ...chunkCaptionMedia('pr_view', pr.url, boundedViewText),

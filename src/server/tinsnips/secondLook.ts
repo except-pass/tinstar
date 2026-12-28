@@ -285,6 +285,9 @@ export function buildSecondLookPrompt(input: {
   textFiles?: OpenedTextAttachment[]
   images?: OpenedImageAttachment[]
   unopenedProof?: Array<{ evidenceId: string; filename: string; reason: string }>
+  shortReading?: boolean
+  cardOwner?: string | null
+  cardUrl?: string | null
 }, nonce = 'second-look-v1'): string {
   const verdict = input.verdict as ReviewerVerdictRef & {
     plan?: ReviewPacket['plan']
@@ -297,14 +300,20 @@ export function buildSecondLookPrompt(input: {
   const line = input.line ?? verdict.line ?? input.verdict.recommendation.intent
   const topic = input.topic ?? verdict.topic ?? null
   const keepCommentIds = new Set<string>([
-    ...extractRecordedOwnerDecisions(input.recentComments ?? []).map(d => d.comment_id),
-    ...extractRelayedOwnerAnswers(input.recentComments ?? [], { cardKey: input.packet.card_key }).map(r => r.comment_id),
+    ...extractRecordedOwnerDecisions(input.recentComments ?? [], input.cardUrl).map(d => d.comment_id),
+    ...extractRelayedOwnerAnswers(input.recentComments ?? [], {
+      ownerName: input.cardOwner,
+      cardKey: input.packet.card_key,
+    }).map(r => r.comment_id),
   ])
   const trimmedComments = trimCommentsForPrompt(input.recentComments, {
     packet: input.packet,
     keepCommentIds,
     verdict: input.verdict,
     firstStartedAt: input.firstStartedAt,
+    shortReading: input.shortReading,
+    cardOwner: input.cardOwner,
+    cardUrl: input.cardUrl,
   })
   const cited = citedEvidence(input.packet, input.verdict)
   const unopened = input.unopenedProof?.filter(file => cited.has(file.evidenceId))
@@ -329,6 +338,9 @@ export function buildSecondLookPrompt(input: {
     ...(topic ? [`Topic label: ${JSON.stringify(topic)}`] : []),
     `Summary line (summary_line): ${JSON.stringify(line)}`,
     ...(input.cardDescription ? ['', wrapUntrustedCardData('description', input.cardDescription, nonce)] : []),
+    ...(input.shortReading
+      ? ['', 'Short reading notice: This card is checked on a short reading. Older comments before the latest hand-in for review (except recorded owner decisions and relayed owner answers) were left out, so do not treat a missing older statement as a contradiction.']
+      : []),
     ...(trimmedComments.length ? ['', wrapUntrustedCardData('recent_comments', trimmedComments, nonce)] : []),
     ...(files?.length ? ['', wrapUntrustedCardData('attached_text_files', files.map(tf => ({
       evidence_id: tf.evidenceId,
@@ -362,6 +374,9 @@ export async function runSecondLook(input: {
   textFiles?: OpenedTextAttachment[]
   images?: OpenedImageAttachment[]
   unopenedProof?: Array<{ evidenceId: string; filename: string; reason: string }>
+  shortReading?: boolean
+  cardOwner?: string | null
+  cardUrl?: string | null
 }, options: RunSecondLookOptions = {}): Promise<SecondLookResult> {
   const model = options.model ?? DEFAULT_REVIEWER_MODEL
   const env = buildSanitizedReviewerEnv(options.env ?? process.env)

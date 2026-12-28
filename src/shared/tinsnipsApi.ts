@@ -126,6 +126,7 @@ export const tinsnipsQueueCardSchema = z.object({
   topic: shortLabel.nullable().optional(),
   snip_state: z.enum(['preparing', 'ready', 'fallback']).nullable().optional(),
   has_clip: z.boolean().optional(),
+  short_reading: z.boolean().optional(),
 }).passthrough().superRefine((card, ctx) => {
   if (card.eligible && card.bucket !== 'recommended') {
     ctx.addIssue({ code: 'custom', path: ['eligible'], message: 'Only recommended cards can be eligible' })
@@ -411,6 +412,7 @@ export const tinsnipsCardAnswerSchema = z.object({
   approval_text: nullableText.optional(),
   open_text: nullableText.optional(),
   second_look_remark: z.string().trim().min(1).nullish(),
+  short_reading: z.boolean().optional(),
   worker_findings: z.array(reviewFindingSchema).optional(),
   /** The findings of the current result. */
   checks: z.array(tinsnipsCheckSchema).optional(),

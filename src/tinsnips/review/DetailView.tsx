@@ -579,6 +579,9 @@ export function DetailView({
           </section>
         ) : null}
         {card.finding.reservedQuestion && <p className="owner-question">{card.finding.reservedQuestion}</p>}
+        {card.shortReading ? (
+          <p className="subtitle short-reading-note">checked on the short reading</p>
+        ) : null}
         {card.ownerNote ? (
           <div className="owner-note">
             {card.ownerNote.askedFor ? <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div> : null}

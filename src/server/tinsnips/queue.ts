@@ -676,6 +676,7 @@ export async function buildQueueAnswer(input: {
       topic: inTopic ? intakeTopics.get(target.key)!.topic : null,
       ...(effectiveTopicLabel ? { topic_label: effectiveTopicLabel } : {}),
       ...(effectiveReviewLine ? { line: effectiveReviewLine } : {}),
+      ...(verdict?.short_reading ? { short_reading: true } : {}),
       contract_version: packet?.contract_version ?? null,
       target_id: target.id,
       verdict_at: verdict?.logged_at ?? null,
@@ -918,6 +919,7 @@ export async function buildCardAnswer(input: {
     packet,
     ...(effectiveTopicLabel ? { topic_label: effectiveTopicLabel } : {}),
     ...(effectiveReviewLine ? { review_line: effectiveReviewLine } : {}),
+    ...(verdict?.short_reading ? { short_reading: true } : {}),
     area: facts?.area ? cardArea(facts.area) : '',
     presentation: buildPresentationOverlay({
       description: facts?.description,

@@ -1,5 +1,5 @@
 import { reviewSinglePacket, type ReviewerRunnerOptions, type TokenUsage } from '../inspector/reviewer/runner'
-import { createReadOnlyEvidenceOpener, type EvidenceOpenerDeps } from '../inspector/reviewer/opener'
+import { createReadOnlyEvidenceOpener, type EvidenceOpenerDeps, type PullReadbackResult } from '../inspector/reviewer/opener'
 import { cardProjects } from '../inspector/reviewer/history'
 import { retrievePlaybookLessons, seedDefaultPlaybook } from '../inspector/reviewer/playbook'
 import type { RawWorkCardRecord } from '../inspector/reviewer/types'
@@ -19,6 +19,8 @@ export interface InspectOptions {
   invokeModel?: ReviewerRunnerOptions['invokeModel']
   invokePlanner?: ReviewerRunnerOptions['invokePlanner']
   checkMaterial?: EvidenceOpenerDeps['checkMaterial']
+  shortReading?: boolean
+  pullCache?: Map<string, Promise<PullReadbackResult>>
   onReviewStart?: () => void
   onModelUsage?: (usage: TokenUsage & { call: string }) => void
   prefetchedProof?: OpenedSecondLookProof
@@ -45,12 +47,13 @@ export const inspect: Reviewer = async (source, target, packet, options = {}) =>
   const open = createReadOnlyEvidenceOpener({
     ...deps, picturesPrefetched: Boolean(options.prefetchedProof),
     allowedProjects: cardProjects([target.key]), checkMaterial: options.checkMaterial,
+    shortReading: options.shortReading, pullCache: options.pullCache,
   })
   const opened: ReviewPacket['evidence'] = []
   const proof = options.prefetchedProof
   const recordingFramesSupplied = Boolean(proof?.images.some(img => typeof img.timeS === 'number'))
   const verdict = await reviewSinglePacket({
-    packet, cardId: target.id, cardOwner: card?.owner, cardUrl: card?.url, cardLinks: card?.links,
+    packet, shortReading: options.shortReading, cardId: target.id, cardOwner: card?.owner, cardUrl: card?.url, cardLinks: card?.links,
     cardDescription: card?.description, recentComments: record?.comments, flagged: card?.flagged,
     contractIncomplete: Boolean(contract?.next_offset || record?.more_comments),
     contractText: contract?.chunks?.map(chunk => chunk.text).join(''),

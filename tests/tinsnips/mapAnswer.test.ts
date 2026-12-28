@@ -167,3 +167,17 @@ it('carries a current second_look_remark to the mapped card and drops it when st
   answer.verdict_currency = 'stale'
   expect(mapCardAnswer(answer).card.secondLookRemark).toBeNull()
 })
+
+it('maps short_reading for queue and card answers and drops it when stale', () => {
+  const queue = structuredClone(TINSNIPS_API_FIXTURE_V1.queue)
+  queue.cards[0]!.short_reading = true
+  const mappedQueue = mapQueueAnswer(queue)
+  expect(mappedQueue.cards[0]!.shortReading).toBe(true)
+  expect(mappedQueue.cards[1]?.shortReading).toBeUndefined()
+
+  const answer = structuredClone(TINSNIPS_API_FIXTURE_V1.cards[1]!)
+  answer.short_reading = true
+  expect(mapCardAnswer(answer).card.shortReading).toBe(true)
+  answer.verdict_currency = 'stale'
+  expect(mapCardAnswer(answer).card.shortReading).toBe(false)
+})

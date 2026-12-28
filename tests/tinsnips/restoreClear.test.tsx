@@ -43,10 +43,11 @@ describe('TinSnips playback restore', () => {
     })
     render(<TinSnipsApp client={client} />)
     const first = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' }, { timeout: 5000 })
-    const firstVideo = first.querySelector('video')
-    expect(firstVideo).toBeTruthy()
-    expect(firstVideo!.currentTime).toBe(12)
-    expect(firstVideo!.getAttribute('src')).toContain('/clip')
+    await waitFor(() => {
+      const firstVideo = first.querySelector('video')
+      expect(firstVideo?.getAttribute('src')).toContain('/clip')
+      expect(firstVideo?.currentTime).toBe(12)
+    })
     expect(loadReturnState()).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: 'Accept card' }))
