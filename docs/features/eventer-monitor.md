@@ -27,7 +27,9 @@ In containers wider than 650 px, the heading, headline and log stay visible. Sta
 
 At 650 px wide or less, the stages keep their natural height and the page scrolls vertically.
 
-Unmatched events (`outcome_summary: 'no_match'` with `evaluation_status: 'complete'`) terminate and fade at the **Listeners** stage with no downstream path. Events with incomplete evaluation (`not_evaluated`, `source_stale`, `source_missing`, `partial_coverage`, `unknown`) remain distinct from zero-match misses.
+When a reminder comes due or a listener sends a notification because an expected event didn’t arrive by its deadline, the diagram and log show the route to the recipient. The log uses the listener’s label and the scheduled time or deadline, even if the notification was sent later.
+
+An unmatched event with complete evaluation fades at **Listeners** unless it has a linked timeout delivery. For that delivery, the diagram and log show **time ran out** and the recipient even when the recorded outcome is `no_match` or `unknown`. Incomplete evaluation still carries a coverage label.
 
 ## Distinct Delivery Facts
 

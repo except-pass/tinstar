@@ -655,6 +655,7 @@ describe('Eventer MCP tools, CLI parity, HTTP feed routes, and journal accountin
     expect(drainSpy).not.toHaveBeenCalled()
 
     // D22: Ingest ci-1, github-1, github-2, ci-2 and page history filtered by family='ci' with limit=2
+    const beforeD22Cursor = service.store.getSnapshot().snapshot_watermark.cursor
     const baseMs = Date.parse('2026-10-15T14:00:00Z')
     const eventsToIngest = [
       { id: 'evt-d22-ci1', fam: 'ci' as const, type: 'job.ok' },
@@ -680,7 +681,7 @@ describe('Eventer MCP tools, CLI parity, HTTP feed routes, and journal accountin
       })
     }
 
-    const page1 = service.eventsTool({ action: 'history', family: 'ci', limit: 2 })
+    const page1 = service.eventsTool({ action: 'history', family: 'ci', after: beforeD22Cursor, limit: 2 })
     expect(page1.ok).toBe(true)
     if (page1.ok && 'entries' in page1 && page1.status === 'ok') {
       expect(page1.entries.map(e => e.event?.event_id)).toEqual(['evt-d22-ci1'])

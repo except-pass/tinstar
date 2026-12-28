@@ -870,6 +870,68 @@ export class EventerStore {
     }, changes, nowIso, nowMs).delta
   }
 
+  private timeHistoryEntry(
+    listener: EventerListener,
+    decision: ReturnType<typeof evaluateWatch>,
+    delivery: EventerDelivery,
+    nowIso: string,
+  ): Omit<EventerHistoryEntry, 'cursor' | 'sequence'> | null {
+    const { condition, lifetime } = listener
+    let dueAt: string
+    let eventId: string
+    if (delivery.cause === 'timeout' && lifetime.kind === 'once_with_deadline') {
+      dueAt = lifetime.deadline_at
+      eventId = `timeout:${listener.listener_id}:${listener.revision}:${dueAt}`
+    } else if (delivery.match_event_id && (condition.type === 'date_time' || condition.type === 'missing_expected_event')) {
+      dueAt = condition.type === 'date_time' ? condition.at : condition.deadline_at
+      eventId = delivery.match_event_id
+    } else {
+      return null
+    }
+    const outcome = { ...decision.outcome!, delivery_id: delivery.delivery_id }
+    return {
+      recorded_at: nowIso,
+      kind: 'fact',
+      event: {
+        kind: 'fact',
+        event_id: eventId,
+        source_id: 'eventer:timer',
+        environment: 'prod',
+        family: 'timer',
+        event_type: delivery.cause === 'match' && condition.type === 'date_time' ? 'timer.fired' : 'timer.deadline_missed',
+        subject: { type: 'listener', id: listener.listener_id },
+        observed_at: nowIso,
+        occurred_at: dueAt,
+        timing_honesty: 'source_occurred',
+        summary: listener.label,
+        evidence_pointer: null,
+      },
+      evaluation_status: decision.evaluationStatus,
+      outcome_summary: summaryFromOutcomes(decision.evaluationStatus, [outcome]),
+      outcomes: [outcome],
+      affected_card_keys: outcome.card_key ? [outcome.card_key] : [],
+      delivery_ids: [delivery.delivery_id],
+      gap: null,
+    }
+  }
+
+  private appendOutcomeDelta(
+    listener: EventerListener,
+    decision: ReturnType<typeof evaluateWatch>,
+    delivery: EventerDelivery | null,
+    changes: EventerChange[],
+    nowIso: string,
+    nowMs: number,
+  ): EventerDelta {
+    const entry = delivery && this.timeHistoryEntry(listener, decision, delivery, nowIso)
+    if (entry) return this.appendHistoryAndDelta(entry, changes, nowIso, nowMs).delta
+    return this.appendMatchDelta(
+      delivery?.match_event_id ?? null,
+      delivery && decision.outcome ? [{ ...decision.outcome, delivery_id: delivery.delivery_id }] : [],
+      changes, nowIso, nowMs,
+    )
+  }
+
   private appendHistoryAndDelta(
     entryInput: Omit<EventerHistoryEntry, 'cursor' | 'sequence'>,
     extraChanges: EventerChange[],
@@ -1641,11 +1703,7 @@ export class EventerStore {
         delivery = this.insertDeliveryForReservation(listener, decision.reservation, input.target, nowIso, nowMs)
         if (delivery) changes.push({ kind: 'delivery_updated', delivery })
       }
-      emitDelta = this.appendMatchDelta(
-        delivery?.match_event_id ?? null,
-        delivery && decision.outcome ? [{ ...decision.outcome, delivery_id: delivery.delivery_id }] : [],
-        changes, nowIso, nowMs,
-      )
+      emitDelta = this.appendOutcomeDelta(listener, decision, delivery, changes, nowIso, nowMs)
       this.pruneRetention(nowMs)
 
       return { duplicate: false, listener, delivery, target: input.target.recipient }
@@ -2080,6 +2138,7 @@ export class EventerStore {
 
       // Criterion 4 (part A): check current state / not_before timer already true at arming.
       const deliveries: EventerDelivery[] = []
+      let timeEntry: Omit<EventerHistoryEntry, 'cursor' | 'sequence'> | null = null
       const target = targetResolver?.(watch.listener.action.target_id) ?? intent.target
       const applyDecision = (decision: ReturnType<typeof evaluateWatch>) => {
         watch = {
@@ -2098,6 +2157,7 @@ export class EventerStore {
         if (delivery) {
           deliveries.push(delivery)
           changes.push({ kind: 'delivery_updated', delivery })
+          timeEntry = this.timeHistoryEntry(watch.listener, decision, delivery, nowIso)
         }
       }
       applyDecision(evaluateWatch(watch, { kind: 'registration_check', currentStates, sourceHealth }, nowMs))
@@ -2113,6 +2173,9 @@ export class EventerStore {
           if (watch.listener.status !== 'armed') break
           const entry = JSON.parse(row.entry_json) as EventerHistoryEntry
           if (entry.kind !== 'fact' || !entry.event || entry.event.kind !== 'fact') continue
+          // Timer/deadline history entries are synthetic audit rows, never incoming facts to match on.
+          if (entry.event.source_id === 'eventer:timer' &&
+              !this.db.prepare('SELECT 1 FROM eventer_processed_events WHERE event_id = ?').get(entry.event.event_id)) continue
           applyDecision(evaluateWatch(watch, {
             kind: 'fact',
             event: entry.event,
@@ -2155,7 +2218,9 @@ export class EventerStore {
       `).run(nowIso, operationId)
 
       changes.push({ kind: 'listener_changed', listener: watch.listener })
-      emitDelta = this.appendDelta(changes, nowIso, nowMs)
+      emitDelta = timeEntry
+        ? this.appendHistoryAndDelta(timeEntry, changes, nowIso, nowMs).delta
+        : this.appendDelta(changes, nowIso, nowMs)
       this.pruneRetention(nowMs)
       const updatedIntent = this.rowToCardWaitIntent(
         this.db.prepare('SELECT * FROM eventer_card_wait_intents WHERE operation_id = ?').get(operationId) as Record<string, unknown>,
@@ -2887,6 +2952,9 @@ export class EventerStore {
           updatedListeners.push(updatedListener)
           changes.push({ kind: 'listener_changed', listener: updatedListener })
         }
+
+        const entry = createdDelivery && this.timeHistoryEntry(updatedListener, decision, createdDelivery, nowIso)
+        if (entry) deltas.push(this.appendHistoryAndDelta(entry, changes.splice(0), nowIso, nowMs).delta)
       }
 
       if (changes.length) deltas.push(this.appendDelta(changes, nowIso, nowMs))
@@ -3007,11 +3075,7 @@ export class EventerStore {
         delivery = this.insertDeliveryForReservation(next, decision.reservation, target, nowIso, nowMs)
         if (delivery) changes.push({ kind: 'delivery_updated', delivery })
       }
-      emitDelta = this.appendMatchDelta(
-        delivery?.match_event_id ?? null,
-        delivery && decision.outcome ? [{ ...decision.outcome, delivery_id: delivery.delivery_id }] : [],
-        changes, nowIso, nowMs,
-      )
+      emitDelta = this.appendOutcomeDelta(next, decision, delivery, changes, nowIso, nowMs)
       return { listener: next, delivery }
     })
     if (emitDelta) this.emitDeltas([emitDelta])

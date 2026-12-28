@@ -1574,4 +1574,116 @@ describe('EventerMonitor UI and feed lifecycle', () => {
     expect(container.querySelector('.ev-headline-text')?.textContent).toBe(readable)
     expect(within(container.querySelector('.ev-detail') as HTMLElement).getByText(`evt-published-state · ${rawType}:fixture`)).toBeInTheDocument()
   })
+
+  it.each(['no_match', 'unknown'] as const)('shows the receiver for a %s timeout in the picture and log', result => {
+    const base = bundle.snapshot.recent_history[1]!
+    if (base.event?.kind !== 'fact') throw new Error('Expected a fact in the replay fixture')
+    const delivery = { ...bundle.snapshot.deliveries[0]!, cause: 'timeout' as const, match_event_id: null }
+    const snapshot: EventerSnapshot = {
+      ...bundle.snapshot,
+      deliveries: [delivery],
+      recent_history: [{
+        ...base,
+        event: { ...base.event, source_id: 'eventer:timer', family: 'timer', event_type: 'timer.deadline_missed', summary: 'Deploy deadline' },
+        evaluation_status: result === 'unknown' ? 'partial_coverage' : 'complete',
+        outcome_summary: result,
+        outcomes: [{ ...base.outcomes[0]!, result, reason: 'Deadline passed', satisfied_parts: [] }],
+      }],
+    }
+    const { container } = render(<StaticEventerMonitor snapshot={snapshot} />)
+    for (const selector of ['.ev-ev-route', '.ev-verdict']) {
+      const label = container.querySelector(selector)?.textContent
+      expect(label).toContain('time ran out')
+      expect(label).toContain(delivery.recipient.display_name)
+      expect(label).not.toMatch(/match/i)
+    }
+  })
+
+  it('shows a due reminder in the picture (event, listener, card, receiver) and in the log with time, label and receiver', () => {
+    const dueAt = '2026-10-15T14:04:30.000Z'
+    const observedAt = '2026-10-15T14:04:31.000Z'
+    const baseCard = bundle.snapshot.cards[0]!
+    const baseTarget = bundle.snapshot.targets[0]!
+    const reminderListener = {
+      ...bundle.snapshot.listeners[0]!,
+      listener_id: 'sub-reminder-ui',
+      revision: 1,
+      family: 'timer' as const,
+      label: 'Check reminder UI',
+      condition: { type: 'date_time' as const, at: dueAt, timezone: 'UTC', mode: 'at' as const },
+      lifetime: { kind: 'once' as const },
+      status: 'matched' as const,
+      status_reason: `Timer fired: Scheduled time ${dueAt} (UTC) reached`,
+      action: { kind: 'wake_me' as const, target_id: baseTarget.target_id, message: 'Check reminder UI' },
+      card_binding: { card_id: baseCard.card_id, card_key: baseCard.card_key, wait_generation: 'wg-rem' },
+      partial_state: null,
+    }
+    const reminderDelivery = {
+      ...bundle.snapshot.deliveries[0]!,
+      delivery_id: 'del-reminder-ui',
+      listener_id: reminderListener.listener_id,
+      listener_revision: 1,
+      cause: 'match' as const,
+      match_event_id: `timer:${reminderListener.listener_id}:1:${dueAt}`,
+      card_id: baseCard.card_id,
+      card_key: baseCard.card_key,
+      recipient: baseTarget,
+    }
+    const reminderEntry = {
+      cursor: 'ev:seq:50',
+      sequence: 50,
+      recorded_at: observedAt,
+      kind: 'fact' as const,
+      event: {
+        kind: 'fact' as const,
+        event_id: reminderDelivery.match_event_id,
+        source_id: 'eventer:timer',
+        environment: 'prod' as const,
+        family: 'timer' as const,
+        event_type: 'timer.fired',
+        subject: { type: 'listener', id: reminderListener.listener_id },
+        observed_at: observedAt,
+        occurred_at: dueAt,
+        timing_honesty: 'source_occurred' as const,
+        summary: reminderListener.label,
+        evidence_pointer: null,
+      },
+      evaluation_status: 'complete' as const,
+      outcome_summary: 'matched' as const,
+      outcomes: [{
+        listener_id: reminderListener.listener_id,
+        listener_revision: 1,
+        result: 'matched' as const,
+        reason: reminderListener.status_reason,
+        satisfied_parts: ['date_time'],
+        pending_parts: [],
+        card_key: baseCard.card_key,
+        delivery_id: reminderDelivery.delivery_id,
+      }],
+      affected_card_keys: [baseCard.card_key],
+      delivery_ids: [reminderDelivery.delivery_id],
+      gap: null,
+    }
+    const snapshot: EventerSnapshot = {
+      ...bundle.snapshot,
+      snapshot_watermark: { ...bundle.snapshot.snapshot_watermark, cursor: 'ev:seq:50', sequence: 50 },
+      listeners: [reminderListener],
+      cards: [{ ...baseCard, listener_ids: [reminderListener.listener_id] }],
+      targets: [baseTarget],
+      deliveries: [reminderDelivery],
+      recent_history: [reminderEntry],
+    }
+
+    const { container } = render(<StaticEventerMonitor snapshot={snapshot} />)
+    expect(container.querySelector('[data-node-key="event:ev:seq:50"]')).toBeInTheDocument()
+    expect(container.querySelector(`[data-node-key="listener:${reminderListener.listener_id}"]`)).toBeInTheDocument()
+    expect(container.querySelector(`[data-node-key="card:${baseCard.card_id}"]`)).toBeInTheDocument()
+    expect(container.querySelector(`[data-node-key="target:${baseTarget.target_id}"]`)).toBeInTheDocument()
+
+    const logRow = container.querySelector('.ev-entry') as HTMLElement
+    expect(logRow.querySelector('.ev-when')?.textContent).toBe(formatMonitorTime(dueAt, Date.now()))
+    expect(logRow.querySelector('.ev-family')?.textContent).toBe('Timer')
+    expect(logRow.querySelector('.ev-what')?.textContent).toBe('Check reminder UI')
+    expect(logRow.querySelector('.ev-verdict')?.textContent).toContain(`${baseCard.card_key} → ${baseTarget.display_name}`)
+  })
 })

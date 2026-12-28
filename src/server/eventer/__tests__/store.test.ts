@@ -2072,4 +2072,289 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
     unsub()
     store.close()
   })
+
+  it('records history entries for due reminders, missed deadlines, past registration, and resume without waking other listeners or duplicating on reopen', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eventer-reminder-history-'))
+    dirs.push(dir)
+    const dbPath = join(dir, 'eventer.sqlite')
+    let now = T0
+
+    let store = new EventerStore({ dbPath, now: () => now })
+    store.syncJournalAccounting([{
+      source_id: 'ci:runner',
+      provider: 'ci',
+      family: 'ci',
+      health: 'ok',
+      reason: null,
+      last_observed_at: iso(now),
+      last_success_at: iso(now),
+      fresh_until: iso(now + 60_000),
+      journal_accounting: { from_position: 0, journal_position: 0, forwarded: 0, not_selected: 0, restricted: 0 },
+    }], 0, now)
+
+    // Listener on any event must never be woken by reminder or deadline history entries.
+    const wildcard = store.registerWatch({
+      operation_id: 'op-wildcard',
+      label: 'Any event watcher',
+      condition: { type: 'next_occurrence', filters: [] },
+      lifetime: { kind: 'until_cancelled' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-beta', message: 'Saw an event' },
+      caller: { id: 'mate-beta', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-beta'),
+    }, now)
+
+    // Tick with no due listeners writes no history.
+    expect(store.processTicks(now).deliveries).toHaveLength(0)
+    expect(store.getSnapshot(now).recent_history).toHaveLength(0)
+
+    // Single due reminder writes one history entry with receiver and one delivery.
+    const dueAt = iso(now + 5_000)
+    const reminder = store.registerWatch({
+      operation_id: 'op-rem-1',
+      label: 'Check build queue',
+      condition: { type: 'date_time', at: dueAt, timezone: 'UTC', mode: 'at' },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Check build queue' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)
+
+    now += 6_000
+    const tick1 = store.processTicks(now)
+    expect(tick1.deliveries).toHaveLength(1)
+    const snap1 = eventerSnapshotSchema.parse(store.getSnapshot(now))
+    expect(snap1.recent_history).toHaveLength(1)
+    const entry1 = eventerHistoryEntrySchema.parse(snap1.recent_history[0])
+    expect(entry1.kind).toBe('fact')
+    expect(entry1.outcome_summary).toBe('matched')
+    expect(entry1.delivery_ids).toEqual([tick1.deliveries[0]!.delivery_id])
+    expect(entry1.outcomes).toHaveLength(1)
+    expect(entry1.outcomes[0]!.listener_id).toBe(reminder.listener.listener_id)
+    expect(entry1.outcomes[0]!.delivery_id).toBe(tick1.deliveries[0]!.delivery_id)
+    expect(entry1.event).toMatchObject({
+      kind: 'fact',
+      event_id: `timer:${reminder.listener.listener_id}:1:${dueAt}`,
+      family: 'timer',
+      event_type: 'timer.fired',
+      occurred_at: dueAt,
+      observed_at: iso(now),
+      summary: 'Check build queue',
+    })
+    expect(snap1.deliveries.find(d => d.delivery_id === entry1.delivery_ids[0])?.recipient.display_name).toBe('mate-alpha')
+    expect(store.listDeliveriesForListener(wildcard.listener.listener_id)).toHaveLength(0)
+
+    // Reopen store and run processTicks again: still exactly one entry and one delivery.
+    store.close()
+    store = new EventerStore({ dbPath, now: () => now })
+    expect(store.processTicks(now + 1000).deliveries).toHaveLength(0)
+    const snapReopen = store.getSnapshot(now + 1000)
+    expect(snapReopen.recent_history).toHaveLength(1)
+    expect(snapReopen.deliveries).toHaveLength(1)
+
+    // Two reminders due in the same tick produce two distinct history entries.
+    const batchAt = iso(now + 2_000)
+    const remA = store.registerWatch({
+      operation_id: 'op-rem-a',
+      label: 'First batch reminder',
+      condition: { type: 'date_time', at: batchAt, timezone: 'UTC', mode: 'at' },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'First' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)
+    const remB = store.registerWatch({
+      operation_id: 'op-rem-b',
+      label: 'Second batch reminder',
+      condition: { type: 'date_time', at: batchAt, timezone: 'UTC', mode: 'at' },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-beta', message: 'Second' },
+      caller: { id: 'mate-beta', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-beta'),
+    }, now)
+    now += 2_000
+    const tick2 = store.processTicks(now)
+    expect(tick2.deliveries).toHaveLength(2)
+    const snap2 = eventerSnapshotSchema.parse(store.getSnapshot(now))
+    expect(snap2.recent_history).toHaveLength(3)
+    expect(snap2.recent_history.slice(1).map(h => h.event?.event_id).sort()).toEqual([
+      `timer:${remA.listener.listener_id}:1:${batchAt}`,
+      `timer:${remB.listener.listener_id}:1:${batchAt}`,
+    ].sort())
+
+    // Missed deadline writes one history entry.
+    const deadlineAt = iso(now + 5_000)
+    store.syncJournalAccounting([{
+      source_id: 'ci:runner',
+      provider: 'ci',
+      family: 'ci',
+      health: 'ok',
+      reason: null,
+      last_observed_at: iso(now + 5_000),
+      last_success_at: iso(now + 5_000),
+      fresh_until: iso(now + 30_000),
+      journal_accounting: { from_position: 0, journal_position: 0, forwarded: 0, not_selected: 0, restricted: 0 },
+    }], 0, now)
+    const missing = store.registerWatch({
+      operation_id: 'op-missing-1',
+      label: 'Expected heartbeat missed',
+      condition: { type: 'missing_expected_event', family: 'ci', event_type: 'heartbeat', filters: [], window_ms: 5_000, deadline_at: deadlineAt, require_complete_coverage: true },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Heartbeat missing' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)
+    now += 5_000
+    const tick3 = store.processTicks(now)
+    expect(tick3.deliveries).toHaveLength(1)
+    const missingEntry = store.inspectHistoryEntry(`missing:${missing.listener.listener_id}:1:${deadlineAt}`)
+    expect(eventerHistoryEntrySchema.parse(missingEntry)).toMatchObject({
+      kind: 'fact',
+      outcome_summary: 'matched',
+      delivery_ids: [tick3.deliveries[0]!.delivery_id],
+      event: {
+        family: 'timer',
+        event_type: 'timer.deadline_missed',
+        occurred_at: deadlineAt,
+        observed_at: iso(now),
+        summary: 'Expected heartbeat missed',
+      },
+    })
+
+    // not_before time already past at registration writes one history entry immediately.
+    const pastAt = iso(now - 1_000)
+    const pastReg = store.registerWatch({
+      operation_id: 'op-past-not-before',
+      label: 'Already due reminder',
+      condition: { type: 'date_time', at: pastAt, timezone: 'UTC', mode: 'not_before' },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Already due' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)
+    expect(pastReg.delivery).not.toBeNull()
+    expect(store.inspectHistoryEntry(`timer:${pastReg.listener.listener_id}:1:${pastAt}`)).toMatchObject({
+      outcome_summary: 'matched',
+      delivery_ids: [pastReg.delivery!.delivery_id],
+    })
+
+    // Paused reminder whose due time passes before resume writes one history entry on resume.
+    const resumeAt = iso(now + 1_000)
+    const pausedRem = store.registerWatch({
+      operation_id: 'op-paused-rem',
+      label: 'Resumed reminder',
+      condition: { type: 'date_time', at: resumeAt, timezone: 'UTC', mode: 'at' },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Resumed' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)
+    store.pauseListener(pausedRem.listener.listener_id, pausedRem.listener.caller, 'Hold', now)
+    now += 2_000
+    const resumed = store.resumeListener(pausedRem.listener.listener_id, pausedRem.listener.caller, now)
+    expect(resumed.delivery).not.toBeNull()
+    expect(store.inspectHistoryEntry(`timer:${pausedRem.listener.listener_id}:1:${resumeAt}`)).toMatchObject({
+      outcome_summary: 'matched',
+      delivery_ids: [resumed.delivery!.delivery_id],
+    })
+
+    const timeoutAt = iso(now + 1_000)
+    const beforeTimeoutHistoryCount = store.getSnapshot(now).recent_history.length
+    const timeout = store.registerWatch({
+      operation_id: 'op-timeout-no-match',
+      label: 'Timeout only',
+      condition: { type: 'next_occurrence', family: 'ci', event_type: 'never.arrives', filters: [] },
+      lifetime: { kind: 'once_with_deadline', deadline_at: timeoutAt, notify_on_timeout: true },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Timed out' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+    }, now)
+    now += 2_000
+    const timeoutTick = store.processTicks(now)
+    expect(timeoutTick.deliveries).toMatchObject([{ cause: 'timeout', match_event_id: null }])
+    const timeoutDeliveryId = timeoutTick.deliveries[0]!.delivery_id
+    expect(store.getSnapshot(now).recent_history).toHaveLength(beforeTimeoutHistoryCount + 1)
+    const timeoutId = `timeout:${timeout.listener.listener_id}:${timeout.listener.revision}:${timeoutAt}`
+    expect(eventerHistoryEntrySchema.parse(store.inspectHistoryEntry(timeoutId))).toMatchObject({
+      event: { event_type: 'timer.deadline_missed', occurred_at: timeoutAt, summary: 'Timeout only' },
+      evaluation_status: 'complete',
+      outcome_summary: 'no_match',
+      outcomes: [{ listener_id: timeout.listener.listener_id, result: 'no_match', delivery_id: timeoutDeliveryId }],
+      delivery_ids: [timeoutDeliveryId],
+    })
+    expect(store.listDeliveriesForListener(wildcard.listener.listener_id)).toHaveLength(0)
+
+    // armCardWaitListener: overdue timer writes history with card key, and missed-fact replay skips timer entries.
+    const cardTimerAt = iso(now + 500)
+    store.writeCardWaitIntent({
+      operation_id: 'op-card-timer',
+      jira_actor: 'mate-alpha',
+      card_id: 'jira:demo:101',
+      issue_id: '101',
+      card_key: 'DEMO-101',
+      expected_from_status: 'In Progress',
+      expected_owner: 'mate-alpha',
+      pre_wait_generation: null,
+      blocker: { type: 'Actor', target: 'mate-alpha', unblocks_when: 'Card reminder' },
+      next_check_in: cardTimerAt,
+      label: 'Card wait timer',
+      condition: { type: 'date_time', at: cardTimerAt, timezone: 'UTC', mode: 'at' },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Card reminder' },
+      caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-alpha'),
+      waiting_on: { kind: 'person', label: 'mate-alpha', id: 'mate-alpha' },
+    }, now)
+    store.registerPendingCardWaitListener('op-card-timer', now)
+
+    store.writeCardWaitIntent({
+      operation_id: 'op-card-any',
+      jira_actor: 'mate-beta',
+      card_id: 'jira:demo:102',
+      issue_id: '102',
+      card_key: 'DEMO-102',
+      expected_from_status: 'In Progress',
+      expected_owner: 'mate-beta',
+      pre_wait_generation: null,
+      blocker: { type: 'Event', target: 'Any event', unblocks_when: 'Any event' },
+      next_check_in: iso(now + 60_000),
+      label: 'Card wait any event',
+      condition: { type: 'next_occurrence', filters: [] },
+      lifetime: { kind: 'once' },
+      action: { kind: 'wake_me', target_id: 'target:mate:mate-beta', message: 'Card any' },
+      caller: { id: 'mate-beta', kind: 'mate', verification: 'proven' },
+      target: targetMate('mate-beta'),
+      waiting_on: { kind: 'event', label: 'Any event', id: null },
+    }, now)
+    store.registerPendingCardWaitListener('op-card-any', now)
+
+    store.markCardWaitWritten('op-card-timer', 'wg-1', 'DEMO-101', now)
+    store.markCardWaitWritten('op-card-any', 'wg-2', 'DEMO-102', now)
+    now += 1_000
+    const armedTimer = store.armCardWaitListener('op-card-timer', now)
+    expect(armedTimer.deliveries).toHaveLength(1)
+    expect(store.inspectHistoryEntry(`timer:${armedTimer.listener.listener_id}:1:${cardTimerAt}`)).toMatchObject({
+      outcome_summary: 'matched',
+      affected_card_keys: ['DEMO-101'],
+      delivery_ids: [armedTimer.deliveries[0]!.delivery_id],
+    })
+    store.ingestFact({
+      kind: 'fact',
+      event_id: 'incoming-timer',
+      source_id: 'eventer:timer',
+      environment: 'prod',
+      family: 'timer',
+      event_type: 'timer.fired',
+      subject: { type: 'listener', id: 'external' },
+      observed_at: iso(now),
+      occurred_at: iso(now),
+      timing_honesty: 'source_occurred',
+      summary: 'Incoming timer',
+      evidence_pointer: null,
+    }, now)
+    const armedAny = store.armCardWaitListener('op-card-any', now)
+    expect(armedAny.listener.status).toBe('matched')
+    expect(armedAny.deliveries).toMatchObject([{ match_event_id: 'incoming-timer' }])
+
+    store.close()
+  })
 })
