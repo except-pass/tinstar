@@ -322,7 +322,7 @@ export class RemoteTinStarSource implements CardSource {
   readonly label = null
 
   constructor(private readonly remote: NonNullable<LoadedTinsnipsConfig['remote']>) {}
-  private readonly ids = new Map<string, string>()
+  private readonly targets = new Map<string, CardListResult['targets'][number]>()
   private readonly copies = new Map<string, RawWorkCardRecord>()
 
   private async token() {
@@ -366,8 +366,9 @@ export class RemoteTinStarSource implements CardSource {
         // and the count then reports the queue as incomplete.
         if (seen.has(id)) continue
         seen.add(id)
-        this.ids.set(key, id)
-        targets.push({ id, key, lastEdited: row.card?.source?.last_edited_time, title: String(row.card?.source?.properties?.Name?.value ?? key) })
+        const target = { id, key, lastEdited: row.card?.source?.last_edited_time, title: String(row.card?.source?.properties?.Name?.value ?? key) }
+        this.targets.set(key, target)
+        targets.push(target)
       }
       const next = typeof search.next_offset === 'number' ? search.next_offset : null
       if (next === null || next >= (expected ?? 0) || records.length === 0) break
@@ -383,8 +384,8 @@ export class RemoteTinStarSource implements CardSource {
   }
 
   async resolveCard(cardKey: string): Promise<InspectorCardTarget | null> {
-    const id = this.ids.get(cardKey)
-    if (id) return { id, key: cardKey, title: cardKey }
+    const target = this.targets.get(cardKey)
+    if (target) return target
     const listed = await this.listReviewCards()
     return listed.targets.find(item => item.key === cardKey || item.id === cardKey) ?? null
   }
@@ -438,7 +439,7 @@ export class RemoteTinStarSource implements CardSource {
     return { record, deps: { serverUrl: this.remote.address, serverToken: token,
       jiraReader: createMcpJiraReader(
         async (name, args) => mcpCall(this.remote.address, await this.token(), this.remote.callerName, name, args),
-        { resolveKnownId: key => this.ids.get(key) },
+        { resolveKnownId: key => this.targets.get(key)?.id },
       ) } }
   }
 
@@ -455,7 +456,7 @@ export class RemoteTinStarSource implements CardSource {
 
   async openMedia(target: InspectorCardTarget, mediaId: string, range?: string, signal?: AbortSignal): Promise<OpenedMedia> {
     const token = await this.token()
-    const cardId = this.ids.get(target.key) ?? target.id
+    const cardId = this.targets.get(target.key)?.id ?? target.id
     const url = `${this.remote.address.replace(/\/+$/, '')}/api/reconciliation/attachments?card_id=${encodeURIComponent(cardId)}&attachment_id=${encodeURIComponent(mediaId)}`
     const response = await fetch(url, {
       headers: {

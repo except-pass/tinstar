@@ -11,6 +11,7 @@ export interface QueueCard {
   title: string
   line?: string
   preparedTitle: string | null
+  ownerNote?: CardDetail['ownerNote']
   fallbackLine?: string | null
   group: QueueGroup
   cardUrl: string | null

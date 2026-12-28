@@ -577,7 +577,7 @@ describe('accept and immediate advance', () => {
     expect(client.approveCalls).toHaveLength(2)
   })
 
-  it('keeps saved revisions through a refreshing wait response and reload until the review cycle changes', async () => {
+  it('keeps saved revisions through a refreshing display response and reload until the review cycle changes', async () => {
     const { a, b, queue, details } = threeCards()
     const client = new ControlledClient(queue, details)
     const first = render(<TinSnipsApp client={client} />)
@@ -590,7 +590,7 @@ describe('accept and immediate advance', () => {
       return reads.length === 1 ? makeQueue([b.row], { refreshing: true }) : queue
     }
     await act(async () => client.approveCalls[0]!.resolve([receipt(a.row.id, 'accepted')]))
-    expect(reads).toEqual([true, true])
+    expect(reads).toEqual([false])
     expect(readPendingDecisions(false)[0]).toMatchObject({ state: 'saved', item: { reviewCycleId: a.detail.reviewCycleId } })
     first.unmount()
     const second = render(<TinSnipsApp client={new ControlledClient(queue, details)} />)
@@ -753,7 +753,12 @@ describe('accept and immediate advance', () => {
     const partial = makeQueue([scenario === 'current' ? b.row : a.row, c.row], { refreshing: true })
     const client = new ControlledClient(partial, details)
     let finish!: (answer: QueueAnswer) => void
-    client.loadQueueImpl = async (_, wait) => wait ? new Promise<QueueAnswer>(resolve => { finish = resolve }) : partial
+    let reads = 0
+    client.loadQueueImpl = async (_, wait) => {
+      expect(wait).toBeFalsy()
+      if (++reads === 1) return partial
+      return new Promise<QueueAnswer>(resolve => { finish = resolve })
+    }
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     const row = await screen.findByRole('button', { name: new RegExp(c.row.title) })
@@ -764,6 +769,8 @@ describe('accept and immediate advance', () => {
       fireEvent.click(row)
       await screen.findByRole('dialog', { name: c.row.title })
     }
+    expect(reads).toBe(1)
+    fireEvent(document, new Event('visibilitychange'))
     await act(async () => finish(queue))
     expect(loadReturnState()).toBeNull()
     if (scenario !== 'manual') {
@@ -1031,7 +1038,7 @@ describe('accept and immediate advance', () => {
     expect(client.approveCalls).toHaveLength(1)
   })
 
-  it('preloads three successive details serially and allows leaving a slow card', async () => {
+  it('preloads three successive details independently and allows leaving a slow card', async () => {
     const cards = Array.from({ length: 5 }, (_, i) => makeCard(`DEMO-${501 + i}`, `Sample ${i + 1}`))
     const client = new ControlledClient(makeQueue(cards.map(c => c.row)), Object.fromEntries(cards.map(c => [c.row.id, c.detail])))
     const read = client.loadCardImpl
@@ -1050,8 +1057,8 @@ describe('accept and immediate advance', () => {
       fireEvent.click(screen.getByRole('button', { name: /^Individual/ }))
       fireEvent.click(screen.getByRole('button', { name: /Sample 1/ }))
       await act(async () => { await vi.advanceTimersByTimeAsync(999) })
-      expect(reads).toEqual(['DEMO-502'])
-      await act(async () => { await vi.advanceTimersByTimeAsync(2001) })
+      expect(reads).toEqual(['DEMO-502', 'DEMO-503', 'DEMO-504'])
+      await act(async () => { await vi.advanceTimersByTimeAsync(1) })
       expect(reads).toEqual(['DEMO-502', 'DEMO-503', 'DEMO-504'])
       for (const title of ['Sample 2', 'Sample 3', 'Sample 4']) {
         fireEvent.click(screen.getByRole('button', { name: 'Accept card' }))

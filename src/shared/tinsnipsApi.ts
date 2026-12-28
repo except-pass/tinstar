@@ -91,6 +91,7 @@ export const tinsnipsQueueCardSchema = z.object({
   area: z.string().trim().max(256),
   poster_url: nullableText.optional(),
   prepared_title: nullableText.optional(),
+  owner_note: z.unknown().optional(),
   fallback_line: nullableText.optional(),
   card_url: nullableText,
   review_cycle_id: shortLabel.nullable(),

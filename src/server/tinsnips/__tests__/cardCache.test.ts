@@ -8,8 +8,8 @@ import { tinsnipsCardOkSchema, tinsnipsOperationOkSchema, tinsnipsQueueOkSchema,
 import { seedOriginAllowlist } from '../../api/originAllowlist'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
-import { openFirst, withSourceRead } from '../queue'
-import { SnapshotKeeper } from '../snapshot'
+import { sourceReads } from '../sourceReads'
+import { CardKeeper, SnapshotKeeper } from '../snapshot'
 import { JiraCardSource, RemoteTinStarSource, type CardSource } from '../source'
 import { TinsnipsStore } from '../store'
 import type { Whois } from '../writeGate'
@@ -233,6 +233,59 @@ it('answers a card that only the second, complete list contains', async () => {
   const { source, raw } = await startLive()
   source.resolveCard = async () => null
   expect((await raw('card/DEMO-202?scope=live&wait=1')).status).toBe(200)
+})
+
+it('keeps a placement visible when a board timestamp first becomes available', async () => {
+  const { source, live, root } = await startLive()
+  const keeper = new SnapshotKeeper(live, () => true, undefined, root)
+  const listed = await source.listReviewCards()
+  let lastEdited: string | undefined
+  source.listReviewCards = async () => ({ ...listed, targets: listed.targets.map(row => ({ ...row, lastEdited })) })
+  const first = await keeper.queue(source, { wait: true })
+  expect(first.answer.cards[0]?.eligible).toBe(true)
+  lastEdited = '2026-12-27T10:00:00Z'
+  keeper.observeListing('live', await source.listReviewCards())
+  try {
+    expect((await keeper.queue(source)).answer.cards[0]?.eligible).toBe(true)
+  } finally {
+    await keeper.queue(source, { wait: true })
+  }
+})
+
+it('publishes a rechecked topic after a removal while another card is still reading', async () => {
+  const { source, live, root } = await startLive({ keys: ['DEMO-202', 'DEMO-203', 'DEMO-204'] })
+  const keeper = new SnapshotKeeper(live, () => true, undefined, root)
+  const listed = await source.listReviewCards()
+  let revision = 'original'
+  source.listReviewCards = async () => ({
+    ...listed,
+    targets: listed.targets.map(row => row.key === 'DEMO-202' ? { ...row, lastEdited: revision } : row),
+  })
+  const first = await keeper.queue(source, { wait: true })
+  expect(first.answer.cards.find(row => row.card_key === 'DEMO-202')?.topic).toBeTruthy()
+  revision = 'edited'
+  keeper.observeListing('live', await source.listReviewCards())
+  live.removePlacement('DEMO-204')
+  await keeper.updatePlacement(source, 'DEMO-204')
+  const read = source.readPacket.bind(source)
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  source.readPacket = async target => {
+    if (target.key === 'DEMO-203') await held
+    return read(target)
+  }
+  try {
+    const merged = (await keeper.queue(source)).answer
+    expect(merged.cards.find(row => row.card_key === 'DEMO-202')).toMatchObject({ bucket: 'gathering', packet_version: null })
+    expect(merged.coverage).toMatchObject({ complete: false, expected: 2, read: 1 })
+    await vi.waitFor(async () => {
+      const next = (await keeper.queue(source)).answer
+      expect(next.topics?.flatMap(group => group.cards.map(card => card.card_key))).toContain('DEMO-202')
+    })
+  } finally {
+    release()
+    await keeper.queue(source, { wait: true })
+  }
 })
 
 it.each(['next', ''])('withholds the old topic on an ordinary GET while reading listed revision %s', async revision => {
@@ -542,12 +595,48 @@ it.each(['card', 'hold'])('offers no decision when the list and each %s read are
   expect(cards.find(card => card.card_key === 'DEMO-202')).toBeUndefined()
 })
 
-it('moves every waiting read of an opened card to the front', async () => {
-  const order: string[] = []
-  const reads = ['A', 'B', 'C', 'D', 'D'].map(key => withSourceRead(key, async () => { order.push(key) }))
-  openFirst('D')
-  await Promise.all(reads)
-  expect(order).toEqual(['A', 'B', 'D', 'D', 'C'])
+it('promotes a browser prefetch on tap without reading the same card twice', async () => {
+  const { source, live, root } = await startLive({ keys: ['DEMO-202', 'DEMO-203'] })
+  const keeper = new CardKeeper(source, live, undefined, root)
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  const blocking = sourceReads(source).run('DEMO-202', () => held, 'warm')
+  const prefetch = keeper.answer('DEMO-203', 'snap-1', 'prefetch')
+  try {
+    await new Promise(resolve => setImmediate(resolve))
+    expect(source.reads).toBe(0)
+    const opening = keeper.answer('DEMO-203', 'snap-1', 'open')
+    await viWait(() => source.reads === 1)
+    expect(await opening).toBe(await prefetch)
+    expect(source.reads).toBe(1)
+  } finally {
+    release()
+    await Promise.all([blocking, prefetch])
+  }
+})
+
+it('opens a queued warm card immediately and serializes reads of the same card', async () => {
+  const started: string[] = []
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  const scheduler = sourceReads({})
+  const reads = [
+    scheduler.run('A', async () => { started.push('warm A'); await held }, 'warm'),
+    scheduler.run('B', async () => { started.push('warm B') }, 'warm'),
+    scheduler.run('A', async () => { started.push('queue A') }, 'queue'),
+    scheduler.run('C', async () => { started.push('queue C'); await held }, 'queue'),
+  ]
+  try {
+    await Promise.resolve()
+    expect(started).toEqual(['warm A', 'queue C'])
+    scheduler.openFirst('B')
+    await Promise.resolve()
+    expect(started).toEqual(['warm A', 'queue C', 'warm B'])
+  } finally {
+    release()
+    await Promise.all(reads)
+  }
+  expect(started.at(-1)).toBe('queue A')
 })
 
 const recording = { media_id: '7', card_key: 'DEMO-202', filename: 'sample.mp4', mime_type: 'video/mp4', size_bytes: 10, duration_s: null,

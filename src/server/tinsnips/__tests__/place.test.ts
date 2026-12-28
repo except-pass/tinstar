@@ -205,6 +205,79 @@ async function setupPlaceEnv(packets: ReviewPacket[], existingRoot?: string, hol
 }
 
 describe('TinSnips way in (POST /api/tinsnips/place)', () => {
+  it('keeps the waiting count on the displayed list throughout a background refresh', async () => {
+    const packet = makeInventedPacket()
+    const env = await setupPlaceEnv([packet])
+    const queue = async (wait = false) => tinsnipsQueueOkSchema.parse(
+      (await env.ownerCall('queue?scope=live' + (wait ? '&wait=1' : ''))).json,
+    ).data
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    try {
+      expect((await env.placeCall({
+        card_key: packet.card_key, read_at: '2026-12-27T10:10:00Z', place: 'bulk', topic: 'Layout',
+        line: 'The sample tile fits.', destination: 'Done',
+      })).status).toBe(200)
+      const initial = await queue(true)
+      expect(initial.counts.waiting).toBe(1)
+      const list = env.liveCards.listReviewCards.bind(env.liveCards)
+      vi.spyOn(env.liveCards, 'listReviewCards').mockImplementationOnce(async () => {
+        await held
+        return list()
+      })
+      const starting = await queue()
+      const during = await queue()
+      const again = await queue()
+      expect(during.refreshing).toBe(true)
+      expect(again.refreshing).toBe(true)
+      release()
+      const complete = await queue(true)
+      for (const answer of [starting, during, again, complete]) {
+        expect(answer.topics?.[0]?.cards.map(card => card.card_key)).toEqual([packet.card_key])
+        expect(answer.counts.waiting).toBe(initial.counts.waiting)
+      }
+    } finally {
+      release()
+      await env.close()
+    }
+  })
+
+  it('adds and removes a row while an earlier card is still being read', async () => {
+    const first = makeInventedPacket()
+    const second = makeInventedPacket({ card_key: 'DEMO-902', packet_version: 'pkt-902', review_cycle_id: 'rc-902' })
+    const env = await setupPlaceEnv([first, second])
+    const place = (card_key: string) => env.placeCall({
+      card_key, read_at: '2026-12-27T10:10:00Z', place: 'bulk', topic: 'Layout',
+      line: 'The sample tile fits.', destination: 'Done',
+    })
+    const queue = async () => tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live')).json).data
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    try {
+      expect((await place(first.card_key)).status).toBe(200)
+      const read = env.liveCards.readPacket.bind(env.liveCards)
+      vi.spyOn(env.liveCards, 'readPacket').mockImplementation(async target => {
+        if (target.key === first.card_key) await held
+        return read(target)
+      })
+      expect((await queue()).cards).toHaveLength(1)
+      expect((await place(second.card_key)).status).toBe(200)
+      const both = await queue()
+      expect(both.cards.map(card => card.card_key)).toEqual([first.card_key, second.card_key])
+      expect(both.topics?.[0]?.cards).toHaveLength(2)
+      expect((await queue()).topics_reading).toBeUndefined()
+      expect((await env.placeCall({ card_key: second.card_key, place: 'off' })).status).toBe(200)
+      const remaining = await queue()
+      expect(remaining.cards.map(card => card.card_key)).toEqual([first.card_key])
+      expect(remaining.topics?.[0]?.cards).toHaveLength(1)
+      expect(remaining.coverage.expected).toBe(1)
+    } finally {
+      release()
+      await env.ownerCall('queue?scope=live&wait=1')
+      await env.close()
+    }
+  })
+
   it('validates shape rules: bulk requires topic and a line and refuses doubt; individual requires asked_for/got/more', () => {
     const withDoubt = tinsnipsPlaceRequestSchema.safeParse({
       card_key: 'DEMO-901',
