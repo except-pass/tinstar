@@ -12,6 +12,10 @@ membership or display order and change `revision` with each edit. The
 `executive` and `product` fields select built-in views. Labels match exactly.
 Conflicting assignments appear in Ungrouped until corrected.
 
+To show a brand on the report, add a top-level `brand` object with `name` and
+`logoUrl` to the private registry. Registry edits preserve these settings.
+Reports omit `brand` when the registry leaves it out.
+
 The application envelope contains an ExecutiveReport on success. Keep
 `observedAt` and warnings visible for stale data. Each complete project read removes missing
 issues and children of missing epics from the dated fallback. A missing resolution instant

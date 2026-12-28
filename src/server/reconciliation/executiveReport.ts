@@ -8,6 +8,7 @@ import { easternDate, reportBuckets, reportInitiative, reportMetrics, type Execu
 const name = z.string().trim().min(1)
 export const registrySchema = z.object({
   version: z.literal(1), revision: name, siteId: name, projectId: name,
+  brand: z.object({ name, logoUrl: name }).optional(),
   // Array order is the default display order. Edit the private file to remap whole epics.
   initiatives: z.array(z.object({
     id: name, name, purpose: z.string(), icon: name, executive: z.boolean(), product: z.boolean(),
@@ -116,5 +117,6 @@ export function projectReport(source: ReportInventory, registry: ReportRegistry)
   const initiatives = registry.initiatives.map(group => reportInitiative(group, groups.get(group.id)!, asOf))
   if (initiatives.some(group => group.metrics.historyIncomplete)) warnings.push('Completion history is incomplete. Some resolution dates are unavailable.')
   return { siteId, projectId, observedAt, asOf, registryRevision: registry.revision, stale: false, warnings,
+    ...(registry.brand && { brand: registry.brand }),
     snapshotId: [siteId, projectId, observedAt, registry.revision].join(':'), initiatives, ungrouped }
 }

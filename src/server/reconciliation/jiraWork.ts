@@ -1425,9 +1425,14 @@ export class JiraWork extends JiraClient {
 
   private async projectPermissions(required: string[], signal?: AbortSignal) {
     const revision = this.accessRevision
-    const { permissions } = await this.request(`mypermissions?projectId=${this.config.projectId}&permissions=${required.join(',')}`, 'GET', undefined, signal)
-    if (permissions?.BROWSE_PROJECTS?.havePermission === false && revision === this.accessRevision) this.discardObservations()
-    return permissions
+    try {
+      const { permissions } = await this.request(`mypermissions?projectId=${this.config.projectId}&permissions=${required.join(',')}`, 'GET', undefined, signal)
+      if (permissions?.BROWSE_PROJECTS?.havePermission === false && revision === this.accessRevision) this.discardObservations()
+      return permissions
+    } catch (error) {
+      if (error instanceof JiraWriteError && error.status === 401 && revision === this.accessRevision) this.discardObservations()
+      throw error
+    }
   }
 
   async eventWaitCards() {

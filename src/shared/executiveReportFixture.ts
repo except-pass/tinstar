@@ -32,6 +32,7 @@ function epic(index: number, part: number): ReportEpic {
 }
 
 export const executiveReportFixture: ExecutiveReport = {
+  brand: { name: 'Fernwick Collections', logoUrl: 'https://fernwick.example/logo.svg' },
   siteId: 'demo-site', projectId: 'demo-project', registryRevision: 'demo-revision',
   snapshotId: 'demo-observation', observedAt, asOf, stale: false, warnings: [],
   initiatives: names.map((name, index) => reportInitiative({

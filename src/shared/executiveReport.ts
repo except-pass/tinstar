@@ -74,6 +74,7 @@ export interface Ungrouped {
 }
 
 export interface ExecutiveReport {
+  brand?: { name: string; logoUrl: string }
   snapshotId: string
   siteId: string
   projectId: string

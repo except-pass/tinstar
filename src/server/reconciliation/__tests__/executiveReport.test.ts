@@ -100,17 +100,18 @@ function raw(id: string, fields = {}) {
 }
 const first = raw('9000', { issuetype: { id: config.issueTypes.Epic } })
 const child = raw('9300', { parent: { id: '9000' } })
-async function adapter(deniedPermission?: string) {
+async function adapter({ permissionFailure, brand }: { permissionFailure?: string | number; brand?: typeof registry.brand } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'report-'))
   vi.stubEnv('TINSTAR_CONFIG_HOME', root)
   onTestFinished(async () => { vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }) })
-  await writeFile(join(root, 'executive-report.json'), JSON.stringify({ ...registry, projectId: config.projectId }))
+  await writeFile(join(root, 'executive-report.json'), JSON.stringify({ ...registry, projectId: config.projectId, brand }))
   const pages: (object | number)[] = []
   const requests: { fields: string[]; nextPageToken?: string }[] = []
   const jira = new JiraWork(config, root, async (url, init) => {
-    if (deniedPermission && url.includes('/mypermissions?')) {
+    if (permissionFailure && url.includes('/mypermissions?')) {
+      if (typeof permissionFailure === 'number') return new Response(null, { status: permissionFailure })
       const keys = new URL(url).searchParams.get('permissions')!.split(',')
-      return Response.json({ permissions: Object.fromEntries(keys.map(key => [key, { havePermission: key !== deniedPermission }])) })
+      return Response.json({ permissions: Object.fromEntries(keys.map(key => [key, { havePermission: key !== permissionFailure }])) })
     }
     if (!url.endsWith('/search/jql') || init?.method !== 'POST') throw new Error('Unexpected request')
     requests.push(JSON.parse(String(init.body)))
@@ -127,6 +128,7 @@ it('keeps the complete projection through failed pages and mapping errors, then 
   await expect(jira.executiveReport()).rejects.toThrow('pagination')
   pages.push(page, { issues: [first, child], isLast: true })
   const fresh = await jira.executiveReport(true)
+  expect(fresh).not.toHaveProperty('brand')
   expect(fresh.initiatives[0]?.metrics.total).toBe(1)
   expect(requests).toHaveLength(4)
   expect(requests[3]?.fields).toEqual(expect.arrayContaining(['parent', 'resolutiondate']))
@@ -147,21 +149,25 @@ it('keeps the complete projection through failed pages and mapping errors, then 
   await expect(jira.executiveReport()).rejects.toThrow()
 })
 
-it('discards the board and dated report when a write check confirms lost browse access', async () => {
-  const { jira, pages } = await adapter('BROWSE_PROJECTS')
+it.each([
+  { permissionFailure: 'BROWSE_PROJECTS', expected: { outcome: 'denied', missing: ['BROWSE_PROJECTS'] } },
+  { permissionFailure: 401, expected: { outcome: 'denied', code: 'jira-http-auth' } },
+])('discards the board and dated report after $permissionFailure', async ({ permissionFailure, expected }) => {
+  const { jira, pages } = await adapter({ permissionFailure })
   pages.push({ issues: [first, child], isLast: true }, 503)
   expect((await jira.executiveReport()).initiatives[0]?.metrics.total).toBe(1)
-  expect(await jira.checkMateWriteAccess()).toMatchObject({ outcome: 'denied', missing: ['BROWSE_PROJECTS'] })
+  expect(await jira.checkMateWriteAccess()).toMatchObject(expected)
   expect(jira.observation.peek()?.data).toBeNull()
   await expect(jira.executiveReport()).rejects.toThrow('read failed')
   await expect(jira.executiveReport(true)).rejects.toThrow('read failed')
 })
 
-it.each(['EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES'])('retains readable reports without %s', async permission => {
-  const { jira, pages } = await adapter(permission)
+it.each(['EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES', 503])('retains readable reports after permission check failure %s', async permission => {
+  const { jira, pages } = await adapter({ permissionFailure: permission })
   pages.push({ issues: [first, child], isLast: true }, 503)
   const fresh = await jira.executiveReport()
-  expect(await jira.checkMateWriteAccess()).toMatchObject({ outcome: 'denied', missing: [permission] })
+  expect(await jira.checkMateWriteAccess()).toMatchObject(permission === 503
+    ? { outcome: 'unknown' } : { outcome: 'denied', missing: [permission] })
   expect(await jira.executiveReport()).toEqual(fresh)
   expect(await jira.executiveReport(true)).toEqual({ ...fresh, stale: true, warnings: [expect.any(String)] })
 })
@@ -235,7 +241,8 @@ it('requires owner authorization per read, including cached results, and exposes
 })
 
 it('serializes owner registry edits, rejects stale revisions and never mutates the work board', async () => {
-  const { jira, pages, requests } = await adapter()
+  const brand = { name: 'Juniper Museum', logoUrl: 'https://juniper.example/logo.svg' }
+  const { jira, pages, requests } = await adapter({ brand })
   let authorized = false
   const sources = { jiraWork: jira, authorizePulls: async () => authorized } as ReconciliationSources
   const server = createServer((req, res) => { void handleReconciliationRequest(sources, req, res) })
@@ -257,6 +264,7 @@ it('serializes owner registry edits, rejects stale revisions and never mutates t
   const success = await responses.find(response => response.ok)!.json()
   expect(success.ok).toBe(true)
   const { report } = success.data
+  expect(report.brand).toEqual(brand)
   const conflict = { ok: false, error: { code: 'CONFLICT', message: expect.any(String), details: { revision: report.registryRevision } } }
   expect(await responses.find(response => !response.ok)!.json()).toEqual(conflict)
   expect(await (await patch(registry.revision, edits)).json()).toEqual(conflict)
@@ -268,12 +276,13 @@ it('serializes owner registry edits, rejects stale revisions and never mutates t
   const updated = await patch(report.registryRevision, [map])
   expect(updated.status).toBe(200)
   const saved = (await updated.json()).data.report
+  expect(saved.brand).toEqual(brand)
   expect(saved.initiatives[1].metrics.total).toBe(1)
   expect(saved.ungrouped.openCount).toBe(0)
   expect(await jira.executiveReport()).toEqual(saved)
   expect(requests).toHaveLength(1)
   pages.push(503)
-  expect((await jira.executiveReport(true)).stale).toBe(true)
+  expect(await jira.executiveReport(true)).toMatchObject({ stale: true, brand })
   expect((await patch(saved.registryRevision, [unmap])).status).toBe(503)
   pages.push({ issues: [first, child, labeled], isLast: true })
   expect((await jira.executiveReport(true)).registryRevision).toBe(saved.registryRevision)
