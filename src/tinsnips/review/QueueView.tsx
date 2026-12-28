@@ -1,5 +1,7 @@
+import { VoiceInbox } from './VoiceFeedback'
+import { FeedbackContext } from './Feedback'
 import { displayedVersion, Feedback } from './Feedback'
-import { useEffect, useState, type ReactNode } from 'react'
+import { useContext, useEffect, useState, type ReactNode } from 'react'
 import { ProtoIcon } from './icons'
 import { acceptedVersionKey } from './pendingDecisions'
 import { bulkGroups, cardDisplayTitle, individualCards, preparingCards, topicVisual } from './queue'
@@ -139,6 +141,7 @@ export function QueueView({
   const emptyActionLabel = tab !== 'single' && individualList.length > 0 ? 'Review individual cards' : 'Back to bulk'
   const showEmptyAction = tab !== 'bulk' || individualList.length > 0
 
+  const feedbackQueue = useContext(FeedbackContext)
   return (
     <main>
       <header>
@@ -147,6 +150,7 @@ export function QueueView({
           TinSnips
         </div>
       </header>
+      {feedbackQueue && <VoiceInbox queue={feedbackQueue} />}
       <h1>Review queue</h1>
       <p className="dim" id="summary">
         {acceptedCount} of {totalCount} accepted · {savingCount} saving

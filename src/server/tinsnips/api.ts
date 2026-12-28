@@ -1,3 +1,4 @@
+import { restoreRecordingExpiry, voiceFeedback } from './voiceFeedback'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -140,6 +141,7 @@ export class TinsnipsApi {
   ) {
     if (rawLiveSource.kind !== 'live' || isolatedSource.kind !== 'isolated' || isolatedStore === store)
       throw new Error('Isolated review data must have its own source and store')
+    void restoreRecordingExpiry(root ?? getConfigRoot())
     this.rawLiveSource = rawLiveSource
     const liveSource = wrapPlacedLiveSource(rawLiveSource, store)
     this.liveSource = liveSource
@@ -291,6 +293,9 @@ export class TinsnipsApi {
     let responseKey: string | undefined
     try {
       const route = url.pathname.slice(BASE.length + 1)
+      if (route === 'voice' || route.startsWith('voice/')) {
+        return voiceFeedback(this.root ?? getConfigRoot(), route, req, res, headers)
+      }
       if (req.method === 'POST' && route === 'feedback') {
         const { scope, subject, events } = feedbackRequest.parse(JSON.parse(await readBody(req)))
         return ok(res, saveFeedback(this.actions.scopes[scope].store.db, subject, events), { headers })

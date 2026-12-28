@@ -1,3 +1,4 @@
+import { VoiceFeedback } from './VoiceFeedback'
 import { createContext, useContext, useEffect, useReducer, useState } from 'react'
 import { feedbackCategories, type FeedbackSubject } from '../../shared/snipFeedback'
 import type { FeedbackQueue } from './feedbackQueue'
@@ -65,6 +66,7 @@ function Rating({ queue, subject }: { queue: FeedbackQueue; subject: FeedbackSub
             onChange={event => queue.add(snapshot, { kind: 'text', payload: { text: event.target.value } })}
             onBlur={queue.flush} />
         </label>
+        <VoiceFeedback subject={snapshot} queue={queue} />
         <button type="button" className="dismiss" onClick={() => setOpen(false)}>Dismiss</button>
       </>}
     </div>

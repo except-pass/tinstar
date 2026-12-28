@@ -28,7 +28,7 @@ export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events:
 
     const rows = db.prepare(`SELECT seq, kind, payload FROM snip_feedback_events WHERE seq IN (
       SELECT MAX(seq) FROM snip_feedback_events WHERE feedback_id = ?
-      AND kind IN ('rating','categories','text') GROUP BY kind
+      AND kind IN ('rating','categories','text','transcript') GROUP BY kind
     ) ORDER BY seq`).all(feedbackId)
     let state = emptyFeedback
     for (const row of rows) {

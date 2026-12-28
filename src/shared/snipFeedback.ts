@@ -1,3 +1,4 @@
+import { voiceModel } from './snipVoice'
 import { z } from 'zod'
 
 export const feedbackCategories = {
@@ -29,7 +30,9 @@ export const feedbackSubject = z.discriminatedUnion('type', [
   z.object({ type: z.enum(['snip', 'summary']), version }),
   z.object({ type: z.literal('group'), topic: z.string(), members: z.array(version).min(1) }),
 ])
+const transcript = z.object({ text: z.string().trim().min(1), state: z.literal('confirmed'), job_id: z.string().min(1), model: z.literal(voiceModel) })
 export const feedbackEvent = z.discriminatedUnion('kind', [
+  z.object({ event_id: z.string().min(1), kind: z.literal('transcript'), payload: transcript }),
   z.object({ event_id: z.string().min(1), kind: z.literal('rating'), payload: z.object({ value: rating }) }),
   z.object({ event_id: z.string().min(1), kind: z.literal('categories'), payload: z.object({ ids: categories, taxonomy: z.literal(1) }) }),
   z.object({ event_id: z.string().min(1), kind: z.literal('text'), payload: z.object({ text: z.string() }) }),
@@ -40,7 +43,7 @@ export const feedbackRequest = z.object({
   events: z.array(feedbackEvent),
 })
 export const feedbackState = z.object({
-  seq: z.number(), rating, ids: z.array(z.string()), text: z.string(),
+  seq: z.number(), rating, ids: z.array(z.string()), text: z.string(), transcript: transcript.optional(),
 })
 export type FeedbackSubject = z.infer<typeof feedbackSubject>
 export type FeedbackEvent = z.infer<typeof feedbackEvent>
@@ -54,5 +57,6 @@ export function applyFeedback(state: FeedbackState, event: FeedbackChange): Feed
     case 'rating': return { ...state, rating: event.payload.value }
     case 'categories': return { ...state, ids: event.payload.ids }
     case 'text': return { ...state, text: event.payload.text }
+    case 'transcript': return { ...state, transcript: event.payload }
   }
 }

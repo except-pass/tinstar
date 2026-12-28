@@ -1,3 +1,4 @@
+import { VoiceQueue } from './voiceQueue'
 import { apiFetch } from '../../apiClient'
 import { TINSNIPS_API_BASE } from '../../shared/tinsnipsApi'
 import {
@@ -10,6 +11,7 @@ type Pending = { subject: FeedbackSubject; event: FeedbackEvent; at: number }
 type View = FeedbackState & { status: '' | 'Saving…' | 'Error' }
 
 export class FeedbackQueue {
+  readonly voice = new VoiceQueue()
   private readonly scope: 'isolated' | 'live'
   private readonly prefix: string
   private pending: Pending[] = []
@@ -41,10 +43,12 @@ export class FeedbackQueue {
   }
 
   start() {
+    const stopVoice = typeof indexedDB !== 'undefined' ? this.voice.start(this.scope) : undefined
     this.active = true
     window.addEventListener('online', this.flush)
     this.flush()
     return () => {
+      stopVoice?.()
       this.active = false
       window.clearTimeout(this.timer)
       window.removeEventListener('online', this.flush)
