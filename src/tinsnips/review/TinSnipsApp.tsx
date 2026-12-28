@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
-import { LIVE_ACTIONS_OFF_MESSAGE } from '../../shared/tinsnipsApi'
+import { LIVE_ACTIONS_OFF_MESSAGE, snipReadyAt } from '../../shared/tinsnipsApi'
 import { SelectionChanged, UnknownOutcome, type ApproveIntent, type ApproveProgress, type TinSnipsClient } from './client'
 import { DetailView, type PlaybackSnapshot } from './DetailView'
 import { Icon } from './icons'
@@ -828,7 +828,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     }).then(result => {
       if (gen !== authGen.current) return
       updateSnips(saved => saved[entry.cardId]
-        ? { ...saved, [entry.cardId]: { ...saved[entry.cardId]!, state: result.state, confirmed: true } }
+        ? { ...saved, [entry.cardId]: { ...saved[entry.cardId]!, state: result.state, snipReadyAt: result.snipReadyAt, confirmed: true } }
         : saved)
       void refreshQueue()
     }).catch((err: unknown) => {
@@ -852,7 +852,11 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const requestMakeSnip = (entry: SnipRequestEntry, fromDetail = false) => {
     if (!liveQueue) return
     setFailedSnips(({ [entry.cardId]: _gone, ...rest }) => rest)
-    const persistedEntry: SnipRequestEntry = { ...entry, confirmed: !client.makeSnip }
+    const persistedEntry: SnipRequestEntry = {
+      ...entry,
+      confirmed: !client.makeSnip,
+      snipReadyAt: liveQueue.manualSnips ? snipReadyAt(Date.now()) : undefined,
+    }
     updateSnips(saved => ({ ...saved, [entry.cardId]: persistedEntry }))
     if (fromDetail) {
       closeDetail()
@@ -870,6 +874,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           ? { topic: openTopic, ids: new Set([...prev.ids].filter(id => id !== entry.cardId)) }
           : { topic: openTopic, ids: new Set(currentGroup.cards.filter(card => card.id !== entry.cardId).map(card => card.id)) })
       }
+    }
+    if (liveQueue.manualSnips) {
+      requestAnimationFrame(() => document.getElementById('notice')?.scrollIntoView?.({ block: 'nearest' }))
     }
     sendMakeSnip(persistedEntry)
   }

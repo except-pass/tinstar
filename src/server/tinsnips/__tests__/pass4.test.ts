@@ -953,8 +953,8 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     store.close()
   }, 60_000)
 
-  it('repairs 15 & 16: runs clips when intake is false + planner configured, falls back when unconfigured, drops delisted jobs quietly, retries transient reads, and closes round changes', async () => {
-    // Point 15a: intake: false without any planner returns immediate fallback instead of leaving Preparing stuck
+  it('repairs 15 & 16: waits for placement when intake is off, drops delisted jobs quietly, retries transient reads, and closes round changes', async () => {
+    // Point 15a: With intake off the review team makes the clip.
     const dirNoPlan = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
       tinsnips: { intake: false, liveActions: true, no_write_hosts: ['demo-computer'], live_action_cards: ['DEMO-440'] },
@@ -977,7 +977,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
       packet_version: p440.packet_version,
     })
     expect(snipNoPlan.status).toBe(200)
-    expect((snipNoPlan.json.data as { state: string; fallback_line?: string }).state).toBe('fallback')
+    expect(snipNoPlan.json.data).toMatchObject({ state: 'preparing', snip_ready_at: expect.any(String) })
     storeNoPlan.close()
 
     // R19: intake: false WITH planner config/invoker starts NO worker (checks and clips use one setting `intake`)
@@ -1016,7 +1016,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
       packet_version: p441.packet_version,
     })
     expect(snip441.status).toBe(200)
-    expect((snip441.json.data as { state: string }).state).toBe('fallback')
+    expect(snip441.json.data).toMatchObject({ state: 'preparing', snip_ready_at: expect.any(String) })
     store441.close()
 
     // Point 16: card leaving queue drops clip quietly; transient read retries once; round change closes Preparing

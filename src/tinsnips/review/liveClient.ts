@@ -287,7 +287,7 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     }
   }
 
-  async makeSnip(input: MakeSnipInput): Promise<{ state: 'preparing' | 'ready' | 'fallback' }> {
+  async makeSnip(input: MakeSnipInput): Promise<{ state: 'preparing' | 'ready' | 'fallback'; snipReadyAt?: string }> {
     return withWriteSlot(async () => {
       const post = async () => {
         const response = await apiFetch(`${TINSNIPS_API_BASE}/snip`, {
@@ -303,12 +303,12 @@ export class LiveTinSnipsClient implements TinSnipsClient {
           }),
         })
         const parsed = await readOk(response, (value) => tinsnipsSnipOkSchema.parse(value))
-        return { state: parsed.data.state }
+        return { state: parsed.data.state, snipReadyAt: parsed.data.snip_ready_at }
       }
       return writeWithReadBack(input.operationId, post, async () => {
         const queue = await this.loadQueue()
         const card = queue.cards.find(item => item.id === input.cardId)
-        return card?.snipState ? { state: card.snipState } : null
+        return card?.snipState ? { state: card.snipState, snipReadyAt: card.snipReadyAt } : null
       })
     })
   }

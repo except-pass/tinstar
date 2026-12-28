@@ -136,6 +136,7 @@ export function intakeVersionKey(packet: ReviewPacket): string {
 
 export class TinsnipsStore {
   readonly db: SqliteDatabase
+  manualSnips = false
   private snapshotsRemovedAt = 0
 
   constructor(path = tinsnipsStorePath()) {
@@ -889,13 +890,17 @@ export class TinsnipsStore {
   hasSnipInCycle(cardKey: string, reviewCycleId: string): boolean {
     const since = this.placementTime(cardKey, reviewCycleId)
     return Boolean(this.db.prepare(`
+      SELECT 1 FROM intake_verdicts
+      WHERE card_key = ? AND review_cycle_id = ? AND logged_at = ?
+        AND json_extract(verdict_json, '$.placement.snip_requested') = 1
+      UNION ALL
       SELECT 1 FROM snip_requests
       WHERE card_key = ? AND review_cycle_id = ? AND requested_at >= ?
       UNION ALL
       SELECT 1 FROM clip_jobs
       WHERE card_key = ? AND review_cycle_id = ? AND state = 'written_fallback' AND created_at >= ?
       LIMIT 1
-    `).get(cardKey, reviewCycleId, since, cardKey, reviewCycleId, since))
+    `).get(cardKey, reviewCycleId, since, cardKey, reviewCycleId, since, cardKey, reviewCycleId, since))
   }
 
   snipRequestReconciled(cardKey: string, reviewCycleId: string, resultVersion: string): (TinsnipsSnipAnswer & { fallback_line?: string | null }) | null {
@@ -1050,6 +1055,7 @@ export class TinsnipsStore {
   }
 
   private reconcileFulfilledPreparingSnip(row: TinsnipsSnipAnswer & { packet_version?: string | null; fallback_line?: string | null }): boolean {
+    if (this.manualSnips) return false
     const job = this.clipJobForVersion(row.card_key, row.review_cycle_id, row.result_version)
     if (job?.state === 'completed') {
       this.markSnipReady(row.card_key, row.review_cycle_id, row.result_version, 'ready')
@@ -1138,6 +1144,7 @@ export class TinsnipsStore {
   }
 
   markSnipFallback(cardKey: string, reviewCycleId: string, resultVersion: string, fallbackLine: string) {
+    if (this.manualSnips) return
     this.db.prepare(`
       UPDATE snip_requests SET state = 'fallback', fallback_line = ?
       WHERE card_key = ? AND review_cycle_id = ? AND result_version = ?

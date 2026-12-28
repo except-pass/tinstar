@@ -51,7 +51,7 @@ export interface TinSnipsClient {
   loadCard(cardId: string, fresh?: boolean): Promise<CardAnswer>
   skip(input: SkipInput, onProgress?: (progress: ApproveProgress) => void): Promise<CardReceipt>
   restoreSkip(cardId: string, skipId: string): Promise<void>
-  makeSnip?(input: MakeSnipInput): Promise<{ state: 'preparing' | 'ready' | 'fallback' }>
+  makeSnip?(input: MakeSnipInput): Promise<{ state: 'preparing' | 'ready' | 'fallback'; snipReadyAt?: string }>
   approve(
     items: ApproveItem[],
     snapshotId: string,

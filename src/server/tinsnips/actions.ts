@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { IncomingMessage } from 'node:http'
 import {
-  LIVE_ACTIONS_OFF_MESSAGE, tinsnipsApproveRequestSchema, tinsnipsOperationAnswerSchema,
+  LIVE_ACTIONS_OFF_MESSAGE, snipReadyAt, tinsnipsApproveRequestSchema, tinsnipsOperationAnswerSchema,
   tinsnipsQueueAnswerSchema, tinsnipsSelectionAnswerSchema, tinsnipsSelectionRequestSchema,
   tinsnipsSkipRequestSchema, tinsnipsSnipAnswerSchema, tinsnipsSnipRequestSchema, type TinsnipsHold, type TinsnipsOperationAnswer, type TinsnipsScope,
   type TinsnipsSelectionAnswer, type TinsnipsSkipRequest, type TinsnipsSnipAnswer,
@@ -169,12 +169,17 @@ export class Actions {
       }
       return inflight.promise
     }
+    const answer = (row: TinsnipsSnipAnswer) => tinsnipsSnipAnswerSchema.parse(
+      scope.hasClipPlanner === false && row.state === 'preparing'
+        ? { ...row, snip_ready_at: snipReadyAt(row.requested_at) }
+        : row,
+    )
     const byOpEarly = scope.store.snipRequestByOperation(request.operation_id)
     if (byOpEarly) {
       if (byOpEarly.card_key !== request.card_key) {
         throw new Conflict('This operation ID was already used for a different request.')
       }
-      return tinsnipsSnipAnswerSchema.parse(byOpEarly)
+      return answer(byOpEarly)
     }
 
     const run = (async (): Promise<TinsnipsSnipAnswer> => {
@@ -186,7 +191,7 @@ export class Actions {
         if (byOpAfter.card_key !== request.card_key) {
           throw new Conflict('This operation ID was already used for a different request.')
         }
-        return tinsnipsSnipAnswerSchema.parse(byOpAfter)
+        return answer(byOpAfter)
       }
       if (!target) throw new Conflict(changed, now())
       if (!readPacket) throw new Refused(notChecked)
@@ -211,14 +216,11 @@ export class Actions {
         requested_at: now(),
         state: hasClip ? 'ready' : 'preparing',
       })
-      if (saved.state === 'preparing' && scope.source.kind === 'live') {
-        if (scope.hasClipPlanner === false) {
-          const line = 'A clip could not be made for this change.'
-          scope.store.markSnipFallback(target.key, raw.review_cycle_id, rv, line)
-          const updated = scope.store.snipRequest(target.key, raw.review_cycle_id, rv)!
-          scope.invalidate([target.key])
-          return tinsnipsSnipAnswerSchema.parse(updated)
-        }
+      if (saved.state === 'preparing' && scope.hasClipPlanner === false) {
+        // Asking for a Snip brings a previously deferred card back into review.
+        const skip = scope.store.skip(target.key, raw.review_cycle_id, raw.packet_version)
+        if (skip?.path === 'later') scope.store.clearSkip(target.key, skip.operation_id)
+      } else if (saved.state === 'preparing' && scope.source.kind === 'live') {
         scope.store.enqueueClipJob({
           card_key: target.key,
           review_cycle_id: raw.review_cycle_id,
@@ -230,7 +232,7 @@ export class Actions {
         scope.onSnipQueued?.(target.key)
       }
       scope.invalidate([target.key])
-      return tinsnipsSnipAnswerSchema.parse(saved)
+      return answer(saved)
     })()
 
     this.snipRunning.set(request.operation_id, { cardKey: request.card_key, promise: run })

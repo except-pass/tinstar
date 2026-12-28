@@ -23,6 +23,7 @@ main button{font:600 14px system-ui,sans-serif;color:inherit;cursor:pointer;back
 main button:hover{background:#ffffff0b}
 main button:active{transform:scale(.98)}
 main button:disabled{opacity:.4;cursor:default}
+main .manual-snip:disabled{opacity:1}
 main small,main .dim{font-size:14px;color:var(--d)}
 main h1{font-size:32px;letter-spacing:-1.3px;margin:12px 0 4px}
 main p{margin:0}

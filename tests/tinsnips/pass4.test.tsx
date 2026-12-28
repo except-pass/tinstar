@@ -204,6 +204,34 @@ describe('Pass 4 playback autoplay, sound memory, and AC-05 flow', () => {
     expect((document.querySelector('video')!).muted).toBe(true)
   })
 
+  it('shows the local manual Snip estimate before the reply, after reload and when overdue', async () => {
+    const now = new Date(2026, 11, 27, 14, 15).getTime()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    const topic = makeTopicCard('DEMO-918', 'Reserve shows percent')
+    const client = new Pass4Client({
+      ...SAMPLE_QUEUE, sample: false, manualSnips: true, liveActionsEnabled: true, liveActionsNotice: null,
+      cards: [], topics: [{ name: 'Reserve', cards: [topic] }],
+    }, {})
+    vi.spyOn(client, 'makeSnip').mockImplementation(() => new Promise(() => {}))
+    const view = render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Make Snip' }))
+    expect(screen.getByText('Snip is being made, ready about 14:45')).toBeVisible()
+    view.unmount()
+    localStorage.clear()
+    client.queue = {
+      ...client.queue, topics: [], cards: [{
+        ...makeClipCard(topic.id, topic.line, null).row, group: 'gathering', hasClip: false,
+        snipState: 'preparing', snipReadyAt: new Date(now + 31 * 60_000).toISOString(),
+      }],
+    }
+    const reload = render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: /^Preparing\s*1$/ }))
+    expect(screen.getByText('DEMO-918 · Snip is being made, ready about 14:46')).toBeVisible()
+    clock.mockReturnValue(now + 32 * 60_000)
+    reload.rerender(<TinSnipsApp client={client} />)
+    expect(screen.getByText('DEMO-918 · Snip is being made, a little later than planned')).toBeVisible()
+  })
+
   it('AC-05: 3 topics, 4 checked -> uncheck 1, Make Snip 1, Accept 2 once -> next topic opens -> unchecked/Preparing/Narrated/fallback', async () => {
     const t1Cards = [
       makeTopicCard('DEMO-911', 'Filter order stays saved.'),
