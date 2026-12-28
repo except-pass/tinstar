@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 import { SelectionChanged, UnknownOutcome, type ApproveIntent, type ApproveItem, type ApproveProgress, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
-import { MISSING_OPERATION_GRACE_MS, TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
+import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
 import { readCachedQueue } from '../../src/tinsnips/review/queueCache'
 import type { CardAnswer, CardDetail, CardReceipt, QueueAnswer, QueueCard, TopicCard, TopicGroup } from '../../src/tinsnips/review/types'
 import { SAMPLE_QUEUE } from './sampleClient'
@@ -510,7 +510,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(screen.getByText('0 of 2 accepted · 1 saving')).toBeInTheDocument()
 
     // Advance past 30s + second look -> now shows didn't save, total still 2
-    await act(async () => { await vi.advanceTimersByTimeAsync(MISSING_OPERATION_GRACE_MS + 3500) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(33_500) })
     expect(screen.getByText('DEMO-757 didn’t save')).toBeInTheDocument()
     expect(screen.getByText('0 of 2 accepted · 0 saving')).toBeInTheDocument()
 
@@ -626,7 +626,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(screen.queryByText('DEMO-801 is no longer in review')).toBeNull()
 
     // After 30s + second look, no receipt -> shows plain "is no longer in review" with NO Retry and 0 accepted!
-    await act(async () => { await vi.advanceTimersByTimeAsync(MISSING_OPERATION_GRACE_MS + 3500) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(33_500) })
     const goneNotice = screen.getByText('DEMO-801 is no longer in review')
     expect(goneNotice).toBeInTheDocument()
     expect(within(goneNotice.closest('.notice') as HTMLElement).queryByRole('button', { name: 'Retry' })).toBeNull()
