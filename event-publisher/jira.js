@@ -215,7 +215,7 @@ export function auditCaller(commentText) {
   const lines = commentText.split('\n').map(line => line.trim()).filter(Boolean)
   for (const candidate of [lines.at(-1), lines[0]]) {
     if (!candidate || candidate.startsWith('>')) continue
-    const match = /^[^\n]*?\bvia Tin Star \(([^()\n]+)\)$/.exec(candidate)
+    const match = /^[^\n]*?\bvia Tin Star \(([^()\n]+)\)(?: \[Jira attachment \d+\])?$/.exec(candidate)
     if (match) return match[1].trim() || null
   }
   return null
