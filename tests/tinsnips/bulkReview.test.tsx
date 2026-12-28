@@ -371,6 +371,13 @@ describe('Bulk review queue (Part A points 3-6)', () => {
     scrollTo.mockRestore()
   })
 
+  it('opens Preparing when only a Snip in progress is available', async () => {
+    const row: QueueCard = { ...SAMPLE_QUEUE.cards[0]!, group: 'gathering', snipState: 'preparing', topic: null }
+    const client = new BulkTestClient({ ...SAMPLE_QUEUE, sample: false, cards: [row], topics: [] }, {})
+    render(<TinSnipsApp client={client} />)
+    expect(await screen.findByText(row.id + ' · Preparing…')).toBeVisible()
+  })
+
   it('shows Make Snip in the written single view and all three empty states', async () => {
     const written = makeDetail('DEMO-201', 'Written card', false)
     const row: QueueCard = {

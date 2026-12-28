@@ -3,8 +3,8 @@ import { LIVE_ACTIONS_OFF_MESSAGE, TINSNIPS_API_SCHEMA, tinsnipsQueueAnswerSchem
 import type { ChapterService } from './chapters/service'
 import type { CardListResult, CardSource } from './source'
 import { hasPlacement, type TinsnipsStore } from './store'
-import { buildCardAnswer, buildQueueAnswer, hiddenTestCard, listCards, localInputs, openFirst, placedList, resultVersion, topicAnswer, withSourceRead, type QueueCopy } from './queue'
-import { runWithConcurrency } from '../inspector/reader'
+import { buildCardAnswer, buildQueueAnswer, hiddenTestCard, listCards, localInputs, placedList, resultVersion, topicAnswer, type QueueCopy } from './queue'
+import { sourceReads } from './sourceReads'
 import { TinsnipsNotFoundError } from './errors'
 import { loadTinsnipsConfig, loadTinsnipsConfigSync } from './config'
 import { getConfigRoot } from '../configRoot'
@@ -297,7 +297,8 @@ export class SnapshotKeeper {
     const last = this.restore(scope)
     if (!options.fresh && !options.wait && last) {
       options.onListed?.(last.answer.cards.length)
-      const response = this.withAge(last)
+      const completed = !this.inflight.has(scope) && this.current(last)
+      const response = this.withAge(last, !completed)
       if (!this.inflight.has(scope)) void this.start(source).catch(() => {})
       return this.serve(response, true)
     }
@@ -319,7 +320,7 @@ export class SnapshotKeeper {
 
   private current(snapshot: CachedSnapshot) {
     const { scope, cards } = snapshot.answer
-    if (this.memory.get(scope) !== snapshot || !snapshot.valid) return false
+    if (this.memory.get(scope) !== snapshot || !snapshot.valid || snapshot.answer.refreshing) return false
     const intakeOn = scope !== 'live' || (this.isIntakeEnabled?.() ?? loadTinsnipsConfigSync(this.root).intake)
     return cards.every(row => {
       if (row.packet_version && !row.comment_marks) return false
@@ -346,29 +347,30 @@ export class SnapshotKeeper {
       placement,
       onTargetRow: (_, row, topic) => { if (row.topic && topic) topics.set(key, topic) },
     })
-    const current = this.memory.get('live')
+    const stored = this.memory.get('live')
     if (target && (!placed || placed.cards[0]?.result_version !== resultVersion(this.store.latestVerdict(key, target.id, true)))) return
-    const valid = current?.valid ?? true
-    this.invalidate('live', [key])
-    if (!current) {
+    if (!stored) {
+      this.invalidate('live', [key])
       if (placed) {
-        this.memory.set('live', { valid: true, answer: placed, inputs, packets: new Map(), copies: new Map() })
+        this.memory.set('live', { valid: true, answer: { ...placed, refreshing: true }, inputs, packets: new Map(), copies: new Map() })
         this.store.saveSnapshot(placed.snapshot_id, 'live', placed)
       }
       return
     }
+    const current = this.serve(stored, true)
+    this.invalidate('live', [key])
     const cards = current.answer.cards.filter(card => card.card_key !== key)
     if (placed) cards.push(...placed.cards)
-    if (target) {
-      this.latestListed.get('live')?.targets.set(key, target)
-      if (current.built) current.built.listed.targets = [...current.built.listed.targets.filter(row => row.key !== key), target]
-    }
-    const delta = cards.length - current.answer.cards.length
+    const listed = this.latestListed.get('live')
+    if (target) listed?.targets.set(key, target)
+    else listed?.targets.delete(key)
+    if (current.built && listed) current.built.listed.targets = [...listed.targets.values()]
+    const delta = cards.length - stored.answer.cards.length
     const coverage = current.answer.coverage
     const updated = this.withRows({
-      ...current, valid,
+      ...current, valid: true,
       inputs: new Map([...current.inputs, ...inputs]),
-      answer: { ...current.answer, coverage: {
+      answer: { ...current.answer, refreshing: true, coverage: {
         ...coverage, read: Math.max(0, coverage.read + delta),
         expected: coverage.expected === null ? null : Math.max(0, coverage.expected + delta),
       } },
@@ -413,15 +415,15 @@ export class SnapshotKeeper {
     if (!saved) return null
     const parsed = tinsnipsQueueAnswerSchema.safeParse(saved.payload)
     if (!parsed.success) return null
-    const restored = { valid: true, answer: parsed.data, packets: new Map<string, ReviewPacket>(), copies: new Map<string, QueueCopy>(),
+    const restored = { valid: true, answer: { ...parsed.data, refreshing: true }, packets: new Map<string, ReviewPacket>(), copies: new Map<string, QueueCopy>(),
       inputs: new Map<string, string>() }
     this.memory.set(scope, restored)
     return restored
   }
 
-  private withAge(snapshot: CachedSnapshot): CachedSnapshot {
+  private withAge(snapshot: CachedSnapshot, refreshing = true): CachedSnapshot {
     const age = Math.max(0, Date.now() - Date.parse(snapshot.answer.taken_at))
-    return { ...snapshot, answer: { ...snapshot.answer, age_ms: age, refreshing: true } }
+    return { ...snapshot, answer: { ...snapshot.answer, age_ms: age, refreshing } }
   }
 
   private start(source: CardSource, onListed?: (count: number) => void, allowPartial = false): Promise<CachedSnapshot> {
@@ -712,7 +714,7 @@ export class CardKeeper {
   async answer(cardKey: string, snapshotId: string, fresh = false): Promise<TinsnipsCardAnswer> {
     const kept = this.memory.get(cardKey)
     if (kept && !fresh && kept.inputs === this.inputs(cardKey)) {
-      void this.build(cardKey, snapshotId, false).catch(() => {})
+      void this.warmCard(cardKey, snapshotId)
       return kept.answer
     }
     try {
@@ -724,36 +726,39 @@ export class CardKeeper {
     }
   }
 
+  warmCard(cardKey: string, snapshotId: string) {
+    return this.build(cardKey, snapshotId, false).catch(() => {})
+  }
+
   /** Builds the cards that are not kept yet or that changed, starting with the first five Individual cards. */
   async warm(cards: TinsnipsQueueAnswer['cards'], snapshotId: string, stopped: () => boolean) {
-    const warmOne = async (card: TinsnipsQueueAnswer['cards'][number]) => {
+    const { firstIndividual, rest } = prioritizeWarmCards(cards)
+    for (const card of [...firstIndividual, ...rest]) {
       if (stopped()) return
       const kept = this.memory.get(card.card_key)
       if (kept && kept.inputs === this.inputs(card.card_key)
         && (card.packet_version == null || kept.answer.packet.packet_version === card.packet_version)
         && (card.text_version == null || kept.answer.text_version === card.text_version)
-        && (card.comment_marks == null || sameComments(kept.answer.comment_marks, card.comment_marks))) return
-      await this.build(card.card_key, snapshotId, false).catch(() => {})
+        && (card.comment_marks == null || sameComments(kept.answer.comment_marks, card.comment_marks))) continue
+      await this.warmCard(card.card_key, snapshotId)
     }
-    const { firstIndividual, rest } = prioritizeWarmCards(cards)
-    await runWithConcurrency([...firstIndividual, ...rest], 2, warmOne)
   }
 
   private build(cardKey: string, snapshotId: string, opening: boolean): Promise<TinsnipsCardAnswer> {
     const inputs = this.inputs(cardKey)
     const running = this.inflight.get(cardKey)
     if (running?.inputs === inputs) {
-      if (opening) openFirst(cardKey)
+      if (opening) sourceReads(this.source).openFirst(cardKey)
       return running.pending
     }
     const generation = this.generation.get(cardKey)
     const live = this.source.kind === 'live'
-    const pending: Promise<TinsnipsCardAnswer> = withSourceRead(cardKey, () => buildCardAnswer({
+    const pending: Promise<TinsnipsCardAnswer> = sourceReads(this.source).run(cardKey, () => buildCardAnswer({
       source: this.source, store: this.store, liveActions: false, cardKey, snapshotId,
       clips: live ? this.clips : undefined,
       root: this.root,
       intakeEnabled: live ? (this.isIntakeEnabled?.() ?? loadTinsnipsConfigSync(this.root).intake) : false,
-    }), opening).then(({ answer, complete }) => {
+    }), opening ? 'open' : 'warm').then(({ answer, complete }) => {
       if (this.generation.get(cardKey) !== generation || this.inputs(cardKey) !== inputs) return answer
       if (complete) this.memory.set(cardKey, { answer, inputs })
       const kept = this.memory.get(cardKey)
