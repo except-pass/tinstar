@@ -1,5 +1,5 @@
 import { commitRegistry, type RegistryPatch } from './reportRegistry'
-import { type ReportRegistry, projectReport, readRegistry, registryPath, ReportUnavailable, type InventoryIssue, type ReportInventory } from './executiveReport'
+import { projectReport, readRegistry, registryPath, ReportUnavailable, type InventoryIssue, type ReportInventory } from './executiveReport'
 import type { ExecutiveReport } from '../../shared/executiveReport'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
@@ -361,6 +361,16 @@ export class JiraWork extends JiraClient {
     this.receipts = new CreationReceipts(root)
   }
 
+  protected override async response(path: string, init?: RequestInit,
+    fetcher?: (input: string, init?: RequestInit) => Promise<Response>, timeoutMs?: number) {
+    const revision = this.accessRevision
+    try { return await super.response(path, init, fetcher, timeoutMs) }
+    catch (error) {
+      if (error instanceof JiraWriteError && error.status === 401 && revision === this.accessRevision) this.discardObservations()
+      throw error
+    }
+  }
+
   protected override async request(path: string, method = 'GET', body?: unknown, signal?: AbortSignal,
     fetcher?: (input: string, init?: RequestInit) => Promise<Response>, optionalDecisionIssueId?: string, evictionRecheck = false) {
     const revision = this.accessRevision
@@ -374,8 +384,9 @@ export class JiraWork extends JiraClient {
         }
         throw new Error('Jira did not grant access to this Decision history', { cause: error })
       }
-      if ((method === 'GET' && path.startsWith('issue/') || path === 'search/jql') && accessDenied(error) && revision === this.accessRevision) {
-        const browse = evictionRecheck && error instanceof JiraWriteError && error.status === 403 &&
+      if ((method === 'GET' && path.startsWith('issue/') || path === 'search/jql') &&
+        error instanceof JiraWriteError && error.status === 403 && revision === this.accessRevision) {
+        const browse = evictionRecheck &&
           await this.projectPermissions(['BROWSE_PROJECTS'], signal).then(permissions => permissions?.BROWSE_PROJECTS?.havePermission === true, () => false)
         if (!browse && revision === this.accessRevision) this.discardObservations()
       }
@@ -578,7 +589,7 @@ export class JiraWork extends JiraClient {
   // Bind report-only fields to the exact accepted census, never to merged or
   // superseded rows. WorkData and its consumers keep the ordinary card shape.
   private readonly inventories = new WeakMap<WorkData, InventoryIssue[] | string>()
-  private lastReport?: { source: ReportInventory; registry: ReportRegistry }
+  private lastReport?: ReportInventory
 
   async reportInventory(refresh = false): Promise<ReportInventory> {
     if (!this.epicIssueTypeId) throw new ReportUnavailable('Epic issue type is not configured.')
@@ -602,11 +613,11 @@ export class JiraWork extends JiraClient {
       this.checkReportSource(source)
       const registry = readRegistry()
       const report = projectReport(source, registry)
-      this.lastReport = { source, registry }
+      this.lastReport = source
       return report
     } catch (error) {
       if (!(error instanceof ReportUnavailable) || !this.lastReport) throw error
-      const report = projectReport(this.lastReport.source, this.lastReport.registry)
+      const report = projectReport(this.lastReport, readRegistry())
       return { ...report, stale: true, warnings: [...report.warnings, error.message] }
     }
   }
@@ -620,7 +631,7 @@ export class JiraWork extends JiraClient {
       this.checkReportSource(source)
       const result = commitRegistry(source, patch)
       if (!result.report) return { revision: result.revision }
-      this.lastReport = { source, registry: result.registry }
+      this.lastReport = source
       return { report: result.report }
     } finally { await release() }
   }
@@ -770,10 +781,10 @@ export class JiraWork extends JiraClient {
       (_previous, current, coverage) => {
         if (!scope && coverage === 'complete' && this.lastReport) {
           const visible = new Set(current.cards.map(card => card.id))
-          const { source } = this.lastReport
+          const source = this.lastReport
           const issues = source.issues.filter(issue => visible.has(this.qualified(issue.id)) &&
             (issue.parentId === null || visible.has(this.qualified(issue.parentId))))
-          this.lastReport.source = { ...source, issues }
+          this.lastReport = { ...source, issues }
         }
         return current
       })
@@ -1425,14 +1436,9 @@ export class JiraWork extends JiraClient {
 
   private async projectPermissions(required: string[], signal?: AbortSignal) {
     const revision = this.accessRevision
-    try {
-      const { permissions } = await this.request(`mypermissions?projectId=${this.config.projectId}&permissions=${required.join(',')}`, 'GET', undefined, signal)
-      if (permissions?.BROWSE_PROJECTS?.havePermission === false && revision === this.accessRevision) this.discardObservations()
-      return permissions
-    } catch (error) {
-      if (error instanceof JiraWriteError && error.status === 401 && revision === this.accessRevision) this.discardObservations()
-      throw error
-    }
+    const { permissions } = await this.request(`mypermissions?projectId=${this.config.projectId}&permissions=${required.join(',')}`, 'GET', undefined, signal)
+    if (permissions?.BROWSE_PROJECTS?.havePermission === false && revision === this.accessRevision) this.discardObservations()
+    return permissions
   }
 
   async eventWaitCards() {

@@ -9,6 +9,7 @@ import { reportInitiative } from '../../../shared/executiveReport'
 import { fixtureTasks } from '../../../shared/executiveReportFixture'
 import { handleReconciliationRequest, type ReconciliationSources } from '..'
 import { projectReport, registrySchema, type InventoryIssue } from '../executiveReport'
+import { projectView } from '../../executive/projectView'
 import { JiraWork } from '../jiraWork'
 import type { JiraWorkConfig } from '../config'
 
@@ -47,6 +48,9 @@ it('shows label provenance, flags competing mappings and limits sentence evidenc
   const group = registry.initiatives[0]!
   const label = group.labels[0]!
   const issues = [epic('9000'), { ...epic('9050'), labels: [label] }, row('9051', '9050', 'Verify in Prod'), row('9052', '9000')]
+  const twoLabels = { ...group, labels: [label, 'fruit'] }
+  expect(project([{ ...epic('9050'), labels: twoLabels.labels }], { ...registry, initiatives: [twoLabels] })
+    .initiatives[0]?.epics).toMatchObject([{ id: '9050', mapping: 'label' }])
   const full = project(issues).initiatives[0]!
   expect(full.metrics.total).toBe(2)
   expect(full.epics[1]?.mapping).toBe('label')
@@ -89,7 +93,7 @@ it('replays every workflow status, Eastern midnight, spring transition, reopen a
 })
 
 const config: JiraWorkConfig = {
-  mode: 'work', url: 'https://board.example', token: 'test', projectId: '99000', cloudId: registry.siteId,
+  mode: 'work', url: 'https://orchard-demo.atlassian.net', token: 'test', projectId: '99000', cloudId: registry.siteId,
   fields: { owner: 'owner', decisions: 'questions', blockerType: 'type', blockerTarget: 'target', blockerCondition: 'condition' },
   blocksLinkTypeId: '99010', issueTypes: { Epic: '99011', Task: '99012' },
 }
@@ -108,6 +112,8 @@ async function adapter({ permissionFailure, brand }: { permissionFailure?: strin
   const pages: (object | number)[] = []
   const requests: { fields: string[]; nextPageToken?: string }[] = []
   const jira = new JiraWork(config, root, async (url, init) => {
+    if (url.endsWith('/myself') || url.includes('/attachment/content/')) return new Response(null, { status: 401 })
+    if (url.endsWith('/issue/9000?fields=project,attachment')) return Response.json(raw('9000', { attachment: [{ id: '321' }] }))
     if (permissionFailure && url.includes('/mypermissions?')) {
       if (typeof permissionFailure === 'number') return new Response(null, { status: permissionFailure })
       const keys = new URL(url).searchParams.get('permissions')!.split(',')
@@ -118,7 +124,7 @@ async function adapter({ permissionFailure, brand }: { permissionFailure?: strin
     const page = pages.shift()
     return Response.json(page ?? {}, { status: typeof page === 'number' ? page : 200 })
   })
-  return { jira, pages, requests }
+  return { jira, pages, requests, root }
 }
 
 it('keeps the complete projection through failed pages and mapping errors, then replaces it atomically', async () => {
@@ -286,4 +292,31 @@ it('serializes owner registry edits, rejects stale revisions and never mutates t
   expect((await patch(saved.registryRevision, [unmap])).status).toBe(503)
   pages.push({ issues: [first, child, labeled], isLast: true })
   expect((await jira.executiveReport(true)).registryRevision).toBe(saved.registryRevision)
+})
+
+it('regroups dated issues after unmapping and fails closed without the registry', async () => {
+  const { jira, pages, root } = await adapter()
+  pages.push({ issues: [first, child], isLast: true }, 503, 503)
+  const scope = { name: 'Growers', groups: [{ id: 'orchard', epics: 'all' as const }], depth: 'task' as const, trend: true }
+  const path = join(root, 'executive-report.json')
+  expect(projectView(await jira.executiveReport(), scope, true).report.initiatives).toHaveLength(1)
+  await writeFile(path, JSON.stringify({ ...registry, projectId: config.projectId, revision: 'unmapped',
+    initiatives: [{ ...registry.initiatives[0], epicIds: [] }] }))
+  const stale = await jira.executiveReport(true)
+  expect(stale).toMatchObject({ stale: true, registryRevision: 'unmapped', ungrouped: { epics: [{ id: first.id }] } })
+  expect(projectView(stale, scope, true)).toMatchObject({ unavailable: 1, report: { initiatives: [] } })
+  await rm(path)
+  await expect(jira.executiveReport(true)).rejects.toThrow('registry is missing or invalid')
+})
+
+it.each(['myself', 'attachment'])('discards observations on a 401 from %s', async endpoint => {
+  const { jira, pages } = await adapter()
+  pages.push({ issues: [first, child], isLast: true }, 503)
+  await jira.executiveReport()
+  const operation = endpoint === 'myself' ? jira['serviceAccountId']()
+    : jira.readAttachmentContent('jira:orchard-demo.atlassian.net:99000:9000', '321')
+  await expect(operation).rejects.toMatchObject({ status: 401 })
+  expect(jira.accessRevision).toBe(1)
+  await expect(jira.executiveReport()).rejects.toThrow('read failed')
+  await expect(jira.executiveReport(true)).rejects.toThrow('read failed')
 })

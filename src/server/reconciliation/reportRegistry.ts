@@ -54,5 +54,5 @@ export function commitRegistry(source: ReportInventory, patch: RegistryPatch) {
   } finally {
     rmSync(temporary, { force: true })
   }
-  return { report, registry }
+  return { report }
 }

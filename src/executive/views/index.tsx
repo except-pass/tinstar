@@ -37,6 +37,8 @@ export function ViewControls({ report, selection, unavailable, refreshing, onSco
   const active = useRef<AbortController>()
   const savedId = current.dirty ? undefined : current.saved?.id
   const snapshot = frozen ?? report
+  const reopen = views.find(view => view.id === current.reopenId)
+  const editingId = current.reopenId ?? current.saved?.id
 
   function publish(data: ExecutiveReport, next: Selection, missing = 0) {
     setLocal(next)
@@ -149,18 +151,18 @@ export function ViewControls({ report, selection, unavailable, refreshing, onSco
       <button className="ev-primary" disabled={busy || refreshing || !snapshot.initiatives.length} onClick={enter}><SymbolIcon icon="present" size={18}/>Present</button>
     </>}
     <Summary report={snapshot} scope={current.scope}/>
-    {catalog && <Editor report={{ initiatives: catalog }} current={current} views={views} cancel={() => setCatalog(undefined)}
+    {catalog && <Editor report={{ initiatives: catalog }} current={reopen ? { scope: reopen, saved: reopen } : current} views={views} cancel={() => setCatalog(undefined)}
       apply={next => change(show(next, false))}
       save={async (scope, previous) => {
         const saved = await change(request<SavedView>({ action: 'save', scope, previous }))
         setViews([...views.filter(item => item.id !== saved.id), saved])
-        if (current.saved?.id === saved.id) publish(report, { ...current, saved, dirty: true }, unavailable)
+        if (editingId === saved.id) publish(report, { scope: current.scope, reopenId: saved.id, dirty: true }, unavailable)
         return saved
       }}
       remove={async view => {
         await change(request({ action: 'delete', id: view.id, revision: view.revision }))
         setViews(views.filter(item => item.id !== view.id))
-        if (current.saved?.id === view.id) publish(report, { scope: current.scope, dirty: true }, unavailable)
+        if (editingId === view.id) publish(report, { scope: current.scope, dirty: true }, unavailable)
       }}/>}
   </div>
 }

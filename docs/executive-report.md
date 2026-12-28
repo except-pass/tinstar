@@ -18,7 +18,8 @@ To show a brand on the report, add a top-level `brand` object with `name` and
 Reports omit `brand` when the registry leaves it out.
 
 GET returns the report in `data`. If a refresh fails, the server may return
-the last report with `stale: true`. Keep `observedAt` and warnings visible.
+retained issues grouped by the current registry with `stale: true`. A missing
+or invalid registry makes the report unavailable. Keep `observedAt` and warnings visible.
 Each complete project read removes missing issues and children of missing
 epics from the dated fallback. Discard data on loss of access.
 

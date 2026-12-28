@@ -96,3 +96,34 @@ it('keeps a missing bookmark closed and offers explicit recovery without loading
   expect(request).toHaveBeenCalledTimes(1)
   expect(screen.queryByText('Present')).toBeNull()
 })
+
+it('keeps the applied preview while reopening and renaming the updated selection', async () => {
+  const view = { ...presets(source)[0]!, name: 'Workshop', id: 'private', revision: 1,
+    groups: [{ id: 'orchard', epics: 'all' }] }
+  const updated = { ...view, revision: 2, groups: [{ id: 'pottery', epics: 'all' }] }
+  const reply = (data: unknown) => Response.json({ ok: true, data })
+  const fetcher = vi.fn().mockResolvedValueOnce(reply({ view, report: { ...source, initiatives: [source.initiatives[0]] } }))
+    .mockResolvedValueOnce(reply({ views: [view], catalog: source.initiatives }))
+    .mockResolvedValueOnce(reply(updated))
+    .mockResolvedValueOnce(reply({ views: [updated], catalog: source.initiatives }))
+    .mockResolvedValueOnce(reply({ ...updated, revision: 3, name: 'Studio' }))
+  vi.stubGlobal('fetch', fetcher)
+  render(<ExecutiveRoute/>)
+  const button = (name: string) => screen.getByRole('button', { name })
+  fireEvent.click(await screen.findByRole('button', { name: 'Choose initiatives' }))
+  fireEvent.click(await screen.findByLabelText('Orchard'))
+  fireEvent.click(screen.getByLabelText('Pottery'))
+  fireEvent.click(button('Update view'))
+  await waitFor(() => expect(button('Close')).toBeEnabled())
+  fireEvent.click(button('Close'))
+  expect(screen.getByRole('button', { name: /Orchard 3 epics/ })).toBeVisible()
+  fireEvent.click(button('Choose initiatives'))
+  expect(await screen.findByLabelText('Pottery')).toBeChecked()
+  expect(screen.getByLabelText('Orchard')).not.toBeChecked()
+  fireEvent.change(screen.getByLabelText('View name'), { target: { value: 'Studio' } })
+  fireEvent.click(button('Rename'))
+  await waitFor(() => expect(button('Studio')).toBeEnabled())
+  expect(JSON.parse(fetcher.mock.calls[4]![1].body)).toMatchObject({
+    action: 'save', previous: updated, scope: { name: 'Studio', groups: updated.groups },
+  })
+})

@@ -5,6 +5,7 @@ import { presets, type ViewCatalog, type SavedView, type ViewGroup, type ViewSco
 export interface Selection {
   scope: ViewScope
   saved?: SavedView
+  reopenId?: string
   dirty?: boolean
 }
 

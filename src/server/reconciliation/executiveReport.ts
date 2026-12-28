@@ -96,8 +96,7 @@ export function projectReport(source: ReportInventory, registry: ReportRegistry)
     if (epic.kind !== 'Epic') continue
     const tasks = children.get(epic.id)!
     const closed = epic.status === 'Done' || epic.status === 'Canceled'
-    const labels = registry.initiatives.flatMap(group =>
-      group.labels.filter(label => epic.labels.includes(label)).map(() => group))
+    const labels = registry.initiatives.filter(group => group.labels.some(label => epic.labels.includes(label)))
     const explicit = registry.initiatives.filter(group => group.epicIds.includes(epic.id))
     const group = labels[0] ?? explicit[0]
     const conflict = labels.length > 1 || explicit.some(item => item !== group)
