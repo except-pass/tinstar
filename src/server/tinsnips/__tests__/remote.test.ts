@@ -156,8 +156,15 @@ it('reads linked cards outside the review list read-only, reports missing or ref
     if (params.name === 'search_work') {
       if (params.arguments.query === 'DEMO-88') {
         expect(params.arguments.history).toBe(true)
+        if (params.arguments.offset === 0) {
+          return rpc({
+            next_offset: 20,
+            records: [{ card: { id: '51', key: 'DEMO-88', source: { displayKey: 'DEMO-88', source: { displayKey: 'DEMO-51' } } } }],
+          })
+        }
+        expect(params.arguments.offset).toBe(20)
         return rpc({
-          total: 1,
+          total: 21,
           next_offset: null,
           coverage: { intentions: { status: 'fresh', coverage: 'complete' } },
           records: [{ card: { id: '88', source: { last_edited_time: at, source: { displayKey: 'DEMO-88' } } } }],
@@ -191,11 +198,11 @@ it('reads linked cards outside the review list read-only, reports missing or ref
         return rpc({ card: mainCard, comments: [], implementation_contract: { outcome: 'available', manifest: { version: '1', hash: 'h1' } } })
       }
       if (params.arguments.card_id === '88') {
+        expect(params.arguments).toEqual({ card_id: '88', details: true })
         return rpc({
           outcome: 'available',
           card: doneLinkedCard,
           comments: [{ id: '881', created_at: at, body: 'Verified done.' }],
-          implementation_contract: { outcome: 'available', chunks: [{ index: 0, text: 'Done contract' }], next_offset: null },
         })
       }
       if (params.arguments.card_id === '77') {

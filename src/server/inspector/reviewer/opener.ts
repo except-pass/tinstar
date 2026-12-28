@@ -486,6 +486,7 @@ const RUN_VIEW_JSON_FIELDS_NO_ATTEMPT = 'conclusion,createdAt,databaseId,display
 const RUN_VIEW_JSON_FIELDS = `attempt,${RUN_VIEW_JSON_FIELDS_NO_ATTEMPT}`
 const RUN_LIST_JSON_FIELDS_NO_ATTEMPT = 'conclusion,createdAt,databaseId,displayTitle,event,headBranch,headSha,name,startedAt,status,url,workflowName'
 const RUN_LIST_JSON_FIELDS = `attempt,${RUN_LIST_JSON_FIELDS_NO_ATTEMPT}`
+const MAX_LINKED_SEARCH_PAGES = 100
 const MAX_CONTRACT_PAGES = 200
 const CONTRACT_PAGE_LIMIT = 10
 
@@ -497,7 +498,7 @@ function isUnknownAttemptFieldError(error: unknown): boolean {
       parts.push(String(stderr))
     }
   }
-  return /Unknown JSON fields?:[^\n]*\battempt\b/i.test(parts.join('\n'))
+  return /^Unknown JSON field: (?:attempt|"attempt")$/m.test(parts.join('\n'))
 }
 
 export type McpReadToolCall = (
@@ -583,19 +584,21 @@ export function createMcpJiraReader(
 ): JiraCardReader {
   return async cardKey => {
     let cardId = options?.resolveKnownId?.(cardKey)
-    if (!cardId) {
+    let offset = 0
+    for (let page = 0; !cardId && page < MAX_LINKED_SEARCH_PAGES; page++) {
       const searchInner = await callTool('search_work', {
         history: true,
         query: cardKey,
         limit: 20,
+        offset,
       }) as {
         outcome?: string
         message?: string
+        next_offset?: number | null
         records?: Array<{
           card?: {
             id?: string
-            key?: string
-            source?: { displayKey?: string; source?: { displayKey?: string } }
+            source?: { source?: { displayKey?: string } }
           }
         }>
       } | null
@@ -606,15 +609,13 @@ export function createMcpJiraReader(
           ...(typeof searchInner.message === 'string' ? { message: searchInner.message } : {}),
         }
       }
-      const matched = searchInner?.records?.find(r =>
-        r.card?.source?.source?.displayKey === cardKey
-        || r.card?.key === cardKey
-        || r.card?.source?.displayKey === cardKey,
-      )
-      cardId = matched?.card?.id
-      if (!cardId) return null
+      cardId = searchInner?.records?.find(r => r.card?.source?.source?.displayKey === cardKey)?.card?.id
+      const next = searchInner?.next_offset
+      if (typeof next !== 'number' || next <= offset) break
+      offset = next
     }
-    return readMcpCardWithContract(callTool, cardId, true)
+    if (!cardId) return null
+    return await callTool('get_work', { card_id: cardId, details: true }) as RawWorkCardRecord | null
   }
 }
 

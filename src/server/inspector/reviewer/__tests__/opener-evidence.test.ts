@@ -6472,6 +6472,23 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     expect(noRawInContradiction.findings[0]?.note).not.toContain(rawAccountB)
   })
 
+  it.each([
+    'Unknown JSON fields: attempt',
+    'unknown JSON field: attempt',
+    'Unknown JSON field: name, attempt',
+    'Unknown JSON field: attempt failed',
+  ])('propagates unrelated GitHub errors without retrying: %s', async message => {
+    const error = new Error(message)
+    const calls: string[] = []
+    const execCmd = async (_file: string, args: string[]) => {
+      if (args[0] === 'run') calls.push(args[1])
+      throw error
+    }
+    await expect(createDefaultCommitRunsReader(execCmd)('org/repo', 'a'.repeat(40))).rejects.toBe(error)
+    await expect(createDefaultRunReader(execCmd)('org/repo', '123')).rejects.toBe(error)
+    expect(calls).toEqual(['list', 'view'])
+  })
+
   it('reads commit runs and run details with both an older CLI refusing attempt and a current CLI, never defaulting unknown attempt to 1', async () => {
     const sha = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2'
     const packet = makePacket({ card_key: 'DEMO-901' })
@@ -6565,7 +6582,7 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
       if (args[0] === 'run' && (args[1] === 'list' || args[1] === 'view')) {
         const jsonFields = args[args.indexOf('--json') + 1] ?? ''
         if (jsonFields.split(',').includes('attempt')) {
-          throw new Error('Unknown JSON field: "attempt"')
+          throw new Error('Unknown JSON field: attempt')
         }
         if (args[1] === 'list') {
           return {

@@ -149,10 +149,7 @@ function createReadOnlyJiraReader(
     const cached = preloadedByKey.get(cardKey) ?? (existsSync(cachedPath)
       ? JSON.parse(readFileSync(cachedPath, 'utf8')) as RawWorkCardRecord
       : null)
-    if (cached) {
-      await loadExportedContract(cached, mcpToolPath).catch(() => undefined)
-      return cached
-    }
+    if (cached) return cached
 
     return mcpReader ? mcpReader(cardKey) : null
   }
