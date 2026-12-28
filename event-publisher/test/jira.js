@@ -19,6 +19,8 @@ import { auditCaller, jiraConfig, jiraOwnerInbox, matchesDependencyTarget } from
 import { loadOwnerRouting, normalizeActorTarget, resolveOwnerRoute } from '../ownerRouting.js'
 import { deliverMessage, deliveryRequestId } from '../subscriber.js'
 
+const attachmentA = 'Attached report.pdf (120 bytes) via Tin Star (Group A) [Jira attachment 123]'
+const attachmentB = 'Attached notes.pdf (80 bytes) via Tin Star (Group B) [Jira attachment 124]'
 const cli = fileURLToPath(new URL('../events', import.meta.url))
 const exec = promisify(execFile)
 let webhook
@@ -795,10 +797,12 @@ test('owner routing supports defaultHome, actor normalization, and config valida
 
   equal(auditCaller('Looks good.\n\nRecorded via Tin Star (Group A)'), 'Group A')
   equal(auditCaller('Submit for Review via Tin Star (Group A)\nEvidence: link'), 'Group A')
-  const attachment = 'Attached report.pdf (120 bytes) via Tin Star (Group A) [Jira attachment 123]'
-  equal(auditCaller(attachment + '\nReport details'), 'Group A')
-  equal(auditCaller('Report details\n' + attachment), 'Group A')
-  equal(auditCaller('> ' + attachment), null)
+  equal(auditCaller(attachmentA + '\nReport details'), 'Group A')
+  equal(auditCaller(attachmentB + '\n\n' + attachmentA), 'Group B')
+  equal(auditCaller(attachmentA + '\n\n' + attachmentB), 'Group A')
+  equal(auditCaller('\n' + attachmentB + '\n\nRecorded via Tin Star (Group A)'), 'Group B')
+  equal(auditCaller('Report details\n' + attachmentA), null)
+  equal(auditCaller('> ' + attachmentA), null)
   equal(auditCaller('Attached report.pdf (120 bytes) via Tin Star (Group A) something else'), null)
   equal(auditCaller('> Quoted\n> Recorded via Tin Star (Group A)'), null)
 })
@@ -1130,8 +1134,8 @@ test('suppressSelfComments skips self-echo comments while Waiting For highlights
     issue: issueIn('In Progress'),
     changelog: { id: '8105', items: [{ fieldId: 'status', fromString: 'Waiting For', toString: 'In Progress' }] },
   }), { url })).status, 204)
-  equal((await commentPost('self-attachment', '8107', 'In Progress', 'Attached report.pdf (120 bytes) via Tin Star (Group A) [Jira attachment 123]')).status, 204)
-  equal((await commentPost('other-attachment', '8108', 'In Progress', 'Attached notes.pdf (80 bytes) via Tin Star (Group B) [Jira attachment 124]')).status, 204)
+  equal((await commentPost('self-attachment', '8107', 'In Progress', attachmentA)).status, 204)
+  equal((await commentPost('other-attachment', '8108', 'In Progress', attachmentB + '\n\n' + attachmentA)).status, 204)
   await publisher.stop()
 
   await writeFile(configPath, JSON.stringify({ jira: { ...jira, dependencyNotices: false, suppressSelfComments: false } }))
