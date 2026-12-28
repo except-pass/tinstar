@@ -106,7 +106,8 @@ export async function importedCard() {
     if (!load) return null
     const summary = await importVerdicts(folder, store)
     const saved = store.latestVerdict('DEMO-51')
-    if (saved) seedAutomaticResult(store, packet, saved)
+    // Keep a missing plan missing instead of seeding the card's own plan as the result.
+    if (saved) seedAutomaticResult(store, packet, { ...saved, plan: saved.plan ?? [] })
     return summary
   }
 

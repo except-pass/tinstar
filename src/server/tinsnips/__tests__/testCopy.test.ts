@@ -116,7 +116,7 @@ it('shows the banner and reads only the listed cards', async () => {
     if (action === 'comment') return Response.json({ startAt: 0, total: 0, comments: [] })
     if (action) return Response.json({ startAt: 0, total: 0, values: [] })
     return Response.json({ id: number, key: 'DEMO-' + number, properties: {}, fields: { project: { id: '10001' }, issuetype: { id: '10100' },
-      summary: 'TEST CARD ' + number, status: { name: number === '202' ? 'Done' : 'Ready for Review' }, description: 'Sample', issuelinks: [],
+      summary: 'TEST CARD ' + number, status: { name: number === '202' ? 'Done' : 'Ready for Review' }, description: 'Acceptance criteria:\n- Keep export jobs idempotent', issuelinks: [],
       attachment: [], assignee: null, updated: at, duedate: null, customfield_1: { value: 'Demo' }, customfield_2: null, customfield_3: null,
       customfield_4: null, customfield_5: null } })
   }) as typeof fetch
@@ -125,8 +125,10 @@ it('shows the banner and reads only the listed cards', async () => {
   const listed = await copyOpen.source.listReviewCards()
   const pkt201 = await copyOpen.source.readPacket(listed.targets.find(t => t.key === 'DEMO-201')!)
   const initStore = new TinsnipsStore(tinsnipsStorePath(root))
-  const v201 = { ...fixture.cards[0]!.verdict!, packet_version: pkt201.packet_version, review_cycle_id: pkt201.review_cycle_id,
-    plan: fixture.cards[0]!.packet.plan, findings: fixture.cards[0]!.packet.findings }
+  const sample = fixture.cards[1]!
+  const v201 = { ...sample.verdict!, packet_version: pkt201.packet_version, review_cycle_id: pkt201.review_cycle_id,
+    plan: pkt201.plan, findings: sample.packet.findings,
+    opened_evidence: sample.packet.evidence.map(item => ({ ...item, build_revision: pkt201.build.revision })) }
   seedAutomaticResult(initStore, pkt201, v201)
   initStore.close()
   asked.clear()
