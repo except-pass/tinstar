@@ -180,7 +180,7 @@ export const reviewRecommendationSchema = z.object({
   eligible: z.boolean(),
   blockers: z.array(nonEmptyText),
   remaining_question: nullableText,
-  intent: nonEmptyText,
+  intent: z.string().trim().min(1),
   unmet_criterion_ids: z.array(shortLabel),
 }).passthrough().superRefine((value, ctx) => {
   if (value.eligible && value.destination === null) {

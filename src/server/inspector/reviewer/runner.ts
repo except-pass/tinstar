@@ -318,7 +318,7 @@ export function buildReviewerPrompt(context: ReviewerPacketContext, nonce = 'ins
     '11. Each finding has follow_up_card and follow_up_status: if a fault, gap, or open point for that criterion was moved, split, or tracked in another card, set follow_up_card to that card key and set follow_up_status to what the opened follow-up card shows about this fault ("unfixed", "reported_fixed", or "unclear"; use "unclear" if the follow-up card was not opened or could not be read); otherwise set both to null. If all failures are tracked on cards opened in this run and still "unfixed", keep the failures and propose gathering to wait for those cards. Return any separate untracked failure. If a follow-up shows "reported_fixed", "unclear", or was not opened, ask for independent proof of the fix or to open the card instead (proposed_action="gathering", question_for="worker").',
     '12. Ask ONLY for proof that could actually change your proposal: never request nice-to-have checks, older history, extra records that would not alter the decision, or the original/raw copy of an artifact, PR, CI run, linked card, or picture whose result is already confirmed in opened Inspector evidence. Keep open_question and key_question to at most one question in one plain sentence of at most 25 words, with no criterion or comment numbers; put details in per-criterion notes, and when several things are missing ask for the most decisive one and add "and N more, see the notes". Do not treat background facts as failed criteria. If a later comment by the same worker only corrects or narrows what was tested, verify whether the opened independent proof still covers the full criteria; if you reject or hold because of a comment, name the comment and what in it matters in the notes.',
     '13. For the owner, extract problem (what was wrong for the user) and asked_for (what was requested). For each, select one plain sentence of at most 200 characters verbatim from the card title, description or recorded owner words, and give its exact supporting quote containing that sentence. Use null when the card does not say it. Never use reviewer instructions, worker comments, or proof as sources.',
-    '14. Provide topic (2 to 4 plain words naming the outcome area; prefer one of the existing topic names listed below when it fits), line (one plain sentence of at most 20 words saying what is now true for the user), and card_kind ("visual" for a visible UI change needing owner eyes, "hard" for a complex backend change needing a walkthrough, or "simple" for a routine verified fix).',
+    '14. Provide topic (2 to 4 plain words naming the outcome area; prefer one of the existing topic names listed below when it fits), line (plain sentences saying what is now true for the user, aiming for about 20 words), and card_kind ("visual" for a visible UI change needing owner eyes, "hard" for a complex backend change needing a walkthrough, or "simple" for a routine verified fix).',
     '15. Output valid JSON matching the schema only.',
     ...(context.existingTopics?.length ? ['', `Existing topic names (prefer an existing name if it fits): ${JSON.stringify(context.existingTopics)}`] : []),
     '',
@@ -2408,9 +2408,7 @@ export async function reviewSinglePacket(
   }
   const normalizeLine = (value: unknown) => {
     const clean = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : ''
-    if (!clean) return undefined
-    // Never slice or guess over-limit lines; preserve full text so callers can re-ask or fail.
-    return clean.slice(0, 400)
+    return clean || undefined
   }
   const topicText = normalizeTopic((draft as { topic?: unknown }).topic, context.existingTopics)
   const lineText = normalizeLine((draft as { line?: unknown }).line)

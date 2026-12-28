@@ -263,7 +263,7 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
       destination,
       ownerQuestion: null,
       openText: verdictExt.placement.doubt ?? null,
-      reason: oneSentence(verdict?.recommendation.intent, packet.card_title),
+      reason: verdict.recommendation.intent,
       secondLookRemark: null,
       followUp: null,
     }
@@ -470,7 +470,6 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
   // Point 8: never guess topic, line, or card_kind; missing fields fail instead of defaulting.
   const topic = verdictExt.topic?.trim()
   const rawLine = verdictExt.line?.replace(/\s+/g, ' ').trim() ?? ''
-  const lineWords = rawLine.split(' ').filter(Boolean).length
   const proved = inspectorProvedAll(packet, verdict, null, secondLook)
   if (
     verdict.recommendation.action !== 'accept'
@@ -479,7 +478,6 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
     || !proved
     || !topic
     || !rawLine
-    || lineWords > 20
     || Boolean(verdictExt.doubt)
     || Boolean(verdictExt.open_question)
     || Boolean(verdict.recommendation.remaining_question)
