@@ -699,7 +699,7 @@ describe('optional Snip feedback', () => {
     } finally { await srv.close() }
   }, 15000)
 
-  it('advances while a rating is in flight and sends the departing draft only to its original card', async () => {
+  it.each([false, true])('advances before feedback settles and keeps the draft on its original card (remake %s)', async remake => {
     const srv = await startRealServer({ singleKeys: ['DEMO-201', 'DEMO-202'] })
     const release = deferred<void>()
     try {
@@ -710,14 +710,19 @@ describe('optional Snip feedback', () => {
       await openCard('DEMO-201')
       fireEvent.click(button('Thumbs down'))
       fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Compare both screens' } })
-      fireEvent.click(button('Accept card'))
+      if (remake) fireEvent.click(button('Remake Snip'))
+      const accept = button('Accept card')
+      const start = performance.now()
+      fireEvent.click(accept)
       await screen.findByRole('heading', { name: /DEMO-202/ })
+      console.info('Next card (ms)', { remake, elapsed: performance.now() - start })
       expect(button('Thumbs down')).toHaveAttribute('aria-pressed', 'false')
       expect(records(srv.store)).toHaveLength(0)
       release.resolve()
       await waitFor(() => expect(records(srv.store)).toMatchObject([
         { card_key: 'DEMO-201', kind: 'rating' },
         { card_key: 'DEMO-201', kind: 'text', payload: '{"text":"Compare both screens"}' },
+        ...(remake ? [{ card_key: 'DEMO-201', kind: 'remake' }] : []),
       ]))
       expect(button('Thumbs down')).toHaveAttribute('aria-pressed', 'false')
     } finally { release.resolve(); await srv.close() }

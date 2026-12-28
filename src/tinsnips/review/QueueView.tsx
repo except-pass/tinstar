@@ -149,6 +149,7 @@ export function QueueView({
           <ProtoIcon id="logo" />
           TinSnips
         </div>
+        <a className="mint" href={answer.sample ? '?scope=isolated&quality' : '?quality'}>Snip quality</a>
       </header>
       {feedbackQueue && <VoiceInbox queue={feedbackQueue} />}
       <h1>Review queue</h1>

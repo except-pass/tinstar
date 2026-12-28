@@ -64,8 +64,12 @@ export class FeedbackQueue {
       })
     }
     read()
+    const timer = window.setInterval(() => {
+      if (this.view(subject).remake?.state === 'requested' && !document.hidden) read()
+    }, 10000)
     window.addEventListener('online', read)
     return () => {
+      window.clearInterval(timer)
       controller.abort()
       this.listeners.delete(notify)
       window.removeEventListener('online', read)

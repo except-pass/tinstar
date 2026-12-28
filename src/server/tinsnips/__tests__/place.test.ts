@@ -1300,3 +1300,68 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
     }
   })
 })
+
+it('finishes only the named remake after review, without touching either card or its decision', async () => {
+  const env = await setupPlaceEnv([])
+  try {
+    const feedback = (subject: unknown, events: unknown[] = []) => env.ownerCall('feedback', { scope: 'live', subject, events })
+    const original = (key: string) => ({ type: 'summary', version: {
+      card_key: key, review_cycle_id: 'cycle', packet_version: 'revision', result_version: 'first', text: 'Before', clip_sha256: null,
+    } })
+    const a = original('DEMO-1')
+    const b = original('DEMO-2')
+    const request = (event_id: string) => ({ kind: 'remake', event_id, payload: { state: 'requested' } })
+    const rating = (value: string) => ({ kind: 'rating', event_id: value, payload: { value } })
+    const result = { card_key: 'DEMO-1', place: 'individual', remake_request_id: 'first', line: 'After' }
+    const saved = await feedback(a, [rating('down'), { event_id: 'text', kind: 'text', payload: { text: 'Simplify' } },
+      request('first'), request('first'), request('duplicate')])
+    expect(saved.json.data.remake.state).toBe('requested')
+    await feedback(b, [request('second')])
+    expect((await env.placeCall({ ...result, card_key: 'DEMO-2' })).status).toBe(409)
+    expect((await env.placeCall(result, { token: null })).status).not.toBe(200)
+    const ready = await env.placeCall(result)
+    expect(ready.json.data.state).toBe('ready')
+    expect((await env.placeCall(result)).json.data).toEqual(ready.json.data)
+    expect((await feedback(b)).json.data.remake.state).toBe('requested')
+    const child = (await feedback(a)).json.data.remake.subject
+    expect(child.version).toMatchObject({ text: 'After', packet_version: 'revision' })
+    await feedback(child, [rating('up')])
+    expect((await feedback(child)).json.data.rating).toBe('up')
+    expect((await feedback(a)).json.data.rating).toBe('down')
+    await env.placeCall({ ...result, card_key: 'DEMO-2', remake_request_id: 'second', remake_failure: 'Missing recording' })
+    expect((await feedback(b)).json.data.remake).toMatchObject({ state: 'failed', reason: 'Missing recording' })
+    const events = env.liveStore.db.prepare("SELECT payload FROM snip_feedback_events WHERE kind='remake' ORDER BY seq").all()
+    expect(events).toHaveLength(4)
+    expect(JSON.parse(String(events[0]!.payload))).toMatchObject({ feedback_seq: 2, request_id: 'first' })
+    expect(env.liveStore.placedCardKeys()).toHaveLength(0)
+    expect(env.liveStore.db.prepare('SELECT * FROM operations').all()).toHaveLength(0)
+    expect(env.readPackets).toEqual([])
+    expect((await env.ownerCall('quality?type=summary')).json.data).toMatchObject({ generated: 3, rated: 2, up: 1 })
+  } finally { await env.close() }
+})
+
+it('serves the archived remake even after the supplied clip changes', async () => {
+  const env = await setupPlaceEnv([])
+  try {
+    const version = { card_key: 'DEMO', review_cycle_id: 'one', packet_version: 'rev',
+      result_version: 'first', text: 'Original', clip_sha256: null }
+    const subject = { type: 'summary', version }
+    await env.ownerCall('feedback', { scope: 'live', subject,
+      events: [{ kind: 'remake', event_id: 'video', payload: { state: 'requested' } }] })
+    mkdirSync(join(env.root, 'prepared-clips'), { recursive: true })
+    const path = join(env.root, 'prepared-clips', 'video.mp4')
+    await writeFile(path, 'original bytes')
+    const result = await env.placeCall({ card_key: 'DEMO', place: 'individual', line: 'Updated',
+      remake_request_id: 'video', remake_clip: true })
+    expect(result.status).toBe(200)
+    await writeFile(path, 'new bytes')
+    const state = await env.ownerCall('feedback', { scope: 'live', subject, events: [] })
+    const hash = state.json.data.remake.subject.version.clip_sha256
+    const response = await fetch(env.base + 'media/' + hash + '/remake-0', {
+      headers: { 'Tailscale-User-Login': 'owner', 'X-Forwarded-For': '100.64.0.1', Range: 'bytes=0-7' },
+    })
+    expect(response.status).toBe(206)
+    expect(await response.text()).toBe('original')
+    expect((await env.ownerCall('quality')).json.data).toMatchObject({ generated: 1, shown: 0, rated: 0 })
+  } finally { await env.close() }
+})

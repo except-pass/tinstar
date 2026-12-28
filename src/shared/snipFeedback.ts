@@ -31,7 +31,13 @@ export const feedbackSubject = z.discriminatedUnion('type', [
   z.object({ type: z.literal('group'), topic: z.string(), members: z.array(version).min(1) }),
 ])
 const transcript = z.object({ text: z.string().trim().min(1), state: z.literal('confirmed'), job_id: z.string().min(1), model: z.literal(voiceModel) })
+export const remakeState = z.object({
+  state: z.enum(['requested', 'ready', 'failed']),
+  reason: z.string().optional(),
+  subject: feedbackSubject.optional(),
+})
 export const feedbackEvent = z.discriminatedUnion('kind', [
+  z.object({ event_id: z.string().regex(/^[a-zA-Z0-9_-]+$/), kind: z.literal('remake'), payload: z.object({ state: z.literal('requested') }) }),
   z.object({ event_id: z.string().min(1), kind: z.literal('transcript'), payload: transcript }),
   z.object({ event_id: z.string().min(1), kind: z.literal('rating'), payload: z.object({ value: rating }) }),
   z.object({ event_id: z.string().min(1), kind: z.literal('categories'), payload: z.object({ ids: categories, taxonomy: z.literal(1) }) }),
@@ -43,7 +49,7 @@ export const feedbackRequest = z.object({
   events: z.array(feedbackEvent),
 })
 export const feedbackState = z.object({
-  seq: z.number(), rating, ids: z.array(z.string()), text: z.string(), transcript: transcript.optional(),
+  remake: remakeState.optional(), seq: z.number(), rating, ids: z.array(z.string()), text: z.string(), transcript: transcript.optional(),
 })
 export type FeedbackSubject = z.infer<typeof feedbackSubject>
 export type FeedbackEvent = z.infer<typeof feedbackEvent>
@@ -54,6 +60,7 @@ export const emptyFeedback: FeedbackState = { seq: 0, rating: null, ids: [], tex
 
 export function applyFeedback(state: FeedbackState, event: FeedbackChange): FeedbackState {
   switch (event.kind) {
+    case 'remake': return { ...state, remake: event.payload }
     case 'rating': return { ...state, rating: event.payload.value }
     case 'categories': return { ...state, ids: event.payload.ids }
     case 'text': return { ...state, text: event.payload.text }

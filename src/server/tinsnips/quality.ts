@@ -1,0 +1,115 @@
+import { createRequire } from 'node:module'
+import { join } from 'node:path'
+import type { DatabaseSync as Database } from 'node:sqlite'
+import { feedbackCategories, type FeedbackSubject } from '../../shared/snipFeedback'
+
+const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
+type Kind = FeedbackSubject['type']
+type Attempt = {
+  version: string; at: string; card: string; eligible: boolean; omissions: string[]
+  assets: { role: string }[]
+  payload: { revision?: string; template?: string; model?: string; final?: unknown; messages?: unknown; system?: unknown; tools?: unknown }
+}
+type Version = {
+  id: string; type: Kind; at: string; shown: boolean; parent?: string
+  rating?: 'up' | 'down' | null; reasons: string[]; attempt?: Attempt
+}
+
+function attempts(root?: string): Attempt[] | null {
+  if (!root) return null
+  try {
+    const db = new DatabaseSync(join(root, 'tinsnips', 'corpus.sqlite'), { readOnly: true })
+    try {
+      return db.prepare("SELECT payload FROM records WHERE kind='attempt' ORDER BY rowid").all()
+        .map(row => JSON.parse(String(row.payload))).filter(r => r.outcome === 'success')
+    } finally { db.close() }
+  } catch { return null } // The generation store can be installed independently.
+}
+
+export function qualityRows(db: Database, root?: string) {
+  const versions = new Map<string, Version>()
+  for (const row of db.prepare("SELECT id,json_extract(subject,'$.type') AS type,created,shown,parent FROM snip_versions").all()) {
+    const id = String(row.id)
+    versions.set(id, { id, type: row.type as Kind, at: String(row.created), shown: !!row.shown,
+      parent: row.parent ? String(row.parent) : undefined, reasons: [] })
+  }
+  // A rating predating display tracking is also proof of display.
+  for (const row of db.prepare(`SELECT subject_id,subject_type,at,kind,payload FROM snip_feedback_events
+    WHERE seq IN (SELECT MAX(seq) FROM snip_feedback_events WHERE kind IN ('rating','categories')
+      GROUP BY feedback_id,kind) ORDER BY seq`).all()) {
+    const id = String(row.subject_id)
+    const item: Version = versions.get(id) ?? { id, type: row.subject_type as Kind, at: String(row.at), shown: true, reasons: [] }
+    const value = JSON.parse(String(row.payload))
+    if (row.kind === 'rating') item.rating = value.value
+    else item.reasons = [...new Set<string>(value.ids)].filter(key => Object.hasOwn(feedbackCategories, key))
+    versions.set(id, item)
+  }
+  const corpus = attempts(root)
+  for (const attempt of corpus ?? []) {
+    const id = attempt.version
+    if (!id || id === 'unknown') continue
+    const item: Version = versions.get(id) ?? { id, type: attempt.assets.some(a => a.role === 'clip') ? 'snip' : 'summary',
+      shown: false, reasons: [], at: attempt.at }
+    item.at = attempt.at
+    item.attempt = attempt
+    versions.set(id, item)
+  }
+  return { versions, corpus }
+}
+
+type Data = ReturnType<typeof qualityRows>
+const day = 86400000
+function weekOf(at: string) {
+  const date = new Date(at)
+  date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7)
+  return date.toISOString().slice(0, 10)
+}
+
+function sameInputs(a: Attempt, b: Attempt) {
+  const inputs = ({ payload: p }: Attempt) => JSON.stringify([p.system, p.tools, p.messages])
+  return inputs(a) === inputs(b)
+}
+
+export function quality({ versions, corpus }: Data, query: URLSearchParams, now = Date.now()) {
+  const days = Number(query.get('days') ?? 30)
+  const since = days > 0 ? now - days * day : 0
+  const kind = query.get('type') ?? 'snip'
+  const model = query.get('model')
+  const template = query.get('template')
+  const matches = (a?: Attempt) => (!model || a?.payload.model === model) && (!template || a?.payload.template === template)
+  const within = (at: string) => Date.parse(at) >= since && Date.parse(at) <= now
+  const all = [...versions.values()].filter(v => v.type === kind)
+  const options = (field: 'model' | 'template') => [...new Set(all.map(v => v.attempt?.payload[field])
+    .filter((x): x is string => typeof x === 'string' && !!x))].sort()
+  const selected = all.filter(v => within(v.at) && matches(v.attempt))
+  const weeks = new Map<string, { week: string; rated: number; up: number }>()
+  const counts = new Map<string, number>()
+  let rated = 0, up = 0, pairs = 0
+  for (const v of selected) {
+    if (!v.rating) continue
+    rated++
+    const week = weekOf(v.at)
+    const point = weeks.get(week) ?? { week, rated: 0, up: 0 }
+    point.rated++
+    if (v.rating === 'up') {
+      up++
+      point.up++
+      const before = v.parent && versions.get(v.parent)
+      const a = before && before.rating === 'down' && before.attempt
+      const b = v.attempt
+      if (a && a.eligible && b?.eligible && a.card === b.card && a.payload.revision &&
+          a.payload.revision === b.payload.revision && sameInputs(a, b)
+          && JSON.stringify(a.payload.final) !== JSON.stringify(b.payload.final)) pairs++
+    } else for (const reason of v.reasons) counts.set(reason, (counts.get(reason) ?? 0) + 1)
+    weeks.set(week, point)
+  }
+  const dataset = !corpus || kind === 'group' ? null : {
+    examples: corpus.filter(a => a.eligible && matches(a) && within(a.at) &&
+      (versions.get(a.version)?.type ?? (a.assets.some(x => x.role === 'clip') ? 'snip' : 'summary')) === kind).length,
+    pairs,
+  }
+  return { models: options('model'), templates: options('template'), generated: selected.length,
+    shown: selected.filter(v => v.shown).length, rated, up, dataset,
+    weeks: [...weeks.values()].sort((a, b) => a.week.localeCompare(b.week)),
+    complaints: [...counts.entries()].sort((a, b) => b[1] - a[1]) }
+}

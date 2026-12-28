@@ -1,7 +1,9 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { stat } from 'node:fs/promises'
+import { copyFile, mkdir, rename, rm, stat } from 'node:fs/promises'
+import { join } from 'node:path'
 
+const sources = new Map<string, string[]>()
 const digests = new Map<string, { stamp: string; value: Promise<string> }>()
 
 async function hashFile(path: string) {
@@ -25,5 +27,29 @@ export async function clipDigest(paths: string[]): Promise<string | null> {
       throw error
     })
   }))
-  return parts.length === 1 ? parts[0]! : createHash('sha256').update(parts.join('')).digest('hex')
+  const digest = parts.length === 1 ? parts[0]! : createHash('sha256').update(parts.join('')).digest('hex')
+  sources.set(digest, paths)
+  return digest
+}
+
+export function archivePath(root: string, hash: string, index: number) {
+  return join(root, 'tinsnips', 'remakes', hash, index + '.mp4')
+}
+
+// Copy only the requested clip. Recheck the copy because prepared media can
+// be replaced in place between display and a later, possibly offline, tap.
+export async function archiveClip(root: string, hash: string, paths = sources.get(hash)) {
+  if (!paths || !/^[a-f0-9]{64}$/.test(hash)) return
+  const folder = join(root, 'tinsnips', 'remakes', hash)
+  await mkdir(folder, { recursive: true, mode: 0o700 })
+  const files = paths.map(() => join(folder, randomUUID()))
+  try {
+    for (const [i, path] of paths.entries()) await copyFile(path, files[i]!)
+    const parts = await Promise.all(files.map(hashFile))
+    const actual = parts.length === 1 ? parts[0] : createHash('sha256').update(parts.join('')).digest('hex')
+    if (actual !== hash) throw new Error('Clip changed')
+    for (const [i, file] of files.entries()) await rename(file, archivePath(root, hash, i))
+  } finally {
+    await Promise.all(files.map(path => rm(path, { force: true })))
+  }
 }

@@ -1,3 +1,4 @@
+import { QualityPage } from './QualityPage'
 import { FeedbackContext } from './Feedback'
 import { FeedbackQueue } from './feedbackQueue'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -183,7 +184,9 @@ function MessageLine({ line, dismiss }: { line: Message; dismiss: (line: Message
 export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const feedback = useMemo(() => new FeedbackQueue(client.sample), [client.sample])
   useEffect(() => feedback.start(), [feedback])
-  return <FeedbackContext.Provider value={feedback}><Review client={client} /></FeedbackContext.Provider>
+  return <FeedbackContext.Provider value={feedback}>{
+    new URLSearchParams(window.location.search).has('quality') ? <QualityPage sample={client.sample} /> : <Review client={client} />
+  }</FeedbackContext.Provider>
 }
 
 function Review({ client }: { client: TinSnipsClient }) {

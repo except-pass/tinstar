@@ -18,20 +18,46 @@ export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events:
   const feedbackId = digest(['owner', subject.type, id])
   db.exec('SAVEPOINT feedback')
   try {
+    const now = new Date().toISOString()
+    const shown = db.prepare(`INSERT INTO snip_versions(id,subject,created,shown) VALUES(?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET shown=excluded.shown WHERE shown IS NULL`)
+    shown.run(id, JSON.stringify(subject), now, now)
+    // Expanding a group also exposes each written line, without rating it.
+    if (subject.type === 'group') for (const version of subject.members) {
+      shown.run(snipVersionId(version), JSON.stringify({ type: 'summary', version }), now, now)
+    }
     const insert = db.prepare(`INSERT INTO snip_feedback_events
       (event_id, feedback_id, at, actor, subject_type, subject_id, card_key, kind, payload, schema_version)
       VALUES (?, ?, ?, 'owner', ?, ?, ?, ?, ?, 1) ON CONFLICT(event_id) DO NOTHING`)
     const append = (eventId: string, kind: string, payload: unknown) =>
       insert.run(eventId, feedbackId, new Date().toISOString(), subject.type, id, card, kind, JSON.stringify(payload))
     if (group && events.length) append('group:' + id, 'group_snapshot', group)
-    for (const event of events) append(event.event_id, event.kind, event.payload)
+    for (const event of events) {
+      if (event.kind !== 'remake') {
+        append(event.event_id, event.kind, event.payload)
+        continue
+      }
+      const last = db.prepare("SELECT payload FROM snip_feedback_events WHERE feedback_id=? AND kind='remake' ORDER BY seq DESC LIMIT 1").get(feedbackId)
+      if (group || (last && JSON.parse(String(last.payload)).state === 'requested')) continue
+      // Freeze the correction at the tap, even if more edits arrive in this batch.
+      const tip = db.prepare('SELECT MAX(seq) AS seq FROM snip_feedback_events WHERE feedback_id=?').get(feedbackId)
+      append(event.event_id, 'remake', { request_id: event.event_id, feedback_seq: tip?.seq ?? 0,
+        state: 'requested', new_subject_id: null })
+    }
 
     const rows = db.prepare(`SELECT seq, kind, payload FROM snip_feedback_events WHERE seq IN (
       SELECT MAX(seq) FROM snip_feedback_events WHERE feedback_id = ?
-      AND kind IN ('rating','categories','text','transcript') GROUP BY kind
+      AND kind IN ('rating','categories','text','transcript','remake') GROUP BY kind
     ) ORDER BY seq`).all(feedbackId)
     let state = emptyFeedback
     for (const row of rows) {
+      if (row.kind === 'remake') {
+        const { state: status, reason, new_subject_id } = JSON.parse(String(row.payload))
+        const child = new_subject_id && db.prepare('SELECT subject FROM snip_versions WHERE id=?').get(new_subject_id)
+        state = { ...state, seq: Number(row.seq), remake: { state: status, reason,
+          subject: child ? JSON.parse(child.subject) : undefined } }
+        continue
+      }
       const event = { kind: row.kind, payload: JSON.parse(String(row.payload)) } as FeedbackChange
       state = applyFeedback({ ...state, seq: Number(row.seq) }, event)
     }

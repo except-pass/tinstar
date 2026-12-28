@@ -1,3 +1,5 @@
+import { apiUrl } from '../../apiClient'
+import { TINSNIPS_API_BASE } from '../../shared/tinsnipsApi'
 import { VoiceFeedback } from './VoiceFeedback'
 import { createContext, useContext, useEffect, useReducer, useState } from 'react'
 import { feedbackCategories, type FeedbackSubject } from '../../shared/snipFeedback'
@@ -25,8 +27,14 @@ function Rating({ queue, subject }: { queue: FeedbackQueue; subject: FeedbackSub
   const [, refresh] = useReducer(n => n + 1, 0)
   useEffect(() => queue.watch(snapshot, refresh), [queue, snapshot])
   const [open, setOpen] = useState(false)
-  const { rating, ids, text, status } = queue.view(snapshot)
+  const { rating, ids, text, status, remake } = queue.view(snapshot)
   const question = snapshot.type === 'group' ? 'Were these summaries helpful?' : 'Was this a good Snip?'
+  const [choosing, choose] = useState(false)
+  function request() {
+    queue.add(snapshot, { kind: 'remake', payload: { state: 'requested' } })
+    choose(false)
+    setOpen(false)
+  }
   function rate(next: 'up' | 'down') {
     if (next === 'down' && rating === next && !open) {
       setOpen(true)
@@ -67,8 +75,46 @@ function Rating({ queue, subject }: { queue: FeedbackQueue; subject: FeedbackSub
             onBlur={queue.flush} />
         </label>
         <VoiceFeedback subject={snapshot} queue={queue} />
-        <button type="button" className="dismiss" onClick={() => setOpen(false)}>Dismiss</button>
+        <div className="voice-actions">
+          {snapshot.type !== 'group' && (!remake || remake.state === 'failed') && (choosing ? <>
+            <small>Spoken feedback is still unconfirmed. Wait and confirm it before tapping Remake Snip again, or continue without it.</small>
+            <button type="button" onClick={() => choose(false)}>Wait</button>
+            <button type="button" onClick={request}>Use current feedback</button>
+          </> : <button type="button" className="snip" onClick={() => {
+            const pending = queue.voice.jobs.some(job => job.action !== 'cancel' && JSON.stringify(job.subject) === JSON.stringify(snapshot))
+            if (pending) choose(true)
+            else request()
+          }}>Remake Snip</button>)}
+          <button type="button" className="dismiss" onClick={() => { choose(false); setOpen(false) }}>Dismiss</button>
+        </div>
       </>}
+      {remake?.state === 'requested' && <small role="status">Remake pending</small>}
+      {remake?.state === 'failed' && <small role="status">Remake failed · {remake.reason}</small>}
+      {remake?.state === 'ready' && remake.subject && <Ready subject={remake.subject} />}
     </div>
   )
+}
+
+export function VersionContent({ subject, count = 1 }: { subject: FeedbackSubject; count?: number }) {
+  if (subject.type === 'group') return null
+  const hash = subject.version.clip_sha256
+  return <>
+    <p style={{ whiteSpace: 'pre-wrap' }}>{subject.version.text}</p>
+    {hash && !count && <small>Original clip unavailable</small>}
+    {hash && Array.from({ length: count }, (_, i) => <video key={i} controls playsInline preload="none"
+      style={{ width: '100%' }} src={apiUrl(TINSNIPS_API_BASE + '/media/' + hash + '/remake-' + i)} />)}
+  </>
+}
+
+function Ready({ subject }: { subject: FeedbackSubject }) {
+  const [show, setShow] = useState(false)
+  return <>
+    <button type="button" className="mint" aria-expanded={show} onClick={() => setShow(!show)}>
+      Remake ready · {show ? 'Hide' : 'View'} new version
+    </button>
+    {show && <div className="remade">
+      <VersionContent subject={subject} />
+      <Feedback subject={subject} />
+    </div>}
+  </>
 }
