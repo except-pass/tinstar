@@ -140,8 +140,8 @@ After reading a finished card and opening its proof, follow the
 and link it to the placement. Then send one JSON request
 to `POST /api/tinsnips/place` from loopback or Tailscale. Use the
 [private MCP installation bearer](reconciliation-mcp.md#start-and-connect).
-The optional `X-Tinstar-Caller` header labels the log entry. Placement
-does not accept the card or authorize owner actions.
+The optional `X-Tinstar-Caller` header labels the log entry. Placing a card
+does not accept it or give the caller permission to act as the owner.
 
 Use the card’s Jira key as `card_key`, the time you read it as `read_at`
 and the intended status after acceptance as `destination`. Choose `place`
@@ -158,10 +158,11 @@ The server’s size limit applies to the whole request body.
 
 The server checks readability, review status and holds before saving a
 placement. A hold blocks placement and the server returns the reason.
-The owner reviews the saved version. Later holds, comments and attachments
-leave that version and its clip unchanged and do not block acceptance.
+The owner decides on the saved version. Later comments, holds and attachments
+leave that version and its clip unchanged and do not block a decision.
 The placement ends when the owner decides, the agent removes it or the card
-leaves Ready for Review. Read the card and proof again before placing a new version.
+leaves Ready for Review. Returning to Ready for Review does not restore the
+placement. Read the card and proof again before placing a new version.
 A new placement supersedes earlier skips and clip requests. If it answers
 a pending manual Snip request, even a `bulk` placement goes to Individual.
 Use the new placement’s `logged_at` for any [prepared media](#prepared-media-and-owner-controls).
@@ -280,14 +281,15 @@ server answers. If the server refuses the login, TinSnips clears the cached
 queue but keeps pending and failed Accepts in the browser.
 Expand **more** to see when the card was last read. The server checks the
 review again before saving a decision and refuses decisions on superseded
-versions. For cards placed by an agent, see [Agent placement](#agent-placement).
+versions.
 
 Live actions default to off. To enable owner decisions, set `tinsnips.liveActions`
-to `true`, list permitted Jira keys in `tinsnips.live_action_cards` and list
-devices that may only read in `tinsnips.no_write_hosts`. An empty host list
-or a failed `tailscale whois` lookup blocks owner writes.
-The live list leaves out cards whose title starts with `TEST CARD` unless their
-key is in `tinsnips.live_action_cards`.
+to `true` and list read-only devices in `tinsnips.no_write_hosts`. An empty
+host list or a failed `tailscale whois` lookup blocks owner writes.
+Only cards with a current [agent placement](#agent-placement) allow live
+decisions. TinSnips ignores the old `tinsnips.live_action_cards` setting.
+Cards whose titles start with `TEST CARD` appear in the live queue only
+while placed.
 
 For a separate test copy, run `npm run tinsnips` with a built client and a
 separate `TINSTAR_CONFIG_HOME`. The pilot listens on loopback port 8454 by
@@ -295,7 +297,7 @@ default. With intake enabled it lists the board at startup and every two
 minutes. Sample cards use a separate scope that the main server leaves empty.
 Only the pilot uses [`tinsnips.test_identity`](../../src/server/tinsnips/config.ts).
 It makes real Jira transitions under the test name without the owner device
-check. Restrict both card lists to test keys and start each title with
+check. Restrict the test identity to test keys and start each title with
 `TEST CARD`.
 
 ## Inspector reviewer CLI

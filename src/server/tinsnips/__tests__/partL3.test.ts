@@ -131,12 +131,12 @@ describe('Part L3 server fixes and R7 test', () => {
   it('R5 & K4: distinguishes OWNER_AUTH_REQUIRED from FORBIDDEN write refusals and starts fresh reading on changed refusal', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
-      tinsnips: { liveActions: true, intake: true, no_write_hosts: ['demo-computer'], live_action_cards: ['DEMO-SL31', 'DEMO-SL32'] },
+      tinsnips: { liveActions: true, intake: true, no_write_hosts: ['demo-computer'] },
     })
     const p1 = makePacket({ card_key: 'DEMO-SL31', card_title: 'Card one', review_cycle_id: 'rc-31', packet_version: 'pkt-31' })
     const p2 = makePacket({ card_key: 'DEMO-SL32', card_title: 'Card two', review_cycle_id: 'rc-32', packet_version: 'pkt-32' })
-    const v1 = makeVerdict(p1)
-    const v2 = makeVerdict(p2)
+    const v1 = { ...makeVerdict(p1), placement: { place: 'bulk' } }
+    const v2 = { ...makeVerdict(p2), placement: { place: 'bulk' } }
     const store = new TinsnipsStore(join(dir, 'live.sqlite'))
     store.completeIntakeResult({ versionKey: intakeVersionKey(p1), packet: p1, verdict: v1, secondLook: makeSecondLook(p1, v1), inspectorTokens: null })
     store.completeIntakeResult({ versionKey: intakeVersionKey(p2), packet: p2, verdict: v2, secondLook: makeSecondLook(p2, v2), inspectorTokens: null })
@@ -277,10 +277,10 @@ describe('Part L3 server fixes and R7 test', () => {
   it('R7: executes exactly one move when a delayed original approve arrives late after a repeat with the same operation ID', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
-      tinsnips: { liveActions: true, intake: true, no_write_hosts: ['demo-computer'], live_action_cards: ['DEMO-R7'] },
+      tinsnips: { liveActions: true, intake: true, no_write_hosts: ['demo-computer'] },
     })
     const pkt = makePacket({ card_key: 'DEMO-R7', card_title: 'Idempotent move card' })
-    const v = makeVerdict(pkt)
+    const v = { ...makeVerdict(pkt), placement: { place: 'bulk' } }
     const store = new TinsnipsStore(join(dir, 'live.sqlite'))
     store.completeIntakeResult({ versionKey: intakeVersionKey(pkt), packet: pkt, verdict: v, secondLook: makeSecondLook(pkt, v), inspectorTokens: null })
 

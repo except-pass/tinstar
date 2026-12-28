@@ -2,7 +2,7 @@ import { createServer } from 'node:http'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { onTestFinished } from 'vitest'
+import { onTestFinished, vi } from 'vitest'
 import { tinsnipsCardOkSchema, tinsnipsQueueOkSchema } from '../../../shared/tinsnipsApi'
 import { INSPECTOR_VERDICT_SCHEMA } from '../../inspector/reviewer/types'
 import { JiraWork } from '../../reconciliation/jiraWork'
@@ -73,7 +73,7 @@ export async function importedCard() {
   const isolated = new TinsnipsStore(join(root, 'isolated.sqlite'))
   const folder = join(root, 'saved')
   await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'] },
-    tinsnips: { liveActions: true, intake: true, live_action_cards: ['DEMO-51'], no_write_hosts: ['demo-computer'], results: folder } }))
+    tinsnips: { liveActions: true, intake: true, no_write_hosts: ['demo-computer'], results: folder } }))
 
   await mkdir(join(folder, 'cards'), { recursive: true })
   /** What Inspector does: read the card over the other route, judge it, and save both as an automatic result. */
@@ -107,7 +107,11 @@ export async function importedCard() {
     const summary = await importVerdicts(folder, store)
     const saved = store.latestVerdict('DEMO-51')
     // Keep a missing plan missing instead of seeding the card's own plan as the result.
-    if (saved) seedAutomaticResult(store, packet, { ...saved, plan: saved.plan ?? [] })
+    if (saved) {
+      seedAutomaticResult(store, packet, { ...saved, plan: saved.plan ?? [] })
+      // Exercise Inspector ranking independently of the placement permission.
+      vi.spyOn(store, 'placedCardKeys').mockReturnValue([packet.card_key])
+    }
     return summary
   }
 

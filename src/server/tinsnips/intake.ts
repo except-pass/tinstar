@@ -144,7 +144,8 @@ export class IntakeWorker {
       const allowed = new Set(cfg.testIdentity.cards)
       return targets.filter(target => allowed.has(target.key))
     }
-    return targets.filter(target => !hiddenTestCard(target.title, target.key, cfg.liveActionCards))
+    const placed = new Set(this.store.placedCardKeys())
+    return targets.filter(target => !hiddenTestCard(target.title, target.key, placed))
   }
 
   /** Accepts targets already listed by the queue reader without polling the board again. */
