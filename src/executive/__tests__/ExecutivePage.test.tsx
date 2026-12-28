@@ -129,6 +129,23 @@ it('submits a rename by stable ID and never offers a label override', async () =
   expect(write).toHaveBeenCalledWith({ op: 'rename', initiativeId: group.id, name: 'Cider' })
 })
 
+it('bypasses a cached first-load failure on one Retry and on manual Refresh', async () => {
+  const reads: boolean[] = []
+  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+    const { refresh } = JSON.parse(String(init.body))
+    reads.push(refresh)
+    if (!refresh) return Response.json({ ok: false, error: { message: 'Board unavailable' } }, { status: 503 })
+    return Response.json({ ok: true, data: { report } })
+  })
+  render(<ExecutiveRoute />)
+  expect(await screen.findByText('Board unavailable')).toBeVisible()
+  click('Retry')
+  expect(await screen.findByRole('button', { name: /Orchard 3 epics/ })).toBeVisible()
+  click('Refresh report')
+  await screen.findByRole('button', { name: 'Refresh report' })
+  expect(reads).toEqual([false, true, true])
+})
+
 it('keeps a complete dated snapshot on transient errors, then retries', async () => {
   const response = () => Response.json({ ok: true, data: { report } })
   const request = vi.fn().mockResolvedValueOnce(response()).mockRejectedValueOnce(new Error()).mockResolvedValueOnce(response())

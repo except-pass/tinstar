@@ -19,7 +19,8 @@ export function ExecutiveRoute() {
   const [active, setActive] = useState<Page>()
   const [catalog, setCatalog] = useState<ViewCatalog>()
   const [presenting, setPresenting] = useState(false)
-  const [loading, setLoading] = useState(true)
+  const [readMode, setReadMode] = useState<'initial' | 'refresh' | 'idle'>('initial')
+  const loading = readMode !== 'idle'
   const [error, setError] = useState('')
 
   function unavailable(message: string) {
@@ -30,11 +31,11 @@ export function ExecutiveRoute() {
   }
 
   useEffect(() => {
-    if (!loading) return
+    if (readMode === 'idle') return
     const controller = new AbortController()
     async function read() {
       try {
-        const result = await loadView(active?.selection, false, !!active, controller.signal)
+        const result = await loadView(active?.selection, false, readMode === 'refresh', controller.signal)
         if (!controller.signal.aborted) {
           setActive(page(result, active?.selection))
           setError('')
@@ -45,12 +46,12 @@ export function ExecutiveRoute() {
         else if (active) setActive({ ...active, report: { ...active.report, stale: true } })
         else setError('Report unavailable. Try refreshing.')
       } finally {
-        if (!controller.signal.aborted) setLoading(false)
+        if (!controller.signal.aborted) setReadMode('idle')
       }
     }
     void read()
     return () => controller.abort()
-  }, [loading, active])
+  }, [readMode, active])
 
   async function inventory() {
     try { setError(''); setCatalog(await request<ViewCatalog>({ action: 'catalog' })) }
@@ -74,7 +75,7 @@ export function ExecutiveRoute() {
     if (response.status === 409) throw new Error('The reporting map changed. Refresh and try again.')
     if (!response.ok) throw new Error('Could not save the reporting map.')
     // The registry response has owner-wide data. Re-resolve the saved selection before rendering.
-    setLoading(true)
+    setReadMode('refresh')
     await inventory()
   }
 
@@ -83,7 +84,7 @@ export function ExecutiveRoute() {
       <a href="?">Overview</a>
       <h1>Executive overview</h1>
       <p role="status">{loading ? 'Reading report…' : error}</p>
-      {!loading && <button onClick={() => setLoading(true)}>Retry</button>}
+      {!loading && <button onClick={() => setReadMode('refresh')}>Retry</button>}
       {!loading && new URL(location.href).searchParams.has('audience') && <p>
         <a href="?view=executive">Open the Executive view</a>
       </p>}
@@ -97,5 +98,5 @@ export function ExecutiveRoute() {
       onScope={(report, _scope, selection, unavailable) => setActive({ report, selection, unavailable })}
       onPresent={setPresenting} />}
     onOpenInventory={() => { setCatalog(undefined); void inventory() }} onRegistryChange={report.ungrouped && catalog && !loading ? write : undefined}
-    onRefresh={loading ? undefined : () => setLoading(true)} />
+    onRefresh={loading ? undefined : () => setReadMode('refresh')} />
 }
