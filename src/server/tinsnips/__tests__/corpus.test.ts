@@ -1,8 +1,7 @@
 import { proposal } from '../qualityReport'
-import { saveFeedback } from '../feedback'
+import { saveFeedback, saveRecording } from '../feedback'
 import { finishRemake } from '../remakes'
 import { quality, qualityRows } from '../quality'
-import { voiceModel } from '../../../shared/snipVoice'
 import { tinsnipsPlaceRequestSchema } from '../../../shared/tinsnipsApi'
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -276,7 +275,9 @@ it('keeps the displayed ID through feedback, remake placement, corpus sweep and 
     { event_id: 'rating', kind: 'rating', payload: { value: 'down' } },
     { event_id: 'reason', kind: 'categories', payload: { taxonomy: 1, ids: ['jargon'] } },
     { event_id: 'comment', kind: 'text', payload: { text: 'Use ordinary words' } },
-    { event_id: 'spoken', kind: 'transcript', payload: { job_id: 'job', state: 'confirmed', text: 'Shorter', model: voiceModel } },
+  ])
+  saveRecording(store.db, original, 'job', 'Sample')
+  saveFeedback(store.db, original, [
     { event_id: 'request', kind: 'remake', payload: { state: 'requested' } },
   ])
   const result = finishRemake(store.db, tinsnipsPlaceRequestSchema.parse({

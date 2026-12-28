@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { FeedbackSubject } from '../../shared/snipFeedback'
-import { voiceBytes, voiceModel } from '../../shared/snipVoice'
+import { voiceBytes } from '../../shared/snipVoice'
 import type { FeedbackQueue } from './feedbackQueue'
 import { Icon } from './icons'
-import type { VoiceJob } from './voiceQueue'
 
 type Props = { queue: FeedbackQueue; subject: FeedbackSubject; onRecording?: (active: boolean) => void }
 
-function Recorder({ queue, subject, onRecording }: Props) {
+export function VoiceFeedback({ queue, subject, onRecording }: Props) {
+  useSyncExternalStore(queue.voice.subscribe, queue.voice.snapshot)
   const session = useRef<{ stop?: () => void; cancel?: () => void } | null>(null)
   const [state, setState] = useState<'asking' | 'recording' | 'idle'>('idle')
   const [error, setError] = useState('')
@@ -77,8 +77,11 @@ function Recorder({ queue, subject, onRecording }: Props) {
     }
   }
 
-  if (!queue.voice.enabled || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') return null
+  if (state === 'idle' && (!queue.voice.enabled || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined')) {
+    return <VoiceWarning queue={queue} />
+  }
   return <div className="voice-actions">
+    <VoiceWarning queue={queue} />
     {error && <small role="status">{error}</small>}
     {state === 'idle' ? <button type="button" onClick={start}><Icon id="microphone" />Speak feedback</button> : <>
       <small role="status">{state === 'asking' ? 'Requesting microphone…' : '🔴 Recording'}</small>
@@ -88,79 +91,8 @@ function Recorder({ queue, subject, onRecording }: Props) {
   </div>
 }
 
-function Pending({ queue, job }: { queue: FeedbackQueue; job: VoiceJob }) {
-  const silent = job.draft !== undefined && !job.draft.trim()
-  async function discard() {
-    if (!await queue.voice.cancel(job) || silent) return
-    queue.add(job.subject, { kind: 'transcript', payload: {
-      job_id: job.id, model: voiceModel, text: '', state: 'deleted', revision: Date.now(),
-    } })
-  }
-  return <div className="voice-actions">
-    <small role="status">{job.failed ? 'Transcription failed. Recording kept until retry succeeds or you delete it.'
-      : silent ? 'No speech detected' : 'Waiting for transcript…'}</small>
-    {job.failed && <button type="button" onClick={() => queue.voice.retry(job)}>Retry</button>}
-    <button type="button" onClick={discard}>{silent ? 'Dismiss' : 'Delete'}</button>
-  </div>
-}
-
-function Transcript({ queue, subject }: Props) {
-  const { transcript, status } = queue.view(subject)
-  if (!transcript || transcript.state === 'deleted') return null
-  function edit(text: string, remove = false) {
-    if (!transcript) return
-    queue.add(subject, { kind: 'transcript', payload: {
-      ...transcript, text, state: remove ? 'deleted' : 'confirmed',
-      revision: Math.max(Date.now(), (transcript.revision ?? 0) + 1),
-    } })
-  }
-  return <div className="voice-actions">
-    <label>Transcript
-      <textarea rows={3} value={transcript.text} onChange={event => edit(event.target.value)} onBlur={queue.flush} />
-    </label>
-    <small role="status">{status || (queue.recentlySaved(subject) ? 'Saved' : '')}</small>
-    <button type="button" onClick={() => edit('', true)}>Delete transcript</button>
-  </div>
-}
-
-function pending(job: VoiceJob) {
-  return job.action !== 'cancel' && (job.draft === undefined ? job.action !== 'ack' : !job.draft.trim())
-}
-
-export function VoiceFeedback({ queue, subject, onRecording }: Props) {
+export function VoiceWarning({ queue }: { queue: FeedbackQueue }) {
   const { voice } = queue
   useSyncExternalStore(voice.subscribe, voice.snapshot)
-  const jobs = voice.jobs.filter(job => pending(job) && JSON.stringify(job.subject) === JSON.stringify(subject))
-  return <>
-    {jobs.length ? jobs.map(job => <Pending key={job.id} queue={queue} job={job} />) :
-      <Recorder subject={subject} queue={queue} onRecording={onRecording} />}
-    {voice.storageError && <small role="alert">Browser storage unavailable. Keep this page open.</small>}
-    <Transcript queue={queue} subject={subject} />
-  </>
-}
-
-// Accepted cards can leave the review list before the transcript arrives.
-export function VoiceInbox({ queue }: { queue: FeedbackQueue }) {
-  const { voice } = queue
-  useSyncExternalStore(voice.subscribe, voice.snapshot)
-  useEffect(queue.watchInbox, [queue])
-  const jobs = voice.jobs.filter(pending)
-  const subjects = [...voice.subjects.values()].filter(subject => {
-    const transcript = queue.view(subject).transcript
-    return transcript && transcript.state !== 'deleted'
-  })
-  const count = jobs.length + subjects.length
-  if (!count) return null
-  const title = (subject: FeedbackSubject) => subject.type === 'group' ? subject.topic : subject.version.card_key
-  return <details className="feedback">
-    <summary>Spoken feedback ({count})</summary>
-    {jobs.map(job => <div key={job.id}>
-      <strong>{title(job.subject)}</strong>
-      <Pending queue={queue} job={job} />
-    </div>)}
-    {subjects.map(subject => <div key={JSON.stringify(subject)}>
-      <strong>{title(subject)}</strong>
-      <Transcript queue={queue} subject={subject} />
-    </div>)}
-  </details>
+  return voice.failed ? <small role="alert">A spoken comment is not saved yet. It is kept and tried again.</small> : null
 }

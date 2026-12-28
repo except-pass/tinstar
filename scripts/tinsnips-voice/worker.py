@@ -54,12 +54,11 @@ def transcribe(samples):
 def publish(job, text):
     (job / "partial").write_text(text, encoding="utf8")
     (job / "partial").replace(job / "ready")
-    (job / "audio").unlink(missing_ok=True)
 
 
 # Only fixed stage codes cross the process boundary. Decoder diagnostics and
 # exception messages can contain private input and must stay out of the journal.
-FAILURES = {10: "model verification", 11: "audio decoding", 12: "inference", 13: "saving draft"}
+FAILURES = {10: "model verification", 11: "audio decoding", 12: "inference", 13: "publishing result"}
 
 
 def run_job(job):
@@ -77,6 +76,7 @@ def run_job(job):
 
 
 def serve():
+    startup = time.time()
     child = current = None
     while True:
         for job in sorted(JOBS.iterdir()):
@@ -90,12 +90,16 @@ def serve():
                 continue
             if not job.is_dir():
                 continue
-            if (job / "ready").exists():
-                # Also remove incomplete duplicate uploads left by a server crash.
-                for path in job.glob("*"):
-                    if path.name not in ("ready", "subject.json"):
-                        path.unlink(missing_ok=True)
-            elif child is None and (job / "audio").exists() and not (job / "failed").exists():
+            if child is None and (job / "audio").exists() and not (job / "ready").exists():
+                # The collector may already have removed ready during cleanup.
+                if job.with_suffix(".closed").exists():
+                    continue
+                try:
+                    failed = (job / "failed").stat().st_mtime
+                    if failed >= startup and time.time() - failed < 600:
+                        continue
+                except FileNotFoundError:
+                    pass
                 current = job
                 child = subprocess.Popen([sys.executable, __file__, str(job)],
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -105,14 +109,14 @@ def serve():
             if not (current / "audio").exists() or timed_out:
                 child.kill()
             if child.poll() is not None:
-                if child.returncode and (current / "audio").exists():
+                if child.returncode and (current / "audio").exists() and not (current / "ready").exists():
                     try:
                         (current / "failed").touch()
                         code = child.returncode
                         reason = FAILURES.get(code, f"signal {-code}" if code < 0 else f"exit {code}")
                         print("Transcription failed:", "timeout" if timed_out else reason, file=sys.stderr)
                     except FileNotFoundError:
-                        pass  # Cancelled concurrently.
+                        pass  # Collected concurrently.
                 child = None
         time.sleep(1)
 

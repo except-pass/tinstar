@@ -1,7 +1,7 @@
 import { LIVE_ACTIONS_OFF_MESSAGE } from '../../shared/tinsnipsApi'
 import { navigateReview } from './links'
 import { SnipTime, waitingStep } from './SnipTime'
-import { VoiceInbox } from './VoiceFeedback'
+import { VoiceWarning } from './VoiceFeedback'
 import { FeedbackContext } from './Feedback'
 import { displayedVersion, Feedback } from './Feedback'
 import { Fragment, useContext, useEffect, useState, type ReactNode } from 'react'
@@ -150,7 +150,7 @@ export function QueueView({
         </div>
         <a onClick={navigateReview} className="mint quality-link" href={answer.sample ? '?scope=isolated&quality' : '?quality'}>Snip quality</a>
       </header>
-      {feedbackQueue && <VoiceInbox queue={feedbackQueue} />}
+      {feedbackQueue && <VoiceWarning queue={feedbackQueue} />}
       <h1>Review queue</h1>
       <p className="dim" id="summary">
         {acceptedCount} of {totalCount} accepted · {savingCount} saving

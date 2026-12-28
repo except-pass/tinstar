@@ -294,7 +294,6 @@ main .rate-summary{color:var(--mint);min-width:44px}
 @keyframes feedback-status{from{opacity:0}to{opacity:1}}
 @media(max-width:360px){.reading .rc .btn{padding:0 4px;font-size:13px}}
 .voice-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
-.voice-actions label{width:100%;margin-top:10px}
 .voice-actions button{padding:0 6px;color:var(--mint)}
 .voice-actions > button:only-child{margin-inline:auto}
 .voice-actions small{margin-right:auto}

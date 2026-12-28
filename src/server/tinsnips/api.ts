@@ -10,7 +10,7 @@ import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { ZodError } from 'zod'
 import { feedbackRequest } from '../../shared/snipFeedback'
-import { recentTranscripts, saveFeedback } from './feedback'
+import { saveFeedback } from './feedback'
 import { ok, fail } from '../api/envelope'
 import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsStepSchema, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsPlaceAnswerSchema, tinsnipsPlaceRequestSchema, tinsnipsQueueQuerySchema, type TinsnipsHold, type TinsnipsMediaDescriptor, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
@@ -327,9 +327,6 @@ export class TinsnipsApi {
       const scopeName = url.searchParams.get('scope') === 'isolated' ? 'isolated' : 'live'
       const feedbackDb = this.actions.scopes[scopeName].store.db
       const corpusRoot = scopeName === 'live' ? this.root ?? getConfigRoot() : undefined
-      if (req.method === 'GET' && route === 'transcripts') {
-        return ok(res, recentTranscripts(feedbackDb), { headers })
-      }
       if (req.method === 'GET' && route === 'quality') {
         return ok(res, quality(qualityRows(feedbackDb, corpusRoot), url.searchParams), { headers })
       }
@@ -344,10 +341,16 @@ export class TinsnipsApi {
         return ok(res, { history, clips }, { headers })
       }
       if (req.method === 'POST' && route === 'feedback') {
-        const { scope, subject, events } = feedbackRequest.parse(JSON.parse(await readBody(req)))
+        const body = JSON.parse(await readBody(req))
+        // Acknowledge edits left in old tabs' queues without saving or echoing them.
+        const hadEvents = Array.isArray(body?.events) && body.events.length > 0
+        if (hadEvents) {
+          body.events = body.events.filter((event: { kind?: string } | null) => event?.kind !== 'transcript')
+        }
+        const { scope, subject, events } = feedbackRequest.parse(body)
         const refused = await this.actions.scopes[scope].refuseWrite(req)
         if (refused && events.length) return fail(res, 'FORBIDDEN', refused, { headers })
-        const state = saveFeedback(this.actions.scopes[scope].store.db, subject, events, !!refused)
+        const state = saveFeedback(this.actions.scopes[scope].store.db, subject, events, !!refused || (hadEvents && !events.length))
         return ok(res, state, { headers })
       }
       const archived = mediaRead && mediaMatch && /^remake-(\d+)$/.exec(mediaMatch[2]!)

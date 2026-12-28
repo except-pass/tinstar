@@ -4,9 +4,9 @@ import { mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/p
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import { saveFeedback } from './feedback'
-import { automaticTranscript, feedbackSubject } from '../../shared/snipFeedback'
-import { voiceBytes, voiceDay, type VoiceResult } from '../../shared/snipVoice'
+import { saveRecording } from './feedback'
+import { feedbackSubject } from '../../shared/snipFeedback'
+import { voiceBytes, voiceDay } from '../../shared/snipVoice'
 import { fail, ok } from '../api/envelope'
 
 type Stores = { live: DatabaseSync; isolated: DatabaseSync }
@@ -15,7 +15,7 @@ function receipt(dir: string) {
   return existsSync(dir + '.closed') && readFileSync(dir + '.closed', 'utf8')
 }
 
-async function closeJob(dir: string, result: 'saved' | 'silent' | 'expired') {
+async function closeJob(dir: string, result: 'saved' | 'silent') {
   const temp = dir + '.' + randomUUID()
   await writeFile(temp, result, { mode: 0o600 })
   await rename(temp, dir + '.closed')
@@ -37,15 +37,22 @@ export async function collectRecordings(root: string, stores: Stores) {
         await rm(dir, { recursive: true, force: true })
         continue
       }
-      if (!existsSync(join(dir, 'ready')) || !existsSync(join(dir, 'subject.json'))) continue
-      const raw = JSON.parse(await readFile(join(dir, 'subject.json'), 'utf8'))
-      if (raw.scope !== 'live' && raw.scope !== 'isolated') continue
-      const subject = feedbackSubject.parse(raw)
+      if (!existsSync(join(dir, 'ready'))) continue
       const text = await readFile(join(dir, 'ready'), 'utf8')
+      if (!text.trim()) {
+        await closeJob(dir, 'silent')
+        continue
+      }
+      const raw = JSON.parse(await readFile(join(dir, 'subject.json'), 'utf8'))
+      if (raw.scope !== 'live' && raw.scope !== 'isolated') throw new Error('Missing recording scope')
+      const subject = feedbackSubject.parse(raw)
       if (receipt(dir)) continue
-      if (text.trim()) saveFeedback(raw.scope === 'live' ? stores.live : stores.isolated, subject, [automaticTranscript(id, text)])
-      await closeJob(dir, text.trim() ? 'saved' : 'silent')
-    } catch { /* Keep unread results for the next pass. Never log private inputs. */ }
+      saveRecording(raw.scope === 'live' ? stores.live : stores.isolated, subject, id, text)
+      await closeJob(dir, 'saved')
+    } catch {
+      // Keep both files for the next pass. Never log private inputs.
+      if (!existsSync(join(dir, 'failed'))) await writeFile(join(dir, 'failed'), '', { mode: 0o600 }).catch(() => {})
+    }
   }
 }
 
@@ -58,19 +65,15 @@ export function watchRecordings(root: string, stores: Stores) {
   void scan()
 }
 
-async function state(dir: string): Promise<VoiceResult> {
-  const result = receipt(dir)
-  if (result === 'saved' || result === 'silent' || result === 'expired') return { state: result }
-  if (existsSync(join(dir, 'ready'))) {
-    const file = join(dir, 'subject.json')
-    if (existsSync(file)) {
-      const { scope } = JSON.parse(await readFile(file, 'utf8'))
-      if (scope === 'live' || scope === 'isolated') return { state: 'waiting' }
-    }
-    return { state: 'ready', text: await readFile(join(dir, 'ready'), 'utf8') }
-  }
-  if (existsSync(join(dir, 'failed'))) return { state: 'failed' }
-  return { state: existsSync(join(dir, 'audio')) ? 'waiting' : 'missing' }
+function published(dir: string) {
+  return existsSync(join(dir, 'audio')) || existsSync(join(dir, 'ready'))
+}
+
+async function failedJobs(base: string) {
+  const jobs = join(base, 'jobs')
+  const entries = await readdir(jobs, { withFileTypes: true }).catch(() => [])
+  return entries.filter(entry => entry.isDirectory() && /^\d{13}-/.test(entry.name) &&
+    existsSync(join(jobs, entry.name, 'failed'))).length
 }
 
 // Match the feedback request budget without charging metadata against audio.
@@ -78,8 +81,8 @@ const maxSubjectBytes = 1_000_000
 
 async function upload(req: IncomingMessage, dir: string) {
   const length = req.headers['x-voice-subject-bytes']
-  const size = length === undefined ? 0 : Number(length)
-  if (length !== undefined && (!Number.isSafeInteger(size) || size < 1)) return 400
+  const size = Number(length)
+  if (!Number.isSafeInteger(size) || size < 1) return 400
   if (size > maxSubjectBytes || Number(req.headers['content-length']) > voiceBytes + size) return 413
 
   // Workers only pick up timestamp-prefixed names. Rename the complete pair
@@ -107,17 +110,15 @@ async function upload(req: IncomingMessage, dir: string) {
     }
     if (offset !== size) return 400
     if (!bytes || !req.complete) return 413
-    if (size) {
-      let parsed
-      try {
-        parsed = feedbackSubject.parse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(subject)))
-      } catch {
-        return 400
-      }
-      const scope = req.headers['x-voice-scope']
-      if (scope !== undefined && scope !== 'live' && scope !== 'isolated') return 400
-      await writeFile(join(temp, 'subject.json'), JSON.stringify({ ...parsed, scope }), { mode: 0o600 })
+    let parsed
+    try {
+      parsed = feedbackSubject.parse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(subject)))
+    } catch {
+      return 400
     }
+    const scope = req.headers['x-voice-scope']
+    if (scope !== 'live' && scope !== 'isolated') return 400
+    await writeFile(join(temp, 'subject.json'), JSON.stringify({ ...parsed, scope }), { mode: 0o600 })
     for (let attempt = 0; ; attempt++) {
       if (receipt(dir)) return
       try {
@@ -126,7 +127,7 @@ async function upload(req: IncomingMessage, dir: string) {
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code
         if (code !== 'ENOTEMPTY' && code !== 'EEXIST') throw error
-        if ((await state(dir)).state !== 'missing') break
+        if (published(dir)) break
         if (attempt) throw error
         for (const entry of await readdir(dir, { withFileTypes: true })) {
           if (entry.isFile() && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(entry.name)) {
@@ -144,32 +145,17 @@ async function upload(req: IncomingMessage, dir: string) {
 export async function voiceFeedback(root: string, route: string, req: IncomingMessage, res: ServerResponse, headers: Record<string, string>) {
   const base = join(root, 'tinsnips-voice')
   const enabled = existsSync(join(base, 'installed'))
-  if (route === 'voice' && req.method === 'GET') return ok(res, { enabled }, { headers })
-  const match = /^voice\/(\d{13}-[a-f0-9-]{36})(?:\/(cancel|retry|ack))?$/.exec(route)
-  if (!match || (req.method !== 'POST' && (req.method !== 'GET' || match[2]))) {
-    return fail(res, 'BAD_REQUEST', 'Invalid recording request', { headers })
-  }
+  if (route === 'voice' && req.method === 'GET') return ok(res, { enabled, failed: await failedJobs(base) }, { headers })
+  const match = /^voice\/(\d{13}-[a-f0-9-]{36})$/.exec(route)
+  if (!match || req.method !== 'POST') return fail(res, 'BAD_REQUEST', 'Invalid recording request', { headers })
   if (!enabled) return fail(res, 'BACKEND_UNAVAILABLE', 'Speech unavailable', { headers })
-  const [, id, action] = match
-  const dir = join(base, 'jobs', id!)
-  const created = Number(id!.slice(0, 13))
+  const dir = join(base, 'jobs', match[1]!)
   try {
-    if (action === 'cancel' || action === 'ack') {
-      // Keep a receipt without audio or text so a delayed POST cannot resurrect audio.
-      await closeJob(dir, 'expired')
-      return ok(res, { state: 'expired' }, { headers })
-    }
-    const prior = await state(dir)
-    if (['ready', 'expired', 'saved', 'silent'].includes(prior.state)) return ok(res, prior, { headers })
-    if (created > Date.now() + 60000) {
-      return ok(res, { state: 'expired' }, { headers })
-    }
-    if (action === 'retry') await rm(join(dir, 'failed'), { force: true })
-    else if (req.method === 'POST' && prior.state === 'missing') {
+    if (!receipt(dir) && !published(dir)) {
       const status = await upload(req, dir)
       if (status) return fail(res, 'BAD_REQUEST', status === 400 ? 'Invalid recording subject' : 'Empty or oversized upload', { headers, status })
     }
-    return ok(res, await state(dir), { headers })
+    return ok(res, { state: receipt(dir) || 'waiting' }, { headers })
   } catch {
     return fail(res, 'BACKEND_UNAVAILABLE', 'Recording unavailable', { headers })
   }

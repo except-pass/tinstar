@@ -2,7 +2,7 @@ import { VoiceQueue } from './voiceQueue'
 import { apiFetch } from '../../apiClient'
 import { TINSNIPS_API_BASE } from '../../shared/tinsnipsApi'
 import {
-  applyFeedback, automaticTranscript, emptyFeedback, feedbackRequest, feedbackState, feedbackSubject,
+  applyFeedback, emptyFeedback, feedbackRequest, feedbackState,
   type FeedbackChange, type FeedbackEvent, type FeedbackState, type FeedbackSubject,
 } from '../../shared/snipFeedback'
 import { newOperationId } from './operationId'
@@ -10,21 +10,11 @@ import { newOperationId } from './operationId'
 export const feedbackTextLimit = 100_000
 const maxBytes = 1_000_000
 const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length
-type Pending = { subject: FeedbackSubject; event?: FeedbackEvent; at: number; storageId: string; onSaved?: () => void }
+type Pending = { subject: FeedbackSubject; event?: FeedbackEvent; at: number; storageId: string }
 type View = FeedbackState & { status: '' | 'Saving…' | 'Error' | 'Feedback too large' }
 
 export class FeedbackQueue {
-  readonly voice = new VoiceQueue({
-    refresh: async subject => {
-      await this.request(subject, [])
-      this.receipt(subject)
-    },
-    collect: (job, saved) => {
-      const event = automaticTranscript(job.id, job.draft!)
-      if (job.draftRevision) event.payload.revision = job.draftRevision
-      this.add(job.subject, event, saved)
-    },
-  })
+  readonly voice = new VoiceQueue()
   private receipts = new Map<string, number>()
 
   recentlySaved(subject: FeedbackSubject) {
@@ -64,15 +54,11 @@ export class FeedbackQueue {
           const parsed = feedbackRequest.safeParse(record)
           if (parsed.success && parsed.data.scope === this.scope) {
             const { subject, events: [event] } = parsed.data
-            if (event?.kind === 'transcript' && !this.fits(subject, [event])) continue
             this.pending.push({ subject, event, at: record.at, storageId: key.slice(this.prefix.length) })
           }
         } catch { /* A corrupt entry must not strand other cards. */ }
       }
     } catch { /* The browser may disallow storage. Still try the network. */ }
-    for (const { subject, event } of this.pending) {
-      if (event?.kind === 'transcript') this.voice.subjects.set(JSON.stringify(subject), subject)
-    }
     this.pending.sort((a, b) => a.at - b.at)
   }
 
@@ -87,44 +73,6 @@ export class FeedbackQueue {
       this.active = false
       window.clearTimeout(this.timer)
       window.removeEventListener('online', this.flush)
-    }
-  }
-
-  watchInbox = () => {
-    let controller: AbortController | undefined
-    const load = async () => {
-      controller?.abort()
-      controller = new AbortController()
-      const { signal } = controller
-      try {
-        const response = await apiFetch(TINSNIPS_API_BASE + '/transcripts?scope=' + this.scope, {
-          headers: { 'X-Tinstar-UI': '1' }, cache: 'no-store', signal,
-        })
-        if (!response.ok) return
-        const rows = (await response.json()).data
-        if (signal.aborted) return
-        const subjects = new Map<string, FeedbackSubject>()
-        for (const row of rows) {
-          const subject = feedbackSubject.parse(row.subject)
-          const key = JSON.stringify(subject)
-          this.remember(key, feedbackState.parse(row.state))
-          subjects.set(key, subject)
-        }
-        for (const { subject, event } of this.pending) {
-          if (event?.kind === 'transcript') subjects.set(JSON.stringify(subject), subject)
-        }
-        for (const { subject, action } of this.voice.jobs) {
-          if (action !== 'cancel' && action !== 'ack') subjects.set(JSON.stringify(subject), subject)
-        }
-        this.voice.subjects = subjects
-        this.notify()
-      } catch { /* Offline. Keep local drafts available. */ }
-    }
-    void load()
-    window.addEventListener('online', load)
-    return () => {
-      controller?.abort()
-      window.removeEventListener('online', load)
     }
   }
 
@@ -172,7 +120,6 @@ export class FeedbackQueue {
   }
 
   private notify() {
-    this.voice.notify()
     this.listeners.forEach(listener => listener())
   }
 
@@ -225,16 +172,13 @@ export class FeedbackQueue {
     try { localStorage.removeItem(this.prefix + item.storageId) } catch { /* Replay is idempotent. */ }
   }
 
-  add(subject: FeedbackSubject, change: FeedbackChange, onSaved?: () => void) {
+  add(subject: FeedbackSubject, change: FeedbackChange) {
     const key = JSON.stringify(subject)
     const rejected = this.rejected.get(key)
     const previous = rejected ?? (this.draft?.subject === subject ? this.draft : undefined)
-    const sameField = previous?.event?.kind === change.kind && (change.kind !== 'transcript' ||
-      (previous.event.kind === 'transcript' && previous.event.payload.job_id === change.payload.job_id))
-    const draft = sameField ? previous : undefined
+    const draft = previous?.event?.kind === change.kind ? previous : undefined
     const id = newOperationId()
-    const event: FeedbackEvent = change.kind === 'transcript' && change.payload.state === 'automatic' && change.payload.revision === undefined
-      ? automaticTranscript(change.payload.job_id, change.payload.text) : { ...change, event_id: id }
+    const event: FeedbackEvent = { ...change, event_id: id }
     if (event.kind === 'text' && draft?.event?.kind === 'text') {
       const edit = draft.event.payload.edit
       event.payload = { text: event.payload.text, edit: {
@@ -246,7 +190,7 @@ export class FeedbackQueue {
     }
     if (rejected && draft === rejected) this.rejected.delete(key)
     if (!this.rejected.has(key)) this.oversized.delete(key)
-    const item: Pending = { subject, storageId: id, event, onSaved, at: draft?.at ?? Math.max(Date.now(), (this.pending.at(-1)?.at ?? 0) + 1) }
+    const item: Pending = { subject, storageId: id, event, at: draft?.at ?? Math.max(Date.now(), (this.pending.at(-1)?.at ?? 0) + 1) }
     if (draft) this.pending[this.pending.indexOf(draft)] = item
     else this.pending.push(item)
     if (this.persist(item)) {
@@ -255,7 +199,7 @@ export class FeedbackQueue {
       if (draft) item.storageId = draft.storageId
     }
     this.notify()
-    if (change.kind === 'text' || (change.kind === 'transcript' && change.payload.state === 'confirmed')) {
+    if (change.kind === 'text') {
       this.draft = item
       window.clearTimeout(this.timer)
       this.timer = window.setTimeout(this.flush, 400)
@@ -294,7 +238,6 @@ export class FeedbackQueue {
       if (events.length) this.receipt(subject)
       for (const item of this.pending.splice(start, count)) {
         this.remove(item)
-        item.onSaved?.()
       }
       this.sending = false
       this.notify()

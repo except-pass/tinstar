@@ -1,11 +1,11 @@
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { automaticTranscript } from '../../../shared/snipFeedback'
+import { spawnSync } from 'node:child_process'
 import { collectRecordings } from '../voiceFeedback'
-import { saveFeedback } from '../feedback'
+import { saveRecording } from '../feedback'
 import { expect, it, vi } from 'vitest'
-import { voiceDay, voiceModel } from '../../../shared/snipVoice'
+import { TinsnipsStore } from '../store'
 import { liveApi } from './liveApi'
 
 const phone = '192.0.2.10'
@@ -16,40 +16,6 @@ const phoneOnly = async (address: string) => {
 }
 const setup = () => liveApi({ whois: phoneOnly, tinsnips: { owner_devices: ['demo-phone'] } })
 
-it('publishes a recording once, retries failures and removes completed or cancelled jobs', async () => {
-  const { root, call } = await setup()
-  const base = join(root, 'tinsnips-voice')
-  expect((await call(phone, 'voice')).data.enabled).toBe(false)
-  await mkdir(join(base, 'jobs'), { recursive: true })
-  await writeFile(join(base, 'installed'), '')
-  const id = Date.now() + '-' + crypto.randomUUID()
-  const route = 'voice/' + id
-  const dir = join(base, 'jobs', id)
-  const audio = join(dir, 'audio')
-  expect(await call(unknown, route, 'blocked')).toMatchObject({ error: { code: 'FORBIDDEN' } })
-  expect((await call(phone, route, 'first')).data.state).toBe('waiting')
-  await call(phone, route, 'second')
-  expect(await readFile(audio, 'utf8')).toBe('"first"')
-  expect((await stat(audio)).mode & 0o777).toBe(0o600)
-  expect((await stat(dir)).mode & 0o777).toBe(0o700)
-  await writeFile(join(dir, 'failed'), '')
-  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + voiceDay + 3600000)
-  try {
-    expect((await call(phone, route)).data.state).toBe('failed')
-    expect(existsSync(audio)).toBe(true)
-  } finally { clock.mockRestore() }
-  expect((await call(phone, route + '/retry', {})).data.state).toBe('waiting')
-  await writeFile(join(dir, 'ready'), '')
-  expect((await call(phone, route)).data).toEqual({ state: 'ready', text: '' })
-  await call(phone, route + '/ack', {})
-  expect(existsSync(dir)).toBe(false)
-  const next = Date.now() + '-' + crypto.randomUUID()
-  await call(phone, 'voice/' + next, 'cancel me')
-  await call(phone, 'voice/' + next + '/cancel', {})
-  expect((await call(phone, 'voice/' + next, 'late')).data.state).toBe('expired')
-  expect(existsSync(join(base, 'jobs', next))).toBe(false)
-})
-
 it('recovers an interrupted legacy upload and publishes one complete retry', async () => {
   const { root, base, call } = await setup()
   const id = Date.now() + '-' + crypto.randomUUID()
@@ -58,7 +24,7 @@ it('recovers an interrupted legacy upload and publishes one complete retry', asy
   await mkdir(dir, { recursive: true })
   await writeFile(join(root, 'tinsnips-voice', 'installed'), '')
   await writeFile(join(dir, crypto.randomUUID()), 'partial recording')
-  expect((await call(phone, route)).data.state).toBe('missing')
+  expect(await call(unknown, route, 'blocked')).toMatchObject({ error: { code: 'FORBIDDEN' } })
 
   const retry = async (card: string) => {
     const subject = JSON.stringify({ type: 'summary', version: {
@@ -68,7 +34,7 @@ it('recovers an interrupted legacy upload and publishes one complete retry', asy
     const response = await fetch(base + route, {
       method: 'POST', body: subject + 'audio-' + card, headers: {
         'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1', 'X-Forwarded-For': phone,
-        'X-Voice-Subject-Bytes': String(Buffer.byteLength(subject)),
+        'X-Voice-Subject-Bytes': String(Buffer.byteLength(subject)), 'X-Voice-Scope': 'live',
       },
     })
     expect((await response.json()).data.state).toBe('waiting')
@@ -116,110 +82,111 @@ it('saves the complete recording on the original version after acceptance withou
   const text = 'x'.repeat(100_001)
   await writeFile(join(dir, 'ready'), text)
   await vi.waitFor(() => expect(existsSync(dir)).toBe(false), { timeout: 5000 })
-  const rows = live.db.prepare("SELECT subject_id, payload FROM snip_feedback_events WHERE kind='transcript'").all()
-  expect(rows).toHaveLength(1)
-  expect(rows[0]?.subject_id).toBe('original')
-  expect(JSON.parse(String(rows[0]?.payload))).toMatchObject({ state: 'automatic', job_id: id, text })
+  const rows = live.db.prepare(`SELECT card_key, subject_id, at, subject, payload FROM snip_feedback_events
+    JOIN snip_versions ON subject_id=id WHERE kind='transcript'`).all()
+  expect(rows.length).toBe(1)
+  const row = rows[0]!
+  expect(row.card_key).toBe(card.card_key)
+  expect(row.subject_id).toBe('original')
+  expect(JSON.parse(String(row.subject)).version).toEqual(subject.version)
+  expect(Date.parse(String(row.at))).toBeGreaterThan(0)
+  const payload = JSON.parse(String(row.payload))
+  expect(payload.state === 'automatic' && payload.job_id === id && payload.text === text).toBe(true)
+  expect((await upload(JSON.stringify(subject), 'duplicate')).ok).toBe(true)
+  expect(existsSync(dir)).toBe(false)
 })
 
-it('rejects unknown transcript states and keeps typed feedback on the same version', async () => {
+const subject = { type: 'summary', version: {
+  card_key: 'sample', review_cycle_id: 'cycle', result_version: 'one', packet_version: null, text: 'Shown', clip_sha256: null,
+} } as const
+
+it('ignores old browser transcript events and never returns spoken text', async () => {
   const { call, live } = await setup()
-  const subject = { type: 'summary', version: {
-    card_key: 'sample', review_cycle_id: 'review', result_version: 'one', packet_version: null, text: 'Shown', clip_sha256: null,
-  } }
+  saveRecording(live.db, subject, 'job', 'Sample')
   const send = (events: unknown[]) => call(phone, 'feedback', { scope: 'live', subject, events })
-  const transcript = { event_id: 'spoken', kind: 'transcript', payload: {
-    state: 'draft', job_id: 'recording', model: voiceModel, text: 'Corrected',
-  } }
-  expect((await send([transcript])).ok).toBe(false)
-  transcript.payload.state = 'confirmed'
-  expect(await call(unknown, 'feedback', { scope: 'live', subject, events: [transcript] }))
-    .toMatchObject({ error: { code: 'FORBIDDEN' } })
-  await send([{ event_id: 'typed', kind: 'text', payload: { text: 'Typed' } }, transcript])
-  expect((await send([transcript])).data).toMatchObject({ text: 'Typed', transcript: transcript.payload })
-  const rows = live.db.prepare('SELECT feedback_id FROM snip_feedback_events').all()
-  expect(rows).toHaveLength(2)
-  expect(rows[0]).toEqual(rows[1])
+  for (const state of ['automatic', 'confirmed', 'deleted']) {
+    const event = { kind: 'transcript', event_id: state, payload: { state, job_id: 'job' } }
+    expect((await send([event])).data).not.toHaveProperty('transcript')
+    const response = await send([event,
+      { event_id: 'typed', kind: 'text', payload: { text: 'Typed' } }])
+    expect(response.data).toEqual({ seq: expect.any(Number), text: 'Typed', rating: null, ids: [] })
+  }
+  expect(live.db.prepare('SELECT kind FROM snip_feedback_events ORDER BY seq').all().map(row => row.kind))
+    .toEqual(['transcript', 'text'])
+  expect((await call(phone, 'transcripts')).ok).toBe(false)
+  const route = 'voice/' + Date.now() + '-' + crypto.randomUUID()
+  expect((await call(phone, route)).ok).toBe(false)
+  for (const action of ['cancel', 'retry', 'ack']) expect((await call(phone, route + '/' + action, {})).ok).toBe(false)
 })
 
-it.each(['page first', 'server first', 'confirmed', 'deleted', 'silence'])('recovers ready jobs after restart with %s', async mode => {
-  const { root, live } = await setup()
-  const subject = { type: 'summary', version: {
-    card_key: 'sample', review_cycle_id: 'cycle', result_version: 'one', packet_version: null, text: 'Example', clip_sha256: null,
-  } } as const
+async function recording(separate = false) {
+  const { root: base, live, call } = await setup()
+  const root = separate ? join(base, 'restart') : base
   const id = Date.now() + '-' + crypto.randomUUID()
   const dir = join(root, 'tinsnips-voice', 'jobs', id)
   await mkdir(dir, { recursive: true })
-  await writeFile(join(dir, 'ready'), mode === 'silence' ? '  ' : 'Example')
   await writeFile(join(dir, 'subject.json'), JSON.stringify({ ...subject, scope: 'live' }))
-  await writeFile(dir + '.closed', '')
-  const automatic = automaticTranscript(id, 'Example')
-  if (mode === 'page first') saveFeedback(live.db, subject, [automatic])
-  if (mode === 'confirmed' || mode === 'deleted') saveFeedback(live.db, subject, [{
-    kind: 'transcript', event_id: 'edit', payload: {
-      state: mode, job_id: id, model: voiceModel, text: mode === 'deleted' ? '' : 'Edited', revision: 1,
-    },
-  }])
-  const stores = { live: live.db, isolated: live.db }
-  await collectRecordings(root, stores)
-  await collectRecordings(root, stores)
-  const state = saveFeedback(live.db, subject, mode === 'silence' ? [] : [automatic])
-  expect(existsSync(dir)).toBe(false)
-  expect(live.db.prepare('SELECT seq FROM snip_feedback_events').all()).toHaveLength(mode === 'silence' ? 0 : 1)
-  expect(state.transcript?.text).toBe(mode === 'silence' ? undefined : mode === 'deleted' ? '' : mode === 'confirmed' ? 'Edited' : 'Example')
-})
-
-it('leaves an unscoped result for the original browser and ignores empty receipts', async () => {
-  const { root, live, call } = await setup()
-  const id = Date.now() + '-' + crypto.randomUUID()
-  const dir = join(root, 'tinsnips-voice', 'jobs', id)
-  await mkdir(dir, { recursive: true })
-  await writeFile(join(root, 'tinsnips-voice', 'installed'), '')
-  await writeFile(dir + '.closed', '')
-  const subject = { type: 'summary', version: {
-    card_key: 'demo', review_cycle_id: 'cycle', result_version: 'one', packet_version: null, text: 'Shown', clip_sha256: null,
-  } }
-  await writeFile(join(dir, 'subject.json'), JSON.stringify(subject))
-  await writeFile(join(dir, 'ready'), 'Example')
-  await collectRecordings(root, { live: live.db, isolated: live.db })
-  expect((await call(phone, 'voice/' + id)).data).toEqual({ state: 'ready', text: 'Example' })
-  expect((await call(phone, 'transcripts?scope=live')).data).toEqual([])
-})
-
-it('keeps the latest remaining job in the scoped seven-day inbox through deletion, cancellation and undo', async () => {
-  const { live, call, base } = await setup()
-  const subject = { type: 'summary', version: {
-    card_key: 'demo', review_cycle_id: 'cycle', result_version: 'one', packet_version: null, text: 'Shown', clip_sha256: null,
-  } } as const
-  const first = automaticTranscript('first', 'Original')
-  const second = automaticTranscript('second', 'Next')
-  const edit = (job_id: string, text: string, revision: number, state: 'deleted' | 'automatic' | 'confirmed') =>
-    saveFeedback(live.db, subject, [{ kind: 'transcript', event_id: crypto.randomUUID(),
-      payload: { job_id, text, revision, state, model: voiceModel } }])
-  saveFeedback(live.db, subject, [first])
-  expect(edit('first', 'Original', 1, 'automatic').transcript?.state).toBe('automatic')
-  expect(edit('first', 'Correction', 2, 'automatic').transcript?.state).toBe('confirmed')
-  expect(edit('first', 'Original', 3, 'confirmed').transcript?.state).toBe('automatic')
-  expect(edit('cancel', '', 1, 'deleted').transcript?.job_id).toBe('first')
-  expect(saveFeedback(live.db, subject, [automaticTranscript('cancel', 'Late')]).transcript?.job_id).toBe('first')
-  saveFeedback(live.db, subject, [second])
-  expect(edit('second', '', 1, 'deleted').transcript?.job_id).toBe('first')
-  const inbox = async () => (await call(phone, 'transcripts?scope=live')).data
-  expect(await inbox()).toMatchObject([{ subject, state: { transcript: { job_id: 'first', state: 'automatic' } } }])
-  expect((await call(phone, 'transcripts?scope=isolated')).data).toEqual([])
-  expect((await fetch(base + 'transcripts', { headers: { 'X-Tinstar-UI': '1' } })).ok).toBe(false)
-  live.db.prepare('UPDATE snip_feedback_events SET at=?').run(new Date(Date.now() - 8 * voiceDay).toISOString())
-  expect(await inbox()).toEqual([])
-})
-
-it('removes failed audio left behind after publishing a cancellation receipt', async () => {
-  const { root, live } = await setup()
-  const dir = join(root, 'tinsnips-voice', 'jobs', Date.now() + '-' + crypto.randomUUID())
-  await mkdir(dir, { recursive: true })
   await writeFile(join(dir, 'audio'), 'sample')
-  await writeFile(join(dir, 'failed'), '')
-  await writeFile(dir + '.closed', 'expired')
-  await collectRecordings(root, { live: live.db, isolated: live.db })
+  const collect = () => collectRecordings(root, { live: live.db, isolated: live.db })
+  const failed = async () => (await call(phone, 'voice')).data.failed
+  return { id, dir, live, collect, failed, root }
+}
+
+it.each(['transcription', 'write', 'readback', 'silence'])('retries without the page after %s', async mode => {
+  const { dir, live, collect, failed } = await recording()
+  const ready = join(dir, 'ready')
+  const text = mode === 'silence' ? '  ' : 'x'.repeat(100001)
+  if (mode === 'transcription') await writeFile(join(dir, 'failed'), '')
+  else await writeFile(ready, text)
+  if (mode === 'write') live.db.exec(`CREATE TRIGGER stop BEFORE INSERT ON snip_feedback_events
+    BEGIN SELECT RAISE(ABORT, 'forced'); END`)
+  if (mode === 'readback') live.db.exec(`CREATE TRIGGER truncate_text AFTER INSERT ON snip_feedback_events
+    BEGIN UPDATE snip_feedback_events SET payload=json_set(payload,'$.text','x') WHERE seq=NEW.seq; END`)
+  await collect()
+  if (mode !== 'silence') {
+    expect(await failed()).toBe(1)
+    expect(existsSync(join(dir, 'audio'))).toBe(true)
+    expect(existsSync(dir + '.closed')).toBe(false)
+    if (mode === 'transcription') await writeFile(ready, text)
+    else expect((await readFile(ready, 'utf8')) === text).toBe(true)
+    if (mode === 'write') live.db.exec('DROP TRIGGER stop')
+    if (mode === 'readback') {
+      live.db.exec('DROP TRIGGER truncate_text')
+      live.db.prepare("UPDATE snip_feedback_events SET payload=json_set(payload,'$.text',?)").run(text)
+    }
+    await collect()
+  }
   expect(existsSync(dir)).toBe(false)
-  expect(await readFile(dir + '.closed', 'utf8')).toBe('expired')
+  expect(await failed()).toBe(0)
+  expect(live.db.prepare("SELECT seq FROM snip_feedback_events WHERE kind='transcript'").all())
+    .toHaveLength(mode === 'silence' ? 0 : 1)
+})
+
+it('reopens a file after the writer exits between commit and receipt', async () => {
+  // Use a separate spool so the fixture server cannot collect it first.
+  const { id, dir, root } = await recording(true)
+  await writeFile(join(dir, 'ready'), 'Sample')
+  const file = join(root, 'restart.sqlite')
+  const init = new TinsnipsStore(file)
+  init.close()
+  const child = spawnSync(process.execPath, ['--import', 'tsx', '-e', `
+    const { DatabaseSync } = require('node:sqlite')
+    const fs = require('node:fs/promises')
+    fs.rename = () => process.exit(23) // Interrupt receipt publication after commit.
+    require('node:module').syncBuiltinESMExports()
+    const { collectRecordings } = require('./src/server/tinsnips/voiceFeedback.ts')
+    const db = new DatabaseSync(process.argv[1])
+    collectRecordings(process.argv[2], { live: db, isolated: db })
+  `, file, root], { stdio: 'ignore' })
+  expect(child.status).toBe(23)
+  expect(existsSync(dir + '.closed')).toBe(false)
+  expect(existsSync(join(dir, 'audio'))).toBe(true)
+  const reopened = new TinsnipsStore(file)
+  try {
+    expect(reopened.db.prepare('SELECT seq FROM snip_feedback_events WHERE event_id=?').get('voice:' + id)).toBeDefined()
+    await collectRecordings(root, { live: reopened.db, isolated: reopened.db })
+    expect(reopened.db.prepare("SELECT seq FROM snip_feedback_events WHERE kind='transcript'").all()).toHaveLength(1)
+    expect(existsSync(dir)).toBe(false)
+    expect(await readFile(dir + '.closed', 'utf8')).toBe('saved')
+  } finally { reopened.close() }
 })
