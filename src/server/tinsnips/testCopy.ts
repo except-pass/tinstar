@@ -31,10 +31,11 @@ export function openTestCopy(config: LoadedTinsnipsConfig, root: string, fetcher
   // Only Jira: without the other sources nothing runs in the background.
   const sources = new ReconciliationSources({ fleet: [], jiraWork, warnings: [] }, fetcher, undefined, root)
   const jira = sources.jiraWork!
-  return { identity, source: new JiraCardSource(jira, async () => {
+  const testCardKeys = async () => {
     const current = (await loadTinsnipsConfig(root)).testIdentity
-    return listTestCards(jira, current?.name === identity.name ? current.cards : [])
-  }, sources.workflow) }
+    return current?.name === identity.name ? current.cards : []
+  }
+  return { identity, source: new JiraCardSource(jira, async () => listTestCards(jira, await testCardKeys()), sources.workflow, testCardKeys) }
 }
 
 /** Adds the banner to the page and to every open dialog, which covers the page behind it. */

@@ -178,6 +178,7 @@ export class JiraCardSource implements CardSource {
     readonly jiraTarget: JiraWork,
     private readonly listTargets: () => Promise<CardListResult>,
     contracts?: InspectorContractReader,
+    private readonly testCardKeys?: () => Promise<string[]>,
   ) {
     this.reader = new InspectorReader(jiraTarget, contracts)
   }
@@ -199,6 +200,7 @@ export class JiraCardSource implements CardSource {
     return { record: { ...record, comments: notes.comments, more_comments: !notes.complete } as RawWorkCardRecord,
       deps: {
         jiraReader: async key => {
+          if (this.testCardKeys && !(await this.testCardKeys()).includes(key)) return null
           const linked = await this.jiraTarget.readCardByKey(key).catch(error => {
             if (error instanceof JiraWriteError && error.status === 404) return null
             throw error
