@@ -141,12 +141,12 @@ export function ViewControls({ report, selection, unavailable, refreshing, onSco
         <SymbolIcon icon="print" size={16}/></button>
       <button onClick={exit}>Exit presentation</button>
     </> : <>
-      <button disabled={busy || refreshing} onClick={edit}>Choose initiatives</button>
+      <button disabled={busy || refreshing} onClick={edit}><SymbolIcon icon="sliders" size={18}/>Choose initiatives</button>
       {savedId && <button onClick={async () => {
         try { await navigator.clipboard.writeText(bookmark(savedId).href); setNotice('Private link copied.') }
         catch { setNotice('Copy the private link from the address bar.') }
       }}>Copy private link</button>}
-      <button className="ev-primary" disabled={busy || refreshing || !snapshot.initiatives.length} onClick={enter}>Present</button>
+      <button className="ev-primary" disabled={busy || refreshing || !snapshot.initiatives.length} onClick={enter}><SymbolIcon icon="present" size={18}/>Present</button>
     </>}
     <Summary report={snapshot} scope={current.scope}/>
     {catalog && <Editor report={{ initiatives: catalog }} current={current} views={views} cancel={() => setCatalog(undefined)}

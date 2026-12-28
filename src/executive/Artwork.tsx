@@ -1,4 +1,8 @@
 const symbols: Record<string, string> = {
+  sliders: 'M3 7h8m4 0h6M3 17h3m4 0h11M11 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0M6 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0',
+  present: 'M3 4h18v13H3zM8 21h8m-4 0v-4M10 8v5l4-2.5z',
+  power: 'M14 2 4 14h7l-1 8 10-12h-7z',
+  grid: 'M6 21 11 3h2l5 18M4 8h16M3 13h18M7 20l9-7M17 20l-9-7',
   close: 'M6 6l12 12M18 6L6 18',
   copy: 'M9 9h12v12H9z M5 15H3V3h12v2',
   delete: 'M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7',

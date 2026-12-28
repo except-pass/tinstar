@@ -57,7 +57,7 @@ export function InitiativeCard({ group, scope }: { group: ReportInitiative; scop
     filter={{ epic, week, status: selection.status }} onStatus={status => show({ ...selection, status })} />
   return <section className="ex-card" ref={card}>
     <div className="ex-hero" data-chart={scope.trend}>
-      <Landscape />
+      {(group.icon === 'power' || group.icon === 'grid') && <Landscape />}
       <button className="ex-title" disabled={scope.depth === 'initiative'} aria-expanded={open} aria-controls={id}
         onClick={() => { setOpen(!open); setSelection(undefined) }}>
         <SymbolIcon icon={group.icon} />
