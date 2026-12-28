@@ -927,4 +927,135 @@ describe('EventerMonitor pure store', () => {
     })
     expect(summary).toBe(`Release status is not available since ${localTime}`)
   })
+
+  it('turns a reminder history entry into a log line with receiver and a drawn route', () => {
+    const dueAt = '2026-10-15T14:06:00.000Z'
+    const observedAt = '2026-10-15T14:06:01.000Z'
+    const baseTarget = bundle.snapshot.targets[0]!
+    const baseCard = bundle.snapshot.cards[0]!
+    const reminderListener = {
+      ...bundle.snapshot.listeners[0]!,
+      listener_id: 'sub-rem-1',
+      revision: 1,
+      family: 'timer' as const,
+      label: 'Check deploy status',
+      condition: { type: 'date_time' as const, at: dueAt, timezone: 'UTC', mode: 'at' as const },
+      lifetime: { kind: 'once' as const },
+      status: 'matched' as const,
+      status_reason: `Timer fired: Scheduled time ${dueAt} (UTC) reached`,
+      action: { kind: 'wake_me' as const, target_id: baseTarget.target_id, message: 'Check deploy status' },
+      card_binding: null,
+      partial_state: null,
+    }
+    const reminderDelivery = {
+      ...bundle.snapshot.deliveries[0]!,
+      delivery_id: 'del-rem-1',
+      listener_id: reminderListener.listener_id,
+      listener_revision: 1,
+      cause: 'match' as const,
+      match_event_id: `timer:${reminderListener.listener_id}:1:${dueAt}`,
+      card_id: null,
+      card_key: null,
+      recipient: baseTarget,
+    }
+    const reminderEntry: EventerHistoryEntry = {
+      cursor: 'ev:seq:99',
+      sequence: 99,
+      recorded_at: observedAt,
+      kind: 'fact',
+      event: {
+        kind: 'fact',
+        event_id: reminderDelivery.match_event_id!,
+        source_id: 'eventer:timer',
+        environment: 'prod',
+        family: 'timer',
+        event_type: 'timer.fired',
+        subject: { type: 'listener', id: reminderListener.listener_id },
+        observed_at: observedAt,
+        occurred_at: dueAt,
+        timing_honesty: 'source_occurred',
+        summary: reminderListener.label,
+        evidence_pointer: null,
+      },
+      evaluation_status: 'complete',
+      outcome_summary: 'matched',
+      outcomes: [{
+        listener_id: reminderListener.listener_id,
+        listener_revision: 1,
+        result: 'matched',
+        reason: reminderListener.status_reason,
+        satisfied_parts: ['date_time'],
+        pending_parts: [],
+        card_key: null,
+        delivery_id: reminderDelivery.delivery_id,
+      }],
+      affected_card_keys: [],
+      delivery_ids: [reminderDelivery.delivery_id],
+      gap: null,
+    }
+
+    const directState = applySnapshot(createInitialMonitorState(), {
+      ...bundle.snapshot,
+      snapshot_watermark: { ...bundle.snapshot.snapshot_watermark, cursor: 'ev:seq:99', sequence: 99 },
+      listeners: [reminderListener],
+      deliveries: [reminderDelivery],
+      recent_history: [reminderEntry],
+    }, Date.parse(observedAt)).state
+
+    expect(entryDisplayTime(reminderEntry)).toBe(dueAt)
+    expect(formatEntryVerdict(reminderEntry, directState).text).toContain(baseTarget.display_name)
+    const directPath = deriveActivePath(directState)
+    expect(directPath.headline).toBe('Check deploy status')
+    expect(directPath.outcomeLabel).toBe(`Direct → ${baseTarget.display_name}`)
+    expect(directPath.activeEdges.map(e => [e.fromKey, e.toKey])).toEqual([
+      [eventNodeKey(reminderEntry.cursor), listenerNodeKey(reminderListener.listener_id)],
+      [listenerNodeKey(reminderListener.listener_id), targetNodeKey(baseTarget.target_id)],
+    ])
+
+    // Card-bound reminder routes event -> listener -> card -> receiver
+    const boundListener = {
+      ...reminderListener,
+      listener_id: 'sub-rem-card',
+      card_binding: { card_id: baseCard.card_id, card_key: baseCard.card_key, wait_generation: 'wg-1' },
+    }
+    const boundDelivery = {
+      ...reminderDelivery,
+      delivery_id: 'del-rem-card',
+      listener_id: boundListener.listener_id,
+      match_event_id: `timer:${boundListener.listener_id}:1:${dueAt}`,
+      card_id: baseCard.card_id,
+      card_key: baseCard.card_key,
+    }
+    const boundEntry: EventerHistoryEntry = {
+      ...reminderEntry,
+      cursor: 'ev:seq:100',
+      sequence: 100,
+      event: { ...reminderEntry.event!, event_id: boundDelivery.match_event_id! },
+      outcomes: [{
+        ...reminderEntry.outcomes[0]!,
+        listener_id: boundListener.listener_id,
+        card_key: baseCard.card_key,
+        delivery_id: boundDelivery.delivery_id,
+      }],
+      affected_card_keys: [baseCard.card_key],
+      delivery_ids: [boundDelivery.delivery_id],
+    }
+    const cardState = applySnapshot(createInitialMonitorState(), {
+      ...bundle.snapshot,
+      snapshot_watermark: { ...bundle.snapshot.snapshot_watermark, cursor: 'ev:seq:100', sequence: 100 },
+      listeners: [boundListener],
+      cards: [{ ...baseCard, listener_ids: [boundListener.listener_id] }],
+      deliveries: [boundDelivery],
+      recent_history: [boundEntry],
+    }, Date.parse(observedAt)).state
+
+    expect(formatEntryVerdict(boundEntry, cardState).text).toContain(`${baseCard.card_key} → ${baseTarget.display_name}`)
+    const cardPath = deriveActivePath(cardState)
+    expect(cardPath.outcomeLabel).toBe(`${baseCard.card_key} → ${baseTarget.display_name}`)
+    expect(cardPath.activeEdges.map(e => [e.fromKey, e.toKey])).toEqual([
+      [eventNodeKey(boundEntry.cursor), listenerNodeKey(boundListener.listener_id)],
+      [listenerNodeKey(boundListener.listener_id), cardNodeKey(baseCard.card_id)],
+      [cardNodeKey(baseCard.card_id), targetNodeKey(baseTarget.target_id)],
+    ])
+  })
 })
