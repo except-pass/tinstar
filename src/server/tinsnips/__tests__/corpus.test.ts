@@ -1,0 +1,147 @@
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { expect, it, onTestFinished } from 'vitest'
+import { snipVersionId } from '../../../shared/snipVersion'
+import { captureJob, recorded } from '../capture'
+import { Corpus, sanitize, sha, type Capture } from '../corpus'
+import { exportDataset, records } from '../dataset'
+import { traceAttempts } from '../traces'
+import { TinsnipsStore } from '../store'
+
+const at = '2026-01-01T00:00:00Z'
+const attempt: Capture = {
+  schema: 1, kind: 'attempt', card: 'card', stage: 'writing', id: 'original', version: 'first',
+  at, end: at, outcome: 'success', eligible: true, payload: { revision: 'revision', provider: 'fixture', model: 'test',
+    template: 'one', outputSchema: 'one', parameters: {}, messages: [{ role: 'user', content: 'Describe the tile.' }],
+    raw: 'A blue tile.', final: 'A blue tile.' },
+}
+
+async function setup() {
+  const root = await mkdtemp(join(tmpdir(), 'capture-'))
+  const store = new TinsnipsStore(join(root, 'store.sqlite'))
+  onTestFinished(async () => { store.close(); await rm(root, { recursive: true, force: true }) })
+  return { root, corpus: new Corpus(root), store }
+}
+
+it('hashes only the exact version, preserving text spacing', () => {
+  const v = { result_version: 'r', card_key: 'c', review_cycle_id: 'cycle', text: 'red' }
+  expect(snipVersionId(v)).toBe(sha('{"card_key":"c","clip_sha256":null,"packet_version":null,"result_version":"r","review_cycle_id":"cycle","text":"red"}'))
+  expect(snipVersionId({ ...v, text: 'red ' })).not.toBe(snipVersionId(v))
+})
+
+it('captures failures, refusals and retries without waiting for storage and drains after restart', async () => {
+  const { root, corpus } = await setup()
+  const path = join(corpus.base, 'corpus.sqlite')
+  await mkdir(path, { recursive: true })
+  const image = join(root, 'frame')
+  await writeFile(image, 'fixture')
+  const request = { prompt: 'exact\n', schema: {}, model: 'fake', images: [{ path: image }] }
+  await captureJob(corpus, { card_key: 'c', packet_version: 'p' }, async () => {
+    for (const reason of ['refused', 'failed']) {
+      await expect(recorded('snip_plan', async () => { throw new Error(reason) })(request)).rejects.toThrow(reason)
+    }
+    await recorded('snip_plan', async () => ({ output: 'ready', tokens: { total: 2 } }))(request)
+  })
+  await rm(image)
+  await corpus.sweep()
+  expect(corpus.health.lastFailure).toBeTruthy()
+  expect(corpus.health.outbox).toBe(3)
+  await rm(path, { recursive: true })
+  const restarted = new Corpus(root)
+  await restarted.sweep()
+  await restarted.sweep()
+  const rows = records(restarted)
+  expect(rows).toHaveLength(3)
+  const retry = rows.find(r => r.outcome === 'success')!
+  expect(retry.payload.messages).toEqual([{ role: 'user', content: 'exact\n' }])
+  expect(retry.assets[0]?.hash).toBe(sha('fixture'))
+  const failed = rows.find(r => r.id === retry.parent)!
+  expect(failed.outcome).toBe('failure')
+  expect(rows.find(r => r.id === failed.parent)?.outcome).toBe('refusal')
+})
+
+it('journals distinct requests even when the current version is reused and then deleted', async () => {
+  const { store, corpus } = await setup()
+  for (const operation_id of ['a', 'a', 'b']) store.saveSnipRequest({
+    operation_id, card_key: 'card', review_cycle_id: 'cycle', state: 'preparing', requested_at: at, result_version: 'current',
+  }, operation_id === 'a' ? {} : { result_version: 'shown' })
+  store.closeSnipRequest('card', 'cycle')
+  await corpus.sweep(store)
+  await corpus.sweep(store)
+  expect(records(corpus).map(r => [r.stage, r.version])).toEqual([['make_snip', 'unknown'], ['make_snip', 'shown']])
+})
+
+it('sweeps reconciled actions by original version and never makes a rating from them', async () => {
+  const { store, corpus } = await setup()
+  function action(id: string, kind: string, result: string, path?: string) {
+    const item = { card_key: 'card', result }
+    store.db.prepare('INSERT OR REPLACE INTO operations VALUES (?,?)').run(id, JSON.stringify({
+      answer: { kind, recorded_at: at, items: [item], reconciled: result !== 'uncertain',
+        approval: { items: [{ ...item, result_version: 'frozen' }] } }, request: { path, result_version: 'seen' },
+    }))
+  }
+  action('accept', 'approve', 'uncertain')
+  action('skip', 'skip', 'skipped', 'later')
+  action('send', 'skip', 'skipped', 'request_changes')
+  await corpus.sweep(store)
+  store.db.exec("UPDATE operations SET payload=json_set(payload,'$.answer.reconciled',1,'$.answer.items[0].result','accepted') WHERE operation_id='accept'")
+  await new Corpus(corpus.root).sweep(store)
+  expect(records(corpus).map(r => [r.stage, r.version, r.quality])).toEqual([
+    ['skip', 'seen', 'unrated'], ['send_back', 'seen', 'unrated'], ['accept_work', 'frozen', 'unrated'],
+  ])
+})
+
+it('excludes secrets before persistence, groups related cards, pairs real corrections and explicit remake ratings only', async () => {
+  const { root, store, corpus } = await setup()
+  await corpus.ingest(attempt)
+  await corpus.ingest(attempt)
+  const revised = { ...attempt, stage: 'correction', parent: attempt.id, version: 'second',
+    payload: { ...attempt.payload, raw: 'Red.', final: 'Red.' } }
+  await expect(corpus.ingest(revised)).rejects.toThrow('ID')
+  await corpus.ingest({ ...revised, id: 'revised' })
+  await corpus.ingest({ ...attempt, id: 'related', card: 'other', group: 'card', version: 'third' })
+  const bad = sanitize({ ...attempt, id: 'secret', payload: { ...attempt.payload, token: 'hidden',
+    raw: 'Cookie: sid=dummy\nme@example.invalid\nghp_1234567890abcdefghijkl' } })
+  expect(JSON.stringify(bad)).not.toMatch(/hidden|dummy|me@|ghp_/)
+  expect(bad.omissions.length).toBeGreaterThan(0)
+  await corpus.ingest(bad)
+  store.db.exec('CREATE TABLE snip_feedback_events(seq INTEGER PRIMARY KEY,event_id TEXT,feedback_id TEXT,at TEXT,subject_type TEXT,subject_id TEXT,card_key TEXT,kind TEXT,payload TEXT,schema_version INTEGER)')
+  const feedback = (id: string, version: string, kind: string, data: unknown) =>
+    store.db.prepare("INSERT INTO snip_feedback_events VALUES(NULL,?,?,?,'snip',?,'card',?,?,1)").run(id, version, at, version, kind, JSON.stringify(data))
+  feedback('a', 'first', 'rating', { value: 'down' })
+  feedback('b', 'second', 'rating', { value: 'up' })
+  feedback('c', 'first', 'remake', { state: 'ready', new_subject_id: 'second' })
+  await corpus.sweep(store)
+  const dest = join(root, 'dataset')
+  expect(await exportDataset(corpus, dest)).toMatchObject({ schema: 1, examples: 3, corrections: 1, preferences: 1 })
+  const lines = (await readFile(join(dest, 'examples.jsonl'), 'utf8')).trim().split('\n').map(s => JSON.parse(s))
+  expect(new Set(lines.map(r => r.split)).size).toBe(1)
+  expect(lines.every(r => r.messages.length && r.target && r.provenance.hash)).toBe(true)
+  feedback('d', 'first', 'rating', { value: null })
+  await corpus.sweep(store)
+  expect((await exportDataset(corpus, join(root, 'cleared'))).preferences).toBe(0)
+})
+
+it('resolves request references and rollout tool responses without importing unrelated logs', () => {
+  const options = { card: 'sample', stage: 'writing' }
+  function convert(rows: unknown[]) {
+    return [...traceAttempts(rows.map(r => JSON.stringify(r)).join('\n'), options)]
+  }
+  const messages = [{ role: 'user', content: 'question' }]
+  const raw = [{ type: 'text', text: 'answer' }]
+  const claude = convert([
+    { type: 'api-request-blob', hash: 'h', message: messages[0] },
+    { type: 'api-request', id: 'a', timestamp: at, keep: 0, tail: ['h'] },
+    { type: 'assistant', requestRef: 'a', timestamp: at, message: { id: 'x', content: raw } },
+  ])
+  expect(claude[0]?.payload).toMatchObject({ messages, raw, partial: true })
+  const rollout = convert([
+    { type: 'session_meta', payload: { id: 's', cwd: 'irrelevant' } },
+    { type: 'response_item', payload: { type: 'function_call_output', output: 'fact' } },
+    { type: 'response_item', timestamp: at, payload: { type: 'message', role: 'assistant', content: raw } },
+    { type: 'token_usage_record', timestamp: at, payload: { response_id: 'r' } },
+  ])
+  expect(rollout[0]?.payload.messages).toMatchObject([{ output: 'fact' }])
+  expect(JSON.stringify(rollout)).not.toContain('irrelevant')
+})

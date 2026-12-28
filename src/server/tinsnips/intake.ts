@@ -1,3 +1,5 @@
+import { Corpus } from './corpus'
+import { captureJob, sources, step } from './capture'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import type { InspectorCardTarget } from '../inspector/reader'
 import type { ClipJobRunOptions } from '../inspector/producer'
@@ -66,6 +68,7 @@ export function measureFirstCheckReviewMaterialChars(input: {
 }
 
 export interface IntakeWorkerOptions {
+  corpus?: Corpus
   root?: string
   reviewsEnabled?: boolean
   modelCommand?: string
@@ -118,6 +121,7 @@ export class IntakeWorker {
   private lastJobKind: 'review' | 'clip' | null = null
   private hasObservedBoard = false
   private hasCompleteBoardObservation = false
+  private readonly corpus: Corpus
   private readonly chapters: ChapterService
 
   constructor(
@@ -132,6 +136,7 @@ export class IntakeWorker {
     this.store.resetRunningIntakeJobs(nowIso)
     this.store.resetRunningClipJobs(nowIso)
     const root = options.root ?? getConfigRoot()
+    this.corpus = options.corpus ?? new Corpus(root)
     this.chapters = options.chapters ?? new ChapterService({ dir: `${root}/tinsnips/chapters`, speak: options.speak, clipJobs: options.clipJobs })
   }
 
@@ -451,19 +456,19 @@ export class IntakeWorker {
         }
         if (nextReview && (!nextClip || this.lastJobKind !== 'review')) {
           this.lastJobKind = 'review'
-          await this.processJob(nextReview)
+          await captureJob(this.corpus, nextReview, () => this.processJob(nextReview))
           continue
         }
         if (nextClip) {
           this.lastJobKind = 'clip'
           this.store.markClipJobRunning(nextClip.job_key, nowIso)
-          await this.processClipJob(nextClip)
+          await captureJob(this.corpus, nextClip, () => this.processClipJob(nextClip))
           continue
         }
         const fallbackReview = reviewsEnabled ? (nextReview ?? this.store.claimNextIntakeJob(nowIso, hourlyLimit)) : null
         if (!fallbackReview) break
         this.lastJobKind = 'review'
-        await this.processJob(fallbackReview)
+        await captureJob(this.corpus, fallbackReview, () => this.processJob(fallbackReview))
       }
       this.scheduleRetryCheck()
     } finally {
@@ -607,6 +612,7 @@ export class IntakeWorker {
       now: nowIso,
     })
 
+    if (!outcome.ok) step('clip_result', outcome, undefined, job.result_version, outcome.quotaRefused ? 'refusal' : 'failure')
     const stillCurrent = !outcome.superseded && await isStillCurrent()
     if (!stillCurrent) {
       if (lastCheckReadFailed) {
@@ -845,6 +851,7 @@ export class IntakeWorker {
           if (!started) this.store.recordIntakeReviewStart(job)
           started = true
         }
+        sources({ packet, target: target.id })
         const inspectOpts: InspectOptions = {
           existingTopics: this.existingTopicNames(),
           modelCommand: this.options.modelCommand,
@@ -995,6 +1002,7 @@ export class IntakeWorker {
       if (saved) {
         const nowIso = new Date(this.nowMs()).toISOString()
         const rv = resultVersion(rawVerdict)
+        step('review_text', rawVerdict, undefined, rv)
         const showable = classification.bucket !== 'follow_up' && classification.bucket !== 'in_work'
         const carriedSnip = showable
           ? this.store.carryForwardPreparingSnip({

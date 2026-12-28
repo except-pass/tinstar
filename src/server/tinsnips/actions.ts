@@ -215,7 +215,7 @@ export class Actions {
         operation_id: request.operation_id,
         requested_at: now(),
         state: hasClip ? 'ready' : 'preparing',
-      })
+      }, request)
       if (saved.state === 'preparing' && scope.hasClipPlanner === false) {
         // Asking for a Snip brings a previously deferred card back into review.
         const skip = scope.store.skip(target.key, raw.review_cycle_id, raw.packet_version)

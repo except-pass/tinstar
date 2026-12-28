@@ -160,6 +160,7 @@ export function startServer(opts: ServerOptions) {
     ? () => new JiraCardSource(reconciliation.jiraWork!, () => listLiveReviewCards(reconciliation), reconciliation.workflow)
     : undefined)
   const tinsnips = new TinsnipsApi(liveTinsnipsSource, new MemoryCardSource('isolated', []), tinsnipsStore, configDir)
+  tinsnips.corpus.start(tinsnipsStore)
   reconciliation.onWorkRefresh = async cards => {
     for (const card of cards) await workUpdates.refreshComments(card)
     void tinsnips.refreshIntakeFromBoard()

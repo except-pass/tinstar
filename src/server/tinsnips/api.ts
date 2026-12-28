@@ -1,3 +1,5 @@
+import { Corpus, ContentConflict, recordSchema } from './corpus'
+import { resultVersion } from './queue'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -119,6 +121,7 @@ export class TinsnipsApi {
   private toWarm?: TinsnipsQueueAnswer
   private warmed = ''
   private readonly actions: Actions
+  readonly corpus: Corpus
   readonly clips: LiveClips
   readonly intake: IntakeWorker | null
   private readonly posters: Posters
@@ -138,6 +141,7 @@ export class TinsnipsApi {
   ) {
     if (rawLiveSource.kind !== 'live' || isolatedSource.kind !== 'isolated' || isolatedStore === store)
       throw new Error('Isolated review data must have its own source and store')
+    this.corpus = options.intake?.corpus ?? new Corpus(root)
     this.rawLiveSource = rawLiveSource
     const liveSource = wrapPlacedLiveSource(rawLiveSource, store)
     this.liveSource = liveSource
@@ -153,6 +157,7 @@ export class TinsnipsApi {
     this.intake = reviewsEnabled
       ? new IntakeWorker(liveSource, store, {
         root: root ?? getConfigRoot(),
+        corpus: this.corpus,
         chapters: this.clips.service,
         reviewsPerHour: cfg.reviewsPerHour,
         snipsPerDay: cfg.snipsPerDay,
@@ -274,11 +279,28 @@ export class TinsnipsApi {
     const headers = tinsnipsHeaders(req)
     if (!originAllowed(req)) return fail(res, 'FORBIDDEN', 'Origin not allowed', { headers })
     if (req.method === 'OPTIONS') { res.writeHead(204, headers); res.end(); return true }
-    if (url.pathname === `${BASE}/place`) {
+    const object = url.pathname.match(/^\/api\/tinsnips\/corpus\/objects\/([a-f0-9]{64})$/)
+    if (url.pathname === `${BASE}/place` || url.pathname === `${BASE}/corpus` || object) {
       if (req.method !== 'POST') return fail(res, 'BAD_REQUEST', 'Use POST', { headers, status: 405 })
       const token = (() => { try { return installToken(this.root ?? getConfigRoot()) } catch { return null } })()
       if (!authorizeMcpBearer(req, res, token, headers)) return true
-      return await this.handlePlace(req, res, headers)
+      if (url.pathname === `${BASE}/place`) return await this.handlePlace(req, res, headers)
+      try {
+        const parts: Buffer[] = []
+        for await (const chunk of req) parts.push(chunk)
+        const bytes = Buffer.concat(parts)
+        if (object) {
+          await this.corpus.object(object[1]!, bytes)
+          return ok(res, { hash: object[1] }, { headers })
+        }
+        const entry = recordSchema.parse(JSON.parse(bytes.toString()))
+        return ok(res, await this.corpus.ingest(entry), { headers })
+      } catch (e) {
+        if (e instanceof ContentConflict) return fail(res, 'CONFLICT', e.message, { headers })
+        if (e instanceof ZodError || e instanceof SyntaxError) return fail(res, 'BAD_REQUEST', 'Invalid corpus entry', { headers })
+        this.corpus.failure(e)
+        return fail(res, 'INTERNAL', 'Corpus write failed', { headers })
+      }
     }
     const owner = await authorizeTinsnipsOwner(req, this.root)
     if (!owner) return fail(res, 'OWNER_AUTH_REQUIRED', 'Authorized tailnet owner required for TinSnips', { headers })
@@ -320,7 +342,7 @@ export class TinsnipsApi {
       if (req.method === 'GET' && route === 'clips/usage') {
         const cfg = await loadTinsnipsConfig(this.root)
         const day = url.searchParams.get('day') ?? new Date().toISOString().slice(0, 10)
-        return ok(res, tinsnipsClipUsageAnswerSchema.parse(this.actions.scopes.live.store.todayClipUsage(day, cfg.snipsPerDay)), { headers })
+        return ok(res, tinsnipsClipUsageAnswerSchema.parse({ ...this.actions.scopes.live.store.todayClipUsage(day, cfg.snipsPerDay), corpus: this.corpus.health }), { headers })
       }
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === `${BASE}/queue`) {
         const query = tinsnipsQueueQuerySchema.parse({
@@ -640,6 +662,15 @@ export class TinsnipsApi {
     if (!saved) {
       return fail(res, 'CONFLICT', 'The card changed while placing it.', { headers })
     }
+    setImmediate(() => {
+      try {
+        const version = resultVersion(verdict)
+        this.corpus.enqueue({ schema: 1, id: 'placement:' + version, kind: 'event', card: target.key, version,
+          at: loggedAt, stage: 'placement', outcome: 'placed', parent: data.attempt_id,
+          payload: { revision: packet.packet_version, cycle: packet.review_cycle_id, final: verdict,
+            request: requested ? requested.operation_id : null, facts, evidence: packet.evidence } })
+      } catch (e) { this.corpus.failure(e) }
+    })
     if (requested) store.closeSnipRequest(target.key, packet.review_cycle_id)
     this.cards.live.drop([data.card_key])
     this.snapshots.live.dropList('live', [data.card_key])

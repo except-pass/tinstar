@@ -1,3 +1,5 @@
+import { records } from '../dataset'
+import { sha } from '../corpus'
 import { createServer } from 'node:http'
 import { mkdirSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -167,6 +169,8 @@ async function setupPlaceEnv(packets: ReviewPacket[], existingRoot?: string, hol
   const close = async () => {
     server.closeAllConnections()
     await new Promise<void>(resolve => server.close(() => resolve()))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    await api.corpus.settle()
     liveStore.close()
     isolatedStore.close()
   }
@@ -674,7 +678,7 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       await checkPending()
       expect(tinsnipsSnipOkSchema.parse((await env.ownerCall('snip', body)).json).data).toEqual(request)
 
-      const placed = await env.placeCall({ ...placement, line: 'Reserve now shows percent' })
+      const placed = await env.placeCall({ ...placement, attempt_id: 'writer-attempt', line: 'Reserve now shows percent' })
       const resultAt = tinsnipsPlaceOkSchema.parse(placed.json).data.logged_at
       if (withClip) {
         const dir = join(env.root, 'prepared-clips')
@@ -685,6 +689,13 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
           result_at: resultAt, video: 'reserve.mp4', captions: 'reserve.vtt',
         }))
       }
+      await env.api.corpus.sweep(env.liveStore)
+      const captured = records(env.api.corpus)
+      const event = captured.find(r => r.stage === 'placement' && r.at === resultAt)!
+      expect(event.parent).toBe('writer-attempt')
+      expect(event.payload.request).toBe(request.operation_id)
+      expect(captured.some(r => r.stage === 'make_snip')).toBe(true)
+      if (withClip) expect(captured.find(r => r.parent === event.id)?.assets[0]?.hash).toBe(sha('mp4-bytes'))
       const finished = await queue()
       expect(finished.topics).toEqual([])
       expect(env.liveStore.listPreparingSnips()).toEqual([])
@@ -1392,4 +1403,19 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       await env.close()
     }
   })
+})
+
+it('uses placement authorization and immutable IDs for agent capture', async () => {
+  const env = await setupPlaceEnv([makeInventedPacket()])
+  try {
+    const post = (body: unknown, token?: string) => fetch(env.base + 'corpus', {
+      method: 'POST', headers: token ? { Authorization: 'Bearer ' + token } : {}, body: JSON.stringify(body),
+    })
+    const entry = { schema: 1, id: 'writer', card: 'sample', stage: 'writing', kind: 'attempt',
+      at: '2026-01-01T00:00:00Z', outcome: 'partial', payload: { raw: 'draft' } }
+    expect((await post(entry)).ok).toBe(false)
+    expect((await post(entry, env.token)).status).toBe(200)
+    expect((await post(entry, env.token)).status).toBe(200)
+    expect((await post({ ...entry, payload: { raw: 'changed' } }, env.token)).status).toBe(409)
+  } finally { await env.close() }
 })

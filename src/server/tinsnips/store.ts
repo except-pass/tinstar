@@ -188,6 +188,10 @@ export class TinsnipsStore {
         taken_at TEXT NOT NULL,
         payload TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS snip_history (
+        seq INTEGER PRIMARY KEY, operation_id TEXT UNIQUE, card_key TEXT,
+        review_cycle_id TEXT, result_version TEXT, packet_version TEXT, requested_at TEXT
+      );
       CREATE TABLE IF NOT EXISTS snip_requests (
         card_key TEXT NOT NULL,
         review_cycle_id TEXT NOT NULL,
@@ -1014,7 +1018,25 @@ export class TinsnipsStore {
   }
 
   /** Saves one Snip request per card result version; retrying an outdated or fallback version resets it cleanly. */
-  saveSnipRequest(record: TinsnipsSnipAnswer & { packet_version?: string | null }): TinsnipsSnipAnswer {
+  saveSnipRequest(record: TinsnipsSnipAnswer & { packet_version?: string | null }, shown: { result_version?: string; packet_version?: string | null } = record): TinsnipsSnipAnswer {
+    // Placement deletes pending requests and a fallback retry replaces the operation ID.
+    // Keep the original action even when the current version is already being made.
+    this.db.exec('SAVEPOINT snip_action')
+    try {
+      const answer = this.updateSnipRequest(record)
+      this.db.prepare(`INSERT OR IGNORE INTO snip_history
+        (operation_id,card_key,review_cycle_id,result_version,packet_version,requested_at)
+        VALUES (?,?,?,?,?,?)`).run(record.operation_id, record.card_key, record.review_cycle_id,
+        shown.result_version ?? null, shown.packet_version ?? null, record.requested_at)
+      this.db.exec('RELEASE snip_action')
+      return answer
+    } catch (error) {
+      this.db.exec('ROLLBACK TO snip_action; RELEASE snip_action')
+      throw error
+    }
+  }
+
+  private updateSnipRequest(record: TinsnipsSnipAnswer & { packet_version?: string | null }): TinsnipsSnipAnswer {
     const existing = this.snipRequest(record.card_key, record.review_cycle_id, record.result_version)
     if (existing) {
       const existingPacket = this.snipPacketVersion(record.card_key, record.review_cycle_id, record.result_version)

@@ -658,6 +658,7 @@ const blankToNull = <T extends z.ZodTypeAny>(schema: T) =>
   z.preprocess(value => (typeof value === 'string' && !value.trim() ? null : value), schema.nullable().optional().default(null))
 
 export const tinsnipsPlaceRequestSchema = z.object({
+  attempt_id: z.string().optional(),
   card_key: shortLabel,
   read_at: blankToNull(isoDateTime),
   place: tinsnipsPlaceSchema,
@@ -730,6 +731,7 @@ export const tinsnipsTokenCountsSchema = z.object({
 })
 
 export const tinsnipsClipUsageAnswerSchema = z.object({
+  corpus: z.object({ attempts: z.number(), events: z.number(), outbox: z.number(), lastFailure: z.string() }).optional(),
   day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   limit: z.number().int().min(0),
   used: z.number().int().min(0),

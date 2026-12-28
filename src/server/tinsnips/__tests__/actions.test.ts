@@ -44,7 +44,7 @@ async function setup(reviewer?: Reviewer) {
   const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated&wait=1')).data
   const select = async () => tinsnipsSelectionOkSchema.parse(await call('selection',
     { ...fixture.requests.selection, snapshot_id: queue.snapshot_id })).data
-  return { select, call, source, packets, store }
+  return { select, call, source, packets, store, corpus: api.corpus }
 }
 
 it('executes a frozen batch only once with native transitions, discarding changed cards', async () => {
@@ -234,3 +234,21 @@ it('returns the same frozen selection when repeated with the same operation id',
   const second = tinsnipsSelectionOkSchema.parse(await call('selection', request)).data
   expect(second).toEqual(first)
 })
+
+it.each([false, true])('measures Accept with a concurrent corpus sweep: %s', async enabled => {
+  const { select, call, store, corpus } = await setup()
+  const selection = await select()
+  const request = { ...fixture.requests.approve, selection_id: selection.selection_id }
+  // Exclude initial database creation, which runs at server startup.
+  await corpus.sweep(store)
+  const sweep = enabled ? corpus.sweep(store) : null
+  const start = performance.now()
+  const approved = await call('approve', request)
+  console.info('Accept elapsed ms', performance.now() - start)
+  expect(approved.data.items[0].result).toBe('accepted')
+  await sweep
+  if (enabled) {
+    await corpus.sweep(store)
+    expect(corpus.health.events).toBe(2)
+  }
+}, 20000)
