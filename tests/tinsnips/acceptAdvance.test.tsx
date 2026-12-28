@@ -1076,7 +1076,7 @@ it('saves spoken feedback on the original version after immediate acceptance and
   const { Blob } = await import('node:buffer')
   const { root, base, live } = await liveApi({
     whois: async () => ({ Node: { ComputedName: 'sample', Name: 'sample' } }),
-    tinsnips: { no_write_hosts: ['excluded'] },
+    tinsnips: { owner_devices: ['sample'] },
   })
   const jobs = join(root, 'tinsnips-voice', 'jobs')
   await mkdir(jobs, { recursive: true })
