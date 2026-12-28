@@ -1,3 +1,4 @@
+import { LIVE_ACTIONS_OFF_MESSAGE } from '../../shared/tinsnipsApi'
 import { navigateReview } from './links'
 import { SnipTime, waitingStep } from './SnipTime'
 import { VoiceInbox } from './VoiceFeedback'
@@ -125,7 +126,9 @@ export function QueueView({
       onSessionTotalChange(liveTotalCount)
     }
   }, [liveTotalCount, sessionTotalCount, onSessionTotalChange])
-  const liveOff = !answer.sample && !answer.liveActionsEnabled && (bulkCount > 0 || individualList.length > 0)
+  const notice = answer.liveActionsNotice ?? LIVE_ACTIONS_OFF_MESSAGE
+  const liveOff = !answer.sample && !answer.liveActionsEnabled
+    && (bulkCount > 0 || individualList.length > 0 || notice !== LIVE_ACTIONS_OFF_MESSAGE)
 
   const emptyMessage = tab === 'prep'
     ? 'No Snips in progress'
@@ -179,7 +182,7 @@ export function QueueView({
         ) : null}
         {liveOff ? (
           <div className="notice flex">
-            <span className="grow">{answer.liveActionsNotice ?? 'Live actions are switched off.'}</span>
+            <span className="grow">{notice}</span>
           </div>
         ) : null}
         {tab !== 'prep' && progress.length > 0 ? (

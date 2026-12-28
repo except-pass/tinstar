@@ -175,10 +175,9 @@ To remove a placement, send only `card_key` and `"place": "off"` to the same end
 
 When `tinsnips.intake` is enabled in `config.json`, the following automatic
 checks apply. The main server checks the board at startup and uses
-board notifications for subsequent changes. Set `tinsnips.reviews_per_hour`
-and `tinsnips.snips_per_day` to limit production. Excess work waits in the
-queue. Within each priority, automatic review takes cards with the newest
-recorded edit first. Cards without an edit time come last in that priority.
+board notifications for subsequent changes. Within each priority, automatic
+review takes cards with the newest recorded edit first. Cards without an
+edit time come last in that priority.
 
 Set `tinsnips.review_size_ceiling` to a positive integer to limit the material
 for each card. See the [settings schema](../../src/server/tinsnips/config.ts)
@@ -197,11 +196,11 @@ apply. Cards that reach the queue this way appear only in **Individual**,
 with “checked on the short reading” in the queue and on the opened card.
 
 If even the short reading exceeds the ceiling, the card goes to follow-up
-as `too_long` with the reason “too long for the automatic check” and leaves
-the hourly slot available. If the material grows past the ceiling after a
-model call, TinSnips records the same follow-up without restarting the
-review. Cards with an unresolved `too_long` follow-up from before short
-readings became available get one recheck even if unchanged.
+as `too_long` with the reason “too long for the automatic check”.
+If the material grows past the ceiling after a model call, TinSnips records
+the same follow-up without restarting the review. Cards with an unresolved
+`too_long` follow-up from before short readings became available get one
+recheck even if unchanged.
 
 For both waiting cards and new submissions, TinSnips requires acceptance
 criteria recorded in the card's contract or listed in its description.
@@ -273,7 +272,7 @@ have more vertical space than landscape clips.
 
 Maintainers can read held cards and evidence gaps at
 `GET /api/tinsnips/follow-ups`. Use `GET /api/tinsnips/clips/usage` for the
-daily clip allowance, measured and estimated token totals, and
+daily clip count, measured and estimated token totals, and
 [corpus health](snip-corpus.md#operations). The optional `day=YYYY-MM-DD`
 defaults to today in UTC and does not filter corpus health. Both routes require owner
 authentication and the `X-Tinstar-UI: 1` header.
@@ -286,8 +285,18 @@ review again before saving a decision and refuses decisions on superseded
 versions.
 
 Live actions default to off. To enable owner decisions, set `tinsnips.liveActions`
-to `true` and list read-only devices in `tinsnips.no_write_hosts`. An empty
-host list or a failed `tailscale whois` lookup blocks owner writes.
+to `true` and list the owner's devices in `tinsnips.owner_devices` (for example,
+`["owner-phone"]`).
+Use the first label of the network name returned by `tailscale whois` in
+`Node.Name`. The entire label must match, ignoring case. A device named
+`owner-phone-1` can only read even if it reports its hostname as `owner-phone`.
+The owner must still sign in. TinSnips checks the network name again before
+saving a decision. If the device is unlisted, the page names it and explains
+that it can only read. A missing, empty or malformed list allows no devices
+to decide. If the address is ambiguous or the lookup fails, the page stays
+read-only and says it could not identify the device. Previous device
+exclusions are ignored, so configure the owner's devices before enabling
+decisions.
 Only cards with a current [agent placement](#agent-placement) allow live
 decisions. TinSnips ignores the old `tinsnips.live_action_cards` setting.
 Cards whose titles start with `TEST CARD` appear in the live queue only

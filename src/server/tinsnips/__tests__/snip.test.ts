@@ -31,7 +31,7 @@ async function setupLiveAndIsolated(withTopics = false) {
     tinsnips: {
       liveActions: true,
       intake: withTopics,
-      no_write_hosts: ['demo-computer'],
+      owner_devices: ['demo-phone'],
     },
   }))
   const liveStore = new TinsnipsStore(join(root, 'live.sqlite'))
@@ -166,7 +166,9 @@ it('enforces owner auth, UI handshake, and write gate on POST /api/tinsnips/snip
 
   expect((await call('snip', reqBody, { ip: phone, login: 'stranger' })).status).toBe(403)
   expect((await call('snip', reqBody, { ip: phone, login: 'demo', ui: false })).status).toBe(403)
-  expect((await call('snip', reqBody, { ip: computer, login: 'demo' })).status).toBe(403)
+  expect(await call('snip', reqBody, { ip: computer, login: 'demo' })).toMatchObject({
+    status: 403, json: { error: { message: "You can look on this device, but not decide. This device is demo-computer. Decide on one of the owner's devices." } },
+  })
   expect((await call('snip', reqBody, { ip: undefined, login: 'demo' })).status).toBe(403)
 
   const okRes = await call('snip', reqBody, { ip: phone, login: 'demo' })

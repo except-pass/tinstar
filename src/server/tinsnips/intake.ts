@@ -81,8 +81,6 @@ export interface IntakeWorkerOptions {
   chapters?: ChapterService
   speak?: Speak
   clipJobs?: ClipJobRunOptions
-  reviewsPerHour?: number
-  snipsPerDay?: number
   retryDelaysMs?: readonly number[]
   quotaDelaysMs?: readonly number[]
   now?: () => number
@@ -236,14 +234,8 @@ export class IntakeWorker {
         }
       }
       if (earliestReviewReady !== null) {
-        const hourlyRetry = this.store.nextHourlySlotAt(this.reviewsPerHourLimit(), new Date(nowMs).toISOString())
-        const hourlyMs = hourlyRetry ? Date.parse(hourlyRetry) : NaN
-        const gateMs = Math.max(
-          earliestReviewReady,
-          Number.isFinite(hourlyMs) ? hourlyMs : nowMs,
-          globalPauseMs ?? nowMs,
-        )
-        if (gateMs > nowMs || earliestReviewReady > nowMs) {
+        const gateMs = Math.max(earliestReviewReady, globalPauseMs ?? nowMs)
+        if (gateMs > nowMs) {
           candidates.push(Math.max(gateMs, nowMs + 10))
         }
       }
@@ -257,9 +249,6 @@ export class IntakeWorker {
     }
     const d = new Date(nowMs)
     const nextUtcDayMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1)
-    if (this.store.hasWaitingQuotaClips()) {
-      candidates.push(Math.max(nextUtcDayMs, globalPauseMs ?? nowMs, nowMs + 10))
-    }
     if (this.options.reviewsEnabled !== false && this.store.hasNextDayFollowUps()) {
       candidates.push(Math.max(nextUtcDayMs, globalPauseMs ?? nowMs, nowMs + 10))
     }
@@ -419,18 +408,8 @@ export class IntakeWorker {
     return recovered
   }
 
-  private reviewsPerHourLimit(): number {
-    if (typeof this.options.reviewsPerHour === 'number') return this.options.reviewsPerHour
-    return loadTinsnipsConfigSync(this.options.root ?? getConfigRoot()).reviewsPerHour
-  }
-
   private existingTopicNames(): string[] {
     return [...new Set(this.store.completedIntakeTopics())]
-  }
-
-  private snipsPerDayLimit(): number {
-    if (typeof this.options.snipsPerDay === 'number') return this.options.snipsPerDay
-    return loadTinsnipsConfigSync(this.options.root ?? getConfigRoot()).snipsPerDay
   }
 
   private async drain() {
@@ -447,11 +426,10 @@ export class IntakeWorker {
           if (recover) this.recoverPreparingSnips(nowIso)
           this.store.requeueFollowUpsOnNewDay(dayKey, nowIso)
         }
-        const nextClip = this.store.nextRunnableClipJob(dayKey, this.snipsPerDayLimit(), nowIso)
+        const nextClip = this.store.nextRunnableClipJob(nowIso)
         let nextReview = null as IntakeJobRecord | null
-        const hourlyLimit = this.reviewsPerHourLimit()
         if (reviewsEnabled && (!nextClip || this.lastJobKind !== 'review')) {
-          nextReview = this.store.claimNextIntakeJob(nowIso, hourlyLimit)
+          nextReview = this.store.claimNextIntakeJob(nowIso)
         }
         if (nextReview && (!nextClip || this.lastJobKind !== 'review')) {
           this.lastJobKind = 'review'
@@ -464,7 +442,7 @@ export class IntakeWorker {
           await captureJob(this.corpus, { ...nextClip, attempts: nextClip.attempts + 1 }, () => this.processClipJob(nextClip))
           continue
         }
-        const fallbackReview = reviewsEnabled ? (nextReview ?? this.store.claimNextIntakeJob(nowIso, hourlyLimit)) : null
+        const fallbackReview = reviewsEnabled ? (nextReview ?? this.store.claimNextIntakeJob(nowIso)) : null
         if (!fallbackReview) break
         this.lastJobKind = 'review'
         await captureJob(this.corpus, fallbackReview, () => this.processJob(fallbackReview))
@@ -847,7 +825,6 @@ export class IntakeWorker {
         }
         let started = false
         const onReviewStart = () => {
-          if (!started) this.store.recordIntakeReviewStart(job)
           started = true
         }
         sources({ packet, target: target.id })

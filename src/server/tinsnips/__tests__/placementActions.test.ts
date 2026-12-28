@@ -21,7 +21,7 @@ it('allows live accept, send back and skip only for placed cards and ignores the
     (row.packet.card_key === 'DEMO-203' ? seedAutomaticResult : seedPlacedResult)(live, row.packet, row.verdict)
   await writeFile(join(root, 'config.json'), JSON.stringify({
     ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
-    tinsnips: { liveActions: true, intake: true, live_action_cards: ['DEMO-203'], no_write_hosts: ['demo-computer'] },
+    tinsnips: { liveActions: true, intake: true, live_action_cards: ['DEMO-203'], owner_devices: ['demo-phone'] },
   }))
   const api = new TinsnipsApi({
     kind: 'live', label: null, jiraTarget: source.jiraTarget,
@@ -93,7 +93,7 @@ it('allows live accept, send back and skip only for placed cards and ignores the
 it('refuses a placement withdrawn between confirmation and the Jira write', async () => {
   const phone = '192.0.2.10'
   const { live, cards, select, approve } = await liveApi({
-    tinsnips: { no_write_hosts: ['demo-computer'] },
+    tinsnips: { owner_devices: ['demo-phone'] },
     whois: async () => ({ Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } }),
   })
   const key = 'DEMO-202'

@@ -336,7 +336,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
   it('processes arrivals without released.json/topics.json, deduplicates, retries 3 times, handles mid-run edits & restarts, and gates bulk acceptance', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: true, liveActions: true, no_write_hosts: ['demo-computer'] },
+      tinsnips: { intake: true, liveActions: true, owner_devices: ['demo-phone'] },
     })
 
     const pkt1 = makePacket({ card_key: 'DEMO-301', review_cycle_id: 'rc-301-1', packet_version: 'pkt-301-1' })
@@ -662,7 +662,6 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     let ranJobs = 0
     const worker = new IntakeWorker(source, store, {
       root: dir,
-      reviewsPerHour: 500,
       runInspector: async (_s, _t, p) => {
         ranJobs++
         return makeVerdict(p)
@@ -940,7 +939,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
       tinsnips: {
         intake: true,
         liveActions: true,
-        no_write_hosts: ['demo-computer'],
+        owner_devices: ['demo-phone'],
       },
     })
     const pktDecision = makePacket({ card_key: 'DEMO-901', card_title: 'Owner choice card' })

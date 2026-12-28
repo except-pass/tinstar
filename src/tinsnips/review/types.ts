@@ -182,6 +182,7 @@ export interface ReviewRunView {
 }
 
 export interface CardDetail {
+  liveActionsNotice?: string | null
   clipSha256?: string | null
   id: string
   topicName?: string | null

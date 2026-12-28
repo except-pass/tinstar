@@ -258,7 +258,7 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     const source = new MemoryCardSource('live', [packet], null, {}, { 'DEMO-951:ev-1-1': TINY_PNG })
     const calls: string[] = []
     const worker = new IntakeWorker(source, store, {
-      root, reviewsPerHour: 1,
+      root,
       invokePlanner: async () => { calls.push('plan'); throw new Error('Unexpected planning call') },
       runInspector: async (_source, _target, current) => { calls.push('first'); return makeVerdict(current) },
       invokeSecondLook: async () => {
@@ -273,7 +273,6 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     try {
       await observe()
       expect(calls).toEqual([])
-      expect(store.nextHourlySlotAt(1)).toBeNull()
       expect(store.followUps()).toMatchObject([{ kind: 'no_criteria', reason: 'no acceptance criteria on the card: please add the list, then it is checked' }])
       const queue = await buildQueueAnswer({ source, store, root, liveActions: false, intakeEnabled: true })
       expect(queue.cards).toEqual([])
@@ -323,7 +322,7 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     const start = async (hour: number) => {
       const store = new TinsnipsStore(path)
       const worker = new IntakeWorker(source, store, {
-        root, reviewsPerHour: 1, now: () => Date.UTC(2026, 11, 27, hour),
+        root, now: () => Date.UTC(2026, 11, 27, hour),
         runInspector: async (_source, _target, current) => { checked.push(current.card_key); return makeVerdict(current) },
         invokeSecondLook: async () => ({
           criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'OK' }], line_supported: true, line_concern: null, concerns: [], summary: 'OK',
@@ -339,13 +338,8 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
         store.close()
       }
     }
-    await start(14)
-    expect(checked).toEqual([changed.card_key])
-    await start(14)
-    expect(checked).toEqual([changed.card_key])
-    await start(16)
-    expect(checked).toEqual([changed.card_key, old.card_key])
-    expect(await start(18)).toMatchObject([{ card_key: empty.card_key, kind: 'no_criteria' }])
+    expect(await start(14)).toMatchObject([{ card_key: empty.card_key, kind: 'no_criteria' }])
+    expect(checked).toEqual([changed.card_key, old.card_key, fresh.card_key])
     await start(20)
     expect(checked).toEqual([changed.card_key, old.card_key, fresh.card_key])
   })
@@ -363,7 +357,7 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
   it('sends cards above the ceiling straight to follow-up too_long with no model or planning call and hides them from the page', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: true, reviews_per_hour: 50, review_size_ceiling: 3_800 },
+      tinsnips: { intake: true, review_size_ceiling: 3_800 },
     })
     const store = new TinsnipsStore(join(dir, 'live.sqlite'))
     const isoStore = new TinsnipsStore(join(dir, 'iso.sqlite'))
@@ -604,7 +598,7 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     })
 
     // At exact ceiling -> checked normally
-    const dirExact = makeRoot({ tinsnips: { intake: true, reviews_per_hour: 50, review_size_ceiling: exactSize } })
+    const dirExact = makeRoot({ tinsnips: { intake: true, review_size_ceiling: exactSize } })
     const storeExact = new TinsnipsStore(join(dirExact, 'exact.sqlite'))
     const srcExact = new MemoryCardSource('live', [pktExact], null)
     srcExact.listMedia = async () => []
@@ -631,7 +625,7 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     storeExact.close()
 
     // One character below exact size -> too_long with 0 model calls
-    const dirJustUnder = makeRoot({ tinsnips: { intake: true, reviews_per_hour: 50, review_size_ceiling: exactSize - 1 } })
+    const dirJustUnder = makeRoot({ tinsnips: { intake: true, review_size_ceiling: exactSize - 1 } })
     const storeUnder = new TinsnipsStore(join(dirJustUnder, 'under.sqlite'))
     let ranUnder = 0
     const workerUnder = new IntakeWorker(srcExact, storeUnder, {
@@ -725,7 +719,6 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
       expect(calls).toBe(0)
       const key = intakeVersionKey(packet)
       expect(store.intakeVerdict(key)).toBeNull()
-      expect(store.nextHourlySlotAt(1)).toBeNull()
       expect(store.intakeJob(key)?.state).toBe('follow_up')
       expect(store.followUps()).toMatchObject([{ kind: 'too_long', reason: 'too long for the automatic check' }])
     } finally {
@@ -757,9 +750,9 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     }
   })
 
-  it('leaves the hourly slot for the next check after an oversized card', async () => {
-    const root = makeRoot({ tinsnips: { reviews_per_hour: 1, review_size_ceiling: 40_000 } })
-    const store = new TinsnipsStore(join(root, 'hourly.sqlite'))
+  it('continues to the next check after an oversized card', async () => {
+    const root = makeRoot({ tinsnips: { review_size_ceiling: 40_000 } })
+    const store = new TinsnipsStore(join(root, 'review.sqlite'))
     const packets = ['DEMO-963', 'DEMO-964', 'DEMO-965'].map(card_key => makePacket({ card_key }))
     const source: CardSource = new MemoryCardSource('live', packets)
     source.listMedia = async () => []
@@ -777,8 +770,8 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
       worker.observeListed((await source.listReviewCards()).targets)
       await worker.waitForIdle()
       expect(store.followUps()).toMatchObject([{ card_key: 'DEMO-963', kind: 'too_long' }])
-      expect(checked).toEqual(['DEMO-964'])
-      expect(store.intakeJob(intakeVersionKey(packets[2]!))?.state).toBe('queued')
+      expect(checked).toEqual(['DEMO-964', 'DEMO-965'])
+      expect(store.intakeJob(intakeVersionKey(packets[2]!))?.state).toBe('completed')
     } finally {
       worker.stop()
       store.close()

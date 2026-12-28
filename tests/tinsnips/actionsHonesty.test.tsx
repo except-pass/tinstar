@@ -412,10 +412,27 @@ describe('TinSnips action honesty', () => {
     expect(screen.queryByText('Live actions are switched off.')).toBeNull()
   })
 
-  it('shows why this device may not decide in place of the buttons', async () => {
-    const notice = "Decisions are only possible from the owner's own phone or computer. This one is demo-computer."
-    const queue = liveQueue({ liveActionsEnabled: false, liveActionsNotice: notice })
-    render(<TinSnipsApp client={new FakeClient(queue, detailsFromQueue(queue))} />)
+  it.each([false, true])('shows only device notices without reviewable cards (preparing %s)', async preparing => {
+    const cards: QueueCard[] = preparing ? [{ ...SAMPLE_QUEUE.cards[0]!, snipState: 'preparing' }] : []
+    const off = 'Live actions are switched off.'
+    const denied = "You can look on this device, but not decide. This device is demo-computer. Decide on one of the owner's devices."
+    for (const liveActionsNotice of [off, null, denied]) {
+      const queue = liveQueue({ cards, topics: [], liveActionsEnabled: false, liveActionsNotice })
+      const view = render(<TinSnipsApp client={new FakeClient(queue, detailsFromQueue(queue))} />)
+      await screen.findByRole('button', { name: /^Individual/ })
+      expect(screen.queryByText(off)).toBeNull()
+      if (liveActionsNotice === denied) expect(await screen.findByText(denied)).toBeInTheDocument()
+      view.unmount()
+    }
+  })
+
+  it.each(['queue', 'card'])('shows the device refusal from the %s in place of the buttons', async source => {
+    const notice = "You can look on this device, but not decide. This device is demo-computer. Decide on one of the owner's devices."
+    const queue = liveQueue(source === 'queue' ? { liveActionsEnabled: false, liveActionsNotice: notice } : {})
+    const details = detailsFromQueue(queue)
+    if (source === 'card') for (const card of Object.values(details)) card.liveActionsNotice = notice
+    render(<TinSnipsApp client={new FakeClient(queue, details)} />)
+    if (source === 'queue') expect(await screen.findByText(notice)).toBeInTheDocument()
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     fireEvent.click(await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ }))
     const detail = await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })

@@ -13,7 +13,7 @@ import { resultVersion } from '../queue'
 import { TinsnipsStore, intakeVersionKey } from '../store'
 
 const dirs: string[] = []
-function makeRoot(snipsPerDay = 5) {
+function makeRoot() {
   const dir = mkdtempSync(join(tmpdir(), 'tinsnips-part-h2-'))
   dirs.push(dir)
   writeFileSync(join(dir, 'config.json'), JSON.stringify({
@@ -21,8 +21,7 @@ function makeRoot(snipsPerDay = 5) {
     tinsnips: {
       intake: true,
       liveActions: true,
-      no_write_hosts: ['demo-computer'],
-      snips_per_day: snipsPerDay,
+      owner_devices: ['demo-phone'],
     },
   }))
   return dir
@@ -97,7 +96,6 @@ async function startServer(
     store?: TinsnipsStore
     isoStore?: TinsnipsStore
     nowMs?: () => number
-    snipsPerDay?: number
     onReview?: (packet: ReviewPacket, runNumber: number) => Promise<void> | void
     secondLookConfirmed?: (cardKey: string, runNumber: number) => boolean
     onClipPlanned?: (cardKey: string) => void
@@ -149,7 +147,6 @@ async function startServer(
       intake: {
         reviewsEnabled: true,
         now: getNowMs,
-        ...(typeof options.snipsPerDay === 'number' ? { snipsPerDay: options.snipsPerDay } : {}),
         clipJobs: { lockFilePath: join(dir, `clip-${Date.now()}-${Math.random()}.lock`) },
         speak: async (_t, outPath) => makeTestWav(outPath, 0.7),
         runInspector: async (_source, _target, packet) => {
@@ -237,8 +234,8 @@ async function startServer(
 
 describe('Part H2 Make Snip persistence across foreign changes and recovery', () => {
   it('keeps card in Preparing during new review, carries request to new result version with 1 row & 1 clip job, and moves to Individual once ready', async () => {
-    const dir = makeRoot(0)
-    const pkt = makeIntakePacket('DEMO-940', 'Card waiting on daily limit')
+    const dir = makeRoot()
+    const pkt = makeIntakePacket('DEMO-940', 'Card waiting for a clip')
     let nowMs = Date.parse('2026-12-27T08:00:00Z')
     let releaseReview2!: () => void
     let review2StartResolve: (() => void) | null = null
@@ -247,7 +244,6 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
 
     const ctx = await startServer(dir, [pkt], {
       nowMs: () => { nowMs += 1000; return nowMs },
-      snipsPerDay: 0,
       onReview: async (_packet, n) => {
         if (gateReview2 && n >= 2) {
           review2StartResolve?.()
@@ -262,6 +258,7 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
       const row1 = q1.cards.find(c => c.card_key === 'DEMO-940')!
       expect(row1.bucket).toBe('recommended')
 
+      const pending = vi.spyOn(ctx.store, 'nextRunnableClipJob').mockReturnValue(null)
       const snipRes = await ctx.call('snip', {
         scope: 'live',
         operation_id: 'op-snip-940',
@@ -296,7 +293,7 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
       await ctx.api.intake!.waitForIdle()
       expect(ctx.getReviewRuns()).toBe(2)
 
-      // Still waiting on quota (day 27 snipsPerDay=0), but request already moved to V2 (1 row, same op id & requested_at).
+      // The queued request moved to V2 (1 row, same op id & requested_at).
       const v2 = ctx.store.latestVerdict('DEMO-940')!
       const rv2 = resultVersion(v2)
       expect(rv2).not.toBe(row1.result_version)
@@ -320,17 +317,17 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
       expect(clipJobsInDb).toHaveLength(1)
       expect(clipJobsInDb[0]!.result_version).toBe(rv2)
 
-      // Next day / quota available -> clip finishes -> Individual with clip.
+      // After restart the clip finishes and appears in Individual.
       nowMs = Date.parse('2026-12-28T09:00:00Z')
       ctx.api.intake!.stop()
       await ctx.api.intake!.waitForIdle()
       await ctx.stop(false)
+      pending.mockRestore()
 
       const ctx2 = await startServer(dir, [pkt], {
         store: ctx.store,
         isoStore: ctx.isoStore,
         nowMs: () => { nowMs += 1000; return nowMs },
-        snipsPerDay: 5,
       })
       try {
         await ctx2.call('queue?scope=live&wait=1')
@@ -354,18 +351,18 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
   }, 20_000)
 
   it('survives a restart when foreign comment arrives after stop, then creates 1 clip for the new result', async () => {
-    const dir = makeRoot(0)
+    const dir = makeRoot()
     const pkt = makeIntakePacket('DEMO-941', 'Restart persistence card')
     let nowMs = Date.parse('2026-12-27T08:00:00Z')
 
     const ctx1 = await startServer(dir, [pkt], {
       nowMs: () => { nowMs += 1000; return nowMs },
-      snipsPerDay: 0,
     })
     await ctx1.call('queue?scope=live&wait=1')
     await ctx1.api.intake!.waitForIdle()
     const q1 = tinsnipsQueueOkSchema.parse((await ctx1.call('queue?scope=live&wait=1')).json).data
     const row1 = q1.cards.find(c => c.card_key === 'DEMO-941')!
+    const pending = vi.spyOn(ctx1.store, 'nextRunnableClipJob').mockReturnValue(null)
     expect((await ctx1.call('snip', {
       scope: 'live',
       operation_id: 'op-snip-941',
@@ -377,6 +374,7 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
     await ctx1.api.intake!.waitForIdle()
     const initialReq = ctx1.store.snipRequest('DEMO-941', 'rc-DEMO-941', row1.result_version!)!
     await ctx1.stop(false)
+    pending.mockRestore()
 
     // Foreign comment arrives while stopped.
     pkt.comment_marks = [{ id: 'c-941-foreign', at: '2026-12-27T09:00:00Z', hash: 'h-foreign-941' }]
@@ -386,7 +384,6 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
       store: ctx1.store,
       isoStore: ctx1.isoStore,
       nowMs: () => { nowMs += 1000; return nowMs },
-      snipsPerDay: 5,
     })
     try {
       await ctx2.call('queue?scope=live&wait=1')
@@ -418,7 +415,7 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
 
   it('recovers already-stuck Make Snip requests at the next start and at the next look', async () => {
     // 1) Next start recovery with IntakeWorker
-    const dir1 = makeRoot(5)
+    const dir1 = makeRoot()
     const store1 = new TinsnipsStore(join(dir1, 'live.sqlite'))
     const pktStart = makeIntakePacket('DEMO-942', 'Stuck request next start')
     pktStart.comment_marks = [{ id: 'c-942', at: '2026-12-27T02:00:00Z', hash: 'h-942' }]
@@ -513,7 +510,7 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
     store1.close()
 
     // 2) Next look recovery via GET /queue
-    const dir2 = makeRoot(5)
+    const dir2 = makeRoot()
     const store2 = new TinsnipsStore(join(dir2, 'live.sqlite'))
     const isoStore2 = new TinsnipsStore(join(dir2, 'iso.sqlite'))
     const pktLook = makeIntakePacket('DEMO-943', 'Stuck request next look')
@@ -586,7 +583,7 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
   }, 20_000)
 
   it('hides card with 0 clips when new review is not confirmed, and leaves already-ready requests as written review with Make Snip', async () => {
-    const dir = makeRoot(5)
+    const dir = makeRoot()
     const pktHide = makeIntakePacket('DEMO-944', 'Turns unconfirmed after Make Snip')
     const pktReady = makeIntakePacket('DEMO-945', 'Already ready before comment')
     let hideSecondLook = false
@@ -613,7 +610,7 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
       await ctx.api.intake!.waitForIdle()
       expect(ctx.getClipCalls()).toBe(1)
 
-      // Request Make Snip on DEMO-944 with a blocked clip job (quota hit / queued directly by testing follow-up verdict on foreign comment).
+      // Request Make Snip on DEMO-944 with a blocked clip job (queued directly by testing follow-up verdict on foreign comment).
       ctx.store.saveSnipRequest({
         card_key: 'DEMO-944',
         review_cycle_id: pktHide.review_cycle_id,

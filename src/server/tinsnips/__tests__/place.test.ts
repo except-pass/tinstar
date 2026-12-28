@@ -120,7 +120,7 @@ async function setupPlaceEnv(packets: ReviewPacket[], existingRoot?: string, hol
       tinsnips: {
         liveActions: true,
         intake: false,
-        no_write_hosts: ['demo-computer'],
+        owner_devices: ['owner-phone'],
       },
     }))
   }
@@ -1355,16 +1355,20 @@ it('keeps feedback reads available on a read-only device without writing display
   const env = await setupPlaceEnv([])
   try {
     await writeFile(join(env.root, 'config.json'), JSON.stringify({
-      ask: { ownerLogins: ['owner'] }, tinsnips: { no_write_hosts: ['owner-phone'] },
+      ask: { ownerLogins: ['owner'] }, tinsnips: { liveActions: true, owner_devices: ['owner-tablet'] },
     }))
     const subject = { type: 'summary', version: { card_key: 'DEMO', review_cycle_id: 'cycle',
       packet_version: null, result_version: 'one', text: 'Sample', clip_sha256: null } }
     expect((await env.ownerCall('feedback', { scope: 'live', subject, events: [] })).status).toBe(200)
     const events = [{ event_id: 'rate', kind: 'rating', payload: { value: 'up' } }]
-    expect((await env.ownerCall('feedback', { scope: 'live', subject, events })).status).toBe(403)
+    const refusal = { status: 403, json: { error: { message: "You can look on this device, but not decide. This device is owner-phone. Decide on one of the owner's devices." } } }
+    expect(await env.ownerCall('feedback', { scope: 'live', subject, events })).toMatchObject(refusal)
+    expect(await env.ownerCall('feedback', { scope: 'live', subject, events: [
+      { event_id: 'again', kind: 'remake', payload: { state: 'requested' } },
+    ] })).toMatchObject(refusal)
     expect(env.liveStore.db.prepare('SELECT * FROM snip_versions').all()).toEqual([])
     for (const action of ['', '/ack', '/cancel', '/retry']) {
-      expect((await env.ownerCall('voice/' + Date.now() + '-' + crypto.randomUUID() + action, {})).status).toBe(403)
+      expect(await env.ownerCall('voice/' + Date.now() + '-' + crypto.randomUUID() + action, {})).toMatchObject(refusal)
     }
     expect((await env.ownerCall('feedback', { scope: 'isolated', subject, events })).status).toBe(200)
   } finally { await env.close() }

@@ -59,7 +59,7 @@ async function startLive(options: { delayMs?: number; whois?: Whois; liveActions
     tinsnips: {
       liveActions: options.liveActions ?? true,
       intake: true,
-      no_write_hosts: ['demo-computer'],
+      owner_devices: ['demo-phone'],
     },
   }))
   const live = new TinsnipsStore(join(root, 'live.sqlite'))
@@ -391,7 +391,7 @@ it('hides actions when they are switched off after the card was kept', async () 
   expect(tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live', undefined, phone)).data.live_actions_enabled).toBe(true)
   await writeFile(join(root, 'config.json'), JSON.stringify({
     ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
-    tinsnips: { liveActions: false, no_write_hosts: ['demo-computer'] },
+    tinsnips: { liveActions: false, owner_devices: ['demo-phone'] },
   }))
   expect(tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live', undefined, phone)).data.live_actions_enabled).toBe(false)
 })
@@ -439,7 +439,7 @@ it('lets a selection proceed after live actions are switched on', async () => {
   const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=live&wait=1', undefined, phone)).data
   await writeFile(join(root, 'config.json'), JSON.stringify({
     ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
-    tinsnips: { liveActions: true, intake: true, no_write_hosts: ['demo-computer'] },
+    tinsnips: { liveActions: true, intake: true, owner_devices: ['demo-phone'] },
   }))
   const shown = tinsnipsQueueOkSchema.parse(await call('queue?scope=live', undefined, phone)).data
   expect(shown.cards.find(card => card.card_key === 'DEMO-202')?.live_action_allowed).toBe(true)

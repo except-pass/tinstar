@@ -11,7 +11,7 @@ const phoneOnly = async (address: string) => {
   if (address !== phone) throw new Error('Unknown device')
   return { Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } }
 }
-const setup = () => liveApi({ whois: phoneOnly, tinsnips: { no_write_hosts: ['demo-computer'] } })
+const setup = () => liveApi({ whois: phoneOnly, tinsnips: { owner_devices: ['demo-phone'] } })
 
 it('publishes a recording once, retries failures and removes completed or cancelled jobs', async () => {
   const { root, call } = await setup()

@@ -10,7 +10,6 @@ import { afterEach, describe, expect, it } from 'vitest'
 import ffmpegStatic from 'ffmpeg-static'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../../shared/reviewPacket'
 import { tinsnipsClipUsageOkSchema, type TinsnipsQueueAnswer } from '../../../shared/tinsnipsApi'
-import { loadTinsnipsConfigSync } from '../config'
 import {
   renderWalkthroughDiagramPng,
   runClipJobForCard,
@@ -304,19 +303,17 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     expect(overBudget.kept).toHaveLength(1)
   })
 
-  it('alternates Make Snip jobs with queued intake reviews, renders real before_after and walkthrough clips, handles visual/hard auto-clips, fallbacks & snips_per_day', async () => {
+  it('alternates Make Snip jobs with queued intake reviews, renders real before_after and walkthrough clips, handles visual/hard auto-clips, and fallbacks', async () => {
     const mediaDir = makeRoot()
     const { mp4Bytes, pngBytes } = makeSampleMedia(mediaDir)
     const dir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
       tinsnips: {
         intake: true,
-        snips_per_day: 3,
         liveActions: true,
-        no_write_hosts: ['demo-computer'],
+        owner_devices: ['demo-phone'],
       },
     })
-    expect(loadTinsnipsConfigSync(dir).snipsPerDay).toBe(3)
 
     const p1 = makePacket({
       card_key: 'DEMO-401',
@@ -412,14 +409,14 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
         note: 'Visual spacing confirmed.',
       }],
     })
-    const p5Quota = makePacket({
+    const p5 = makePacket({
       card_key: 'DEMO-405',
-      card_title: 'Over daily quota card',
+      card_title: 'Additional clip',
       review_cycle_id: 'rc-405-1',
       packet_version: 'pkt-405-1',
     })
 
-    const source = new MemoryCardSource('live', [p1, p2, p3NoProof, p4Visual, p5Quota], null)
+    const source = new MemoryCardSource('live', [p1, p2, p3NoProof, p4Visual, p5], null)
     ;(source as unknown as { jiraTarget: JiraWork }).jiraTarget = fakeTargetWork()
     ;(source as unknown as { readFacts: typeof source.readFacts }).readFacts = async target => ({
       area: 'Review',
@@ -452,7 +449,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
 
     const dbPath = join(dir, 'tinsnips', 'tinsnips.sqlite')
     const store = new TinsnipsStore(dbPath)
-    let fakeDay = '2026-12-26'
+    const fakeDay = '2026-12-26'
     const executionOrder: string[] = []
 
     const api = new TinsnipsApi(source, new MemoryCardSource('isolated', []), store, dir, new TinsnipsStore(join(dir, 'iso.sqlite')), undefined, {
@@ -559,8 +556,8 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     expect(c404.bucket).toBe('needs_input')
     expect(c404.has_clip).toBe(true)
 
-    // Enqueue reviews again (by inserting a queued job) + Make Snip on DEMO-401, 403 (fallback uses 0 slots), 402 (fills slot 3), 405 (waits on quota)
-    for (const [idx, card] of [p1, p3NoProof, p2, p5Quota].entries()) {
+    // Request four more clips, including one without proof.
+    for (const [idx, card] of [p1, p3NoProof, p2, p5].entries()) {
       seedPlacedResult(store, card, store.latestVerdict(card.card_key)!)
       const sRes = await invokeApi(api, 'POST', '/api/tinsnips/snip', {
         operation_id: `op-snip-${idx + 1}`,
@@ -595,23 +592,14 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     expect(row403.prepared_title).toBeNull()
     expect(row403.fallback_line).toBe('There is no recording of this change.')
 
-    // Daily quota was 3: DEMO-404 (auto), DEMO-401, DEMO-402 used all 3 slots -> DEMO-405 stayed waiting_quota (`preparing`)!
-    expect(row405.snip_state).toBe('preparing')
-    expect(row405.bucket).toBe('gathering')
+    expect(row405.snip_state).toBe('ready')
+    expect(row405.bucket).toBe('needs_input')
 
-    // Usage & token GET route reports day, limit, used=3, remaining=0, and token totals
     const usageRes = tinsnipsClipUsageOkSchema.parse((await invokeApi(api, 'GET', '/api/tinsnips/clips/usage?day=2026-12-26')).json).data
-    expect(usageRes.limit).toBe(3)
-    expect(usageRes.used).toBe(3)
-    expect(usageRes.remaining).toBe(0)
+    expect(usageRes.used).toBe(4)
+    expect(usageRes).not.toHaveProperty('limit')
+    expect(usageRes).not.toHaveProperty('remaining')
     expect(usageRes.tokens.total).toBeGreaterThan(0)
-
-    // Next day arrives -> DEMO-405 completes out of waiting_quota!
-    fakeDay = '2026-12-27'
-    api.intake!.wake()
-    await api.intake!.waitForIdle()
-    const qNextDay = (await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')).json.data as TinsnipsQueueAnswer
-    expect(qNextDay.cards.find(c => c.card_key === 'DEMO-405')?.snip_state).toBe('ready')
 
     // Also test explicit alternation when reviews & clips wait in the same queue
     store.enqueueClipJob({ card_key: 'DEMO-401', review_cycle_id: 'alt-1', packet_version: 'p', result_version: 'alt-rv-1', priority: 1, nowIso: '2026-12-27T12:00:00Z' })
@@ -625,7 +613,6 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
       { 'DEMO-A:ev-1-1': 'video/mp4', 'DEMO-B:ev-1-1': 'video/mp4' })
     const altWorker = new IntakeWorker(altSrc, storeAlt, {
       root: dir,
-      snipsPerDay: 20,
       speak: async (_t, w) => makeTestWav(w, 0.5),
       clipJobs: { lockFilePath: join(dir, 'clip-test.lock') },
       runInspector: async (_s, _t, pkt) => {
@@ -957,7 +944,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     // Point 15a: With intake off the review team makes the clip.
     const dirNoPlan = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: false, liveActions: true, no_write_hosts: ['demo-computer'] },
+      tinsnips: { intake: false, liveActions: true, owner_devices: ['demo-phone'] },
     })
     const p440 = makePacket({ card_key: 'DEMO-440', review_cycle_id: 'rc-440-1', packet_version: 'pkt-440-1' })
     const v440 = makeVerdict(p440)
@@ -984,7 +971,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     // R19: intake: false WITH planner config/invoker starts NO worker (checks and clips use one setting `intake`)
     const dirWithPlan = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: false, liveActions: true, no_write_hosts: ['demo-computer'] },
+      tinsnips: { intake: false, liveActions: true, owner_devices: ['demo-phone'] },
     })
     const { pngBytes } = makeSampleMedia(dirWithPlan)
     const p441 = makePacket({ evidence: [shot], card_key: 'DEMO-441', review_cycle_id: 'rc-441-1', packet_version: 'pkt-441-1' })

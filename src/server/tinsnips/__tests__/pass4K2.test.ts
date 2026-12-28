@@ -318,7 +318,7 @@ describe('Part K2 server fixes', () => {
   it('R5: rejects topic approval when result_version, verdict_at, or review_cycle_id changed after selection', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: true, liveActions: true, no_write_hosts: ['demo-computer'] },
+      tinsnips: { intake: true, liveActions: true, owner_devices: ['demo-phone'] },
     })
     const packet = makePacket('DEMO-K203', 'Topic drift guard')
     const verdict = makeVerdict(packet)
@@ -349,7 +349,6 @@ describe('Part K2 server fixes', () => {
     })
     const api = new TinsnipsApi(source, new MemoryCardSource('isolated', []), liveStore, dir, isoStore, undefined, {
       whois: async () => ({ Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } }),
-      intake: { reviewsPerHour: 10 },
     })
     const q = tinsnipsQueueOkSchema.parse((await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')).json).data
     const topicCard = q.topics![0]!.cards[0]!
@@ -461,7 +460,7 @@ describe('Part K2 server fixes', () => {
   it('R8 & R9 & R16: cold small queue warms up in priority order, keeps phase-2 identical to one-pass with hidden cards, and loads listMedia even when poster image exists', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: true, liveActions: true, no_write_hosts: ['demo-computer'] },
+      tinsnips: { intake: true, liveActions: true, owner_devices: ['demo-phone'] },
     })
     const store = new TinsnipsStore(join(dir, 'live.sqlite'))
     const packets: ReviewPacket[] = []
@@ -525,7 +524,7 @@ describe('Part K2 server fixes', () => {
     // R9: small queue (<= 5 cards) still emits early partial answer on slow reads, sorted by topic+liveAction first
     const smallDir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: true, liveActions: true, no_write_hosts: ['demo-computer'] },
+      tinsnips: { intake: true, liveActions: true, owner_devices: ['demo-phone'] },
     })
     const smallStore = new TinsnipsStore(join(smallDir, 'live.sqlite'))
     const sUnready = makePacket('DEMO-S1', 'Unready first on board')
@@ -575,8 +574,8 @@ describe('Part K2 server fixes', () => {
     smallStore.close()
   })
 
-  it('R11 & R12 & R13: rechecks A->B->A revert, retries failed initial packet read, queues concurrent board refreshes, and respects hourly/quota wake time', async () => {
-    const dir = makeRoot({ ask: { ownerLogins: ['owner@example.ts.net'] }, tinsnips: { intake: true, reviewsPerHour: 1 } })
+  it('R11 & R12 & R13: rechecks A->B->A revert, retries failed initial packet read, queues concurrent board refreshes, and respects provider quota wake time', async () => {
+    const dir = makeRoot({ ask: { ownerLogins: ['owner@example.ts.net'] }, tinsnips: { intake: true } })
     const store = new TinsnipsStore(join(dir, 'live.sqlite'))
     let nowMs = Date.parse('2026-12-27T02:00:00Z')
     let version = 'A'
@@ -598,7 +597,6 @@ describe('Part K2 server fixes', () => {
     }
     const worker = new IntakeWorker(src, store, {
       root: dir,
-      reviewsPerHour: 10,
       retryDelaysMs: [50, 100, 200],
       quotaDelaysMs: [5000],
       now: () => nowMs,
@@ -639,7 +637,7 @@ describe('Part K2 server fixes', () => {
     await worker.waitForIdle()
     expect(inspectedVersions).toEqual(['pkt-A', 'pkt-B', 'pkt-A'])
 
-    // R13: overdue retry_wait under hourly limit schedules timer at future hourly slot, not 10ms
+    // R13: overdue retry_wait during a provider pause schedules the timer at the retry time, not 10ms
     const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
     const pRate = makePacket('DEMO-K241', 'Rate limited card')
     const keyRate = intakeVersionKey(pRate)
@@ -654,12 +652,9 @@ describe('Part K2 server fixes', () => {
     })
     store.markIntakeJobRunning(keyRate, new Date(nowMs).toISOString())
     store.rescheduleIntakeJob(keyRate, new Date(nowMs - 5_000).toISOString(), 'overdue retry', new Date(nowMs).toISOString())
-    // Insert hourly log entry so hourly limit of 1 is hit for the next hour
-    store.db.prepare('INSERT INTO intake_hourly_log (card_key, version_key, started_at) VALUES (?, ?, ?)')
-      .run('DEMO-K240', intakeVersionKey(makeVersionPacket('A')), new Date(nowMs - 10_000).toISOString())
+    store.setQuotaPausedUntil(new Date(nowMs + 3_600_000).toISOString())
     const workerLimited = new IntakeWorker(new MemoryCardSource('live', [pRate]), store, {
       root: dir,
-      reviewsPerHour: 1,
       now: () => nowMs,
       runInspector: async () => { throw new Error('Should not run while rate-limited') },
     })
@@ -682,9 +677,7 @@ describe('Part K2 server fixes', () => {
       },
       readPacket: async () => makePacket('DEMO-NONE'),
     }
-    const api = new TinsnipsApi(apiSource, new MemoryCardSource('isolated', []), store, dir, new TinsnipsStore(join(dir, 'iso.sqlite')), undefined, {
-      intake: { reviewsPerHour: 1 },
-    })
+    const api = new TinsnipsApi(apiSource, new MemoryCardSource('isolated', []), store, dir, new TinsnipsStore(join(dir, 'iso.sqlite')))
     const first = api.refreshIntakeFromBoard()
     const second = api.refreshIntakeFromBoard()
     const third = api.refreshIntakeFromBoard()
@@ -811,8 +804,8 @@ describe('Part K2 server fixes', () => {
     store.recordAiUsage({ day: '2026-12-27', cardKey: 'DEMO-K250', kind: 'clip_verify', tokens: { input: 50, output: 10, total: 60, measured: true }, recordedAt: '2026-12-27T00:00:10Z' })
     const job = store.enqueueClipJob({ card_key: 'DEMO-K250', review_cycle_id: 'rc', packet_version: 'p1', result_version: 'rv1', nowIso: '2026-12-26T23:59:50Z' })
     store.dropClipJob(job.job_key)
-    const day1 = tinsnipsClipUsageOkSchema.shape.data.parse(store.todayClipUsage('2026-12-26', 20))
-    const day2 = tinsnipsClipUsageOkSchema.shape.data.parse(store.todayClipUsage('2026-12-27', 20))
+    const day1 = tinsnipsClipUsageOkSchema.shape.data.parse(store.todayClipUsage('2026-12-26'))
+    const day2 = tinsnipsClipUsageOkSchema.shape.data.parse(store.todayClipUsage('2026-12-27'))
     expect(day1.tokens.total).toBe(120)
     expect(day1.estimated_tokens).toMatchObject({ total: 120 })
     expect(day1.measured_tokens).toMatchObject({ total: 0 })

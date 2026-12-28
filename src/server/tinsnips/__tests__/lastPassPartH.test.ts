@@ -25,7 +25,7 @@ function makeRoot() {
     tinsnips: {
       intake: true,
       liveActions: true,
-      no_write_hosts: ['demo-computer'],
+      owner_devices: ['demo-phone'],
     },
   }))
   return dir

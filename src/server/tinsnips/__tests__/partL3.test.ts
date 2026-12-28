@@ -131,7 +131,7 @@ describe('Part L3 server fixes and R7 test', () => {
   it('R5 & K4: distinguishes OWNER_AUTH_REQUIRED from FORBIDDEN write refusals and starts fresh reading on changed refusal', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
-      tinsnips: { liveActions: true, intake: true, no_write_hosts: ['demo-computer'] },
+      tinsnips: { liveActions: true, intake: true, owner_devices: ['demo-phone'] },
     })
     const p1 = makePacket({ card_key: 'DEMO-SL31', card_title: 'Card one', review_cycle_id: 'rc-31', packet_version: 'pkt-31' })
     const p2 = makePacket({ card_key: 'DEMO-SL32', card_title: 'Card two', review_cycle_id: 'rc-32', packet_version: 'pkt-32' })
@@ -277,7 +277,7 @@ describe('Part L3 server fixes and R7 test', () => {
   it('R7: executes exactly one move when a delayed original approve arrives late after a repeat with the same operation ID', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
-      tinsnips: { liveActions: true, intake: true, no_write_hosts: ['demo-computer'] },
+      tinsnips: { liveActions: true, intake: true, owner_devices: ['demo-phone'] },
     })
     const pkt = makePacket({ card_key: 'DEMO-R7', card_title: 'Idempotent move card' })
     const v = { ...makeVerdict(pkt), placement: { place: 'bulk' } }

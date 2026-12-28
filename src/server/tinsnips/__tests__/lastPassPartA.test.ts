@@ -233,7 +233,7 @@ describe('Last pass Part A: good cards reach Bulk and proof is shared cleanly', 
   it('Point 1: overrides prior reported FAIL when both looks pass/confirm, accepts tap, and keeps independent/un-cleared/newer fails blocked', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: true, liveActions: true, no_write_hosts: ['demo-computer'] },
+      tinsnips: { intake: true, liveActions: true, owner_devices: ['demo-phone'] },
     })
 
     const pkt = makePacket()

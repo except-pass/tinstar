@@ -797,7 +797,7 @@ describe('Part L1 server, result and proof fixes', () => {
   it('R13: rechecks question, hold, approval text, and open text for automatic reviews on single and batch approve', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
-      tinsnips: { liveActions: true, intake: true, no_write_hosts: ['demo-computer'] },
+      tinsnips: { liveActions: true, intake: true, owner_devices: ['demo-phone'] },
     })
     const pSingle = makePacket({
       card_key: 'DEMO-L13A',

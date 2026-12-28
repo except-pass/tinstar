@@ -155,7 +155,7 @@ export class TinsnipsApi {
     this.liveSource = liveSource
     this.posters = new Posters(store)
     const gate = new WriteGate(options.whois)
-    this.refuseWrite = async req => options.test ? null : gate.refusal(req, (await loadTinsnipsConfig(root)).noWriteHosts)
+    this.refuseWrite = async req => options.test ? null : gate.refusal(req, (await loadTinsnipsConfig(root)).ownerDevices)
     this.clips = new LiveClips(liveSource, store, root ?? getConfigRoot())
     const cfg = loadTinsnipsConfigSync(root)
     const clipModelCommand = options.intake?.modelCommand ?? cfg.modelCommand ?? undefined
@@ -167,8 +167,6 @@ export class TinsnipsApi {
         root: root ?? getConfigRoot(),
         corpus: this.corpus,
         chapters: this.clips.service,
-        reviewsPerHour: cfg.reviewsPerHour,
-        snipsPerDay: cfg.snipsPerDay,
         reviewsEnabled,
         modelCommand: clipModelCommand,
         ...options.intake,
@@ -264,10 +262,12 @@ export class TinsnipsApi {
   private async serveCard(req: IncomingMessage, scope: 'live' | 'isolated', cardKey: string, snapshotId: string, fresh: boolean) {
     const card = await this.cards[scope].answer(cardKey, snapshotId, fresh)
     // These depend on the visitor and on the settings of this moment, so they are never kept.
+    const config = await loadTinsnipsConfig(this.root)
     const allowed = Boolean(this.sourceFor(scope).jiraTarget) && (scope === 'isolated'
-      || ((await loadTinsnipsConfig(this.root)).liveActions && this.actions.scopes.live.store.placedCardKeys().includes(cardKey)))
+      || (config.liveActions && this.actions.scopes.live.store.placedCardKeys().includes(cardKey)))
       && card.packet.read_failed !== true
-    return { ...card, live_actions_enabled: allowed && !(scope === 'live' && await this.refuseWrite(req)) }
+    const refused = scope === 'isolated' ? null : !config.liveActions ? LIVE_ACTIONS_OFF_MESSAGE : await this.refuseWrite(req)
+    return { ...card, live_actions_enabled: allowed && !refused, live_actions_notice: refused }
   }
 
   /** Reads the live list anew and builds its cards. Makes no clips. */
@@ -393,9 +393,8 @@ export class TinsnipsApi {
         return ok(res, tinsnipsFollowUpListSchema.parse({ items: this.actions.scopes[scope].store.followUps() }), { headers })
       }
       if (req.method === 'GET' && route === 'clips/usage') {
-        const cfg = await loadTinsnipsConfig(this.root)
         const day = url.searchParams.get('day') ?? new Date().toISOString().slice(0, 10)
-        return ok(res, tinsnipsClipUsageAnswerSchema.parse({ ...this.actions.scopes.live.store.todayClipUsage(day, cfg.snipsPerDay), corpus: this.corpus.health }), { headers })
+        return ok(res, tinsnipsClipUsageAnswerSchema.parse({ ...this.actions.scopes.live.store.todayClipUsage(day), corpus: this.corpus.health }), { headers })
       }
       if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === `${BASE}/queue`) {
         const query = tinsnipsQueueQuerySchema.parse({

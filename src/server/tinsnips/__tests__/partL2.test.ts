@@ -17,7 +17,7 @@ function makeRoot() {
   tempDirs.push(dir)
   writeFileSync(join(dir, 'config.json'), JSON.stringify({
     ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
-    tinsnips: { intake: true, snips_per_day: 1 },
+    tinsnips: { intake: true },
   }), 'utf8')
   return dir
 }
@@ -244,7 +244,7 @@ describe('Part L2 intake queue, snapshot & usage fixes', () => {
     store.close()
   })
 
-  it('R10: schedules UTC midnight wake automatically for waiting_quota clips and next-day follow-ups on a quiet board', async () => {
+  it('R10: schedules UTC midnight wake automatically for next-day follow-ups on a quiet board', async () => {
     vi.useFakeTimers()
     const dir = makeRoot()
     const pngBytes = makePng(dir)
@@ -266,7 +266,6 @@ describe('Part L2 intake queue, snapshot & usage fixes', () => {
     let followAttempts = 0
     const worker = new IntakeWorker(source, store, {
       root: dir,
-      snipsPerDay: 1,
       now: () => nowMs,
       retryDelaysMs: [],
       speak: async (_t, w) => makeWav(w),
@@ -293,7 +292,7 @@ describe('Part L2 intake queue, snapshot & usage fixes', () => {
         output: { kind: 'walkthrough', title: 'OK', sentences: [{ text: 'Updated screen.', side: 'none', media_id: 'm-pic' }], missing_proof: null },
       }),
     })
-    // Seed pWait as already reviewed & exhaust today's daily clip quota (1 slot), plus enqueue a follow-up review
+    // Seed pWait as already reviewed, plus enqueue a follow-up review
     const vWait = makeVerdict(pWait)
     const rvWait = resultVersion(vWait)
     store.completeIntakeResult({
@@ -319,10 +318,6 @@ describe('Part L2 intake queue, snapshot & usage fixes', () => {
       nowIso: '2026-12-27T10:00:00Z',
     })
     store.saveIntakeSeen({ cardKey: pWait.card_key, lastEdited: null, versionKey: intakeVersionKey(pWait), nowIso: '2026-12-27T10:00:00Z' })
-    store.enqueueClipJob({ card_key: 'DEMO-USED', review_cycle_id: 'rc-u', packet_version: 'p-u', result_version: 'rv-u', priority: 0, nowIso: '2026-12-27T10:00:00Z' })
-    store.markClipJobRunning(store.nextRunnableClipJob('2026-12-27', 10, '2026-12-27T10:00:00Z')!.job_key, '2026-12-27T10:00:00Z')
-    store.completeClipJob({ jobKey: 'DEMO-USED::rc-u::rv-u', kind: 'walkthrough', model: null, durationS: 1, nowIso: '2026-12-27T10:01:00Z' })
-
     const clipWaiting = store.enqueueClipJob({ card_key: 'DEMO-L210C', review_cycle_id: pWait.review_cycle_id, packet_version: pWait.packet_version, result_version: rvWait, priority: 1, nowIso: new Date(nowMs).toISOString() })
     store.saveSnipRequest({ card_key: 'DEMO-L210C', review_cycle_id: pWait.review_cycle_id, result_version: rvWait, operation_id: 'op-wait', requested_at: new Date(nowMs).toISOString(), state: 'preparing' })
     store.enqueueIntakeJob({ version_key: intakeVersionKey(pFollow), card_key: 'DEMO-L210F', review_cycle_id: pFollow.review_cycle_id, packet_version: pFollow.packet_version, text_version: pFollow.card_title, comments_hash: 'h1' })
@@ -333,7 +328,7 @@ describe('Part L2 intake queue, snapshot & usage fixes', () => {
     ], new Map([['DEMO-L210C', pWait], ['DEMO-L210F', pFollow]]), true)
     await worker.waitForIdle()
 
-    expect(store.clipJob(clipWaiting.job_key)?.state).toBe('waiting_quota')
+    expect(store.clipJob(clipWaiting.job_key)?.state).toBe('completed')
     expect(store.intakeJob(intakeVersionKey(pFollow))?.state).toBe('follow_up')
 
     // Advance past UTC midnight WITHOUT calling worker.wake() manually: scheduled UTC-day timer wakes the worker!
@@ -414,7 +409,7 @@ describe('Part L2 intake queue, snapshot & usage fixes', () => {
       store.enqueueClipJob({ card_key: 'DEMO-L217B', review_cycle_id: 'rc', packet_version: 'pkt', result_version: String(i), nowIso: '2026-12-27T11:00:00Z' })
       store.recordAiUsage({ day: '2026-12-27', cardKey: 'DEMO-L217B', kind: i ? 'clip_verify' : 'clip_plan', tokens: { input: total, output: 0, total } })
     }
-    const badUsage = store.todayClipUsage('2026-12-27', 10)
+    const badUsage = store.todayClipUsage('2026-12-27')
     // Usage route counts total recorded usage; check raw ai_usage rows directly via clip usage / SQL
     const rows = (store as unknown as { db: { prepare: (s: string) => { all: () => Array<{ card_key: string; kind: string; tokens_total: number }> } } })
       .db.prepare("SELECT card_key, kind, tokens_total FROM ai_usage WHERE kind = 'second_look' ORDER BY rowid").all()
