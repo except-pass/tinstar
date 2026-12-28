@@ -1,10 +1,12 @@
 # Snip revisions and quality
 
-Open **Snip quality** from the review queue. Expand **Remake history** to find a request after leaving or accepting a card. Open the new version to rate it independently. A failed request can be retried from the original feedback panel. A pending transcript stays out of a request until confirmed. Choosing Wait leaves the panel open for confirmation and another tap.
+Open **Snip quality** from the review queue. Expand **Remake history** to find a request after leaving or accepting a card. Open the new version to rate it independently. A failed request can be retried from the original feedback panel.
+
+If [spoken feedback](../scripts/tinsnips-voice/README.md) is enabled and a transcript is pending, choose **Wait**, review the text, select **Confirm transcript** and tap **Remake Snip** again. **Use current feedback** sends the request without the unconfirmed draft. Later edits do not change a pending request.
 
 ## Producing a revision
 
-As with Make Snip, the writing process runs outside this server. The existing private placement client can answer requests without moving the card through review again. Read pending work from the action database with a read-only connection.
+An external writer handles remake requests. The existing private placement client can answer requests without moving the card through review again. Read pending work from the action database with a read-only connection.
 
 ```sql
 SELECT e.event_id AS request_id, e.card_key, e.feedback_id,
@@ -18,13 +20,13 @@ ORDER BY e.seq;
 
 For that feedback ID, take the last event of each of the kinds `categories`, `text` and `transcript` at or before the cutoff sequence. Use only confirmed transcripts. The subject contains the displayed version, including the card, cycle, packet revision and clip identity. Use the original inputs for that revision with the approved writing instructions. Report a failure if the original inputs cannot be recovered.
 
-Send an authenticated `POST /api/tinsnips/place` with the same `card_key`, `place` set to `individual` or `bulk`, `remake_request_id` and the complete new review text in `line`. For a video, first stage the finished MP4 as `prepared-clips/<request_id>.mp4` under the config root and include `remake_clip: true`. A written result needs no file. To report failure, supply a short reader-facing `remake_failure` instead of the result. The first completion wins. The response carries the new subject ID on success. Use `remake:<request_id>` as the result version when recording the generation.
+Send an authenticated `POST /api/tinsnips/place` with the same `card_key`, `place` set to `individual` or `bulk`, `remake_request_id` and the complete new review text in `line`. For a video, first stage the finished MP4 as `prepared-clips/<request_id>.mp4` under the config root and include `remake_clip: true`. A written result needs no file. To report failure, supply a short reader-facing `remake_failure` instead of the result. The first completion wins. For the [writer record](features/snip-corpus.md#writer-workflow), use the successful response’s `new_subject_id` as the attempt’s `version`. If reconstructing the displayed hash, use `remake:<request_id>` as `payload.resultVersion`.
 
 ## Interpreting quality
 
-The period selects versions by generation time, falling back to first recorded display when generation metadata is absent. A chart point represents the current votes on that week's versions (Monday UTC). Weeks without votes have no point. Coverage counts rated versions among versions shown. Opening a group records its displayed summaries separately. Group votes apply only to the group.
+Select clips, written summaries or groups separately. The period uses the linked writing time when available. Otherwise it uses the first display for an original or the completion time for a remake. The instruction and model filters use linked generation records. A chart point represents the current votes on that week's versions (Monday UTC). Weeks without votes have no point. **Positive ratings** counts thumbs up among rated versions. **Rated** counts rated versions among shown versions. Each selected complaint counts once per current thumbs-down rating. Opening a group records its displayed summaries separately. Group votes apply only to the group.
 
-The dataset section counts eligible attempts in the optional generation store. A pair belongs to the new version's period and filters. Both examples must be eligible, have matching inputs and source revision, different outputs and explicit opposing votes in the intended order.
+The dataset section counts eligible attempts in the optional generation store. A pair belongs to the new version's period and filters. The [dataset export rules](features/snip-corpus.md#dataset) determine which examples and pairs qualify.
 
 ## Preparing a proposal
 
