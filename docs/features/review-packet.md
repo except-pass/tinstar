@@ -134,7 +134,19 @@ is off. To enable it, set `tinsnips.intake` to `true` in `config.json` before
 starting the server. The main server checks the board at startup and uses
 board notifications for subsequent changes. Set `tinsnips.reviews_per_hour`
 and `tinsnips.snips_per_day` to limit production. Excess work waits in the
-queue. See the [settings schema](../../src/server/tinsnips/config.ts) for defaults.
+queue. Within each priority, automatic review takes cards with the newest
+recorded edit first. Cards without an edit time come last in that priority.
+
+Set `tinsnips.review_size_ceiling` to a positive integer to limit the material
+for each card. See the [settings schema](../../src/server/tinsnips/config.ts)
+for defaults. The [size calculation](../../src/server/tinsnips/intake.ts)
+counts characters in the description, contract, review packet, comments
+and attached text. Each picture or sampled recording frame counts as
+2,000 characters. Inspector rechecks the size as it opens linked proof.
+If the total exceeds the ceiling, the card goes to follow-up as `too_long`
+with the reason “too long for the automatic check”. There are no further
+model calls or retries for that version. A card that exceeds the ceiling
+before the first model call leaves the hourly slot available.
 
 Inspector recommends a decision for each card version. A second reviewer
 checks the evidence independently. A comment labelled `[independent check]`
@@ -146,6 +158,10 @@ If the second reviewer confirms every criterion and supports the one-line
 summary, side remarks alone keep the card in **Individual** and out of **Bulk**.
 The card shows all remarks in one plain-text line above **more**. An unconfirmed
 criterion or an unsupported summary still sends the card to follow-up.
+If Inspector recorded a non-passing finding for the first unconfirmed
+criterion, the follow-up is `missing_proof`. A passing finding that the
+second reviewer cannot confirm is a `disagreement`, as are duplicate
+second-review entries for that criterion.
 
 For optional Inspector imports, set `tinsnips.results` to the absolute path
 of the folder containing `results.jsonl` and the corresponding
