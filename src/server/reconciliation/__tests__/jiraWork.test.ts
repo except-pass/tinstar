@@ -464,6 +464,7 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
       return response({ transitions: offered })
     }
     if ((!part && method === 'PUT') || (part === 'transitions' && method === 'POST')) {
+      if (!part && search.rateLimit === 'start-property-rejected') return new Response(refusal.body, { status: refusal.status })
       if (!part && search.rateLimit === 'start-property-pending') return response({}, 408)
       if (!part && search.rateLimit.startsWith('start-project-check:')) {
         search.rateLimit = search.rateLimit.replace('start-project-check:', 'start-project-check-pending:')
@@ -544,8 +545,8 @@ async function fixture(projectId = config.projectId, withNotion = false, url = c
     }
     throw new Error(`Unexpected fixture request ${method} ${path}`)
   }
-  async function connect(actor = 'Fixture agent', fleet = parsed.fleet, notionIntervalMs?: number) {
-    const sources = new ReconciliationSources({ ...parsed, fleet }, fetcher, new NotionApi(fetcher, notionIntervalMs), root)
+  async function connect(actor = 'Fixture agent', fleet = parsed.fleet, notionIntervalMs?: number, disableJira = false) {
+    const sources = new ReconciliationSources({ ...parsed, fleet, jiraWork: disableJira ? undefined : parsed.jiraWork }, fetcher, new NotionApi(fetcher, notionIntervalMs), root)
     const mcp = new ReconciliationMcp(sources, root)
     const [remote, local] = InMemoryTransport.createLinkedPair()
     const server = mcp.createServer(actor)
@@ -3877,7 +3878,20 @@ it.each([408, 503])('never repeats an uncertain HTTP %i create', async status =>
   expect(f.mutations()).toHaveLength(1)
 })
 
-it.each([false, true])('retries a refused handoff with the same submission and external reference (legacy: %s)', async legacy => {
+it('retries a legacy refused create_work once with corrected input', async () => {
+  const f = await fixture()
+  const { call } = await f.connect()
+  const operation_id = 'legacy-refusal'
+  const store = new CreationReceipts(f.root)
+  await store.putJiraWork(JSON.stringify(['jira-work', cloudId, config.projectId, 'Fixture agent', operation_id]), 'create', true,
+    { operation_id, outcome: 'not-saved', code: 'jira-unavailable', message: 'Jira returned HTTP 400' })
+  const input = { operation_id, name: 'Retry creation', owner: 'Firstmate' }
+  expect(await call('create_work', input)).toMatchObject({ outcome: 'saved' })
+  expect(await call('create_work', input)).toMatchObject({ code: 'already-saved' })
+  expect(f.mutations()).toHaveLength(1)
+})
+
+it('retries a refused handoff with the same submission and external reference', async () => {
   const f = await fixture()
   const { call } = await f.connect()
   const input = {
@@ -3887,14 +3901,6 @@ it.each([false, true])('retries a refused handoff with the same submission and e
   }
   const refused = await call('submit_handoff', { ...input, owner: 'Unknown option' })
   expect(refused.outcome).toBe('not-saved')
-  if (legacy) {
-    const store = new CreationReceipts(f.root)
-    const operation_id = refused.recovery.creation_operation_id
-    const actor = 'Fixture agent'
-    await store.put(JSON.stringify(['handoff', actor, input.submission_id, 'initial']), 'old signature', undefined, {})
-    await store.putJiraWork(JSON.stringify(['jira-work', cloudId, config.projectId, actor, operation_id]), 'create', true,
-      { operation_id, outcome: 'not-saved', code: 'jira-unavailable', message: 'Jira returned HTTP 400' })
-  }
   expect(await call('submit_handoff', input)).toMatchObject({ outcome: 'saved' })
   expect(await call('submit_handoff', { ...input, title: 'Changed' })).toMatchObject({ recovery: { code: 'submission-conflict' } })
   expect(f.mutations().filter(request => request.path === 'issue')).toHaveLength(2)
@@ -3939,6 +3945,10 @@ it.each([false, true])('records and queues a verified Jira handoff after create 
   const firstAttempt = await first.call('submit_handoff', input)
   if (loseCreate) {
     expect(firstAttempt).toMatchObject({ outcome: 'partially-saved' })
+    const offline = await f.connect(undefined, undefined, undefined, true)
+    expect(await offline.call('submit_handoff', input)).toMatchObject({ outcome: 'not-saved', recovery: { code: 'unavailable' } })
+    expect(await first.call('submit_handoff', { ...input, target: { external_ref: 'fixture:changed' } })).toMatchObject({ recovery: { code: 'submission-conflict' } })
+    expect(await first.call('submit_handoff', { ...input, submission_id: 'another', title: 'Changed' })).toMatchObject({ recovery: { code: 'create-unconfirmed' } })
     expect(await first.call('submit_handoff', { ...input, title: 'Changed' })).toMatchObject({ recovery: { code: 'submission-conflict' } })
   } else {
     expect(firstAttempt).toMatchObject({ outcome: 'saved', record: { state: 'created' } })
@@ -4987,7 +4997,7 @@ it('projects Open Decisions and Answered Decisions summaries onto search_work re
   expect(actorRec.card.source.properties['Decisions Error'].value).toBe('unavailable')
 })
 
-it.each(['start-rejected', 'transition', 'start-discovery-unoffered', 'start-discovery-429', 'start-discovery-status-changed', 'start-status-changed', 'start-unavailable', 'start-property-pending', 'start-property-subset', 'start-property-408', 'start-property-response-lost', 'start-property-unconfirmed', 'start-property-ignored', 'start-project-check:503', 'start-project-check:429', 'start-project-check:timeout', 'independent-worker'])('handles native Start failures and retries after %s', async failure => {
+it.each(['start-rejected', 'transition', 'start-discovery-unoffered', 'start-discovery-429', 'start-discovery-status-changed', 'start-status-changed', 'start-unavailable', 'start-property-rejected', 'start-property-pending', 'start-property-subset', 'start-property-408', 'start-property-response-lost', 'start-property-unconfirmed', 'start-property-ignored', 'start-project-check:503', 'start-project-check:429', 'start-project-check:timeout', 'independent-worker'])('handles native Start failures and retries after %s', async failure => {
   const f = await fixture()
   const home = '/fixture/work-crew'
   const snapshotFile = join(f.root, 'work-crew-snapshot.json')
@@ -5042,6 +5052,10 @@ it.each(['start-rejected', 'transition', 'start-discovery-unoffered', 'start-dis
           : /Status remained Queued.*discovery.*HTTP 429.*First Mate tasks was not confirmed/),
     })
     expect(f.requests.slice(beforeStart).every(({ method }) => method === 'GET')).toBe(true)
+    return
+  }
+  if (failure === 'start-property-rejected') {
+    expect(staged).toMatchObject({ outcome: 'not-saved', code: 'readback-mismatch', message: expect.stringContaining(refusalMessage) })
     return
   }
   if (failure === 'start-unavailable' || failure === 'start-property-pending') {

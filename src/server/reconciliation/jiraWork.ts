@@ -313,6 +313,8 @@ export const tinsnipsOwnerGrant = Symbol('tinsnips-owner')
 /** Lets the test copy move its own listed cards, and only while their title starts with TEST CARD. */
 export const tinsnipsTestGrant = Symbol('tinsnips-test')
 
+export const jiraCreateRejected = Symbol('jiraCreateRejected')
+
 export class JiraWork extends JiraClient {
   private readonly receipts: CreationReceipts
   private readonly site: string
@@ -1642,7 +1644,7 @@ export class JiraWork extends JiraClient {
           transient(error) && transient(failure) && !signal.aborted
             ? this.readCard(cardId, signal).catch(() => undefined) : undefined)
         if (saved) {
-          const detail = error instanceof Error ? ` with ${error.message}` : ''
+          const detail = error instanceof Error ? ` with ${error instanceof JiraWriteError ? error.detail : error.message}` : ''
           const rejected = error instanceof JiraWriteError && error.status >= 400 && error.status < 500 && error.status !== 408
           incomplete(saved, `Jira failed during ${step}${detail}`, mutated || dispatched && !rejected)
           if (!rejected && (step === 'the worker property write' && !changes.every(property => matchesProperty(saved, property)) ||
@@ -1700,11 +1702,6 @@ export class JiraWork extends JiraClient {
 
   private receiptKey(actor: string, operationId: string, namespace = 'jira-work') {
     return JSON.stringify([namespace, this.config.cloudId, this.config.projectId, actor, operationId])
-  }
-
-  async refusedCreate(actor: string, operationId: string) {
-    const prior = await this.receipts.get(this.receiptKey(actor, operationId))
-    return prior?.input === 'create' && prior.jiraWork?.outcome?.outcome === 'not-saved'
   }
 
   async writeDispatched(actor: string, operationId: string) {
@@ -1849,7 +1846,9 @@ export class JiraWork extends JiraClient {
       }
       if (rejected && verb === 'create') {
         await this.receipts.putJiraWork(key, verb, false)
-      } else if (rejected || error instanceof JiraCreateContradiction || auditRejected) {
+        return { ...result, [jiraCreateRejected]: true }
+      }
+      if (rejected || error instanceof JiraCreateContradiction || auditRejected) {
         await this.receipts.putJiraWork(key, verb, true, result, staged)
       }
       return result

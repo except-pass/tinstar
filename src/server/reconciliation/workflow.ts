@@ -25,7 +25,7 @@ import { CHECK_IN_ZONE, checkInTime, checkInCeiling } from '../../shared/checkIn
 import { WorkflowContent, ManagedSectionConflict, NotionWriteError, richText, receiptMarker, decisionMarker, sectionMarker, sectionText } from './workflowContent'
 import { CreationReceipts } from './workflowReceipts'
 import { notionCard } from './notion'
-import type { JiraWork, JiraWorkCard } from './jiraWork'
+import { jiraCreateRejected, type JiraWork, type JiraWorkCard } from './jiraWork'
 import { isJiraCard } from '../../shared/workIdentity'
 import { jiraWorkIdentity, jiraCreateSchema, JiraWorkInputError, type JiraTransition } from './jiraWorkRules'
 import { JiraWriteError, JiraMappingError, JiraConflictError } from './jira'
@@ -210,7 +210,6 @@ export class WorkflowOperations {
       native: id => this.jiraWork?.owns(id) ?? false,
       receipts: this.creations, contracts: new ImplementationContracts(this.content),
       exclusive: (id, perform) => this.exclusive(id, perform),
-      refusedCreate: async (caller, operationId) => this.jiraWork?.refusedCreate(caller, operationId) ?? false,
       create: (create, caller, validateNative) => this.createHandoffTicket(create, caller, validateNative),
       update: (update, caller) => this.jiraWork?.owns(update.card_id) ? this.updateHandoffTicket(update, caller, this.jiraWork) : this.performUpdate(update, caller),
       hasNote: async (id, caller, operationId) => (await this.content.notes(id)).some(note => note.text.split('\n').includes(receiptMarker(caller, operationId))),
@@ -234,7 +233,7 @@ export class WorkflowOperations {
     const submit = () => handoff.submit(input, actor)
     return this.jiraWork ? this.jiraWork.withHandoffAttachments(submit) : submit()
   }
-  private async createHandoffTicket(input: CreateWorkInput, actor: string, validateNative: () => void): Promise<StartWorkResult> {
+  private async createHandoffTicket(input: CreateWorkInput, actor: string, validateNative: () => void): Promise<StartWorkResult & { createRejected?: boolean }> {
     const operation_id = input.operation_id
     const prior = await this.creations.get(JSON.stringify([actor, operation_id]))
     if (prior) {
@@ -255,7 +254,7 @@ export class WorkflowOperations {
       return { outcome: 'not-saved', code: error.code, message: error.message, operation_id, saved_fields: [] }
     }
     const response = await this.jiraWork.create(create.data, actor)
-    return { outcome: 'card' in response ? 'saved' : response.outcome, code: response.code,
+    return { createRejected: jiraCreateRejected in response, outcome: 'card' in response ? 'saved' : response.outcome, code: response.code,
       message: 'card' in response ? 'Jira ticket created and confirmed' : response.message,
       operation_id, saved_fields: 'card' in response ? ['card'] : [], ...('card' in response ? { card: response.card } : {}) }
   }
@@ -520,7 +519,7 @@ export class WorkflowOperations {
       if (error instanceof WorkflowError && !attempted) return result('not-saved', error.code, error.message)
       if (error instanceof JiraWorkInputError && (!attempted || !error.partial)) return result('not-saved', 'invalid-work', error.message)
       if (error instanceof JiraMappingError) return result('not-saved', 'jira-incompatible', error.message)
-      if (error instanceof JiraWriteError && error.method !== 'GET' && error.status < 500 && !(jira && error.status === 408) && !error.partial) return result('not-saved', 'jira-rejected', `Jira rejected start work (HTTP ${error.status})`)
+      if (error instanceof JiraWriteError && error.method !== 'GET' && error.status < 500 && !(jira && error.status === 408) && !error.partial) return result('not-saved', 'jira-rejected', error.detail)
       if (input.card_id.startsWith('jira:') && attempted) {
         receipt.start = resume
         const current = jira ? undefined : await readCard().catch(() => undefined)
@@ -1251,7 +1250,7 @@ export class WorkflowOperations {
       if (error instanceof DecisionSourceError) return result('not-saved', 'decision-verification-needed', error.message)
       if (error instanceof ManagedSectionConflict || error instanceof JiraConflictError) return { ...result(saved.length ? 'partially-saved' : 'not-saved', 'conflict', `${error.message}. Review current state and re-issue with a new operation_id.`), requires_new_operation_id: true }
       if (error instanceof JiraMappingError) return result('not-saved', 'jira-incompatible', error.message)
-      if (error instanceof JiraWriteError && error.method !== 'GET' && error.status < 500 && !error.partial && !saved.length) return result('not-saved', 'jira-rejected', `Jira rejected the request (HTTP ${error.status})`)
+      if (error instanceof JiraWriteError && error.method !== 'GET' && error.status < 500 && !error.partial && !saved.length) return result('not-saved', 'jira-rejected', error.detail)
       if (error instanceof NotionWriteError && error.method !== 'GET' && error.status < 500 && !saved.length) return result('not-saved', 'notion-rejected', `Notion rejected the write (HTTP ${error.status}); no fields confirmed saved`)
       const cause = workReadback(error instanceof Error ? `${error.name}: ${error.message}` : String(error)).slice(0, 1000)
       if (!(error instanceof WorkflowError)) console.error('[workflow] update failed', workReadback({ card_id: input.card_id, operation_id: input.operation_id, kind: input.kind, stage,

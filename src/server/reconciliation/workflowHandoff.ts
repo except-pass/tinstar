@@ -9,8 +9,7 @@ import { JiraAttachmentPreflightError, JiraWriteError } from './jira'
 
 export interface HandoffDependencies {
   reader: WorkReader; readCard(id: string): Promise<WorkCard>; native(id: string): boolean; receipts: CreationReceipts; contracts: ImplementationContracts
-  refusedCreate(actor: string, operationId: string): Promise<boolean>
-  create(input: CreateWorkInput, actor: string, validateNative: () => void): Promise<StartWorkResult>
+  create(input: CreateWorkInput, actor: string, validateNative: () => void): Promise<StartWorkResult & { createRejected?: boolean }>
   update(input: UpdateWorkInput, actor: string): Promise<StartWorkResult>
   hasNote(cardId: string, actor: string, operationId: string): Promise<boolean>
   matches(card: WorkCard, desired: Record<string, unknown>): boolean
@@ -90,23 +89,17 @@ export class HandoffOperations {
       }
       try {
         const previous = await this.deps.receipts.get(key)
-        const target = await this.deps.receipts.get(targetKey)
-        const external = 'externalKey' in destination ? await this.deps.receipts.get(destination.externalKey) : undefined
-        if (previous && previous.input !== signature) {
-          // Empty legacy submissions also occur after lost replies. Require the
-          // matching Jira refusal before releasing an old signature.
-          const refused = 'createId' in destination && !previous.cardId && !target?.cardId && !external &&
-            previous.handoff && !Object.keys(previous.handoff).length && await this.deps.refusedCreate(actor, destination.createId)
-          if (!refused) return response('submission-conflict', 'Same submission/revision ID has different input; declare an explicit new revision')
-        }
+        if (previous && previous.input !== signature) return response('submission-conflict', 'Same submission/revision ID has different input; declare an explicit new revision')
         state = previous?.handoff ?? {}
         wasRecorded = state.notified === true
-        if (previous?.input !== signature) await this.deps.receipts.put(key, signature)
+        const target = await this.deps.receipts.get(targetKey)
+        if (!previous) await save()
         if ('card_id' in destination) {
           if (previous?.cardId && previous.cardId !== destination.card_id || target?.cardId && target.cardId !== destination.card_id) return response('target-conflict', 'Submission is already bound to a different card')
           card = await this.deps.readCard(destination.card_id)
         } else {
           const { externalKey, createId } = destination
+          const external = await this.deps.receipts.get(externalKey)
           const knownId = previous?.cardId ?? target?.cardId ?? external?.cardId
           if (knownId) card = await this.deps.readCard(knownId)
           else {
@@ -128,7 +121,7 @@ export class HandoffOperations {
             const created = await this.deps.create(create, actor, () => { implementationContract(input, actor, true) })
             attempted = created.outcome !== 'not-saved'
             if (!created.card) {
-              if (created.outcome === 'not-saved') {
+              if (created.createRejected) {
                 await this.deps.receipts.remove(externalKey)
                 await this.deps.receipts.remove(key)
               }
