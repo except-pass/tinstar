@@ -1,3 +1,5 @@
+import { ParentUnavailable, projectReport, readRegistry, ReportUnavailable, type InventoryIssue, type ReportInventory } from './executiveReport'
+import type { ExecutiveReport } from '../../shared/executiveReport'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
@@ -572,7 +574,39 @@ export class JiraWork extends JiraClient {
       link.type?.id === this.config.blocksLinkTypeId && link.inwardIssue)
   }
 
+  // Bind report-only fields to the exact accepted census, never to merged or
+  // superseded rows. WorkData and its consumers keep the ordinary card shape.
+  private readonly inventories = new WeakMap<WorkData, InventoryIssue[] | string>()
+  private lastReport?: ExecutiveReport
+
+  async reportInventory(refresh = false): Promise<ReportInventory> {
+    if (!this.epicIssueTypeId) throw new ReportUnavailable('Epic issue type is not configured.')
+    const observation = await this.observation.get(refresh)
+    if (!observation.data || !observation.observedAt || observation.status !== 'fresh' || observation.coverage !== 'complete') {
+      throw new ReportUnavailable('Work project read failed or pagination was incomplete.')
+    }
+    const issues = this.inventories.get(observation.data)
+    if (!issues || typeof issues === 'string') throw new ReportUnavailable(issues ?? 'Work project changed. Refresh the report.')
+    return { siteId: this.cloudId, projectId: this.projectId, observedAt: observation.observedAt, issues }
+  }
+
+  async executiveReport(refresh = false): Promise<ExecutiveReport> {
+    const access = this.accessRevision, eviction = this.issueEvictionRevision
+    try {
+      const source = await this.reportInventory(refresh)
+      if (access !== this.accessRevision || eviction !== this.issueEvictionRevision) throw new ReportUnavailable('Work access changed.')
+      const report = projectReport(source, readRegistry())
+      this.lastReport = report
+      return report
+    } catch (error) {
+      if (error instanceof ParentUnavailable) this.lastReport = undefined
+      if (!(error instanceof ReportUnavailable) || !this.lastReport) throw error
+      return { ...this.lastReport, stale: true, warnings: [...this.lastReport.warnings, error.message] }
+    }
+  }
+
   private discardObservations() {
+    this.lastReport = undefined
     this.accessRevision++
     this.confirmed.clear()
     this.observation.discard()
@@ -601,6 +635,32 @@ export class JiraWork extends JiraClient {
     let historyOffset = 0
     return new CachedObservation<WorkData>(async () => {
       const rows = new Map<string, ReturnType<JiraWork['boardFieldsFrom']>>()
+      const fields = this.boardFields()
+      if (!scope) fields.push('parent', 'resolutiondate')
+      const inventory = new Map<string, InventoryIssue>()
+      let problem: string | undefined
+      const addRow = (raw: Record<string, any>, indexed = false) => {
+        const row = this.boardFieldsFrom(raw, true)
+        const { issuetype, parent, resolutiondate, labels } = raw.fields
+        if (!Object.values(this.config.issueTypes).includes(issuetype.id)) throw new Error('Unexpected Jira issue type in search')
+        const id = this.qualified(row.issue_id)
+        rows.set(id, row)
+        if (scope) return
+        const kind = issuetype.id === this.epicIssueTypeId ? 'Epic' : 'Task'
+        // Jira omits parent for unparented issues. A supplied reference must
+        // resolve by ID to an epic in this same authorized census.
+        if (kind === 'Task' && parent != null && !nativeId(parent.id)) problem = `Unreadable parent for ${row.key}.`
+        if (!Array.isArray(labels) || labels.length !== row.labels.length) problem = `Unreadable labels for ${row.key}.`
+        const item: InventoryIssue = {
+          id: row.issue_id, key: row.key, title: row.name, url: `${this.jiraSite}/browse/${row.key}`,
+          kind, parentId: kind === 'Task' ? parent?.id ?? null : null, status: row.status, labels: row.labels,
+          resolvedAt: isoOffsetDateTime(resolutiondate) ? resolutiondate : null,
+          owner: row.owner, updatedAt: row.updated_at, checkIn: effectiveCheckIn(row.next_check_in_at, row.due_date),
+          dependency: row.status === 'Waiting For' ? jiraWorkReadback(row.externalBlocker.target) || null : null,
+        }
+        if (indexed && inventory.has(id) && !isDeepStrictEqual(item, inventory.get(id))) problem = `Conflicting copies of ${row.key}.`
+        inventory.set(id, item)
+      }
       const confirmedRows = new Set<string>(), seen = new Set<string>()
       const signal = AbortSignal.timeout(20_000)
       let cursor: string | undefined, censusComplete = false, invalidRow = false
@@ -609,16 +669,16 @@ export class JiraWork extends JiraClient {
         try {
           const result = await this.request('search/jql', 'POST', {
             jql: `project = ${this.config.projectId} AND issuetype IN (${Object.values(this.config.issueTypes).join(', ')})${filter} ORDER BY id`,
-            fields: this.boardFields(), properties: [...workCardProperties],
+            fields, properties: [...workCardProperties],
             maxResults: 100, ...(cursor ? { nextPageToken: cursor } : {}),
           }, signal)
           if (!Array.isArray(result.issues)) throw new Error('Incomplete Jira work search page')
           for (const row of result.issues) {
-            try {
-              const projected = this.boardFieldsFrom(row, true)
-              if (!Object.values(this.config.issueTypes).includes(row.fields.issuetype.id)) throw new Error('Unexpected Jira issue type in search')
-              rows.set(this.qualified(projected.issue_id), projected)
-            } catch { invalidRow = true }
+            try { addRow(row, true) } catch { invalidRow = true }
+          }
+          if (typeof result.isLast !== 'boolean' || (result.isLast && result.nextPageToken) ||
+            (!result.isLast && !result.issues.length) || (result.isLast && typeof result.total === 'number' && result.total !== rows.size)) {
+            problem = 'Incomplete work project page.'
           }
           if (result.isLast === true) { censusComplete = !invalidRow; break }
           cursor = result.nextPageToken
@@ -639,11 +699,11 @@ export class JiraWork extends JiraClient {
         const eviction = this.issueEvictions.get(id)
         try {
           const issueId = this.id(id)
-          const raw = eviction ? await this.readEvictedProjectFields(issueId, this.boardFields(), signal, workCardProperties.join(','))
-            : await this.readProjectFields(issueId, this.boardFields(), signal, { properties: workCardProperties.join(',') })
+          const raw = eviction ? await this.readEvictedProjectFields(issueId, fields, signal, workCardProperties.join(','))
+            : await this.readProjectFields(issueId, fields, signal, { properties: workCardProperties.join(',') })
           if (raw === null) unverifiedReviewCount++
           if (!raw || this.issueEvictions.get(id) !== eviction) continue
-          rows.set(id, this.boardFieldsFrom(raw, true))
+          addRow(raw)
           confirmedRows.add(id)
         } catch (error) {
           if (accessDenied(error)) throw error
@@ -653,10 +713,10 @@ export class JiraWork extends JiraClient {
       }
       for (const [id, row] of rows) {
         if (confirmedRows.has(id) || !this.issueEvictions.has(id)) continue
-        const raw = await this.readEvictedProjectFields(row.issue_id, this.boardFields(), signal, workCardProperties.join(','))
+        const raw = await this.readEvictedProjectFields(row.issue_id, fields, signal, workCardProperties.join(','))
         if (raw) {
           try {
-            rows.set(id, this.boardFieldsFrom(raw, true))
+            addRow(raw)
             confirmedRows.add(id)
             continue
           } catch { unverifiedReviewCount++ }
@@ -677,10 +737,14 @@ export class JiraWork extends JiraClient {
         projected.set(id, card)
       })
       const cards = entries.flatMap(([id]) => projected.has(id) ? [projected.get(id)!] : [])
+      const data: WorkData = { dataSourceId: `jira:${this.site}:${this.config.projectId}`, schema: {}, cards, hasMore: !censusComplete,
+        truncatedRelations: [], missingSchemaProperties: [], scope: 'Configured Jira work project', unverifiedReviewCount }
+      if (!scope && censusComplete) {
+        if (unverifiedReviewCount || cards.length !== rows.size) problem = 'Some work issues could not be verified.'
+        this.inventories.set(data, problem ?? cards.map(card => inventory.get(card.id)!))
+      }
       return { observedAt: new Date().toISOString(), coverage: censusComplete ? 'complete' : 'partial',
-        retainPrevious: !censusComplete,
-        data: { dataSourceId: `jira:${this.site}:${this.config.projectId}`, schema: {}, cards, hasMore: !censusComplete,
-          truncatedRelations: [], missingSchemaProperties: [], scope: 'Configured Jira work project', unverifiedReviewCount } }
+        retainPrevious: !censusComplete, data }
     }, 60_000, 120_000, 'Jira work project read failed; verify project access', Date.now,
       (previous, current) => ({ ...current, cards: retainMissing(previous.cards.filter(card => !this.confirmed.has(card.id) && !this.issueEvictions.has(card.id)), current.cards, card => card.id) }))
   }
@@ -716,6 +780,7 @@ export class JiraWork extends JiraClient {
   }
 
   private evictIssue(id: string, evictionRecheck = false) {
+    this.lastReport = undefined
     const cardId = this.qualified(id)
     const alreadyExcluded = evictionRecheck && this.issueEvictions.get(cardId)?.readmitted === false
     this.issueEvictions.set(cardId, { revision: ++this.issueEvictionRevision, readmitted: false })

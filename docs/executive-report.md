@@ -1,0 +1,19 @@
+# Executive report
+
+The owner can read `GET /api/executive-report` and request a refresh with
+`?refresh=1`. This uses the configured Jira work observation and its page
+budget. Configure both Task and Epic issue type IDs in the work source.
+
+Copy [the example](executive-report.example.json) to `executive-report.json`
+in the private server config directory. Use the Jira cloud ID for `siteId`,
+the numeric project ID for `projectId`, and numeric issue IDs as strings for
+`epicIds`. Preserve initiative IDs across renames. Edit the file to change
+membership or display order and change `revision` with each edit. The
+`executive` and `product` fields select built-in views. Labels match exactly.
+Conflicting assignments appear in Ungrouped until corrected.
+
+The application envelope contains an ExecutiveReport on success. Keep
+`observedAt` and warnings visible for stale data. A missing resolution instant
+affects completion history only. Use `reportInitiative` with the selected epics
+and snapshot date to recalculate metrics and sentence evidence. Ungrouped is
+owner-only and independent of those selections. Discard data on loss of access.

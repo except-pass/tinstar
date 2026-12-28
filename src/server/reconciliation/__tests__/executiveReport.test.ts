@@ -1,0 +1,176 @@
+// @vitest-environment node
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { expect, it, onTestFinished, vi } from 'vitest'
+import example from '../../../../docs/executive-report.example.json'
+import { reportInitiative } from '../../../shared/executiveReport'
+import { fixtureTasks } from '../../../shared/executiveReportFixture'
+import { handleReconciliationRequest, type ReconciliationSources } from '..'
+import { projectReport, registrySchema, type InventoryIssue } from '../executiveReport'
+import { JiraWork } from '../jiraWork'
+import type { JiraWorkConfig } from '../config'
+
+const registry = registrySchema.parse(example)
+const observedAt = '2031-03-14T18:00:00Z'
+function row(id: string, parentId: string | null = null, status = 'Queued', kind: InventoryIssue['kind'] = 'Task'): InventoryIssue {
+  return { id, key: 'DEMO-' + id, kind, title: 'Sample', url: 'https://board.example/browse/DEMO-' + id,
+    labels: [], parentId, status, resolvedAt: null, owner: null, updatedAt: observedAt, checkIn: null, dependency: null }
+}
+const epic = (id: string) => row(id, null, 'In Progress', 'Epic')
+function project(issues: InventoryIssue[], mapping = registry) {
+  return projectReport({ issues, siteId: registry.siteId, projectId: registry.projectId, observedAt }, mapping)
+}
+
+it('partitions by identity, suppresses closed work and recomputes assignments without guessing', () => {
+  const loose = { ...row('9024'), title: 'Orchard' }
+  const issues = [epic('9000'), epic('9010'), epic('9011'), { ...epic('9012'), status: 'Done' },
+    row('9020', '9000'), row('9021', '9010'), row('9022', '9012'), row('9023', '9012', 'Done'), loose,
+    row('9025', null, 'Done'), row('9026', null, 'Canceled')]
+  const report = project(issues)
+  expect(project([...issues].reverse().concat(loose))).toEqual(report)
+  expect(report.ungrouped).toMatchObject({ openCount: 3, noEpic: [{ id: loose.id }],
+    epics: [{ reason: 'unmapped', tasks: [{ id: '9021' }] }, { reason: 'unmapped', tasks: [] },
+      { reason: 'closed', tasks: [{ id: '9022' }] }] })
+  expect(project(issues.map(item => item === loose ? { ...item, parentId: '9000' } : item)).ungrouped?.openCount).toBe(2)
+  const mapping = structuredClone(registry)
+  mapping.initiatives[0]!.epicIds.push('9010')
+  expect(project(issues, mapping).ungrouped?.openCount).toBe(2)
+  expect(project([{ ...epic('9000'), title: 'Renamed' }]).initiatives[0]?.epics[0]?.metrics.percentage).toBeNull()
+  expect(() => project([row('9027', '9900')])).toThrow('Parent unavailable')
+  expect(() => project([row('9027', null, 'queued')])).toThrow('Unknown status')
+  expect(() => project(issues, { ...registry, siteId: 'elsewhere' })).toThrow('different work project')
+})
+
+it('shows label provenance, flags competing mappings and limits sentence evidence to selected epics', () => {
+  const group = registry.initiatives[0]!
+  const label = group.labels[0]!
+  const issues = [epic('9000'), { ...epic('9050'), labels: [label] }, row('9051', '9050', 'Verify in Prod'), row('9052', '9000')]
+  const full = project(issues).initiatives[0]!
+  expect(full.metrics.total).toBe(2)
+  expect(full.epics[1]?.mapping).toBe('label')
+  expect(full.supportingIds).toEqual(['9051'])
+  const partial = reportInitiative(full, full.epics.slice(0, 1), '2031-03-14')
+  expect(partial.metrics.total).toBe(1)
+  expect(partial.supportingIds).toEqual(['9052'])
+  expect(JSON.stringify(partial)).not.toContain('9051')
+  for (const labels of [[], [label]]) {
+    const other = { ...group, id: 'other', labels, epicIds: labels.length ? [] : ['9050'] }
+    const conflict = project(issues, { ...registry, initiatives: [group, other] })
+    expect(conflict.ungrouped?.epics[0]?.reason).toBe('conflict')
+    expect(conflict.warnings).toHaveLength(1)
+  }
+  expect(registrySchema.safeParse({ ...registry, initiatives: [group, group] }).success).toBe(false)
+})
+
+it('replays every workflow status, Eastern midnight, spring transition, reopen and missing history', () => {
+  const tasks = fixtureTasks.filter(task => task.parentId === '9000').map(task => ({
+    ...row(task.id, task.parentId, task.status), resolvedAt: 'resolvedAt' in task ? task.resolvedAt : null,
+  }))
+  const group = project([epic('9000'), ...tasks]).initiatives[0]!
+  expect(group.metrics).toMatchObject({ counts: { done: 5, review: 3, inProgress: 3, notStarted: 3 },
+    covered: 8, total: 14, percentage: 57, previous: 1, latest: 4, delta: 3, historyIncomplete: false })
+  expect(group.metrics.days).toHaveLength(14)
+  expect(group.metrics.days.find(day => day.date === '2031-03-08')?.taskIds).toEqual(['900070'])
+  expect(group.metrics.days.find(day => day.date === '2031-03-09')?.taskIds).toEqual(['900080', '900081', '900082'])
+  expect(group.supportingIds).toHaveLength(5)
+  const eight = Array.from({ length: 8 }, (_, i) => row(String(9200 + i), '9000', i ? 'In Progress' : 'Done'))
+  eight[1]!.resolvedAt = observedAt
+  const incomplete = project([epic('9000'), ...eight])
+  expect(incomplete.initiatives[0]?.metrics).toMatchObject({ percentage: 13, historyIncomplete: true, latest: 0, previous: 0 })
+  expect(incomplete.warnings[0]).toContain('history')
+})
+
+const config: JiraWorkConfig = {
+  mode: 'work', url: 'https://board.example', token: 'test', projectId: '99000', cloudId: registry.siteId,
+  fields: { owner: 'owner', decisions: 'questions', blockerType: 'type', blockerTarget: 'target', blockerCondition: 'condition' },
+  blocksLinkTypeId: '99010', issueTypes: { Epic: '99011', Task: '99012' },
+}
+function raw(id: string, fields = {}) {
+  return { id, key: 'DEMO-' + id, fields: { project: { id: config.projectId }, issuetype: { id: config.issueTypes.Task },
+    summary: 'Sample', status: { name: 'Queued' }, updated: observedAt, duedate: null, labels: [], owner: null,
+    questions: null, type: null, target: null, condition: null, ...fields } }
+}
+const first = raw('9000', { issuetype: { id: config.issueTypes.Epic } })
+const child = raw('9300', { parent: { id: '9000' } })
+async function adapter() {
+  const root = await mkdtemp(join(tmpdir(), 'report-'))
+  vi.stubEnv('TINSTAR_CONFIG_HOME', root)
+  onTestFinished(async () => { vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }) })
+  await writeFile(join(root, 'executive-report.json'), JSON.stringify({ ...registry, projectId: config.projectId }))
+  const pages: (object | number)[] = []
+  const requests: { fields: string[]; nextPageToken?: string }[] = []
+  const jira = new JiraWork(config, root, async (url, init) => {
+    if (!url.endsWith('/search/jql') || init?.method !== 'POST') throw new Error('Unexpected request')
+    requests.push(JSON.parse(String(init.body)))
+    const page = pages.shift()
+    return Response.json(page ?? {}, { status: typeof page === 'number' ? page : 200 })
+  })
+  return { jira, pages, requests }
+}
+
+it('keeps the complete projection through failed pages and mapping errors, then replaces it atomically', async () => {
+  const { jira, pages, requests } = await adapter()
+  const page = { issues: [first], isLast: false, nextPageToken: 'again' }
+  pages.push(page, page)
+  await expect(jira.executiveReport()).rejects.toThrow('pagination')
+  pages.push(page, { issues: [first, child], isLast: true })
+  const fresh = await jira.executiveReport(true)
+  expect(fresh.initiatives[0]?.metrics.total).toBe(1)
+  expect(requests).toHaveLength(4)
+  expect(requests[3]?.fields).toEqual(expect.arrayContaining(['parent', 'resolutiondate']))
+  expect(jira.observation.peek()).toMatchObject({ status: 'fresh', coverage: 'complete' })
+  expect(JSON.stringify(jira.observation.peek())).not.toContain('parentId')
+  for (const batch of [[page, 503], [page, { issues: [child], isLast: false }],
+    [{ issues: [first], isLast: true, total: 2 }],
+    [{ issues: [raw('9300', { parent: {} })], isLast: true }],
+    [{ issues: [raw('9300', { status: { name: 'Unknown' } })], isLast: true }]]) {
+    pages.push(...batch)
+    const stale = await jira.executiveReport(true)
+    expect(stale).toEqual({ ...fresh, stale: true, warnings: [expect.any(String)] })
+  }
+  pages.push({ issues: [first, child, raw('9301')], isLast: true })
+  expect(await jira.executiveReport(true)).toMatchObject({ stale: false, ungrouped: { openCount: 1 } })
+  pages.push(403)
+  await expect(jira.executiveReport(true)).rejects.toThrow()
+  await expect(jira.executiveReport()).rejects.toThrow()
+})
+
+it('drops old parent names if an epic disappears from an otherwise complete authorized read', async () => {
+  const { jira, pages } = await adapter()
+  pages.push({ issues: [first, child], isLast: true }, { issues: [child], isLast: true }, 503)
+  expect((await jira.executiveReport()).stale).toBe(false)
+  await expect(jira.executiveReport(true)).rejects.toThrow('Parent unavailable')
+  await expect(jira.executiveReport(true)).rejects.toThrow('read failed')
+})
+
+it('stops at the existing page budget and never reports a truncated census as empty', async () => {
+  const { jira, pages, requests } = await adapter()
+  for (let i = 0; i < 20; i++) pages.push({ issues: [first], isLast: false, nextPageToken: String(i) })
+  await expect(jira.executiveReport()).rejects.toThrow('pagination')
+  expect(requests).toHaveLength(20)
+})
+
+it('requires owner authorization per read, including cached results, and exposes no write method', async () => {
+  const { jira, pages, requests } = await adapter()
+  const sources = { jiraWork: jira, authorizePulls: async () => authorized } as ReconciliationSources
+  let authorized = false
+  const server = createServer((req, res) => { void handleReconciliationRequest(sources, req, res) })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(() => { server.closeAllConnections(); server.close() })
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/executive-report`
+  expect((await fetch(url)).status).toBe(403)
+  authorized = true
+  expect((await fetch(url, { method: 'POST' })).status).toBe(400)
+  expect(requests).toHaveLength(0)
+  pages.push({ issues: [child], isLast: true })
+  expect((await fetch(url)).status).toBe(503)
+  pages.push({ issues: [raw('9301')], isLast: true })
+  const result = await fetch(url + '?refresh=1')
+  expect(result.headers.get('cache-control')).toBe('no-store')
+  expect(await result.json()).toMatchObject({ ok: true, data: { ungrouped: { openCount: 1 } } })
+  authorized = false
+  expect(await (await fetch(url)).text()).not.toContain('9301')
+  expect(requests).toHaveLength(2)
+})

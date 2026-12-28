@@ -2,6 +2,7 @@ import { ownerDestination } from '../../../event-publisher/ownerRouting.js'
 import { hasRunningExecution } from '../../shared/workerEvidence'
 import { authority } from '../../coordinator/tswStatusEvents'
 import { legacyWorkObservation } from './workReader'
+import { ReportUnavailable } from './executiveReport'
 import { JiraWork } from './jiraWork'
 import { CardLeases, CardLeaseError } from './cardLeases'
 import { deferredDecisionCard } from './claimPolicy'
@@ -1047,7 +1048,7 @@ export class ReconciliationSources {
 
 export async function handleReconciliationRequest(sources: ReconciliationSources, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
   const path = (req.url ?? '').split('?')[0] ?? ''
-  if (!['/api/reconciliation/sources', '/api/reconciliation/scene', '/api/reconciliation/queue', '/api/reconciliation/card-context', '/api/reconciliation/owner-ready'].includes(path)) return false
+  if (!['/api/executive-report', '/api/reconciliation/sources', '/api/reconciliation/scene', '/api/reconciliation/queue', '/api/reconciliation/card-context', '/api/reconciliation/owner-ready'].includes(path)) return false
   const allowlist = currentOriginAllowlist()
   const headers = { ...resolveCorsHeaders({ origin: req.headers.origin, allowlist }), 'Cache-Control': 'no-store', 'Access-Control-Allow-Headers': 'Content-Type, X-Tinstar-UI' }
   if (req.headers.origin && !allowlist.includes(req.headers.origin)) return fail(res, 'FORBIDDEN', 'Origin not allowed', { headers })
@@ -1064,6 +1065,16 @@ export async function handleReconciliationRequest(sources: ReconciliationSources
     return ok(res, await sources.card(id), { headers })
   }
   const query = new URL(req.url!, 'http://localhost').searchParams
+  if (path === '/api/executive-report') {
+    if (!await sources.authorizePulls?.(req)) return fail(res, 'OWNER_AUTH_REQUIRED', 'Owner authorization required.', { headers })
+    if (!sources.jiraWork) return fail(res, 'CONFIG_UNAVAILABLE', 'Work project is not configured.', { headers })
+    try {
+      const report = await sources.jiraWork.executiveReport(query.get('refresh') === '1')
+      return ok(res, report, { headers })
+    } catch (error) {
+      return fail(res, 'BACKEND_UNAVAILABLE', error instanceof ReportUnavailable ? error.message : 'Report unavailable.', { headers })
+    }
+  }
   if (path === '/api/reconciliation/owner-ready') {
     if (!await sources.authorizePulls?.(req)) return fail(res, 'FORBIDDEN', 'Authorized tailnet owner required for the owner-ready bundle.', { headers })
     return ok(res, await sources.ownerReadyWithPulls(true), { headers })
