@@ -18,11 +18,18 @@ function memory() {
   return {
     all: async () => Array.from(rows.values()),
     put: async (job: VoiceJob) => { rows.set(job.id, job); return job.id },
-    remove: async (id: string) => { rows.delete(id) },
+    change: async (id: string, update: (current?: VoiceJob) => VoiceJob | undefined) => {
+      const current = rows.get(id)
+      const next = update(current && { ...current })
+      if (next) rows.set(id, { ...next })
+      else rows.delete(id)
+      return next
+    },
   }
 }
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
   localStorage.clear()
 })
@@ -127,4 +134,94 @@ it('retries a failed transcription, keeps silence empty and discards without a f
   await waitFor(async () => expect(await store.all()).toHaveLength(0))
   expect(paths.some(path => path.endsWith('/feedback'))).toBe(false)
   stop()
+})
+
+it.each(['card', 'inbox'])('preserves the corrected %s draft across offline reload when storage is full', async surface => {
+  const store = memory()
+  const id = Date.now() + '-' + crypto.randomUUID()
+  await store.put({ id, subject: first, draft: 'Original' })
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('Full', 'QuotaExceededError') })
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Offline')))
+  const queue = new FeedbackQueue(false)
+  const stop = queue.voice.start('live', store)
+  const view = render(surface === 'card' ? <VoiceFeedback queue={queue} subject={first} /> : <VoiceInbox queue={queue} />)
+  fireEvent.change(await screen.findByLabelText('Transcript draft'), { target: { value: 'Keep this edit' } })
+  fireEvent.click(screen.getByText('Confirm transcript'))
+  await waitFor(() => expect(queue.view(first).status).toBe('Error'))
+  expect(await store.all()).toMatchObject([{ id, draft: 'Keep this edit' }])
+  view.unmount()
+  stop()
+
+  const reloaded = new FeedbackQueue(false)
+  const finish = reloaded.voice.start('live', store)
+  render(<VoiceFeedback queue={reloaded} subject={first} />)
+  expect(await screen.findByLabelText('Transcript draft')).toHaveValue('Keep this edit')
+  let acknowledge!: () => void
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (!url.endsWith('/feedback')) return Response.json({ data: { state: 'expired' } })
+    await new Promise<void>(resolve => { acknowledge = resolve })
+    return Response.json({ data: { ...emptyFeedback, seq: 1 } })
+  })
+  fireEvent.click(screen.getByText('Confirm transcript'))
+  expect(await store.all()).toMatchObject([{ id, draft: 'Keep this edit' }])
+  await act(async () => acknowledge())
+  await waitFor(async () => expect(await store.all()).toEqual([]))
+  finish()
+})
+
+it.each(['expired', 'ready'])('keeps a newer draft when a stale tab receives %s', async state => {
+  const store = memory()
+  const id = Date.now() + '-' + crypto.randomUUID()
+  await store.put({ id, subject: first })
+  const replies: Array<(response: Response) => void> = []
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url.endsWith('/voice')) return Response.json({ data: { enabled: true } })
+    if (url.endsWith('/ack')) return Response.json({ data: { state: 'expired' } })
+    return new Promise<Response>(resolve => replies.push(resolve))
+  })
+  const a = new FeedbackQueue(false).voice
+  const b = new FeedbackQueue(false).voice
+  const stopA = a.start('live', store)
+  await waitFor(() => expect(replies).toHaveLength(1))
+  const stopB = b.start('live', store)
+  await waitFor(() => expect(replies).toHaveLength(2))
+  replies[0]!(Response.json({ data: { state: 'ready', text: 'Original' } }))
+  await waitFor(() => {
+    expect(a.jobs[0]?.draft).toBe('Original')
+    expect(a.jobs[0]?.action).toBeUndefined()
+  })
+  a.edit(a.jobs[0]!, 'Newer edit')
+  replies[1]!(Response.json({ data: { state, text: 'Stale' } }))
+  await waitFor(() => expect(b.jobs[0]?.draft).toBe('Newer edit'))
+  expect(await store.all()).toMatchObject([{ id, draft: 'Newer edit' }])
+  stopA()
+  stopB()
+})
+
+it('rejects an obsolete acknowledgement, edit and cancellation after another tab edits', async () => {
+  const store = memory()
+  const id = Date.now() + '-' + crypto.randomUUID()
+  await store.put({ id, subject: first, draft: 'Original', action: 'ack' })
+  const fetch = vi.fn().mockRejectedValue(new TypeError('Offline'))
+  vi.stubGlobal('fetch', fetch)
+  const a = new FeedbackQueue(false).voice
+  const b = new FeedbackQueue(false).voice
+  const stopA = a.start('live', store)
+  const stopB = b.start('live', store)
+  await waitFor(() => expect(fetch.mock.calls.filter(([url]) => url.endsWith('/ack'))).toHaveLength(2))
+  a.edit(a.jobs[0]!, 'Corrected')
+  fetch.mockClear()
+  window.dispatchEvent(new Event('online'))
+  await waitFor(() => expect(b.jobs[0]?.draft).toBe('Corrected'))
+  expect(fetch.mock.calls.filter(([url]) => url.endsWith('/ack'))).toHaveLength(1)
+  a.edit(a.jobs[0]!, 'Later')
+  b.edit(b.jobs[0]!, 'Stale')
+  await waitFor(() => expect(b.jobs[0]?.draft).toBe('Later'))
+  a.edit(a.jobs[0]!, 'Final')
+  b.cancel(b.jobs[0]!)
+  await waitFor(() => expect(b.jobs[0]?.draft).toBe('Final'))
+  expect(await store.all()).toMatchObject([{ id, draft: 'Final' }])
+  expect(fetch.mock.calls.some(([url]) => url.endsWith('/cancel'))).toBe(false)
+  stopA()
+  stopB()
 })

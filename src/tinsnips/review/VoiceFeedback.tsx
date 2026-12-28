@@ -93,9 +93,12 @@ function Draft({ queue, job }: { queue: FeedbackQueue; job: VoiceJob }) {
   const { draft, subject } = job
   function confirm() {
     if (!draft?.trim()) return
-    if (queue.add(subject, { kind: 'transcript', payload: {
+    queue.add(subject, { kind: 'transcript', payload: {
       text: draft.trim(), state: 'confirmed', job_id: job.id, model: voiceModel,
-    } })) voice.cancel(job)
+    } }, () => {
+      const current = voice.jobs.find(item => item.id === job.id)
+      if (current && current.draft === draft) voice.cancel(current)
+    })
   }
   return <div className="voice-actions">
     {draft === undefined ? <>

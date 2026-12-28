@@ -10,7 +10,7 @@ import { newOperationId } from './operationId'
 export const feedbackTextLimit = 100_000
 const maxBytes = 1_000_000
 const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length
-type Pending = { subject: FeedbackSubject; event?: FeedbackEvent; at: number; id: string }
+type Pending = { subject: FeedbackSubject; event?: FeedbackEvent; at: number; storageId: string; onSaved?: () => void }
 type View = FeedbackState & { status: '' | 'Saving…' | 'Error' | 'Feedback too large' }
 
 export class FeedbackQueue {
@@ -39,7 +39,7 @@ export class FeedbackQueue {
           const record = JSON.parse(localStorage.getItem(key)!)
           const parsed = feedbackRequest.safeParse(record)
           if (parsed.success && parsed.data.scope === this.scope) {
-            this.pending.push({ subject: parsed.data.subject, event: parsed.data.events[0], at: record.at, id: key.slice(this.prefix.length) })
+            this.pending.push({ subject: parsed.data.subject, event: parsed.data.events[0], at: record.at, storageId: key.slice(this.prefix.length) })
           }
         } catch { /* A corrupt entry must not strand other cards. */ }
       }
@@ -68,7 +68,7 @@ export class FeedbackQueue {
         if (!controller.signal.aborted) this.error(subject)
       })
     }
-    const display = { subject, id: newOperationId(), at: Date.now() }
+    const display = { subject, storageId: newOperationId(), at: Date.now() }
     if (this.fits(subject, [])) {
       this.persist(display)
       void this.request(subject, []).then(() => this.remove(display), () => {
@@ -140,43 +140,51 @@ export class FeedbackQueue {
   private tooLarge(subject: FeedbackSubject) {
     this.oversized.add(JSON.stringify(subject))
     this.notify()
-    return false
   }
 
   private persist(item: Pending) {
     try {
-      localStorage.setItem(this.prefix + item.id, JSON.stringify({
+      localStorage.setItem(this.prefix + item.storageId, JSON.stringify({
         scope: this.scope, subject: item.subject, events: item.event ? [item.event] : [], at: item.at,
       }))
-    } catch { this.error(item.subject) }
+      return true
+    } catch {
+      this.error(item.subject)
+      return false
+    }
   }
 
   private remove(item: Pending) {
-    try { localStorage.removeItem(this.prefix + item.id) } catch { /* Replay is idempotent. */ }
+    try { localStorage.removeItem(this.prefix + item.storageId) } catch { /* Replay is idempotent. */ }
   }
 
-  add(subject: FeedbackSubject, change: FeedbackChange) {
+  add(subject: FeedbackSubject, change: FeedbackChange, onSaved?: () => void) {
     const key = JSON.stringify(subject)
     const rejected = this.rejected.get(key)
     const draft = rejected?.event?.kind === change.kind ? rejected :
       change.kind === 'text' && this.draft?.subject === subject ? this.draft : undefined
-    const id = draft?.id ?? newOperationId()
+    const id = newOperationId()
     const event = { ...change, event_id: id }
     if (((change.kind === 'text' || change.kind === 'transcript') && change.payload.text.length > feedbackTextLimit) ||
         !this.fits(subject, [event])) return this.tooLarge(subject)
     if (rejected && draft === rejected) this.rejected.delete(key)
     if (!this.rejected.has(key)) this.oversized.delete(key)
-    const item: Pending = draft ?? { subject, id, at: Math.max(Date.now(), (this.pending.at(-1)?.at ?? 0) + 1) }
-    item.event = event
-    if (!draft) this.pending.push(item)
-    this.persist(item)
+    const item: Pending = { subject, storageId: id, event, at: draft?.at ?? Math.max(Date.now(), (this.pending.at(-1)?.at ?? 0) + 1) }
+    if (draft) this.pending[this.pending.indexOf(draft)] = item
+    else this.pending.push(item)
+    if (this.persist(item)) {
+      if (draft) this.remove(draft)
+      onSaved?.()
+    } else {
+      if (draft) item.storageId = draft.storageId
+      item.onSaved = onSaved
+    }
     this.notify()
     if (change.kind === 'text') {
       this.draft = item
       window.clearTimeout(this.timer)
       this.timer = window.setTimeout(this.flush, 400)
     } else this.flush()
-    return true
   }
 
   // One outstanding write leaves the browser's other connections free for review.
@@ -208,7 +216,10 @@ export class FeedbackQueue {
     }
     this.sending = true
     void this.request(subject, events).then(() => {
-      for (const item of this.pending.splice(start, count)) this.remove(item)
+      for (const item of this.pending.splice(start, count)) {
+        this.remove(item)
+        item.onSaved?.()
+      }
       this.sending = false
       this.notify()
       this.flush()

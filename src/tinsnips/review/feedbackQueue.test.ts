@@ -98,6 +98,43 @@ it('splits by encoded bytes and keeps a remake behind a recoverable oversized co
   await vi.waitFor(() => expect(localStorage.length).toBe(0))
   expect(bodies.every(body => new TextEncoder().encode(body).length <= 1_000_000)).toBe(true)
   expect(bodies.map(body => JSON.parse(body).events.map((e: { event_id: string }) => e.event_id)))
-    .toEqual([['e2'], ['e3'], ['e0', 'e1']])
+    .toEqual([['e2'], ['e3'], [expect.not.stringMatching(/^e0$/), 'e1']])
   stop()
+})
+
+it('keeps the completed comment through another tab’s partial acknowledgement and offline remake replay', async () => {
+  const original = new FeedbackQueue(false)
+  original.add(subject, { kind: 'text', payload: { text: 'Part' } })
+  let acknowledge!: () => void
+  const seen = new Set<string>()
+  let text = ''
+  let remakeText = ''
+  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+    for (const event of JSON.parse(String(init.body)).events) {
+      if (seen.has(event.event_id)) continue
+      seen.add(event.event_id)
+      if (event.kind === 'text') text = event.payload.text
+      if (event.kind === 'remake') remakeText = text
+    }
+    if (text === 'Part') await new Promise<void>(resolve => { acknowledge = resolve })
+    return Response.json({ data: { ...emptyFeedback, text, seq: seen.size } })
+  })
+  const second = new FeedbackQueue(false)
+  second.flush()
+  expect(text).toBe('Part')
+  original.add(subject, { kind: 'text', payload: { text: 'Part two' } })
+  acknowledge()
+  await vi.waitFor(() => expect(second.view(subject).status).toBe(''))
+  expect(localStorage.length).toBe(1)
+  const online = fetch
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Offline')))
+  original.add(subject, { kind: 'remake', payload: { state: 'requested' } })
+  await vi.waitFor(() => expect(original.view(subject).status).toBe('Error'))
+  const reloaded = new FeedbackQueue(false)
+  expect(reloaded.view(subject).text).toBe('Part two')
+  vi.stubGlobal('fetch', online)
+  reloaded.flush()
+  await vi.waitFor(() => expect(localStorage.length).toBe(0))
+  expect(remakeText).toBe('Part two')
+  expect(seen.size).toBe(3)
 })

@@ -5,6 +5,7 @@ import { TINSNIPS_API_BASE } from '../../shared/tinsnipsApi'
 
 export interface VoiceJob {
   id: string
+  revision?: string
   subject: FeedbackSubject
   audio?: Blob
   draft?: string
@@ -30,8 +31,21 @@ export function voiceStore(scope: string) {
   }
   return {
     all: (): Promise<VoiceJob[]> => transaction(store => store.getAll()),
-    put: (job: VoiceJob) => transaction(store => store.put(job)),
-    remove: (id: string): Promise<void> => transaction(store => store.delete(id)),
+    async change(id: string, update: (current?: VoiceJob) => VoiceJob | undefined) {
+      let current: VoiceJob | undefined
+      await transaction(store => {
+        const read = store.get(id)
+        read.onsuccess = () => {
+          const stored = read.result
+          current = update(stored)
+          if (current === stored) return
+          if (current) store.put(current)
+          else store.delete(id)
+        }
+        return read
+      })
+      return current
+    },
   }
 }
 
@@ -99,38 +113,48 @@ export class VoiceQueue {
     this.notify()
   }
 
-  private async save(job: VoiceJob) {
-    this.jobs = [...this.jobs.filter(item => item.id !== job.id), job].sort((a, b) => a.id.localeCompare(b.id))
+  private display(id: string, job?: VoiceJob) {
+    this.jobs = this.jobs.filter(item => item.id !== id)
+    if (job) this.jobs = [...this.jobs, job].sort((a, b) => a.id.localeCompare(b.id))
     this.notify()
+  }
+
+  private async change(previous: VoiceJob | undefined, next: VoiceJob | undefined) {
+    const id = (previous ?? next!).id
+    if (this.jobs.find(item => item.id === id) !== previous) return false
+    if (next && previous !== next) next.revision = crypto.randomUUID()
+    if (previous !== next) this.display(id, next)
     try {
-      await this.store!.put(job)
+      let matched = false
+      const current = await this.store!.change(id, stored => {
+        matched = stored?.id === previous?.id && stored?.revision === previous?.revision
+        return matched && previous !== next ? next : stored
+      })
+      if (this.jobs.find(item => item.id === id) !== next) return false
+      if (matched) return true
+      this.display(id, current)
     } catch {
       this.warn()
     }
+    return false
   }
 
   record(subject: FeedbackSubject, audio: Blob, started: number) {
     const job = { subject, id: started + '-' + crypto.randomUUID(), audio }
-    void this.save(job).then(this.tick)
+    void this.change(undefined, job).then(this.tick)
   }
 
   cancel(job: VoiceJob) {
     this.busy.get(job.id)?.abort()
-    void this.save({ id: job.id, subject: job.subject, action: 'cancel' }).then(this.tick)
+    void this.change(job, { id: job.id, subject: job.subject, action: 'cancel' }).then(this.tick)
   }
 
   retry(job: VoiceJob) {
-    void this.save({ ...job, failed: false, action: job.audio ? undefined : 'retry' }).then(this.tick)
+    void this.change(job, { ...job, failed: false, action: job.audio ? undefined : 'retry' }).then(this.tick)
   }
 
   edit(job: VoiceJob, draft: string) {
-    void this.save({ ...job, draft })
-  }
-
-  private remove(job: VoiceJob) {
-    this.jobs = this.jobs.filter(item => item !== job)
-    this.notify()
-    void this.store!.remove(job.id).catch(() => this.warn())
+    void this.change(job, { ...job, draft })
   }
 
   private tick = () => {
@@ -152,16 +176,16 @@ export class VoiceQueue {
     if (job.audio) this.uploading = true
     try {
       // Acknowledge only after the draft transaction has committed.
-      if (job.action === 'ack') await this.store!.put(job)
+      if (job.action && !await this.change(job, job)) return
       const result: VoiceResult = await request('/' + job.id + (job.action ? '/' + job.action : ''), job.audio, !!job.action, controller.signal)
       if (!this.jobs.includes(job)) return
       if (job.action === 'cancel' || result.state === 'expired') {
-        if (job.action === 'ack') await this.save({ ...job, action: undefined })
-        else this.remove(job)
+        if (job.action === 'ack') await this.change(job, { ...job, action: undefined })
+        else await this.change(job, undefined)
       } else if (result.state === 'ready') {
-        await this.save({ id: job.id, subject: job.subject, draft: result.text, action: 'ack' })
+        await this.change(job, { id: job.id, subject: job.subject, draft: result.text, action: 'ack' })
       } else if (result.state !== 'waiting' || job.audio || job.action) {
-        await this.save({ id: job.id, subject: job.subject, failed: result.state !== 'waiting' })
+        await this.change(job, { id: job.id, subject: job.subject, failed: result.state !== 'waiting' })
       }
     } catch { /* Busy or offline. Retry with the same ID and body. */ }
     finally {
