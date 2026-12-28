@@ -98,8 +98,10 @@ See the [Jira webhook settings](README.md#receive-jira-ticket-changes) for
 the comment and dependency switches. Unrestricted comment notices carry the
 native comment ID when available. With self-comment filtering enabled, the
 publisher journals the comment but skips Owner delivery if the caller in a
-`via Tin Star (<caller>)` audit line matches the Owner exactly. It checks the
-last and then the first non-blank line before preview truncation. Status
+`via Tin Star (<caller>)` audit line matches the Owner exactly.
+For attachment notes, the generated header on the first non-blank line
+determines the caller. For other comments, the publisher checks the last
+and then the first non-blank line before preview truncation. Status
 changes stay routed. For a routed comment on a `Waiting For` ticket without
 a matching caller, the notice opens with
 `Someone else commented on <card>, which is in Waiting For. This may be what it waits on.`

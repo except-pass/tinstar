@@ -19,6 +19,8 @@ import { auditCaller, jiraConfig, jiraOwnerInbox, matchesDependencyTarget } from
 import { loadOwnerRouting, normalizeActorTarget, resolveOwnerRoute } from '../ownerRouting.js'
 import { deliverMessage, deliveryRequestId } from '../subscriber.js'
 
+const attachmentA = 'Attached report.pdf (120 bytes) via Tin Star (Group A) [Jira attachment 123]'
+const attachmentB = 'Attached notes.pdf (80 bytes) via Tin Star (Group B) [Jira attachment 124]'
 const cli = fileURLToPath(new URL('../events', import.meta.url))
 const exec = promisify(execFile)
 let webhook
@@ -795,6 +797,13 @@ test('owner routing supports defaultHome, actor normalization, and config valida
 
   equal(auditCaller('Looks good.\n\nRecorded via Tin Star (Group A)'), 'Group A')
   equal(auditCaller('Submit for Review via Tin Star (Group A)\nEvidence: link'), 'Group A')
+  equal(auditCaller(attachmentA + '\nReport details'), 'Group A')
+  equal(auditCaller(attachmentB + '\n\n' + attachmentA), 'Group B')
+  equal(auditCaller(attachmentA + '\n\n' + attachmentB), 'Group A')
+  equal(auditCaller('\n' + attachmentB + '\n\nRecorded via Tin Star (Group A)'), 'Group B')
+  equal(auditCaller('Report details\n' + attachmentA), null)
+  equal(auditCaller('> ' + attachmentA), null)
+  equal(auditCaller('Attached report.pdf (120 bytes) via Tin Star (Group A) something else'), null)
   equal(auditCaller('> Quoted\n> Recorded via Tin Star (Group A)'), null)
 })
 
@@ -1125,6 +1134,8 @@ test('suppressSelfComments skips self-echo comments while Waiting For highlights
     issue: issueIn('In Progress'),
     changelog: { id: '8105', items: [{ fieldId: 'status', fromString: 'Waiting For', toString: 'In Progress' }] },
   }), { url })).status, 204)
+  equal((await commentPost('self-attachment', '8107', 'In Progress', attachmentA)).status, 204)
+  equal((await commentPost('other-attachment', '8108', 'In Progress', attachmentB + '\n\n' + attachmentA)).status, 204)
   await publisher.stop()
 
   await writeFile(configPath, JSON.stringify({ jira: { ...jira, dependencyNotices: false, suppressSelfComments: false } }))
@@ -1141,19 +1152,21 @@ test('suppressSelfComments skips self-echo comments while Waiting For highlights
   const journal = new Journal(dbPath)
   try {
     const events = journal.events()
-    equal(events.length, 6)
+    equal(events.length, 8)
     equal(events[0].jiraOwnerRoute, undefined)
     equal(events[0].change.after, 'x'.repeat(4096) + '…')
     equal(events[1].jiraOwnerRoute, undefined)
     equal(events[2].jiraOwnerRoute, 'alpha')
     equal(events[3].jiraOwnerRoute, 'alpha')
     equal(events[4].jiraOwnerRoute, 'alpha')
-    equal(events[5].jiraOwnerRoute, 'alpha')
+    equal(events[5].jiraOwnerRoute, undefined)
+    equal(events[6].jiraOwnerRoute, 'alpha')
+    equal(events[7].jiraOwnerRoute, 'alpha')
     equal(journal.sources()[0].counts, null)
 
     equal(jiraOwnerInbox(events[2]).body.split('\n')[0], 'Someone else commented on WORK-1, which is in Waiting For. This may be what it waits on.')
     equal(jiraOwnerInbox(events[3]).body.split('\n')[0], 'Tin Star observed a Jira event. Check the card for current details.')
-    equal(jiraOwnerInbox(events[5]).body.split('\n')[0], 'Tin Star observed a Jira event. Check the card for current details.')
+    equal(jiraOwnerInbox(events[7]).body.split('\n')[0], 'Tin Star observed a Jira event. Check the card for current details.')
   } finally {
     journal.close()
   }

@@ -213,6 +213,8 @@ const decisionDestinations = new Set(['Queued', 'In Progress', 'Ready for Review
 export function auditCaller(commentText) {
   if (typeof commentText !== 'string') return null
   const lines = commentText.split('\n').map(line => line.trim()).filter(Boolean)
+  const attached = /^Attached .+ via Tin Star \(([^()\n]+)\) \[Jira attachment \d+\]$/.exec(lines[0] ?? '')
+  if (attached) return attached[1].trim() || null
   for (const candidate of [lines.at(-1), lines[0]]) {
     if (!candidate || candidate.startsWith('>')) continue
     const match = /^[^\n]*?\bvia Tin Star \(([^()\n]+)\)$/.exec(candidate)
