@@ -73,7 +73,7 @@ export async function importedCard() {
   const isolated = new TinsnipsStore(join(root, 'isolated.sqlite'))
   const folder = join(root, 'saved')
   await writeFile(join(root, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'] },
-    tinsnips: { liveActions: true, intake: true, live_action_cards: ['DEMO-51'], no_write_hosts: ['demo-computer'], results: folder } }))
+    tinsnips: { liveActions: true, intake: true, live_action_cards: ['DEMO-51'], owner_devices: ['demo-phone'], results: folder } }))
 
   await mkdir(join(folder, 'cards'), { recursive: true })
   /** What Inspector does: read the card over the other route, judge it, and save both as an automatic result. */

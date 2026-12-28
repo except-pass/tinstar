@@ -31,7 +31,7 @@ async function setup(liveActions = false) {
     seedAutomaticResult(live, row.packet, row.verdict)
   }
   const switchLive = (on: boolean) => writeFile(join(root, 'config.json'),
-    JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) }, tinsnips: { liveActions: on, intake: true, no_write_hosts: ['demo-computer'], live_action_cards: on ? ['DEMO-202'] : [] } }))
+    JSON.stringify({ ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) }, tinsnips: { liveActions: on, intake: true, owner_devices: ['demo-phone'], live_action_cards: on ? ['DEMO-202'] : [] } }))
   await switchLive(liveActions)
   const servers: Array<ReturnType<typeof createServer>> = []
   onTestFinished(async () => {

@@ -21,7 +21,7 @@ it('allows live accept, send back and skip only for named cards and rechecks the
     seedAutomaticResult(live, row.packet, row.verdict)
   const writeConfig = (cards: string[]) => writeFile(join(root, 'config.json'), JSON.stringify({
     ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
-    tinsnips: { liveActions: true, intake: true, live_action_cards: cards, no_write_hosts: ['demo-computer'] },
+    tinsnips: { liveActions: true, intake: true, live_action_cards: cards, owner_devices: ['demo-phone'] },
   }))
   await writeConfig(['DEMO-201', 'DEMO-202'])
   const api = new TinsnipsApi({

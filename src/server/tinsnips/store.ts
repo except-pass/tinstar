@@ -24,7 +24,7 @@ const DAY_MS = 24 * 60 * 60 * 1000
 
 export type IntakeJobState = 'queued' | 'running' | 'retry_wait' | 'completed' | 'follow_up' | 'superseded'
 
-export type ClipJobState = 'queued' | 'running' | 'waiting_quota' | 'completed' | 'written_fallback'
+export type ClipJobState = 'queued' | 'running' | 'completed' | 'written_fallback'
 
 export interface ClipJobRecord {
   job_key: string
@@ -243,7 +243,7 @@ export class TinsnipsStore {
         result_version TEXT NOT NULL,
         day_key TEXT NOT NULL,
         priority INTEGER NOT NULL DEFAULT 0,
-        state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'waiting_quota', 'completed', 'written_fallback')),
+        state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'completed', 'written_fallback')),
         attempts INTEGER NOT NULL DEFAULT 0,
         quota_pauses INTEGER NOT NULL DEFAULT 0,
         next_retry_at TEXT,
@@ -288,13 +288,6 @@ export class TinsnipsStore {
       );
       CREATE INDEX IF NOT EXISTS ai_usage_day ON ai_usage (day, card_key);
       CREATE INDEX IF NOT EXISTS intake_jobs_card ON intake_jobs (card_key, updated_at);
-      CREATE TABLE IF NOT EXISTS intake_hourly_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        card_key TEXT NOT NULL,
-        version_key TEXT NOT NULL,
-        started_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS intake_hourly_log_at ON intake_hourly_log (started_at);
       CREATE TABLE IF NOT EXISTS intake_verdicts (
         version_key TEXT PRIMARY KEY,
         card_key TEXT NOT NULL,
@@ -397,6 +390,8 @@ export class TinsnipsStore {
     const clipCols = (this.db.prepare(`PRAGMA table_info(clip_jobs)`).all() as Array<{ name: string }>).map(c => c.name)
     if (!clipCols.includes('quota_pauses')) this.db.exec(`ALTER TABLE clip_jobs ADD COLUMN quota_pauses INTEGER NOT NULL DEFAULT 0;`)
     if (!clipCols.includes('next_retry_at')) this.db.exec(`ALTER TABLE clip_jobs ADD COLUMN next_retry_at TEXT;`)
+    // Older databases can have clips held by the retired daily limit.
+    this.db.exec("UPDATE clip_jobs SET state = 'queued' WHERE state = 'waiting_quota'")
   }
 
   /** Restarts jobs that were in flight when the server stopped. Also grants one extra try after restart for run_failed jobs. */
@@ -514,23 +509,6 @@ export class TinsnipsStore {
     return row.n
   }
 
-  nextHourlySlotAt(reviewsPerHour: number, nowIso = new Date().toISOString()): string | null {
-    if (reviewsPerHour <= 0) return null
-    const nowMs = Date.parse(nowIso)
-    if (!Number.isFinite(nowMs)) return null
-    const windowStart = new Date(nowMs - 3_600_000).toISOString()
-    const count = (this.db.prepare(
-      'SELECT COUNT(DISTINCT version_key) AS n FROM intake_hourly_log WHERE started_at > ?',
-    ).get(windowStart) as { n: number }).n
-    if (count < reviewsPerHour) return null
-    const oldest = this.db.prepare(
-      'SELECT MIN(started_at) AS first_at FROM (SELECT version_key, MIN(started_at) AS started_at FROM intake_hourly_log WHERE started_at > ? GROUP BY version_key)',
-    ).get(windowStart) as { first_at: string | null } | undefined
-    if (!oldest?.first_at) return null
-    const oldestMs = Date.parse(oldest.first_at)
-    return Number.isFinite(oldestMs) ? new Date(oldestMs + 3_600_000).toISOString() : null
-  }
-
   enqueueIntakeJob(input: {
     version_key: string
     card_key: string
@@ -576,14 +554,10 @@ export class TinsnipsStore {
     return { inserted, job: this.intakeJob(input.version_key)! }
   }
 
-  claimNextIntakeJob(nowIso = new Date().toISOString(), reviewsPerHour?: number): IntakeJobRecord | null {
+  claimNextIntakeJob(nowIso = new Date().toISOString()): IntakeJobRecord | null {
     const pausedUntil = this.getQuotaPausedUntil()
     if (pausedUntil && pausedUntil > nowIso) return null
     if (pausedUntil && pausedUntil <= nowIso) this.setQuotaPausedUntil(null)
-    if (typeof reviewsPerHour === 'number') {
-      if (reviewsPerHour <= 0) return null
-      if (this.nextHourlySlotAt(reviewsPerHour, nowIso) !== null) return null
-    }
     const running = this.db.prepare("SELECT version_key FROM intake_jobs WHERE state = 'running' LIMIT 1").get()
     if (running) return null
     const candidate = this.db.prepare(`
@@ -603,11 +577,6 @@ export class TinsnipsStore {
     `).run(nowIso, candidate.version_key)
     if (updated.changes !== 1) return null
     return this.intakeJob(candidate.version_key)
-  }
-
-  recordIntakeReviewStart(job: IntakeJobRecord) {
-    this.db.prepare('INSERT INTO intake_hourly_log (card_key, version_key, started_at) VALUES (?, ?, ?)')
-      .run(job.card_key, job.version_key, job.updated_at)
   }
 
   markIntakeJobRunning(versionKey: string, nowIso = new Date().toISOString()): IntakeJobRecord | null {
@@ -1194,7 +1163,7 @@ export class TinsnipsStore {
     if (!prep) return null
     this.db.prepare(`
       DELETE FROM clip_jobs
-      WHERE card_key = ? AND review_cycle_id = ? AND state IN ('queued', 'waiting_quota')
+      WHERE card_key = ? AND review_cycle_id = ? AND state = 'queued'
         AND NOT (packet_version = ? AND result_version = ?)
     `).run(input.card_key, input.review_cycle_id, input.packet_version, input.new_result_version)
     const existingNew = this.snipRequest(input.card_key, input.review_cycle_id, input.new_result_version)
@@ -1220,7 +1189,7 @@ export class TinsnipsStore {
   dropPendingClipJobsInCycle(cardKey: string, reviewCycleId: string) {
     this.db.prepare(`
       DELETE FROM clip_jobs
-      WHERE card_key = ? AND review_cycle_id = ? AND state IN ('queued', 'waiting_quota')
+      WHERE card_key = ? AND review_cycle_id = ? AND state = 'queued'
     `).run(cardKey, reviewCycleId)
   }
 
@@ -1300,31 +1269,17 @@ export class TinsnipsStore {
     return row && row.created_at >= this.placementTime(cardKey, reviewCycleId) ? row : null
   }
 
-  nextRunnableClipJob(todayKey: string, limit: number, nowIso = new Date().toISOString()): ClipJobRecord | null {
+  nextRunnableClipJob(nowIso = new Date().toISOString()): ClipJobRecord | null {
     const pausedUntil = this.getQuotaPausedUntil()
     if (pausedUntil && pausedUntil > nowIso) return null
     if (pausedUntil && pausedUntil <= nowIso) this.setQuotaPausedUntil(null)
-    // Release waiting_quota jobs when a new day starts.
-    this.db.prepare(`
-      UPDATE clip_jobs SET state = 'queued', day_key = ?
-      WHERE state = 'waiting_quota' AND day_key < ?
-    `).run(todayKey, todayKey)
     const row = this.db.prepare(`
       SELECT * FROM clip_jobs
-      WHERE (state = 'queued' OR (state = 'waiting_quota' AND day_key < ?))
+      WHERE state = 'queued'
         AND (next_retry_at IS NULL OR next_retry_at <= ?)
       ORDER BY priority DESC, created_at ASC, rowid ASC LIMIT 1
-    `).get(todayKey, nowIso) as ClipJobRecord | undefined
-    if (!row) return null
-    const usage = this.todayClipUsage(todayKey, limit)
-    if (usage.used >= limit) {
-      this.db.prepare(`
-        UPDATE clip_jobs SET state = 'waiting_quota', day_key = ?, updated_at = ?
-        WHERE state = 'queued'
-      `).run(todayKey, nowIso)
-      return null
-    }
-    return row
+    `).get(nowIso) as ClipJobRecord | undefined
+    return row ?? null
   }
 
   pendingClipRetryAt(): string | null {
@@ -1334,11 +1289,6 @@ export class TinsnipsStore {
       ORDER BY next_retry_at ASC LIMIT 1
     `).get() as { next_retry_at: string } | undefined
     return row?.next_retry_at ?? null
-  }
-
-  hasWaitingQuotaClips(): boolean {
-    const row = this.db.prepare(`SELECT 1 AS found FROM clip_jobs WHERE state = 'waiting_quota' LIMIT 1`).get()
-    return Boolean(row)
   }
 
   markClipJobRunning(jobKey: string, nowIso = new Date().toISOString()) {
@@ -1453,7 +1403,7 @@ export class TinsnipsStore {
     }
   }
 
-  todayClipUsage(dayKey = new Date().toISOString().slice(0, 10), limit = 20) {
+  todayClipUsage(dayKey = new Date().toISOString().slice(0, 10)) {
     const rows = this.db.prepare(`
       SELECT card_key, kind, state, duration_s, fallback_line
       FROM clip_jobs WHERE day_key = ?
@@ -1472,9 +1422,7 @@ export class TinsnipsStore {
     const used = rows.filter(r => r.state === 'completed' || r.state === 'running').length
     return {
       day: dayKey,
-      limit,
       used,
-      remaining: Math.max(0, limit - used),
       tokens: daily.tokens,
       measured_tokens: daily.measured_tokens,
       estimated_tokens: daily.estimated_tokens,

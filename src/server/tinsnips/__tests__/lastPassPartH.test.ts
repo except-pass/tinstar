@@ -26,7 +26,7 @@ function makeRoot(liveCardKeys: string[] = ['DEMO-920', 'DEMO-921']) {
       intake: true,
       liveActions: true,
       live_action_cards: liveCardKeys,
-      no_write_hosts: ['demo-computer'],
+      owner_devices: ['demo-phone'],
     },
   }))
   return dir

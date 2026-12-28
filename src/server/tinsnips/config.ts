@@ -25,13 +25,11 @@ export const tinsnipsConfigSchema = z.object({
   live_action_cards: z.array(z.string().trim().min(1)).default([]),
   source: z.enum(['jira', 'remote', 'isolated']).default('jira'),
   remote: remoteSourceSchema.optional().catch(undefined),
-  no_write_hosts: z.array(z.string()).catch([]),
+  owner_devices: z.array(z.string()).catch([]),
   test_identity: testIdentitySchema.optional().catch(undefined),
   results: z.string().trim().min(1).optional(),
   intake: z.boolean().default(false),
-  reviews_per_hour: z.number().int().min(0).max(1000).default(6),
   review_size_ceiling: z.number().int().positive().catch(120_000),
-  snips_per_day: z.number().int().min(0).max(1000).default(20),
   model_command: z.string().trim().min(1).optional(),
 }).passthrough()
 export type TinsnipsConfig = z.infer<typeof tinsnipsConfigSchema>
@@ -42,15 +40,13 @@ export interface LoadedTinsnipsConfig {
   source: TinsnipsConfig['source']
   remote: z.infer<typeof remoteSourceSchema> | null
   ownerLogins: string[]
-  /** Computers that may read, but never decide. */
-  noWriteHosts: string[]
+  /** Network names of devices that may decide. */
+  ownerDevices: string[]
   /** Only the test copy (pilot.ts) uses it. */
   testIdentity: TestIdentity | null
   results: string | null
   intake: boolean
-  reviewsPerHour: number
   reviewSizeCeiling: number
-  snipsPerDay: number
   modelCommand: string | null
 }
 
@@ -74,13 +70,11 @@ function parseLoadedConfig(raw: Record<string, unknown>): LoadedTinsnipsConfig {
     source: parsed.source,
     remote: parsed.remote ?? null,
     ownerLogins,
-    noWriteHosts: parsed.no_write_hosts,
+    ownerDevices: parsed.owner_devices,
     testIdentity: parsed.test_identity ?? null,
     results: parsed.results ?? null,
     intake: parsed.intake === true,
-    reviewsPerHour: parsed.reviews_per_hour,
     reviewSizeCeiling: parsed.review_size_ceiling,
-    snipsPerDay: parsed.snips_per_day,
     modelCommand: parsed.model_command ?? process.env.TINSNIPS_MODEL_COMMAND?.trim() ?? null,
   }
 }

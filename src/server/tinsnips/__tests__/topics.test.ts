@@ -14,7 +14,7 @@ import { liveApi } from './liveApi'
 
 const keys = ['DEMO-241', 'DEMO-242', 'DEMO-243'] as const
 
-const phoneOnly = async () => ({ Node: { ComputedName: 'demo-phone', Name: 'sample.example.' } })
+const phoneOnly = async () => ({ Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } })
 
 function topicPackets() {
   return keys.map((key, index) => {
@@ -291,8 +291,8 @@ it('writes nothing when this device may not decide', async () => {
   const phone = '192.0.2.10'
   const computer = '192.0.2.20'
   const { cards, call, queue, live } = await liveApi({
-    whois: async address => ({ Node: { ComputedName: address === computer ? 'demo-computer' : 'demo-phone', Name: 'sample.example.' } }),
-    tinsnips: { liveActions: true, live_action_cards: ['DEMO-241'], no_write_hosts: ['demo-computer'] },
+    whois: async address => ({ Node: { Name: address === computer ? 'demo-computer.sample.example.' : 'demo-phone.sample.example.' } }),
+    tinsnips: { liveActions: true, live_action_cards: ['DEMO-241'], owner_devices: ['demo-phone'] },
   })
   const [packet] = topicPackets()
   cards.replace([packet!])
@@ -370,7 +370,7 @@ it('keeps a later skip on a topic card and refuses more evidence for that card',
 
 it('still needs the confirmed verdict to send back a live card', async () => {
   const phone = '192.0.2.10'
-  const { root, cards, call, queue } = await liveApi({ whois: phoneOnly, tinsnips: { no_write_hosts: ['demo-computer'] } })
+  const { root, cards, call, queue } = await liveApi({ whois: phoneOnly, tinsnips: { owner_devices: ['demo-phone'] } })
   const packet = await cards.readPacket({ id: 'DEMO-202', key: 'DEMO-202', title: 'x' })
   await writeFile(join(root, 'topics.json'), JSON.stringify({
     'DEMO-202': { topic: 'Checkout', line: 'Ready.', destination: 'Done', text_version: packet.card_title, comment_marks: packet.comment_marks ?? [] },
@@ -446,7 +446,7 @@ it('accepts 11 cards one after the other while a second acceptance waits its tur
 
 it('sends a finished live card back with a reason, and shows a skipped one again', async () => {
   const phone = '192.0.2.10'
-  const { cards, call, queue, notes, live } = await liveApi({ whois: phoneOnly, tinsnips: { no_write_hosts: ['demo-computer'], live_action_cards: ['DEMO-241', 'DEMO-242'] } })
+  const { cards, call, queue, notes, live } = await liveApi({ whois: phoneOnly, tinsnips: { owner_devices: ['demo-phone'], live_action_cards: ['DEMO-241', 'DEMO-242'] } })
   const packets = topicPackets().slice(0, 2)
   cards.replace(packets)
   seedIntakeTopics(live, packets)

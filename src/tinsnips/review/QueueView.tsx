@@ -130,7 +130,7 @@ export function QueueView({
       onSessionTotalChange(liveTotalCount)
     }
   }, [liveTotalCount, sessionTotalCount, onSessionTotalChange])
-  const liveOff = !answer.sample && !answer.liveActionsEnabled && (bulkCount > 0 || individualList.length > 0)
+  const liveOff = !answer.sample && !answer.liveActionsEnabled
 
   const emptyMessage = tab === 'prep'
     ? 'No Snips in progress'

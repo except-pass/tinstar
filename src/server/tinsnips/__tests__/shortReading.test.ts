@@ -468,9 +468,8 @@ describe('short reading for cards over the ceiling', () => {
       tinsnips: {
         intake: true,
         liveActions: true,
-        no_write_hosts: ['demo-computer'],
+        owner_devices: ['demo-phone'],
         live_action_cards: ['DEMO-980', 'DEMO-981'],
-        reviews_per_hour: 50,
         review_size_ceiling: 10_000,
       },
     })
@@ -733,7 +732,6 @@ describe('short reading for cards over the ceiling', () => {
       await worker.waitForIdle()
       expect(judgments).toBe(1)
       expect(secondLooks).toBe(0)
-      expect(store.nextHourlySlotAt(1)).not.toBeNull()
       expect(store.intakeVerdict(intakeVersionKey(packet))).toBeNull()
       expect(store.followUps()).toMatchObject([{ kind: 'too_long', reason: TOO_LONG_FOLLOW_UP_REASON }])
     } finally {
@@ -742,8 +740,8 @@ describe('short reading for cards over the ceiling', () => {
     }
   })
 
-  it('(d) sets a card aside with unchanged too_long reason, 0 model calls, and 0 hourly slots when short reading is still over ceiling', async () => {
-    const root = makeRoot({ tinsnips: { reviews_per_hour: 1, review_size_ceiling: 10_000 } })
+  it('(d) sets a card aside with unchanged too_long reason and 0 model calls when short reading is still over ceiling', async () => {
+    const root = makeRoot({ tinsnips: { review_size_ceiling: 10_000 } })
     const store = new TinsnipsStore(join(root, 'still-over.sqlite'))
     stores.push(store)
     const pkt = makePacket({ card_key: 'DEMO-982', packet_version: 'pkt-982-1' })
@@ -775,7 +773,6 @@ describe('short reading for cards over the ceiling', () => {
       worker.observeListed((await source.listReviewCards()).targets)
       await worker.waitForIdle()
       expect(modelCalls).toBe(0)
-      expect(store.nextHourlySlotAt(1)).toBeNull()
       expect(store.intakeVerdict(intakeVersionKey(pkt))).toBeNull()
       expect(store.followUps()).toMatchObject([{ card_key: 'DEMO-982', kind: 'too_long', reason: TOO_LONG_FOLLOW_UP_REASON }])
     } finally {

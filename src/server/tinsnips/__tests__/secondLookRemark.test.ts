@@ -357,7 +357,7 @@ describe('Second look side remarks stay in Individual and never hide or enter Bu
       tinsnips: {
         intake: true,
         liveActions: true,
-        no_write_hosts: ['demo-computer'],
+        owner_devices: ['demo-phone'],
         live_action_cards: ['DEMO-850', 'DEMO-851'],
       },
     })

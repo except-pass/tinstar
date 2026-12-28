@@ -74,7 +74,7 @@ it('reads the title right before the write', async () => {
 })
 
 it('ignores the test identity on the Tin Star server', async () => {
-  const { select, skip, cards } = await liveApi({ titles, tinsnips: { test_identity: test, no_write_hosts: ['demo-computer'] }, whois: unasked })
+  const { select, skip, cards } = await liveApi({ titles, tinsnips: { test_identity: test, owner_devices: ['demo-phone'] }, whois: unasked })
   expect(await select(null, 'DEMO-202')).toMatchObject({ error: { message: DEVICE_UNKNOWN_MESSAGE } })
   expect(await skip(null, 'DEMO-201')).toMatchObject({ error: { message: DEVICE_UNKNOWN_MESSAGE } })
   expect(cards.writes).toEqual([])

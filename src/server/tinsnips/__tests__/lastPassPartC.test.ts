@@ -206,7 +206,7 @@ describe('Last pass Part C server guarantees', () => {
     const packets = keys.map(k => makePacket(k, `pkt-${k}-1`))
     await writeFile(join(root, 'config.json'), JSON.stringify({
       ask: { ownerLogins: ['demo'] },
-      tinsnips: { intake: true, liveActions: true, live_action_cards: keys, no_write_hosts: ['demo-computer'] },
+      tinsnips: { intake: true, liveActions: true, live_action_cards: keys, owner_devices: ['demo-phone'] },
     }), 'utf8')
     const src = new MemoryCardSource('live', packets, null)
     const origReadFacts = src.readFacts?.bind(src)
@@ -261,7 +261,7 @@ describe('Last pass Part C server guarantees', () => {
     roots.push(root2)
     await writeFile(join(root2, 'config.json'), JSON.stringify({
       ask: { ownerLogins: ['demo'] },
-      tinsnips: { intake: true, liveActions: true, live_action_cards: keys, no_write_hosts: ['demo-computer'] },
+      tinsnips: { intake: true, liveActions: true, live_action_cards: keys, owner_devices: ['demo-phone'] },
     }), 'utf8')
     const store2 = new TinsnipsStore(join(root2, 'state2.sqlite'))
     stores.push(store2)
@@ -321,7 +321,7 @@ describe('Last pass Part C server guarantees', () => {
     roots.push(root)
     await writeFile(join(root, 'config.json'), JSON.stringify({
       ask: { ownerLogins: ['demo'] },
-      tinsnips: { intake: true, reviews_per_hour: 50, liveActions: true, live_action_cards: ['DEMO-921', 'DEMO-922', 'DEMO-923'], no_write_hosts: ['demo-computer'] },
+      tinsnips: { intake: true, liveActions: true, live_action_cards: ['DEMO-921', 'DEMO-922', 'DEMO-923'], owner_devices: ['demo-phone'] },
     }), 'utf8')
     const src = new MemoryCardSource('live', [stalePktVisual, stalePktSimple, stalePktRejected], null)
     src.readFacts = async target => ({ area: 'Portal', description: 'Check change', card_url: `https://example.test/browse/${target.key}`, parent: null, has_blocker: false })
@@ -390,7 +390,7 @@ describe('Last pass Part C server guarantees', () => {
       const sl = makeSecondLook(p, v, true)
       const pDir = await mkdtemp(join(tmpdir(), 'tinsnips-parity-'))
       roots.push(pDir)
-      await writeFile(join(pDir, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'] }, tinsnips: { intake: true, reviews_per_hour: 50, liveActions: true, live_action_cards: ['DEMO-929'] } }), 'utf8')
+      await writeFile(join(pDir, 'config.json'), JSON.stringify({ ask: { ownerLogins: ['demo'] }, tinsnips: { intake: true, liveActions: true, live_action_cards: ['DEMO-929'] } }), 'utf8')
       const pSrc = new MemoryCardSource('live', [p], null)
       pSrc.readFacts = async () => ({ area: 'Portal', description: 'Check', card_url: 'https://example.test/browse/DEMO-929', parent: null, has_blocker: false })
       const pStore = new TinsnipsStore(join(pDir, 'p.sqlite'))

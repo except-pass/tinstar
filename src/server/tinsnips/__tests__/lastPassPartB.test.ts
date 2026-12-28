@@ -10,7 +10,6 @@ import type { JiraWork } from '../../reconciliation/jiraWork'
 import { buildReviewerPrompt } from '../../inspector/reviewer/runner'
 import type { RawWorkComment } from '../../inspector/reviewer/types'
 import { TinsnipsApi } from '../api'
-import { loadTinsnipsConfigSync } from '../config'
 import { IntakeWorker } from '../intake'
 import { buildSecondLookPrompt } from '../secondLook'
 import { MemoryCardSource } from '../source'
@@ -136,9 +135,9 @@ function makeTestWav(wavPath: string, durationS = 0.8) {
   return durationS
 }
 
-describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip job recovery', () => {
+describe('Last pass Part B: arrivals, prompt trimming, and clip job recovery', () => {
   it('Point 5: processes arrivals, edits, and repeated refreshes with no page open into one job per version', async () => {
-    const dir = makeRoot({ tinsnips: { intake: true, reviews_per_hour: 20 } })
+    const dir = makeRoot({ tinsnips: { intake: true } })
     const pktV1 = makePacket({ card_key: 'DEMO-801', packet_version: 'pkt-801-1' })
     const pktV2 = makePacket({ card_key: 'DEMO-801', packet_version: 'pkt-801-2', card_title: 'Verify edited arrival' })
     const src = new MemoryCardSource('live', [pktV1], null)
@@ -191,7 +190,7 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
     store.close()
 
     // Restart with no lastEdited in the list: changed text creates 1 new job; unchanged creates 0
-    const restartDir = makeRoot({ tinsnips: { intake: true, reviews_per_hour: 50 } })
+    const restartDir = makeRoot({ tinsnips: { intake: true } })
     const restartDb = join(restartDir, 'restart.sqlite')
     const basePkt = makePacket({ card_key: 'DEMO-805', packet_version: 'pkt-805-1' })
     const unchangedSrc = new MemoryCardSource('live', [basePkt], null)
@@ -256,10 +255,7 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
     runStore3.close()
   })
 
-  it('Point 6: trims long histories cleanly without duplicating notes/plan and enforces persistent reviews_per_hour with changed & new first', async () => {
-    // 1. Default setting check
-    expect(loadTinsnipsConfigSync(makeRoot()).reviewsPerHour).toBe(6)
-
+  it('Point 6: trims long histories cleanly without duplicating notes/plan and processes changed and new cards after restart', async () => {
     const oldNotes: RawWorkComment[] = Array.from({ length: 500 }, (_, i) => ({
       id: 'c-old-' + (i + 1),
       author_id: 'worker-1',
@@ -335,8 +331,8 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
     expect(firstPrompt.length).toBeLessThan(35_000)
     expect(secondPrompt.length).toBeLessThan(20_000)
 
-    // 3. Persistent reviews_per_hour = 2 across restarts + changed & new cards run before older backlog
-    const dir = makeRoot({ tinsnips: { intake: true, reviews_per_hour: 2 } })
+    // Changed and new cards after restart
+    const dir = makeRoot({ tinsnips: { intake: true } })
     const dbPath = join(dir, 'rate.sqlite')
     const p1 = makePacket({ card_key: 'DEMO-811', packet_version: 'p1' })
     const p2 = makePacket({ card_key: 'DEMO-812', packet_version: 'p2' })
@@ -353,7 +349,7 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
     const invokeSecondLook = async () => ({ criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' })
 
     const store1 = new TinsnipsStore(dbPath)
-    const worker1 = new IntakeWorker(src, store1, { root: dir, now: () => nowMs, reviewsPerHour: 2, runInspector, invokeSecondLook })
+    const worker1 = new IntakeWorker(src, store1, { root: dir, now: () => nowMs, runInspector, invokeSecondLook })
     worker1.observeListed([
       { id: '11', key: 'DEMO-811', title: '1', lastEdited: 't1' },
       { id: '12', key: 'DEMO-812', title: '2', lastEdited: 't1' },
@@ -361,16 +357,16 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
       { id: '14', key: 'DEMO-814', title: '4', lastEdited: 't1' },
     ])
     await worker1.waitForIdle()
-    expect(ranOrder).toEqual(['DEMO-811:p1', 'DEMO-812:p2'])
-    expect(store1.intakeJob(intakeVersionKey(p3))?.state).toBe('queued')
+    expect(ranOrder).toEqual(['DEMO-811:p1', 'DEMO-812:p2', 'DEMO-813:p3', 'DEMO-814:p4'])
+    expect(store1.intakeJob(intakeVersionKey(p3))?.state).toBe('completed')
     expect(store1.followUps()).toEqual([])
     worker1.stop()
     store1.close()
 
-    // Restart 10 minutes later: count does NOT reset; C3 & C4 remain quietly queued
+    // Restarting does not repeat completed reviews.
     nowMs += 600_000
     const store2 = new TinsnipsStore(dbPath)
-    const worker2 = new IntakeWorker(src, store2, { root: dir, now: () => nowMs, reviewsPerHour: 2, runInspector, invokeSecondLook })
+    const worker2 = new IntakeWorker(src, store2, { root: dir, now: () => nowMs, runInspector, invokeSecondLook })
     worker2.observeListed([
       { id: '11', key: 'DEMO-811', title: '1', lastEdited: 't1' },
       { id: '12', key: 'DEMO-812', title: '2', lastEdited: 't1' },
@@ -378,13 +374,8 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
       { id: '14', key: 'DEMO-814', title: '4', lastEdited: 't1' },
     ])
     await worker2.waitForIdle()
-    expect(ranOrder).toEqual(['DEMO-811:p1', 'DEMO-812:p2'])
+    expect(ranOrder).toEqual(['DEMO-811:p1', 'DEMO-812:p2', 'DEMO-813:p3', 'DEMO-814:p4'])
 
-    // Advance past 1 hour: C1 changes to p1-v2 and C5 arrives brand new -> changed (C1) and new (C5) run BEFORE C3, C4
-    const slot = store2.nextHourlySlotAt(2, new Date(nowMs).toISOString())!
-    expect(slot).toBe('2026-12-26T11:00:00.000Z')
-    nowMs = Date.parse(slot)
-    expect(store2.nextHourlySlotAt(2, slot)).toBeNull()
     const p1v2 = makePacket({ card_key: 'DEMO-811', packet_version: 'p1-v2', card_title: 'Edited' })
     const p5 = makePacket({ card_key: 'DEMO-815', packet_version: 'p5', card_title: 'New card' })
     src.replace([p1v2, p2, p3, p4, p5])
@@ -396,7 +387,7 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
       { id: '15', key: 'DEMO-815', title: 'New card', lastEdited: 't2' },
     ])
     await worker2.waitForIdle()
-    expect(ranOrder.slice(2)).toEqual(['DEMO-811:p1-v2', 'DEMO-815:p5'])
+    expect(ranOrder.slice(4)).toEqual(['DEMO-811:p1-v2', 'DEMO-815:p5'])
     worker2.stop()
     store2.close()
   })
@@ -404,7 +395,7 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
   it('Point 7: re-queues clip jobs on same-round packet changes and retries transient read failures before written fallback', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: false, liveActions: true, no_write_hosts: ['demo-computer'], live_action_cards: ['DEMO-821', 'DEMO-822'] },
+      tinsnips: { intake: false, liveActions: true, owner_devices: ['demo-phone'], live_action_cards: ['DEMO-821', 'DEMO-822'] },
     })
     const ffmpeg = typeof ffmpegStatic === 'string' && ffmpegStatic.length > 0 ? ffmpegStatic : 'ffmpeg'
     const pngPath = join(dir, 'pic.png')

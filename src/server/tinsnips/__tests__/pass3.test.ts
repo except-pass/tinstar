@@ -336,7 +336,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
   it('processes arrivals without released.json/topics.json, deduplicates, retries 3 times, handles mid-run edits & restarts, and gates bulk acceptance', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: true, liveActions: true, no_write_hosts: ['demo-computer'], live_action_cards: ['DEMO-301', 'DEMO-302', 'DEMO-303', 'DEMO-304'] },
+      tinsnips: { intake: true, liveActions: true, owner_devices: ['demo-phone'], live_action_cards: ['DEMO-301', 'DEMO-302', 'DEMO-303', 'DEMO-304'] },
     })
 
     const pkt1 = makePacket({ card_key: 'DEMO-301', review_cycle_id: 'rc-301-1', packet_version: 'pkt-301-1' })
@@ -661,7 +661,6 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     let ranJobs = 0
     const worker = new IntakeWorker(source, store, {
       root: dir,
-      reviewsPerHour: 500,
       runInspector: async (_s, _t, p) => {
         ranJobs++
         return makeVerdict(p)
@@ -939,7 +938,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
       tinsnips: {
         intake: true,
         liveActions: true,
-        no_write_hosts: ['demo-computer'],
+        owner_devices: ['demo-phone'],
         live_action_cards: ['DEMO-901', 'DEMO-902', 'DEMO-903', 'DEMO-904', 'DEMO-905'],
       },
     })
