@@ -33,6 +33,59 @@ import { refreshSavedResults } from './savedResults'
 
 const BASE = '/api/tinsnips'
 
+async function cardLeftReview(source: CardSource, key: string): Promise<boolean> {
+  try {
+    const target = source.resolveCard ? await source.resolveCard(key) : null
+    if (target) {
+      if (!source.readHold) return false
+      const hold = await source.readHold(target)
+      return Boolean(hold?.kind === 'other' && /left review/i.test(hold.text))
+    }
+    if (!source.jiraTarget) return false
+    const card = await source.jiraTarget.readCardByKey(key)
+    return card.status !== 'Ready for Review'
+  } catch {
+    return false
+  }
+}
+
+function wrapPlacedLiveSource(source: CardSource, store: TinsnipsStore): CardSource {
+  return new Proxy(source, {
+    get(target, prop) {
+      if (prop === 'listReviewCards') {
+        return async () => {
+          const listed = await target.listReviewCards()
+          if (listed.complete) {
+            const present = new Set(listed.targets.map(item => item.key))
+            for (const key of store.placedCardKeys()) {
+              if (!present.has(key) && await cardLeftReview(target, key)) store.removePlacement(key)
+            }
+          }
+          return listed
+        }
+      }
+      if (prop === 'readPacket') {
+        return async (card: Parameters<CardSource['readPacket']>[0]) => {
+          const saved = store.placedPacket(card.key)
+          return saved ? structuredClone(saved) : target.readPacket(card)
+        }
+      }
+      if (prop === 'readHold') {
+        const readHold = target.readHold
+        if (!readHold) return undefined
+        return async (card: Parameters<CardSource['readPacket']>[0]) => {
+          const hold = await readHold.call(target, card)
+          if (!hold || !store.placedPacket(card.key)) return hold
+          if (hold.kind === 'unreadable' || (hold.kind === 'other' && /left review/i.test(hold.text))) return hold
+          return null
+        }
+      }
+      const value = Reflect.get(target, prop, target)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+}
+
 export class TinsnipsApi {
   private readonly snapshots: Record<'live' | 'isolated', SnapshotKeeper>
   private readonly cards: Record<'live' | 'isolated', CardKeeper>
@@ -45,8 +98,11 @@ export class TinsnipsApi {
   private readonly posters: Posters
   private readonly refuseWrite: (req: IncomingMessage) => Promise<string | null>
 
+  private readonly rawLiveSource: CardSource
+  private readonly liveSource: CardSource
+
   constructor(
-    private readonly liveSource: CardSource,
+    rawLiveSource: CardSource,
     private readonly isolatedSource: CardSource,
     store: TinsnipsStore,
     private readonly root?: string,
@@ -54,8 +110,11 @@ export class TinsnipsApi {
     reviewer?: Reviewer,
     options: { test?: TestIdentity; whois?: Whois; intake?: IntakeWorkerOptions } = {},
   ) {
-    if (liveSource.kind !== 'live' || isolatedSource.kind !== 'isolated' || isolatedStore === store)
+    if (rawLiveSource.kind !== 'live' || isolatedSource.kind !== 'isolated' || isolatedStore === store)
       throw new Error('Isolated review data must have its own source and store')
+    this.rawLiveSource = rawLiveSource
+    const liveSource = wrapPlacedLiveSource(rawLiveSource, store)
+    this.liveSource = liveSource
     this.posters = new Posters(store)
     const gate = new WriteGate(options.whois)
     this.refuseWrite = async req => options.test ? null : gate.refusal(req, (await loadTinsnipsConfig(root)).noWriteHosts)
@@ -449,12 +508,12 @@ export class TinsnipsApi {
       return ok(res, tinsnipsPlaceAnswerSchema.parse({ card_key: data.card_key, place: 'off', logged_at: loggedAt }), { headers })
     }
 
-    const target = await resolveCardTarget(this.liveSource, data.card_key).catch(() => undefined)
+    const target = await resolveCardTarget(this.rawLiveSource, data.card_key).catch(() => undefined)
     if (target === undefined) {
       return fail(res, 'BACKEND_UNAVAILABLE', 'The card could not be read completely.', { headers })
     }
     if (!target) {
-      const listed = await this.liveSource.listReviewCards().catch(() => null)
+      const listed = await this.rawLiveSource.listReviewCards().catch(() => null)
       if (!listed || !listed.complete) {
         return fail(res, 'BACKEND_UNAVAILABLE', 'The card could not be read completely.', { headers })
       }
@@ -464,8 +523,8 @@ export class TinsnipsApi {
     let packet: ReviewPacket
     let ownHold: TinsnipsHold | null | undefined
     try {
-      packet = await this.liveSource.readPacket(target)
-      ownHold = await this.liveSource.readHold?.(target)
+      packet = await this.rawLiveSource.readPacket(target)
+      ownHold = await this.rawLiveSource.readHold?.(target)
     } catch {
       return fail(res, 'BACKEND_UNAVAILABLE', 'The card could not be read completely.', { headers })
     }

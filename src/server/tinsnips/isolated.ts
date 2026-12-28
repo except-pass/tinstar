@@ -66,8 +66,9 @@ export class IsolatedSource extends MemoryCardSource {
     const author = { accountId: 'demo-service' }
     if (path === 'myself') return Response.json(author)
     if (path === 'serverInfo') return Response.json({ serverTime: now })
-    const [, id, action, commentId] = path.split('/')
-    const key = 'DEMO-' + id
+    const [, rawId, action, commentId] = path.split('/')
+    const key = rawId!.includes('-') ? rawId! : 'DEMO-' + rawId
+    const id = idFor(key)
     const row = await super.resolveCard(key)
     if (!row || !path.startsWith('issue/')) return Response.json({}, { status: 404 })
     const body = JSON.parse(String(init?.body ?? '{}'))
