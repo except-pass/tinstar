@@ -537,7 +537,7 @@ function Review({ client }: { client: TinSnipsClient }) {
       await queueLoadInFlight.current.catch(() => null)
       if (gen !== authGen.current) return null as unknown as QueueAnswer
     }
-    const active = client.loadQueue(onCount, wait)
+    const active = wait ? client.loadQueue(onCount, true) : client.loadQueue(onCount)
     queueLoadInFlight.current = active
     let next: QueueAnswer
     try {
