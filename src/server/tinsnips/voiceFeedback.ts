@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { link, mkdir, open, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
+import { feedbackSubject } from '../../shared/snipFeedback'
 import { voiceBytes, voiceDay, type VoiceResult } from '../../shared/snipVoice'
 import { fail, ok } from '../api/envelope'
 
@@ -21,7 +22,8 @@ function expire(dir: string, created: number) {
 export async function restoreRecordingExpiry(root: string) {
   const jobs = join(root, 'tinsnips-voice', 'jobs')
   for (const id of await readdir(jobs).catch(() => [])) {
-    if (/^\d{13}-[a-f0-9-]{36}$/.test(id)) expire(join(jobs, id), Number(id.slice(0, 13)))
+    const match = /^(?:\.upload-)?(\d{13})-[a-f0-9-]{36}$/.exec(id)
+    if (match) expire(join(jobs, id), Number(match[1]))
   }
 }
 
@@ -32,31 +34,61 @@ async function state(dir: string): Promise<VoiceResult> {
   return { state: existsSync(join(dir, 'audio')) ? 'waiting' : 'missing' }
 }
 
-// Publish only a complete recording. Concurrent retries cannot replace the first one.
-async function upload(req: IncomingMessage, dir: string) {
-  await mkdir(dir, { recursive: true, mode: 0o700 })
-  const temp = join(dir, randomUUID())
-  const file = await open(temp, 'wx', 0o600)
+// Match the feedback request budget without charging metadata against audio.
+const maxSubjectBytes = 1_000_000
+
+async function upload(req: IncomingMessage, dir: string, created: number) {
+  const length = req.headers['x-voice-subject-bytes']
+  const size = length === undefined ? 0 : Number(length)
+  if (length !== undefined && (!Number.isSafeInteger(size) || size < 1)) return 400
+  if (size > maxSubjectBytes || Number(req.headers['content-length']) > voiceBytes + size) return 413
+
+  // Workers only pick up timestamp-prefixed names. Rename the complete pair
+  // together so even simultaneous uploads cannot mix subjects and recordings.
+  const temp = join(dir, '..', '.upload-' + created + '-' + randomUUID())
+  await mkdir(temp, { recursive: true, mode: 0o700 })
   try {
+    const subject = Buffer.alloc(size)
+    let offset = 0
     let bytes = 0
-    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-      bytes += chunk.length
-      if (bytes > voiceBytes) return false
-      await file.writeFile(chunk)
-    }
-    if (!bytes || !req.complete) return false
-    if ((await state(dir)).state === 'missing') {
-      try {
-        await link(temp, join(dir, 'audio'))
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    const file = await open(join(temp, 'audio'), 'wx', 0o600)
+    try {
+      for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+        const count = Math.min(size - offset, chunk.length)
+        if (count) {
+          chunk.copy(subject, offset, 0, count)
+          offset += count
+        }
+        bytes += chunk.length - count
+        if (bytes > voiceBytes) return 413
+        if (chunk.length > count) await file.writeFile(chunk.subarray(count))
       }
+    } finally {
+      await file.close()
     }
-    return true
-  } finally {
-    await file.close()
-    await rm(temp, { force: true })
+    if (offset !== size) return 400
+    if (!bytes || !req.complete) return 413
+    if (size) {
+      let parsed
+      try {
+        parsed = feedbackSubject.parse(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(subject)))
+      } catch {
+        return 400
+      }
+      await writeFile(join(temp, 'subject.json'), JSON.stringify(parsed), { mode: 0o600 })
+    }
+    if (created + voiceDay <= Date.now() || existsSync(dir + '.closed')) return
+    try {
+      await rename(temp, dir)
+      expire(dir, created)
+    } catch (error) {
+      // A nonempty destination belongs to the first successful upload.
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'ENOTEMPTY' && code !== 'EEXIST') throw error
+    }
     if (existsSync(dir + '.closed')) await rm(dir, { recursive: true, force: true })
+  } finally {
+    await rm(temp, { recursive: true, force: true })
   }
 }
 
@@ -86,10 +118,8 @@ export async function voiceFeedback(root: string, route: string, req: IncomingMe
     }
     if (action === 'retry') await rm(join(dir, 'failed'), { force: true })
     else if (req.method === 'POST' && prior.state === 'missing') {
-      expire(dir, created)
-      if (Number(req.headers['content-length']) > voiceBytes || !await upload(req, dir)) {
-        return fail(res, 'BAD_REQUEST', 'Empty or oversized recording', { headers, status: 413 })
-      }
+      const status = await upload(req, dir, created)
+      if (status) return fail(res, 'BAD_REQUEST', status === 400 ? 'Invalid recording subject' : 'Empty or oversized upload', { headers, status })
     }
     return ok(res, await state(dir), { headers })
   } catch {

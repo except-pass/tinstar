@@ -58,6 +58,7 @@ it('records on tap, survives offline reload and confirms only the corrected draf
   let ready = false
   const writes: unknown[] = []
   const uploads: string[] = []
+  const subjects: string[] = []
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
     if (path.endsWith('/voice')) return Response.json({ data: { enabled: true } })
     if (path.endsWith('/feedback')) {
@@ -66,7 +67,16 @@ it('records on tap, survives offline reload and confirms only the corrected draf
     }
     expect(init.mode).toBe('same-origin')
     expect(init.redirect).toBe('error')
-    if (init.body) uploads.push(path)
+    if (init.body) {
+      const size = Number(new Headers(init.headers).get('X-Voice-Subject-Bytes'))
+      const reader = new FileReader()
+      const prefix = await new Promise<string>(resolve => {
+        reader.onload = () => resolve(String(reader.result))
+        reader.readAsText((init.body as Blob).slice(0, size))
+      })
+      subjects.push(prefix)
+      uploads.push(path)
+    }
     if (offline) throw new TypeError('Offline')
     const data = path.endsWith('/cancel') || path.endsWith('/ack') ? { state: 'expired' } : ready ? { state: 'ready', text: 'Draft' } : { state: 'waiting' }
     return Response.json({ data })
@@ -87,6 +97,7 @@ it('records on tap, survives offline reload and confirms only the corrected draf
   const view = render(<VoiceFeedback queue={next} subject={second} />)
   await waitFor(() => expect(uploads).toHaveLength(2))
   expect(uploads[1]).toBe(uploads[0])
+  expect(subjects).toEqual([JSON.stringify(first), JSON.stringify(first)])
   await waitFor(() => expect(next.voice.jobs[0]?.audio).toBeUndefined())
   next.add(first, { kind: 'text', payload: { text: 'Typed' } })
   ready = true

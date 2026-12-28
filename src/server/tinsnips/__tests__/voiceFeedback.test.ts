@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { voiceDay, voiceModel } from '../../../shared/snipVoice'
@@ -43,6 +43,43 @@ it('publishes a recording once, retries failures and removes completed or cancel
   expect(existsSync(join(base, 'jobs', next))).toBe(false)
   const old = Date.now() - voiceDay + '-' + crypto.randomUUID()
   expect((await call(phone, 'voice/' + old, 'old')).data.state).toBe('expired')
+})
+
+it('publishes the original subject and audio together and retains the subject with the draft', async () => {
+  const { root, base, call } = await setup()
+  const jobs = join(root, 'tinsnips-voice', 'jobs')
+  await mkdir(jobs, { recursive: true })
+  await writeFile(join(jobs, '..', 'installed'), '')
+  const id = Date.now() + '-' + crypto.randomUUID()
+  const route = 'voice/' + id
+  const dir = join(jobs, id)
+  const upload = (json: string, audio: string, length = Buffer.byteLength(json)) => fetch(base + route, {
+    method: 'POST', body: json + audio, headers: {
+      'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1', 'X-Forwarded-For': phone,
+      'X-Voice-Subject-Bytes': String(length),
+    },
+  })
+  for (const invalid of ['{', '{"type":"snip"}', '{"type":"other"}']) {
+    expect((await upload(invalid, 'audio')).status).toBe(400)
+  }
+  expect((await upload('{}', 'audio', 1_000_001)).status).toBe(413)
+  expect(await readdir(jobs)).toEqual([])
+
+  const subject = { type: 'snip', version: {
+    card_key: 'sample', review_cycle_id: 'cycle', result_version: 'one', packet_version: null,
+    text: 'Résumé 🎤'.repeat(10000), clip_sha256: null, snip_version: 'original',
+  } }
+  const file = join(dir, 'subject.json')
+  expect((await upload(JSON.stringify(subject), 'recording')).ok).toBe(true)
+  expect((await stat(file)).mode & 0o777).toBe(0o600)
+  expect(JSON.parse(await readFile(file, 'utf8'))).toEqual(subject)
+  await upload(JSON.stringify({ ...subject, type: 'summary' }), 'other')
+  expect(await readFile(join(dir, 'audio'), 'utf8')).toBe('recording')
+  await writeFile(join(dir, 'ready'), 'Draft')
+  expect((await call(phone, route)).data).toEqual({ state: 'ready', text: 'Draft' })
+  expect(JSON.parse(await readFile(file, 'utf8'))).toEqual(subject)
+  await call(phone, route + '/ack', {})
+  expect(existsSync(dir)).toBe(false)
 })
 
 it('accepts only confirmed transcripts and keeps typed feedback on the same version', async () => {

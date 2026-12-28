@@ -80,6 +80,12 @@ def serve():
     child = current = None
     while True:
         for job in sorted(JOBS.iterdir()):
+            # A server crash can leave an unpublished upload behind.
+            if job.name.startswith(".upload-"):
+                stamp = job.name.removeprefix(".upload-")[:13]
+                if stamp.isdigit() and time.time() * 1000 >= int(stamp) + 86400000:
+                    shutil.rmtree(job, ignore_errors=True)
+                continue
             if not job.name[:13].isdigit():
                 continue
             expired = time.time() * 1000 >= int(job.name[:13]) + 86400000
@@ -90,7 +96,7 @@ def serve():
             if (job / "ready").exists():
                 # Also remove incomplete duplicate uploads left by a server crash.
                 for path in job.glob("*"):
-                    if path.name != "ready":
+                    if path.name not in ("ready", "subject.json"):
                         path.unlink(missing_ok=True)
             elif expired:
                 shutil.rmtree(job, ignore_errors=True)
