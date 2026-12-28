@@ -386,8 +386,14 @@ export class RemoteTinStarSource implements CardSource {
   }
 
   async readHold(target: InspectorCardTarget): Promise<TinsnipsHold | null> {
-    const card = this.copies.get(target.id)?.card
-    if (card?.status !== 'Ready for Review') return { kind: 'other', text: 'Card left review' }
+    const record = await mcpCall(this.remote.address, await this.token(), this.remote.callerName, 'get_work', {
+      card_id: target.id, details: false,
+    })
+    const { card } = record as unknown as RawWorkCardRecord
+    if ((record.outcome && record.outcome !== 'available') || card?.id !== target.id || card.key !== target.key || !card.status) {
+      return { kind: 'unreadable', text: 'Card hold could not be read' }
+    }
+    if (card.status !== 'Ready for Review') return { kind: 'other', text: 'Card left review' }
     return holdFromCard(card)
   }
 

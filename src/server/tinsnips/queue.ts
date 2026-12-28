@@ -190,7 +190,7 @@ export const isCardReadComplete = (packet: ReviewPacket | null | undefined, hold
   Boolean(packet && cardReadComplete(packet) && hold?.kind !== 'unreadable')
 
 /** Jira names no web address and no blocker state when it refused the facts. */
-const readComplete = (packet: ReviewPacket, hold: TinsnipsHold | null, facts: CardFacts | null, source: CardSource) =>
+export const readComplete = (packet: ReviewPacket, hold: TinsnipsHold | null, facts: CardFacts | null, source: CardSource) =>
   isCardReadComplete(packet, hold) && (!source.jiraTarget || !source.readFacts
     || Boolean(facts?.card_url) || facts?.has_blocker !== undefined)
 
@@ -489,7 +489,7 @@ export async function buildQueueAnswer(input: {
     let failed = false
     try {
       [packet, hold, facts] = await withSourceRead(target.key, async () => {
-        const cached = listed.complete && target.lastEdited && previous?.lastEdited === target.lastEdited
+        const cached = !hasPlacement(saved) && listed.complete && target.lastEdited && previous?.lastEdited === target.lastEdited
           && !previous.hold && previous.packet.card_key === target.key
           && (!live || (saved?.packet_version === previous.packet.packet_version && saved.review_cycle_id === previous.packet.review_cycle_id
             && input.store.intakeVerdictForPacket(previous.packet)))

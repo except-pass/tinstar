@@ -253,8 +253,8 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   const nextStep = typeof next === 'string' && !answer.open_text ? supplied(next) : null
   const nonBlockingGap = Array.isArray(verdict?.limits_named_by_reviewer)
     ? verdict.limits_named_by_reviewer.flatMap(item => Array.isArray(item?.sentences) ? item.sentences : []).join(' ') : null
-  const standaloneClip = Boolean(chapter?.current && chapter.media_url && !chapter.original_url && !chapter.source_media_id && !chapter.source_media_ids?.length)
-  const originalMedia = standaloneClip ? undefined : answer.media.find(item => item.media_url === chapter?.original_url) ?? media
+  const preparedClip = chapter?.chapter_id === 'prepared'
+  const originalMedia = preparedClip ? undefined : answer.media.find(item => item.media_url === chapter?.original_url) ?? media
   const beforeOriginal = chapter?.current && originalMedia && chapter.before_media_ids?.includes(originalMedia.media_id)
   const originalPicture = originalMedia?.mime_type.startsWith('image/')
   const originalVideo = originalMedia?.mime_type.startsWith('video/')
@@ -300,7 +300,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     .join(' · ') || null
   const clipSrc = sourceState === 'available' && chapter?.current ? chapter.media_url : null
   const originalSrc = sourceState === 'available'
-    ? (clipSrc ? chapter?.original_url ?? (standaloneClip ? null : media?.media_url) : media?.media_url ?? chapter?.original_url) ?? null
+    ? (clipSrc ? chapter?.original_url ?? (preparedClip ? null : media?.media_url) : media?.media_url ?? chapter?.original_url) ?? null
     : null
   const workItem = context?.work_item
   const parentAssigned = Boolean(workItem && workItem.key !== 'not-recorded' && workItem.label !== 'Not recorded')
@@ -357,8 +357,8 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
       kind: clipSrc ? 'video' : !originalSrc ? 'none' : originalPicture ? 'image' : originalVideo ? 'video' : 'none',
       originalSrc,
       clipSrc,
-      label: !originalSrc && !clipSrc ? 'No media' : chapter?.original_url && !originalPicture ? 'Full recording · Original audio' : standaloneClip ? (chapter?.title ?? 'Evidence') : media?.filename ?? chapter?.title ?? 'Evidence',
-      caption: supplied(standaloneClip ? chapter?.decisive_moment : chapter?.decisive_moment ?? media?.access_reason),
+      label: !originalSrc && !clipSrc ? 'No media' : chapter?.original_url && !originalPicture ? 'Full recording · Original audio' : preparedClip ? (chapter?.title ?? 'Evidence') : media?.filename ?? chapter?.title ?? 'Evidence',
+      caption: supplied(preparedClip ? chapter?.decisive_moment : chapter?.decisive_moment ?? media?.access_reason),
       sourceState,
       sourceNote: supplied(originalMedia?.access_reason),
       chapterUnavailable: !chapter && (!!answer.chapter_unavailable_reason || chapters.length < answer.chapters.length),

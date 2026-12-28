@@ -373,8 +373,8 @@ describe('prepared clip availability and framing', () => {
     expect(screen.queryByRole('link', { name: /Open original/i })).toBeNull()
   })
 
-  it('keeps stale state for chapters tied to an outdated attachment by original_url or source_media_ids', () => {
-    const byOriginalUrl = mapCardAnswer(makeMediaCardAnswer({
+  it('keeps stale attachment handling for ordinary chapters with or without source references', () => {
+    const answer = makeMediaCardAnswer({
       chapters: [makePreparedChapter({
         chapter_id: 'ch-1',
         original_url: '/api/tinsnips/media/DEMO-950/att-old',
@@ -392,7 +392,13 @@ describe('prepared clip availability and framing', () => {
         current: false,
         media_url: '/api/tinsnips/media/DEMO-950/att-old',
       }],
+    })
+    const byOriginalUrl = mapCardAnswer(answer)
+    const unrelated = mapCardAnswer(makeMediaCardAnswer({
+      media: answer.media, chapters: [makePreparedChapter({ chapter_id: 'other' })],
     }))
+    expect(unrelated.card.media.sourceState).toBe('stale')
+    expect(unrelated.card.media.clipSrc).toBeNull()
     expect(byOriginalUrl.card.media.sourceState).toBe('stale')
     expect(byOriginalUrl.card.media.clipSrc).toBeNull()
 
@@ -466,7 +472,7 @@ describe('prepared clip availability and framing', () => {
     expect(screen.getByText('This source is stale.')).toBeVisible()
   })
 
-  it('measures tall and wide prepared clips from video metadata without changing non-prepared clips', () => {
+  it('uses measured dimensions only for tall prepared clips', () => {
     const preparedMapped = mapCardAnswer(makeMediaCardAnswer({
       chapters: [makePreparedChapter()],
       media: [],
@@ -485,7 +491,7 @@ describe('prepared clip availability and framing', () => {
     Object.defineProperty(video, 'videoWidth', { configurable: true, value: 1920 })
     Object.defineProperty(video, 'videoHeight', { configurable: true, value: 1080 })
     fireEvent.loadedMetadata(video)
-    expect(video.style.aspectRatio).toBe('1920 / 1080')
+    expect(video.style.aspectRatio).toBe('16 / 10')
     expect(video.classList.contains('tall')).toBe(false)
 
     cleanup()

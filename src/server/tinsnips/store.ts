@@ -5,7 +5,8 @@ import { dirname, join } from 'node:path'
 import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
 import { getConfigRoot } from '../configRoot'
 import type { EvidenceRequest, ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
-import type { TinsnipsFollowUpItem, TinsnipsFollowUpKind, TinsnipsReviewRun, TinsnipsChapter, TinsnipsOperationAnswer, TinsnipsSkipRequest, TinsnipsSnipAnswer, TinsnipsSnipState } from '../../shared/tinsnipsApi'
+import type { CardFacts } from './source'
+import type { TinsnipsMediaDescriptor, TinsnipsFollowUpItem, TinsnipsFollowUpKind, TinsnipsReviewRun, TinsnipsChapter, TinsnipsOperationAnswer, TinsnipsSkipRequest, TinsnipsSnipAnswer, TinsnipsSnipState } from '../../shared/tinsnipsApi'
 import { secondLookPassed, type BulkRuleClassification } from './bulkRule'
 import type { SecondLookResult } from './secondLook'
 import { rewriteVerdictAttachmentLinksJson } from './verdictMedia'
@@ -79,6 +80,12 @@ export interface AiUsageRow {
   recorded_at: string
 }
 
+interface PlacementSnapshot {
+  packet: ReviewPacket
+  facts: CardFacts
+  media: TinsnipsMediaDescriptor[]
+}
+
 export interface IntakeVerdictRecord {
   version_key: string
   card_key: string
@@ -94,7 +101,7 @@ export interface IntakeVerdictRecord {
   inspector_tokens: { input: number; output: number; cached?: number; total: number } | null
   verdict: ReviewerVerdictRef
   second_look: SecondLookResult | null
-  packet: ReviewPacket | null
+  snapshot: PlacementSnapshot | null
 }
 
 export function commentsMarksHash(packet: ReviewPacket): string {
@@ -603,6 +610,7 @@ export class TinsnipsStore {
   completeIntakeResult(input: {
     versionKey: string
     packet: ReviewPacket
+    presentation?: Pick<PlacementSnapshot, 'facts' | 'media'>
     verdict: ReviewerVerdictRef
     secondLook: SecondLookResult | null
     inspectorTokens: { input: number; output: number; cached?: number; total: number } | null
@@ -660,7 +668,7 @@ export class TinsnipsStore {
       input.secondLook?.model ?? null,
       slTokens ? JSON.stringify(slTokens) : null,
       input.secondLook ? JSON.stringify(input.secondLook) : null,
-      hasPlacement(input.verdict) ? JSON.stringify(input.packet) : null,
+      input.presentation ? JSON.stringify({ packet: input.packet, ...input.presentation }) : null,
     )
     this.saveVerdict(input.packet.card_key, input.verdict)
     if (input.followUp) {
@@ -711,7 +719,7 @@ export class TinsnipsStore {
       inspector_tokens: row.inspector_tokens_json ? JSON.parse(row.inspector_tokens_json) : null,
       verdict: JSON.parse(rewriteVerdictAttachmentLinksJson(row.card_key, row.verdict_json)) as ReviewerVerdictRef,
       second_look: row.second_look_json ? JSON.parse(row.second_look_json) as SecondLookResult : null,
-      packet: row.packet_json ? JSON.parse(row.packet_json) as ReviewPacket : null,
+      snapshot: row.packet_json ? JSON.parse(row.packet_json) as PlacementSnapshot : null,
     }
   }
 
@@ -727,9 +735,9 @@ export class TinsnipsStore {
     return row ? this.parseIntakeVerdictRow(row) : null
   }
 
-  placedPacket(cardKey: string): ReviewPacket | null {
+  placement(cardKey: string) {
     const record = this.latestIntakeVerdictForCard(cardKey)
-    return record && hasPlacement(record.verdict) ? record.packet : null
+    return record?.snapshot && hasPlacement(record.verdict) ? { ...record.snapshot, logged_at: record.logged_at } : null
   }
 
   pendingRemarkVersions(): Set<string> {

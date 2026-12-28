@@ -103,7 +103,7 @@ export function DetailView({
   soundMuted = false,
   onSoundChange,
 }: DetailViewProps) {
-  const stalePreparedClip = Boolean(card.stale && card.chapters.some(ch => ch.id === 'prepared' || sameOriginMediaUrl(ch.clipSrc)?.includes('/prepared')))
+  const stalePreparedClip = Boolean(card.stale && card.chapters.some(ch => ch.id === 'prepared'))
   const actionsEnabled = enabled && !stalePreparedClip
   const showStillPreparing = gathering && !fromTopic && !card.stale && !card.fallbackLine && card.snipState !== 'fallback'
   const showArea = card.area && card.area !== 'Not recorded' &&
@@ -192,7 +192,7 @@ export function DetailView({
   const caption = activeChapter?.captions.find(atTime)?.text
   const cue = !silent ? activeChapter?.narrationCues.find(atTime)?.text : null
   const inChapter = activeChapter && containsTime(activeChapter, timeS)
-  const preparedClip = activeChapter?.id === 'prepared' || Boolean(clipSrc?.includes('/prepared'))
+  const preparedClip = activeChapter?.id === 'prepared'
   const spoken = recording || (!inChapter && activeChapter)
     ? null : cue ?? caption ?? silent?.reason ?? (preparedClip ? null : activeChapter?.decisiveMoment ?? card.media.caption)
   const subtitle = player === 'blocked' ? 'Press Play to listen.' : spoken
@@ -498,7 +498,7 @@ export function DetailView({
                       onLoadedMetadata={event => {
                         const { videoWidth, videoHeight } = event.currentTarget
                         if (preparedClip && !recording && mediaSrc && videoWidth > 0 && videoHeight > 0) {
-                          setVideoSize({ src: mediaSrc, width: videoWidth, height: videoHeight })
+                          setVideoSize(videoHeight > videoWidth ? { src: mediaSrc, width: videoWidth, height: videoHeight } : null)
                         }
                       }}
                       onTimeUpdate={event => sync(event.currentTarget.currentTime)}

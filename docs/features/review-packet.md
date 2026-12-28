@@ -151,9 +151,10 @@ defines the accepted values, required fields and text limits.
 - For `bulk`, group easy cards under a shared `topic` and give each a short
   `line`. Use Individual if there is any doubt.
 
-The server checks that the card is still in review and readable. A blocking
-hold keeps it out of the queue. If the text, comments, files or review cycle
-change, read the card and proof again before placing the new version.
+The server checks readability, review status and holds at placement. Later
+holds, comments and attachments leave the saved card and clip unchanged.
+The placement ends when the owner decides, the agent removes it or the card
+leaves Ready for Review. Read the card and proof again before placing a new version.
 A new placement supersedes earlier skips and clip requests. To remove a
 placement, send only `card_key` and `"place": "off"` to the same endpoint.
 

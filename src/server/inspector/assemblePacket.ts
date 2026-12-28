@@ -482,6 +482,7 @@ function resolveReviewCycle(input: AssembleReviewPacketInput, fallbackTimestamp:
     const suffix = latest.entry_id ? latest.entry_id : normalizeIsoDateTime(latest.occurred_at, fallbackTimestamp)
     return {
       id: clampLabel(`rc-${input.card.key}-${suffix}`),
+      fromHistory: true,
       submitted: Date.parse(latest.occurred_at),
       previous: reviewEntries.length > 1 ? Date.parse(reviewEntries.at(-2)!.occurred_at) : -Infinity,
     }
@@ -1076,6 +1077,7 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
     card_key: clampLabel(input.card.key),
     card_title: input.card.title.trim() || input.card.key,
     review_cycle_id: cycle.id,
+    ...(cycle.fromHistory && { review_cycle_from_history: true }),
     ...(cycle.submitted !== null && Number.isFinite(cycle.submitted) && { submitted_at: new Date(cycle.submitted).toISOString() }),
     ...(submissionEvidenceId && { submission_evidence_id: submissionEvidenceId }),
     contract_version: input.contract?.hash ?? input.contract?.version ?? null,

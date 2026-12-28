@@ -32,6 +32,7 @@ it('reads remote contract and media, handles ignored Range, and keeps an edited 
       coverage: { intentions: { status: 'fresh', coverage: 'complete' } },
       records: [{ card: { id: card.id, source: { last_edited_time: at, source: { displayKey: key } } } }] })
     expect(params.name).toBe('get_work')
+    if (params.arguments.details === false) return rpc(card.status ? { card } : { outcome: 'unavailable' })
     expect(params.arguments.implementation_contract).toEqual({ offset: 0, limit: 20 })
     return rpc(record)
   })
@@ -40,6 +41,12 @@ it('reads remote contract and media, handles ignored Range, and keeps an edited 
     const source = new RemoteTinStarSource({ address: 'https://demo.invalid', tokenFile, callerName: 'sample' })
     const target = (await source.listReviewCards()).targets[0]!
     expect(target.lastEdited).toBe(at)
+    expect(await source.readHold(target)).toBeNull()
+    card.status = ''
+    expect(await source.readHold(target)).toMatchObject({ kind: 'unreadable' })
+    card.status = 'Working'
+    expect(await source.readHold(target)).toMatchObject({ text: 'Card left review' })
+    card.status = 'Ready for Review'
     const packet = await source.readPacket(target)
     expect((await source.readFacts(target)).area).toBeNull()
     expect(packet.contract_version).toBe('original-contract')

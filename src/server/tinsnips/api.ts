@@ -3,16 +3,16 @@ import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { ZodError } from 'zod'
 import { ok, fail } from '../api/envelope'
-import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsPlaceAnswerSchema, tinsnipsPlaceRequestSchema, tinsnipsQueueQuerySchema, type TinsnipsHold, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
+import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsPlaceAnswerSchema, tinsnipsPlaceRequestSchema, tinsnipsQueueQuerySchema, type TinsnipsHold, type TinsnipsMediaDescriptor, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders } from './identity'
 import { authorizeMcpBearer, installToken } from '../reconciliation/mcp'
 import { log } from '../logger'
 import { faultLine, TinsnipsNotFoundError, TinsnipsReadError } from './errors'
-import { cardHasReadyClip, cardHold, clipResult, isCardReadComplete, playbackMedia, resolveCardTarget } from './queue'
+import { cardHasReadyClip, cardHold, clipResult, readComplete, playbackMedia, resolveCardTarget } from './queue'
 import { textVersion } from './savedInput'
 import { hasAllComments } from './topics'
-import type { CardSource } from './source'
+import type { CardFacts, CardSource } from './source'
 import { IsolatedSource } from './isolated'
 import { CardKeeper, SnapshotKeeper, prioritizeWarmCards } from './snapshot'
 import { intakeVersionKey, TinsnipsStore } from './store'
@@ -33,20 +33,20 @@ import { refreshSavedResults } from './savedResults'
 
 const BASE = '/api/tinsnips'
 
-async function cardLeftReview(source: CardSource, key: string): Promise<boolean> {
-  try {
-    const target = source.resolveCard ? await source.resolveCard(key) : null
-    if (target) {
-      if (!source.readHold) return false
-      const hold = await source.readHold(target)
-      return Boolean(hold?.kind === 'other' && /left review/i.test(hold.text))
-    }
-    if (!source.jiraTarget) return false
-    const card = await source.jiraTarget.readCardByKey(key)
-    return card.status !== 'Ready for Review'
-  } catch {
-    return false
+function leftReview(hold: TinsnipsHold | null | undefined) {
+  return hold?.kind === 'other' && hold.text === 'Card left review'
+}
+
+async function missingReviewTarget(source: CardSource, key: string) {
+  const target = await source.resolveCard?.(key)
+  if (target) {
+    const hold = await source.readHold?.(target)
+    if (hold?.kind === 'unreadable') return undefined
+    return leftReview(hold) ? null : target
   }
+  if (!source.jiraTarget) return undefined
+  const card = await source.jiraTarget.readCardByKey(key)
+  return card.status === 'Ready for Review' ? { id: card.id, key, title: card.name } : null
 }
 
 function wrapPlacedLiveSource(source: CardSource, store: TinsnipsStore): CardSource {
@@ -55,29 +55,55 @@ function wrapPlacedLiveSource(source: CardSource, store: TinsnipsStore): CardSou
       if (prop === 'listReviewCards') {
         return async () => {
           const listed = await target.listReviewCards()
-          if (listed.complete) {
-            const present = new Set(listed.targets.map(item => item.key))
-            for (const key of store.placedCardKeys()) {
-              if (!present.has(key) && await cardLeftReview(target, key)) store.removePlacement(key)
-            }
+          if (!listed.complete) return listed
+          const targets = [...listed.targets]
+          const present = new Set(listed.targets.map(item => item.key))
+          for (const key of store.placedCardKeys()) {
+            if (present.has(key)) continue
+            const card = await missingReviewTarget(target, key).catch(() => undefined)
+            if (card === null) store.removePlacement(key)
+            if (card) targets.push(card)
           }
-          return listed
+          return { ...listed, targets, expected: listed.expected === null ? null : listed.expected + targets.length - listed.targets.length }
         }
       }
       if (prop === 'readPacket') {
         return async (card: Parameters<CardSource['readPacket']>[0]) => {
-          const saved = store.placedPacket(card.key)
-          return saved ? structuredClone(saved) : target.readPacket(card)
+          let fresh: ReviewPacket
+          try {
+            fresh = await target.readPacket(card)
+          } catch (error) {
+            const saved = store.placement(card.key)
+            if (!saved) throw error
+            return saved.packet
+          }
+          const saved = store.placement(card.key)
+          if (!saved) return fresh
+          if (fresh.review_cycle_from_history === true && fresh.submitted_at && Date.parse(fresh.submitted_at) > Date.parse(saved.logged_at)) {
+            store.removePlacement(card.key)
+            return fresh
+          }
+          return saved.packet
         }
+      }
+      if (prop === 'readFacts' && target.readFacts) {
+        return async (card: Parameters<CardSource['readPacket']>[0]) => store.placement(card.key)?.facts ?? target.readFacts!(card)
+      }
+      if (prop === 'listMedia' && target.listMedia) {
+        return async (card: Parameters<CardSource['readPacket']>[0], packet: ReviewPacket) =>
+          store.placement(card.key)?.media ?? target.listMedia!(card, packet)
       }
       if (prop === 'readHold') {
         const readHold = target.readHold
         if (!readHold) return undefined
         return async (card: Parameters<CardSource['readPacket']>[0]) => {
           const hold = await readHold.call(target, card)
-          if (!hold || !store.placedPacket(card.key)) return hold
-          if (hold.kind === 'unreadable' || (hold.kind === 'other' && /left review/i.test(hold.text))) return hold
-          return null
+          if (!hold || hold.kind === 'unreadable') return hold
+          if (leftReview(hold)) {
+            store.removePlacement(card.key)
+            return hold
+          }
+          return store.placement(card.key) ? null : hold
         }
       }
       const value = Reflect.get(target, prop, target)
@@ -521,18 +547,25 @@ export class TinsnipsApi {
     }
 
     let packet: ReviewPacket
+    let facts: CardFacts
+    let media: TinsnipsMediaDescriptor[]
     let ownHold: TinsnipsHold | null | undefined
     try {
       packet = await this.rawLiveSource.readPacket(target)
+      if (!this.rawLiveSource.readFacts || !this.rawLiveSource.listMedia) {
+        return fail(res, 'BACKEND_UNAVAILABLE', 'The card could not be read completely.', { headers })
+      }
       ownHold = await this.rawLiveSource.readHold?.(target)
+      facts = await this.rawLiveSource.readFacts(target)
+      media = await this.rawLiveSource.listMedia(target, packet)
     } catch {
       return fail(res, 'BACKEND_UNAVAILABLE', 'The card could not be read completely.', { headers })
     }
     const hold = cardHold(packet, ownHold)
-    if (hold?.kind === 'other' && /left review/i.test(hold.text)) {
+    if (leftReview(hold)) {
       return fail(res, 'CONFLICT', 'Card is not in review.', { headers })
     }
-    if (!isCardReadComplete(packet, hold) || !hasAllComments(packet)) {
+    if (!readComplete(packet, hold, facts, this.rawLiveSource) || !hasAllComments(packet)) {
       return fail(res, 'BAD_REQUEST', 'The card could not be read completely.', { headers })
     }
 
@@ -583,6 +616,7 @@ export class TinsnipsApi {
     }
     const saved = this.actions.scopes.live.store.completeIntakeResult({
       versionKey: intakeVersionKey(packet),
+      presentation: { facts, media },
       packet,
       verdict,
       secondLook: null,

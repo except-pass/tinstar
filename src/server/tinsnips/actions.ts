@@ -962,6 +962,7 @@ export class Actions {
         } catch (error) { stale = refusal(error); throw error }
       }, false, undefined, undefined, { ...options, beforeAudit }))
       if (result.outcome === 'saved') {
+        if (!returned) scope.store.removePlacement(item.card_key)
         item.read_back_at = now()
         // The move can succeed while its comment is lost. The worker then has no reason to act on.
         if (write.verb === 'Reject Review' && 'message' in result && result.message) {
