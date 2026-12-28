@@ -1413,7 +1413,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     }
     if (acceptedEntries.length) {
       markAccepted(acceptedEntries)
-      if (currentTargets.length === 1 && !currentTargets[0]!.runId && currentTargets[0]!.purpose === 'single') {
+      if (currentTargets.length === 1 && !currentTargets[0]!.runId) {
         setSavedReceipts(prev => [...prev, { id: acceptedEntries[0]!.cardId, text: `${acceptedEntries[0]!.cardId} accepted.` }])
       }
     }
@@ -1983,7 +1983,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     </div>
   ) : null
 
-  const singlePending = pending.filter(entry => entry.purpose === 'single')
+  const singlePending = pending.filter(entry => !entry.runId)
   const detailPendingBanner = (savingDecisions(singlePending).length > 0 || failedDecisions(singlePending).length > 0) ? (
     <div className="pending-strip">
       <div className="wrap">
@@ -2049,7 +2049,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           acceptedCardIds={acceptedCardIds}
           acceptedVersionKeys={acceptedVersionKeys}
           failedCards={failedStartCards}
-          pendingNotice={queuePendingNotice}
+          pendingNotice={current ? null : queuePendingNotice}
           openTopic={resolvedOpenTopic}
           onToggleTopic={name => {
             if (resolvedOpenTopic) touchedTopicsRef.current.delete(resolvedOpenTopic)

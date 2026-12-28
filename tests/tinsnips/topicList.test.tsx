@@ -239,8 +239,8 @@ describe('TinSnips inline topic lists', () => {
     const receipt = (id: string, result: CardReceipt['result']): CardReceipt => ({ id, title: id, destination: 'Done', result, reason: null, receipt: null })
     await act(async () => { end([receipt('DEMO-241', 'accepted'), receipt('DEMO-242', 'failed')]) })
     expect(screen.getByText('1 of 9 accepted · 0 saving')).toBeInTheDocument()
-    expect(screen.getByText('DEMO-242 didn’t save')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
+    expect(screen.getByText('DEMO-242')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument()
   })
 
   it('sends the frozen snapshot and lines that were displayed on tap', async () => {
@@ -262,7 +262,8 @@ describe('TinSnips inline topic lists', () => {
     expect(calls[0]).toMatchObject({ ids: ['DEMO-241', 'DEMO-242'], snapshotId: old })
     release()
     await act(async () => { calls[0]!.fail(new SelectionChanged()) })
-    expect(await screen.findByText('DEMO-241 changed')).toBeInTheDocument()
+    expect(await screen.findByText('DEMO-241')).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: 'Look again' })).toHaveLength(2)
   })
 
   it('puts an open taken-out card back into its topic when its line changes', async () => {

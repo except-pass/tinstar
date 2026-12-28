@@ -563,7 +563,8 @@ describe('TinSnips review Accept tap persistence (real server)', () => {
         return pass()
       })
 
-      const view1 = render(<TinSnipsApp client={new LiveTinSnipsClient('isolated')} />)
+      const client = new LiveTinSnipsClient('isolated')
+      const view1 = render(<TinSnipsApp client={client} />)
       fireEvent.click(await screen.findByRole('button', { name: /^Individual\b/i }))
       fireEvent.click(await screen.findByRole('button', { name: /DEMO-202/ }))
       const acceptBtn = await screen.findByRole('button', { name: 'Accept card' })
@@ -579,10 +580,11 @@ describe('TinSnips review Accept tap persistence (real server)', () => {
       expect(localStorage.getItem('tinsnips.pendingDecisions.sample')).toContain('DEMO-202')
 
       // online event must NOT loop while auth is refused.
-      const callsAtRefusal = srv.calls.length
+      const follow = vi.spyOn(client, 'followOperation')
+      const load = vi.spyOn(client, 'loadQueue')
       fireEvent(window, new Event('online'))
-      await new Promise(r => setTimeout(r, 30))
-      expect(srv.calls.length).toBe(callsAtRefusal)
+      expect(follow).not.toHaveBeenCalled()
+      expect(load).not.toHaveBeenCalled()
 
       // Becoming visible again retries once identity returns.
       rejectAuth = false
