@@ -44,8 +44,10 @@ it('records on tap, survives offline reload and automatically saves feedback for
   const release = vi.fn()
   const getUserMedia = vi.fn().mockResolvedValue({ getTracks: () => [{ stop: release }] })
   vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } })
+  const recorderOptions = vi.fn()
   vi.stubGlobal('MediaRecorder', class {
     static isTypeSupported() { return true }
+    constructor(_stream: MediaStream, options: MediaRecorderOptions) { recorderOptions(options) }
     ondataavailable!: (event: { data: Blob }) => void
     onstop!: () => void
     start() {}
@@ -88,6 +90,7 @@ it('records on tap, survives offline reload and automatically saves feedback for
   expect(getUserMedia).not.toHaveBeenCalled()
   fireEvent.click(speak)
   fireEvent.click(await screen.findByText('Stop recording'))
+  expect(recorderOptions).toHaveBeenCalledWith(expect.objectContaining({ audioBitsPerSecond: 24000 }))
   expect(release).toHaveBeenCalled()
   await waitFor(() => expect(uploads).toHaveLength(1))
   stop()

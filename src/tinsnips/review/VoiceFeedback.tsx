@@ -37,7 +37,7 @@ function Recorder({ queue, subject, onRecording }: Props) {
       if (session.current !== current) return release()
       current.cancel = release
       const mimeType = ['audio/webm;codecs=opus', 'audio/mp4'].find(type => MediaRecorder.isTypeSupported(type))
-      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined)
+      const recorder = new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 24000 })
       const started = Date.now()
       const chunks: Blob[] = []
       let bytes = 0
