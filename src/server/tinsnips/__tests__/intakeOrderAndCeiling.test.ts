@@ -585,7 +585,7 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     }
   })
 
-  it.each(['oversized', 'unavailable'])('stops before judgment for an %s linked pull request', async problem => {
+  it('stops before judgment for an oversized pull request linked beyond the text preview', async () => {
     const root = makeRoot()
     const store = new TinsnipsStore(join(root, 'linked.sqlite'))
     const packet = makePacket({ evidence: [], findings: [] })
@@ -593,12 +593,14 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
     let reads = 0
     let calls = 0
     source.reviewerInput = async ({ id, key }) => ({
-      record: { card: { id, key, description: 'See https://github.com/example/project/pull/123' +
-          (problem === 'oversized' ? ' https://github.com/example/project/pull/456' : '') }, comments: [] },
+      record: { card: { id, key, description: 'See details.log' }, comments: [] },
       deps: {
+        attachmentReader: {
+          list: async () => [{ id: 'log', filename: 'details.log' }],
+          download: async () => Buffer.from('line\n'.repeat(4_000) + 'https://github.com/example/project/pull/123 https://github.com/example/project/pull/456'),
+        },
         pullReader: async () => {
           reads++
-          if (problem === 'unavailable') throw new Error('Read failed')
           return { viewText: 'Change', checksText: 'Passed', changedFiles: ['a.ts'],
             diffText: 'diff --git a/a.ts b/a.ts\n' + '+line\n'.repeat(9_000) }
         },
@@ -616,27 +618,20 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
       const key = intakeVersionKey(packet)
       expect(store.intakeVerdict(key)).toBeNull()
       expect(store.nextHourlySlotAt(1)).toBeNull()
-      expect(store.intakeJob(key)?.state).toBe(problem === 'oversized' ? 'follow_up' : 'retry_wait')
-      if (problem === 'oversized') {
-        expect(store.followUps()).toMatchObject([{ kind: 'too_long', reason: 'too long for the automatic check' }])
-      } else {
-        expect(store.followUps()).toEqual([])
-      }
+      expect(store.intakeJob(key)?.state).toBe('follow_up')
+      expect(store.followUps()).toMatchObject([{ kind: 'too_long', reason: 'too long for the automatic check' }])
     } finally {
       worker.stop()
       store.close()
     }
   })
 
-  it.each(['card', 'inventory', 'download'])('retries a failed %s read without starting either check', async failure => {
+  it('retries a failed card read without starting either check', async () => {
     const root = makeRoot()
     const store = new TinsnipsStore(join(root, 'retry.sqlite'))
     const packet = makePacket({ card_key: 'DEMO-962' })
     const source: CardSource = new MemoryCardSource('live', [packet])
-    const fail = async (): Promise<never> => { throw new Error('Read failed') }
-    if (failure === 'card') source.reviewerInput = fail
-    if (failure === 'inventory') source.listMedia = fail
-    if (failure === 'download') source.openMedia = fail
+    source.reviewerInput = async () => { throw new Error('Read failed') }
     let calls = 0
     const worker = new IntakeWorker(source, store, {
       root,

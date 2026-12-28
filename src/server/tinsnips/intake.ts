@@ -786,7 +786,6 @@ export class IntakeWorker {
       let changedMidRun = false
       const tooLong = new Error(TOO_LONG_FOLLOW_UP_REASON)
       try {
-        if (slProof.readerUnavailable) throw new Error('Proof media reader is unavailable.')
         const firstStartedAt = new Date(this.nowMs()).toISOString()
         const reviewerInput = await this.source.reviewerInput?.(target)
         if (!reviewerInput?.record?.card && (this.source.reviewerInput || (this.source.kind === 'live' && !this.options.runInspector))) {

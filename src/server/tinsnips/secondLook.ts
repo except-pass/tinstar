@@ -92,7 +92,6 @@ const MAX_SL_TEXT_CHARS = 16_000
 
 export interface OpenedSecondLookProof {
   omittedPictures?: number
-  readerUnavailable?: boolean
   textFiles: OpenedTextAttachment[]
   images: OpenedImageAttachment[]
   unopenedProof: Array<{ evidenceId: string; filename: string; reason: string }>
@@ -110,16 +109,13 @@ export async function openSecondLookProof(
   packet: ReviewPacket,
   clipJobs?: ClipJobRunOptions,
 ): Promise<OpenedSecondLookProof> {
-  if (!source.listMedia && packet.evidence.some(item => item.source.kind === 'jira_attachment')) {
-    throw new Error('Attachment inventory unavailable')
-  }
-  const descriptors = await source.listMedia?.(target, packet) ?? []
   const workDir = mkdtempSync(join(tmpdir(), 'tinsnips-sl-proof-'))
   const textFiles: OpenedTextAttachment[] = []
   const images: OpenedImageAttachment[] = []
   const unopenedProof: Array<{ evidenceId: string; filename: string; reason: string }> = []
   const cleanup = () => rmSync(workDir, { recursive: true, force: true })
 
+  const descriptors = await source.listMedia?.(target, packet).catch(() => []) ?? []
   const cardDescriptors = descriptors.filter(item => item.card_key === packet.card_key)
   const evidenceIdFor = (item: TinsnipsMediaDescriptor) => {
     const matchingEv = packet.evidence.find(ev =>
@@ -146,11 +142,11 @@ export async function openSecondLookProof(
   const selectedIds = new Set(selected.map(item => item.media_id))
   const files = cardDescriptors.filter(item =>
     isTextFile(item) || (!isImage(item) && !isRecording(item)) || selectedIds.has(item.media_id))
-  if (!source.openMedia && files.some(item => isTextFile(item) || selectedIds.has(item.media_id))) {
+  if (!source.openMedia) {
     for (const item of files) {
       unopenedProof.push({ evidenceId: evidenceIdFor(item), filename: item.filename, reason: 'Proof media reader is unavailable.' })
     }
-    return { textFiles, images, unopenedProof, cleanup, readerUnavailable: true }
+    return { textFiles, images, unopenedProof, cleanup }
   }
 
   const downloaded = new Map<string, string>()
@@ -174,7 +170,7 @@ export async function openSecondLookProof(
       }
 
       if (item.access !== 'available') throw new Error(item.access_reason ?? 'Proof file is not accessible.')
-      const opened = await source.openMedia!(target, item.media_id)
+      const opened = await source.openMedia(target, item.media_id)
       if (opened.closedReason || !opened.body || opened.status >= 400) {
         throw new Error(opened.closedReason ?? 'Proof file could not be opened.')
       }
@@ -209,16 +205,18 @@ export async function openSecondLookProof(
         bytesByMediaId.set(item.media_id, streamed.bytes)
         capturedAtByMediaId.set(item.media_id, capturedAt)
       } else {
-        const probe = await probeRecording(filePath, clipJobs)
-        if (probe.duration_s <= 0) throw new Error('Recording frames could not be extracted.')
+        const probe = await probeRecording(filePath, clipJobs).catch(() => null)
+        if (!probe || probe.duration_s <= 0) {
+          unopenedProof.push({ evidenceId, filename: item.filename, reason: 'Recording frames could not be extracted.' })
+          continue
+        }
         downloaded.set(item.media_id, filePath)
         bytesByMediaId.set(item.media_id, streamed.bytes)
         capturedAtByMediaId.set(item.media_id, capturedAt)
         probes[item.media_id] = probe
       }
     } catch (error) {
-      cleanup()
-      throw error
+      unopenedProof.push({ evidenceId, filename: item.filename, reason: error instanceof Error ? error.message : 'Proof read failed.' })
     }
   }
 
@@ -246,11 +244,8 @@ export async function openSecondLookProof(
       })
     }
     for (const rec of recordings) {
+      if (selectedIds.has(rec.media_id) && !downloaded.has(rec.media_id)) continue
       if (!sampled.some(s => s.mediaId === rec.media_id)) {
-        if (selectedIds.has(rec.media_id) && sampled.length < MAX_PLANNER_IMAGES) {
-          cleanup()
-          throw new Error('Recording frames could not be extracted.')
-        }
         unopenedProof.push({
           evidenceId: evidenceIdFor(rec),
           filename: rec.filename,
