@@ -2,6 +2,8 @@ import { ownerDestination } from '../../../event-publisher/ownerRouting.js'
 import { hasRunningExecution } from '../../shared/workerEvidence'
 import { authority } from '../../coordinator/tswStatusEvents'
 import { legacyWorkObservation } from './workReader'
+import { readBody } from '../api/readBody'
+import { registryPatch, InvalidRegistryChange } from './reportRegistry'
 import { ReportUnavailable } from './executiveReport'
 import { JiraWork } from './jiraWork'
 import { CardLeases, CardLeaseError } from './cardLeases'
@@ -1048,11 +1050,27 @@ export class ReconciliationSources {
 
 export async function handleReconciliationRequest(sources: ReconciliationSources, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
   const path = (req.url ?? '').split('?')[0] ?? ''
-  if (!['/api/executive-report', '/api/reconciliation/sources', '/api/reconciliation/scene', '/api/reconciliation/queue', '/api/reconciliation/card-context', '/api/reconciliation/owner-ready'].includes(path)) return false
+  if (!['/api/executive-report/registry', '/api/executive-report', '/api/reconciliation/sources', '/api/reconciliation/scene', '/api/reconciliation/queue', '/api/reconciliation/card-context', '/api/reconciliation/owner-ready'].includes(path)) return false
   const allowlist = currentOriginAllowlist()
   const headers = { ...resolveCorsHeaders({ origin: req.headers.origin, allowlist }), 'Cache-Control': 'no-store', 'Access-Control-Allow-Headers': 'Content-Type, X-Tinstar-UI' }
   if (req.headers.origin && !allowlist.includes(req.headers.origin)) return fail(res, 'FORBIDDEN', 'Origin not allowed', { headers })
   if (req.method === 'OPTIONS') { res.writeHead(204, headers); res.end(); return true }
+  if (path === '/api/executive-report/registry') {
+    if (!await sources.authorizePulls?.(req)) return fail(res, 'OWNER_AUTH_REQUIRED', 'Owner authorization required.', { headers })
+    if (req.method !== 'PATCH') return fail(res, 'BAD_REQUEST', 'Use PATCH for registry edits.', { headers })
+    if (!sources.jiraWork) return fail(res, 'CONFIG_UNAVAILABLE', 'Work project is not configured.', { headers })
+    try {
+      const patch = registryPatch.safeParse(JSON.parse(await readBody(req)))
+      if (!patch.success) return fail(res, 'INVALID_PARAMS', 'Invalid registry changes.', { headers })
+      const result = await sources.jiraWork.updateReportRegistry(patch.data)
+      res.writeHead('report' in result ? 200 : 409, { ...headers, 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(result))
+      return true
+    } catch (error) {
+      if (error instanceof SyntaxError || error instanceof InvalidRegistryChange) return fail(res, 'BAD_REQUEST', error.message, { headers })
+      return fail(res, 'BACKEND_UNAVAILABLE', error instanceof ReportUnavailable ? error.message : 'Registry update unavailable.', { headers })
+    }
+  }
   if (req.method !== 'GET') return fail(res, 'BAD_REQUEST', 'Read-only endpoint; use GET', { headers })
   if (path === '/api/reconciliation/queue' && new URL(req.url!, 'http://localhost').searchParams.get('view') === 'reviews') {
     return ok(res, await sources.reviews(new URL(req.url!, 'http://localhost').searchParams.get('refresh') === '1', req), { headers })

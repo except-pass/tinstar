@@ -174,3 +174,44 @@ it('requires owner authorization per read, including cached results, and exposes
   expect(await (await fetch(url)).text()).not.toContain('9301')
   expect(requests).toHaveLength(2)
 })
+
+it('serializes owner registry edits, rejects stale revisions and never mutates the work board', async () => {
+  const { jira, pages, requests } = await adapter()
+  let authorized = false
+  const sources = { jiraWork: jira, authorizePulls: async () => authorized } as ReconciliationSources
+  const server = createServer((req, res) => { void handleReconciliationRequest(sources, req, res) })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(() => { server.closeAllConnections(); server.close() })
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/executive-report/registry`
+  const patch = (revision: string, changes: object[]) => fetch(url, { method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision, changes }) })
+  const rename = { op: 'rename', initiativeId: 'orchard', name: 'Nursery' }
+  const unmap = { op: 'unmap', epicId: first.id }
+  expect((await patch(registry.revision, [rename])).status).toBe(403)
+  expect(requests).toHaveLength(0)
+  authorized = true
+  const labeled = raw('9400', { issuetype: { id: config.issueTypes.Epic }, labels: ['collection-orchard'] })
+  pages.push({ issues: [first, child, labeled], isLast: true })
+  const edits = [rename, unmap, { op: 'create', name: 'Ponds', purpose: 'Water samples', icon: 'drop' }]
+  const responses = await Promise.all([patch(registry.revision, edits), patch(registry.revision, edits)])
+  expect(responses.map(response => response.status).sort()).toEqual([200, 409])
+  const { report } = await responses.find(response => response.ok)!.json()
+  expect(await responses.find(response => !response.ok)!.json()).toEqual({ revision: report.registryRevision })
+  expect(report.ungrouped.openCount).toBe(1)
+  expect(report.initiatives.map((group: { name: string }) => group.name)).toEqual(['Nursery', 'Ponds'])
+  const map = { op: 'map', epicId: first.id, initiativeId: report.initiatives[1].id }
+  expect((await patch(report.registryRevision, [map, { ...map, epicId: labeled.id }])).status).toBe(400)
+  expect(await jira.executiveReport()).toEqual(report)
+  const updated = await patch(report.registryRevision, [map])
+  expect(updated.status).toBe(200)
+  const saved = (await updated.json()).report
+  expect(saved.initiatives[1].metrics.total).toBe(1)
+  expect(saved.ungrouped.openCount).toBe(0)
+  expect(await jira.executiveReport()).toEqual(saved)
+  expect(requests).toHaveLength(1)
+  pages.push(503)
+  expect((await jira.executiveReport(true)).stale).toBe(true)
+  expect((await patch(saved.registryRevision, [unmap])).status).toBe(503)
+  pages.push({ issues: [first, child, labeled], isLast: true })
+  expect((await jira.executiveReport(true)).registryRevision).toBe(saved.registryRevision)
+})

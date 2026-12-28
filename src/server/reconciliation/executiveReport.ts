@@ -26,9 +26,11 @@ export class ReportUnavailable extends Error {}
 // A dangling ID can mean the caller lost access. Do not replay the old parent's title.
 export class ParentUnavailable extends ReportUnavailable {}
 
+export const registryPath = () => join(getConfigRoot(), 'executive-report.json')
+
 export function readRegistry(): ReportRegistry {
   try {
-    return registrySchema.parse(JSON.parse(readFileSync(join(getConfigRoot(), 'executive-report.json'), 'utf8')))
+    return registrySchema.parse(JSON.parse(readFileSync(registryPath(), 'utf8')))
   } catch {
     throw new ReportUnavailable('Reporting registry is missing or invalid.')
   }

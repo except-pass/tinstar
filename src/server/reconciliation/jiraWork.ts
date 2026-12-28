@@ -1,4 +1,5 @@
-import { ParentUnavailable, projectReport, readRegistry, ReportUnavailable, type InventoryIssue, type ReportInventory } from './executiveReport'
+import { commitRegistry, type RegistryPatch } from './reportRegistry'
+import { ParentUnavailable, projectReport, readRegistry, registryPath, ReportUnavailable, type InventoryIssue, type ReportInventory } from './executiveReport'
 import type { ExecutiveReport } from '../../shared/executiveReport'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
@@ -603,6 +604,20 @@ export class JiraWork extends JiraClient {
       if (!(error instanceof ReportUnavailable) || !this.lastReport) throw error
       return { ...this.lastReport, stale: true, warnings: [...this.lastReport.warnings, error.message] }
     }
+  }
+
+  async updateReportRegistry(patch: RegistryPatch) {
+    const { revision } = readRegistry()
+    if (revision !== patch.revision) return { revision }
+    const access = this.accessRevision, eviction = this.issueEvictionRevision
+    const source = await this.reportInventory()
+    const release = await acquireLock(registryPath())
+    try {
+      if (access !== this.accessRevision || eviction !== this.issueEvictionRevision) throw new ReportUnavailable('Work access changed.')
+      const result = commitRegistry(source, patch)
+      if (result.report) this.lastReport = result.report
+      return result
+    } finally { await release() }
   }
 
   private discardObservations() {

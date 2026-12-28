@@ -17,3 +17,12 @@ The application envelope contains an ExecutiveReport on success. Keep
 affects completion history only. Use `reportInitiative` with the selected epics
 and snapshot date to recalculate metrics and sentence evidence. Ungrouped is
 owner-only and independent of those selections. Discard data on loss of access.
+
+An owner may also send `PATCH /api/executive-report/registry` with the
+current `revision` and a `changes` array. Supported changes are `create`
+(name, purpose, icon), `rename` (initiativeId, name), `map` (epicId,
+initiativeId) and `unmap` (epicId), each identified by its `op` field.
+The server replaces the private file atomically after projecting the batch.
+Success returns `{ report }`. A concurrent edit returns HTTP 409 with
+`{ revision }`. Refresh before trying again. Unmapping removes explicit
+assignments only. Jira labels remain authoritative.
