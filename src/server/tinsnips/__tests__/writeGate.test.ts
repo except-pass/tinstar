@@ -17,7 +17,7 @@ const whois: Whois = async address => {
 }
 const from = (address?: string | string[]) => ({ headers: { 'x-forwarded-for': address } }) as unknown as IncomingMessage
 const listed = { owner_devices: ['demo-phone'] }
-const empty = 'No device is named for decisions yet.'
+const phoneDenied = "You can look on this device, but not decide. This device is demo-phone. Decide on one of the owner's devices."
 const denied = "You can look on this device, but not decide. This device is demo-phone-1. Decide on one of the owner's devices."
 const refused = (message: string) => ({ ok: false, error: { message } })
 afterEach(() => vi.restoreAllMocks())
@@ -45,25 +45,28 @@ it('refuses an answer without a network name', async () => {
 it('refuses every device while no computer is listed, and tells the maintainer once', async () => {
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => {})
   const gate = new WriteGate(whois)
-  for (const list of [[], [' ']]) expect(await gate.refusal(from(phone), list)).toBe(empty)
+  for (const list of [[], [' ']]) expect(await gate.refusal(from(phone), list)).toBe(phoneDenied)
+  expect(await gate.refusal(from('192.0.2.99'), [])).toBe(DEVICE_UNKNOWN_MESSAGE)
   expect(warn).toHaveBeenCalledOnce()
   expect(warn.mock.calls[0]![1]).toContain('owner_devices')
 })
 
-it('keeps a name for at most a minute and never keeps a failed lookup', async () => {
-  let time = 0
+it('refuses a renamed device immediately after it reads the queue', async () => {
   const lookup = vi.fn(whois)
-  const gate = new WriteGate(lookup, () => time)
-  await gate.refusal(from(phone), ['demo-phone'])
-  time = 59_999
-  await gate.refusal(from(phone), ['demo-phone'])
-  expect(lookup).toHaveBeenCalledTimes(1)
-  time = 60_000
-  await gate.refusal(from(phone), ['demo-phone'])
-  expect(lookup).toHaveBeenCalledTimes(2)
+  const { queue, skip, cards } = await liveApi({ whois: lookup, tinsnips: listed })
+  expect((await queue(phone)).live_actions_enabled).toBe(true)
+  lookup.mockResolvedValue(devices[computer])
+  expect(await skip(phone, 'DEMO-201')).toMatchObject(refused(denied))
+  expect(cards.writes).toEqual([])
+})
+
+it('fails closed after a successful lookup and checks again after failure', async () => {
+  const lookup = vi.fn(whois)
+  const gate = new WriteGate(lookup)
+  expect(await gate.refusal(from(phone), ['demo-phone'])).toBeNull()
   lookup.mockRejectedValueOnce(new Error('timed out'))
-  expect(await gate.refusal(from(computer), ['demo-phone'])).toBe(DEVICE_UNKNOWN_MESSAGE)
-  expect(await gate.refusal(from(computer), ['demo-phone'])).toBe(denied)
+  expect(await gate.refusal(from(phone), ['demo-phone'])).toBe(DEVICE_UNKNOWN_MESSAGE)
+  expect(await gate.refusal(from(phone), ['demo-phone'])).toBeNull()
 })
 
 it('changes a live card only from an allowed device, and lets every device read', async () => {
@@ -95,8 +98,6 @@ it('changes a live card only from an allowed device, and lets every device read'
 
 it('asks again right before the change', async () => {
   let calls = 0
-  let now = 0
-  vi.spyOn(Date, 'now').mockImplementation(() => now += 60_000)
   const { select, approve, cards } = await liveApi({ tinsnips: listed, whois: async () => devices[calls++ < 3 ? phone : computer] })
   const selection = await select(phone, 'DEMO-202') as { data: { selection_id: string } }
   const answer = tinsnipsOperationOkSchema.parse(await approve(phone, selection.data.selection_id)).data
@@ -116,10 +117,10 @@ it('denies decisions without an owner device list', { timeout: 15000 }, async ()
   for (const tinsnips of [{}, { owner_devices: [] }, { owner_devices: 'demo-phone' },
     { no_write_hosts: ['demo-computer'], reviews_per_hour: 'old', snips_per_day: -1 }]) {
     const { queue, select, skip, cards, call } = await liveApi({ whois, tinsnips })
-    expect(await queue(phone)).toMatchObject({ live_actions_enabled: false, live_actions_notice: empty })
-    expect(await call(phone, 'card/DEMO-202?scope=live')).toMatchObject({ data: { live_actions_notice: empty } })
-    expect(await select(phone, 'DEMO-202')).toMatchObject(refused(empty))
-    expect(await skip(phone, 'DEMO-201')).toMatchObject(refused(empty))
+    expect(await queue(phone)).toMatchObject({ live_actions_enabled: false, live_actions_notice: phoneDenied })
+    expect(await call(phone, 'card/DEMO-202?scope=live')).toMatchObject({ data: { live_actions_notice: phoneDenied } })
+    expect(await select(phone, 'DEMO-202')).toMatchObject(refused(phoneDenied))
+    expect(await skip(phone, 'DEMO-201')).toMatchObject(refused(phoneDenied))
     expect(cards.writes).toEqual([])
   }
 })

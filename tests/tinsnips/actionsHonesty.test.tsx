@@ -412,6 +412,20 @@ describe('TinSnips action honesty', () => {
     expect(screen.queryByText('Live actions are switched off.')).toBeNull()
   })
 
+  it.each([false, true])('shows only device notices without reviewable cards (preparing %s)', async preparing => {
+    const cards: QueueCard[] = preparing ? [{ ...SAMPLE_QUEUE.cards[0]!, snipState: 'preparing' }] : []
+    const off = 'Live actions are switched off.'
+    const denied = "You can look on this device, but not decide. This device is demo-computer. Decide on one of the owner's devices."
+    for (const liveActionsNotice of [off, null, denied]) {
+      const queue = liveQueue({ cards, topics: [], liveActionsEnabled: false, liveActionsNotice })
+      const view = render(<TinSnipsApp client={new FakeClient(queue, detailsFromQueue(queue))} />)
+      await screen.findByRole('button', { name: /^Individual/ })
+      expect(screen.queryByText(off)).toBeNull()
+      if (liveActionsNotice === denied) expect(await screen.findByText(denied)).toBeInTheDocument()
+      view.unmount()
+    }
+  })
+
   it.each(['queue', 'card'])('shows the device refusal from the %s in place of the buttons', async source => {
     const notice = "You can look on this device, but not decide. This device is demo-computer. Decide on one of the owner's devices."
     const queue = liveQueue(source === 'queue' ? { liveActionsEnabled: false, liveActionsNotice: notice } : {})
