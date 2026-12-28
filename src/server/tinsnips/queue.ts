@@ -420,27 +420,11 @@ export async function buildQueueAnswer(input: {
   }
   const intakeTopics = new Map<string, TopicEntry>()
   const hiddenIntakeKeys = new Set<string>()
-  let listed: CardListResult
+  let listed = input.listed ?? await listCards(input.source)
   if (placedKeys) {
     const placedSet = new Set(placedKeys)
-    if (input.listed) {
-      const targets = input.listed.targets.filter(target => placedSet.has(target.key))
-      listed = { ...input.listed, targets, expected: targets.length }
-    } else if (input.source.resolveCard) {
-      const resolved = await Promise.all(placedKeys.map(async key => {
-        try { return { target: await input.source.resolveCard!(key), failed: false } }
-        catch { return { target: null, failed: true } }
-      }))
-      const targets = resolved.flatMap(item => item.target ? [item.target] : [])
-      const failedCount = resolved.filter(item => item.failed).length
-      listed = { targets, expected: targets.length + failedCount, complete: failedCount === 0, reason: failedCount ? 'Card read failed' : null }
-    } else {
-      const all = await listCards(input.source)
-      const targets = all.targets.filter(target => placedSet.has(target.key))
-      listed = { ...all, targets, expected: targets.length }
-    }
-  } else {
-    listed = input.listed ?? await listCards(input.source)
+    const targets = listed.targets.filter(target => placedSet.has(target.key))
+    listed = { ...listed, targets, expected: targets.length }
   }
   input.onListed?.(listed.targets.length)
   const carriedTargets = placedKeys
@@ -602,7 +586,7 @@ export async function buildQueueAnswer(input: {
       ? input.store.latestIntakeJob(target.key)
       : null
     let snipReq = packet && ranked.verdict_currency !== 'stale'
-      ? input.store.snipRequest(target.key, packet.review_cycle_id, rv)
+      ? input.store.activeSnipRequest(target.key, packet.review_cycle_id, rv)
       : null
     const preparingInCycle = packet && !snipReq && live
       ? input.store.preparingSnipInCycle(target.key, packet.review_cycle_id)
@@ -639,7 +623,7 @@ export async function buildQueueAnswer(input: {
             })
           }
         }
-        snipReq = input.store.snipRequest(target.key, packet.review_cycle_id, rv)
+        snipReq = input.store.activeSnipRequest(target.key, packet.review_cycle_id, rv)
       }
     }
     const latestIntakeForCard = preparingInCycle && !intakeRecord
@@ -880,7 +864,7 @@ export async function buildCardAnswer(input: {
   })
   const rv = resultVersion(verdict)
   const snipReq = rankedNow.verdict_currency !== 'stale'
-    ? input.store.snipRequest(target.key, raw.review_cycle_id, rv)
+    ? input.store.activeSnipRequest(target.key, raw.review_cycle_id, rv)
     : null
   const snipPacket = snipReq ? input.store.snipPacketVersion(target.key, raw.review_cycle_id, rv) : null
   const priorSnip = Boolean(rankedNow.verdict_currency === 'current' && input.store.hasSnipInCycle(target.key, raw.review_cycle_id))

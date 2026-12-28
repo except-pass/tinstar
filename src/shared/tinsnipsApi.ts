@@ -676,6 +676,9 @@ export const tinsnipsPlaceRequestSchema = z.object({
   if (val.looking_at && val.looking_at.length > 300) {
     ctx.addIssue({ code: 'custom', path: ['looking_at'], message: 'looking_at must be at most 300 characters.' })
   }
+  if (val.more && val.more.length > 600) {
+    ctx.addIssue({ code: 'custom', path: ['more'], message: 'more must be at most 600 characters.' })
+  }
   if (val.doubt && val.doubt.length > 300) {
     ctx.addIssue({ code: 'custom', path: ['doubt'], message: 'doubt must be at most 300 characters.' })
   }

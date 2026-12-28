@@ -252,9 +252,8 @@ export function evaluateBulkRule(input: BulkRuleInput): BulkRuleClassification {
     }
     if (verdictExt.placement.place === 'bulk' && snipState !== 'ready' && snipState !== 'fallback' && !input.priorSnipRequested) {
       const topic = verdictExt.topic?.trim()
-      const rawLine = verdictExt.line?.replace(/\s+/g, ' ').trim() ?? ''
-      if (topic && rawLine) {
-        const line = /[.!?]$/.test(rawLine) ? rawLine : `${rawLine}.`
+      const line = verdictExt.line
+      if (topic && line) {
         return { bucket: 'bulk', eligible: true, destination, topic, line, followUp: null }
       }
     }

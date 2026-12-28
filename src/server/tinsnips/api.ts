@@ -491,7 +491,7 @@ export class TinsnipsApi {
       return fail(res, 'CONFLICT', newerComment ? 'The card has a comment newer than read_at.' : 'The card changed after read_at.', { headers })
     }
 
-    const line = data.line ? data.line.replace(/\s+/g, ' ').trim() : undefined
+    const line = data.line
     const verdict: ReviewerVerdictRef & Record<string, unknown> = {
       review_cycle_id: packet.review_cycle_id,
       packet_version: packet.packet_version,

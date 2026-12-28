@@ -198,8 +198,8 @@ export function DetailView({
   const captionShownText = card.media.kind === 'video' && mediaSrc
     ? subtitle ?? activeChapter?.captions.map(c => c.text).join(' ') ?? activeChapter?.decisiveMoment ?? ''
     : ''
-  const leadSentence = !hasAnyClip
-    ? [topicLine?.trim(), card.line?.trim(), card.ownerNote?.lookingAt ? null : card.ownerNote?.got?.trim(), firstSentence(findingCandidate)]
+  const leadSentence = card.ownerNote?.lookingAt ? null : !hasAnyClip
+    ? [topicLine?.trim(), card.line?.trim(), card.ownerNote?.got?.trim(), firstSentence(findingCandidate)]
         .find((text): text is string => Boolean(text && !normEq(text, heading))) ?? null
     : card.ownerNote?.got
       ? null

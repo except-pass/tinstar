@@ -843,6 +843,11 @@ export class TinsnipsStore {
     return row ?? null
   }
 
+  activeSnipRequest(cardKey: string, reviewCycleId: string, resultVersion: string) {
+    const row = this.snipRequest(cardKey, reviewCycleId, resultVersion)
+    return row && row.requested_at >= this.placementTime(cardKey, reviewCycleId) ? row : null
+  }
+
   snipPacketVersion(cardKey: string, reviewCycleId: string, resultVersion: string): string | null {
     const row = this.db.prepare(`
       SELECT packet_version FROM snip_requests
@@ -851,19 +856,25 @@ export class TinsnipsStore {
     return row?.packet_version ?? null
   }
 
+  private placementTime(cardKey: string, cycle: string): string {
+    const row = this.db.prepare(`
+      SELECT logged_at FROM intake_verdicts
+      WHERE card_key = ? AND review_cycle_id = ? AND json_extract(verdict_json, '$.placement.place') IN ('individual', 'bulk')
+      ORDER BY logged_at DESC LIMIT 1
+    `).get(cardKey, cycle) as { logged_at: string } | undefined
+    return row?.logged_at ?? ''
+  }
+
   hasSnipInCycle(cardKey: string, reviewCycleId: string): boolean {
-    const req = this.db.prepare(`
-      SELECT 1 AS found FROM snip_requests
-      WHERE card_key = ? AND review_cycle_id = ?
+    const since = this.placementTime(cardKey, reviewCycleId)
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM snip_requests
+      WHERE card_key = ? AND review_cycle_id = ? AND requested_at >= ?
+      UNION ALL
+      SELECT 1 FROM clip_jobs
+      WHERE card_key = ? AND review_cycle_id = ? AND state = 'written_fallback' AND created_at >= ?
       LIMIT 1
-    `).get(cardKey, reviewCycleId) as { found: number } | undefined
-    if (req?.found) return true
-    const fb = this.db.prepare(`
-      SELECT 1 AS found FROM clip_jobs
-      WHERE card_key = ? AND review_cycle_id = ? AND state = 'written_fallback'
-      LIMIT 1
-    `).get(cardKey, reviewCycleId) as { found: number } | undefined
-    return Boolean(fb?.found)
+    `).get(cardKey, reviewCycleId, since, cardKey, reviewCycleId, since))
   }
 
   snipRequestReconciled(cardKey: string, reviewCycleId: string, resultVersion: string): (TinsnipsSnipAnswer & { fallback_line?: string | null }) | null {
@@ -871,7 +882,7 @@ export class TinsnipsStore {
       SELECT card_key, review_cycle_id, result_version, packet_version, operation_id, requested_at, state, fallback_line
       FROM snip_requests WHERE card_key = ? AND review_cycle_id = ? AND result_version = ?
     `).get(cardKey, reviewCycleId, resultVersion) as (TinsnipsSnipAnswer & { packet_version?: string | null; fallback_line?: string | null }) | undefined
-    if (!row) return null
+    if (!row || row.requested_at < this.placementTime(cardKey, reviewCycleId)) return null
     if (row.state === 'preparing' && this.reconcileFulfilledPreparingSnip(row)) {
       return this.snipRequest(cardKey, reviewCycleId, resultVersion)
     }
@@ -934,6 +945,7 @@ export class TinsnipsStore {
           const opCycle = parsed.request?.review_cycle_id ?? null
           for (const item of answer.items) {
             if (item.result === 'failed' || !cycleByKey.has(item.card_key)) continue
+            if (opCycle && opStartedAt < this.placementTime(item.card_key, opCycle)) continue
             if (item.result === 'skipped') {
               const cardCycle = cycleByKey.get(item.card_key)
               if (cardCycle && opCycle === cardCycle && opStartedAt >= cutoffIso) decided.add(item.card_key)
@@ -975,21 +987,6 @@ export class TinsnipsStore {
     return row ?? null
   }
 
-  latestFallbackClip(cardKey: string, reviewCycleId: string): { packet_version: string | null; fallback_line: string | null } | null {
-    const req = this.db.prepare(`
-      SELECT packet_version, fallback_line
-      FROM snip_requests WHERE card_key = ? AND review_cycle_id = ? AND state = 'fallback'
-      ORDER BY requested_at DESC LIMIT 1
-    `).get(cardKey, reviewCycleId) as { packet_version: string | null; fallback_line: string | null } | undefined
-    if (req) return req
-    const job = this.db.prepare(`
-      SELECT packet_version, fallback_line
-      FROM clip_jobs WHERE card_key = ? AND review_cycle_id = ? AND state = 'written_fallback'
-      ORDER BY updated_at DESC, rowid DESC LIMIT 1
-    `).get(cardKey, reviewCycleId) as { packet_version: string | null; fallback_line: string | null } | undefined
-    return job ?? null
-  }
-
   /** Saves one Snip request per card result version; retrying an outdated or fallback version resets it cleanly. */
   saveSnipRequest(record: TinsnipsSnipAnswer & { packet_version?: string | null }): TinsnipsSnipAnswer {
     const existing = this.snipRequest(record.card_key, record.review_cycle_id, record.result_version)
@@ -1002,12 +999,13 @@ export class TinsnipsStore {
         `).run(record.packet_version, record.card_key, record.review_cycle_id, record.result_version)
       }
       const stalePacket = Boolean(record.packet_version && existingPacket && existingPacket !== record.packet_version)
-      if ((existing.state === 'fallback' || stalePacket) && record.state === 'preparing') {
+      if (existing.requested_at < this.placementTime(record.card_key, record.review_cycle_id)
+        || ((existing.state === 'fallback' || stalePacket) && record.state === 'preparing')) {
         this.db.prepare(`
-          UPDATE snip_requests SET state = 'preparing', fallback_line = NULL, requested_at = ?,
+          UPDATE snip_requests SET state = ?, fallback_line = NULL, requested_at = ?,
             packet_version = COALESCE(?, packet_version), operation_id = ?
           WHERE card_key = ? AND review_cycle_id = ? AND result_version = ?
-        `).run(record.requested_at, record.packet_version ?? null, record.operation_id, record.card_key, record.review_cycle_id, record.result_version)
+        `).run(record.state, record.requested_at, record.packet_version ?? null, record.operation_id, record.card_key, record.review_cycle_id, record.result_version)
         return this.snipRequest(record.card_key, record.review_cycle_id, record.result_version)!
       }
       if (record.state === 'ready' && existing.state !== 'ready') {
@@ -1057,7 +1055,7 @@ export class TinsnipsStore {
       FROM snip_requests WHERE card_key = ? AND review_cycle_id = ? AND state = 'preparing'
       ORDER BY requested_at DESC, rowid DESC LIMIT 1
     `).get(cardKey, reviewCycleId) as (TinsnipsSnipAnswer & { packet_version?: string | null; fallback_line?: string | null }) | undefined
-    if (!row) return null
+    if (!row || row.requested_at < this.placementTime(cardKey, reviewCycleId)) return null
     if (this.reconcileFulfilledPreparingSnip(row)) return null
     return row
   }
@@ -1067,7 +1065,7 @@ export class TinsnipsStore {
       SELECT card_key, review_cycle_id, result_version, packet_version, operation_id, requested_at, state, fallback_line
       FROM snip_requests WHERE state = 'preparing' ORDER BY requested_at ASC, rowid ASC
     `).all() as Array<TinsnipsSnipAnswer & { packet_version?: string | null; fallback_line?: string | null }>
-    return rows.filter(row => !this.reconcileFulfilledPreparingSnip(row))
+    return rows.filter(row => row.requested_at >= this.placementTime(row.card_key, row.review_cycle_id) && !this.reconcileFulfilledPreparingSnip(row))
   }
 
   /** Moves an unfulfilled Make Snip request in the same cycle to the new result version without duplicating it. */
@@ -1183,7 +1181,7 @@ export class TinsnipsStore {
       SELECT * FROM clip_jobs WHERE card_key = ? AND review_cycle_id = ? AND result_version = ?
       ORDER BY updated_at DESC, rowid DESC LIMIT 1
     `).get(cardKey, reviewCycleId, resultVersion) as ClipJobRecord | undefined
-    return row ?? null
+    return row && row.created_at >= this.placementTime(cardKey, reviewCycleId) ? row : null
   }
 
   nextRunnableClipJob(todayKey: string, limit: number, nowIso = new Date().toISOString()): ClipJobRecord | null {
@@ -1467,7 +1465,7 @@ export class TinsnipsStore {
     this.db.prepare(`
       INSERT INTO skips (card_key, payload) VALUES (?, ?)
       ON CONFLICT(card_key) DO UPDATE SET payload = excluded.payload
-    `).run(cardKey, JSON.stringify(payload))
+    `).run(cardKey, JSON.stringify({ ...payload, skipped_at: new Date().toISOString() }))
   }
 
   clearSkip(cardKey: string, operationId: string) {
@@ -1478,7 +1476,12 @@ export class TinsnipsStore {
   skip(cardKey: string, cycle: string, version: string): TinsnipsSkipRequest | null {
     const row = this.db.prepare('SELECT payload FROM skips WHERE card_key = ?').get(cardKey) as { payload: string } | undefined
     const skip = row ? JSON.parse(row.payload) as TinsnipsSkipRequest : null
-    return skip?.review_cycle_id === cycle && skip.packet_version === version ? skip : null
+    if (skip?.review_cycle_id !== cycle || skip.packet_version !== version) return null
+    const since = this.placementTime(cardKey, cycle)
+    if (!since) return skip
+    const operation = this.operation(skip.operation_id) as { answer?: TinsnipsOperationAnswer } | null
+    const skippedAt = operation?.answer?.recorded_at ?? (typeof skip.skipped_at === 'string' ? skip.skipped_at : '')
+    return skippedAt < since ? null : skip
   }
 
   saveRequest(request: EvidenceRequest) {

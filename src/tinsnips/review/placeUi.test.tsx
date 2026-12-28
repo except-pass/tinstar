@@ -189,6 +189,8 @@ describe('TinSnips review page placement rendering', () => {
     expect(doubtHeading.compareDocumentPosition(acceptThis) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(acceptThis.compareDocumentPosition(acceptButton) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 
+    expect(screen.getAllByText('Toast appears after save.')).toHaveLength(1)
+    expect(document.querySelector('.lead')).toBeNull()
     expect(screen.getAllByText(doubt)).toHaveLength(1)
     expect(document.querySelector('video')).toBeNull()
     expect(document.querySelector('#visual')).toBeNull()
