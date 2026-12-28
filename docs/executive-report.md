@@ -84,3 +84,27 @@ Success returns `{ ok: true, data: { report } }`. A concurrent edit returns HTTP
 `{ ok: false, error: { code, message, details: { revision } } }`. Refresh before trying
 again. Use the report's `registryRevision` as the next `revision`.
 Unmapping removes explicit assignments only. Jira labels remain authoritative.
+
+## Optional status sentences
+
+Leave `TINSTAR_EXECUTIVE_DRAFT_COMMAND` unset to use computed updates.
+To enable drafting, set it to an absolute path to a trusted local executable.
+The server runs it directly after sending a complete refreshed view, with an
+empty environment and an eight-second limit. It runs with the service account's
+OS permissions. Opening a view never invokes it.
+
+Read one JSON object from stdin. It contains `facts` (each with a placeholder
+sentence and its exact supporting IDs), numeric `values` and sample `items`
+with visible IDs and optional short titles. Select the most useful fact, or
+join two distinct facts with `, and ` after removing the first full stop and
+lowercasing the second initial. Write just the JSON answer to stdout, for example
+`{"sentence":"{review} tasks are in review.","ids":["sample-a","sample-b"]}`.
+Keep the placeholders intact and include the union of supporting IDs once each.
+The server checks the wording, support and 30-word limit before filling numbers.
+Unrecognized claims, errors and timeouts leave the computed update in place.
+
+The card's ellipsis opens sources and a scoped owner override. Private records
+under `executive-sentences` in the configuration directory separate owners,
+workspaces, selections, depth, charts, mapping and evidence. Even a failed
+attempt consumes that revision. A saved owner sentence takes precedence
+until the evidence changes. Present and print keep only the displayed text.

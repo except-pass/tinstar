@@ -3,6 +3,7 @@ import { Fragment, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { ReportBucket, ReportEpic, ReportInitiative } from '../shared/executiveReport'
 import { Landscape, SymbolIcon } from './Artwork'
 import { buckets, count, labels, Legend, Stack, weekLabel, Weeks } from './Progress'
+import { Panel } from './Panel'
 import { TaskList } from './TaskList'
 import type { ExecutivePageProps } from './ExecutivePage'
 
@@ -28,7 +29,36 @@ function EpicRow({ epic, toggle, expanded, icon }: {
 
 type Selection = { epicId?: string; week?: number; status?: ReportBucket }
 
-export function InitiativeCard({ group, scope }: { group: ReportInitiative; scope: ExecutivePageProps['scope'] }) {
+type SaveSentence = NonNullable<ExecutivePageProps['onSentence']>
+
+function SentencePanel({ group, save, close }: { group: ReportInitiative; save: SaveSentence; close(): void }) {
+  const [text, setText] = useState(group.sentence)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const ids = new Set(group.supportingIds)
+  const sources = group.epics.flatMap(epic => [epic, ...epic.tasks]).filter(item => ids.has(item.id))
+  return <Panel title={group.name} context="Status update" close={close}>
+    <form onSubmit={async event => {
+      event.preventDefault()
+      setSaving(true)
+      try { await save(group, text.trim()); close() }
+      catch { setError('Could not save. Check the sentence or refresh the report.'); setSaving(false) }
+    }}>
+      <textarea aria-label="Status sentence" rows={3} required maxLength={300} value={text} onChange={e => setText(e.target.value)} />
+      <small>One sentence, up to 30 words. Applies to this scope until its evidence changes.</small>
+      <button disabled={saving || !text.trim() || text.trim() === group.sentence}>Save update</button>
+    </form>
+    {error && <p role="alert">{error}</p>}
+    <h3>{group.update?.kind === 'owner' ? 'Owner edit · Scope' : 'Sources'}</h3>
+    {sources.length ? sources.map(item => <p key={item.id}><a href={item.url} target="_blank" rel="noreferrer">{item.key}</a> {item.title}</p>)
+      : <p>{group.name} · {count(group.metrics.total, 'task')}</p>}
+  </Panel>
+}
+
+export function InitiativeCard({ group, scope, onSentence }: {
+  group: ReportInitiative; scope: ExecutivePageProps['scope']; onSentence?: SaveSentence
+}) {
+  const [editing, setEditing] = useState(false)
   const { metrics, epics } = group
   const [open, setOpen] = useState(false)
   const [selection, setSelection] = useState<Selection>()
@@ -71,8 +101,10 @@ export function InitiativeCard({ group, scope }: { group: ReportInitiative; scop
         <Legend metrics={metrics} active={global ? selection.status : undefined} select={tasks ? status => show({ status }) : undefined} />
       </div>
       {scope.trend && <Weeks metrics={metrics} active={week} select={tasks ? week => show({ week }) : undefined} />}
-      <p>{group.sentence}</p>
+      <p>{group.sentence}{onSentence && group.update && <button className="ex-sources" aria-label={'Sources and edit for ' + group.name}
+        title="Sources and edit" onClick={() => setEditing(true)}>•••</button>}</p>
     </div>
+    {editing && onSentence && group.update && <SentencePanel key={group.update.revision} group={group} save={onSentence} close={() => setEditing(false)}/>}
     <div hidden={!open} id={id}>
       {open && scope.depth !== 'initiative' && <>
         <div className="ex-tools ex-between">

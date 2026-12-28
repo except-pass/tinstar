@@ -1,7 +1,7 @@
 import { snapshotTime } from './views/Summary'
 import { epicCount as countEpics, type ViewCatalog } from '../shared/executiveViews'
 import { useState, type ReactNode } from 'react'
-import type { ExecutiveReport } from '../shared/executiveReport'
+import type { ExecutiveReport, ReportInitiative } from '../shared/executiveReport'
 import { count } from './Progress'
 import { InitiativeCard } from './InitiativeCard'
 import { Ungrouped, type RegistryWriter } from './Ungrouped'
@@ -17,12 +17,13 @@ export interface ExecutivePageProps {
   catalog?: ViewCatalog
   onOpenInventory?(): void
   onRegistryChange?: RegistryWriter
+  onSentence?(group: ReportInitiative, text: string): Promise<void>
   onPrint?: () => void
   onRefresh?: () => void
   presenting?: boolean
 }
 
-export function ExecutivePage({ report, scope, controls, presenting, catalog, onOpenInventory, onRegistryChange, onPrint, onRefresh }: ExecutivePageProps) {
+export function ExecutivePage({ report, scope, controls, presenting, onSentence, catalog, onOpenInventory, onRegistryChange, onPrint, onRefresh }: ExecutivePageProps) {
   const [about, setAbout] = useState(false)
   const groups = report.initiatives.filter(group => countEpics(group))
   const epicCount = groups.reduce((sum, group) => sum + countEpics(group), 0)
@@ -41,7 +42,7 @@ export function ExecutivePage({ report, scope, controls, presenting, catalog, on
         {presenting ? 'Snapshot contains data warnings.' : report.warnings.join(' ')}
       </p>}
       {ungrouped && <Ungrouped onOpen={onOpenInventory} inventory={ungrouped} catalog={catalog ?? report.initiatives} write={onRegistryChange} />}
-      <div className="ex-cards">{groups.map(group => <InitiativeCard group={group} scope={scope} key={[group.id, scope.depth, scope.trend, presenting].join(':')} />)}</div>
+      <div className="ex-cards">{groups.map(group => <InitiativeCard onSentence={presenting ? undefined : onSentence} group={group} scope={scope} key={[group.id, scope.depth, scope.trend, presenting].join(':')} />)}</div>
       {!groups.length && !report.warnings.length && <p>No initiatives in this view.</p>}
       {!presenting && <footer>
         <button onClick={() => setAbout(true)}>ⓘ About the data</button>

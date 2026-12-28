@@ -143,3 +143,40 @@ it('prints the report identity, department and snapshot without navigation or co
   expect(header).toHaveTextContent('Tin Star')
   expect(header.querySelector('img')).toBeNull()
 })
+
+it('shows sources, accepts a scoped owner edit and keeps late text out of Present and print', async () => {
+  const group = source.initiatives[0]!
+  const scope = presets(source)[0]!
+  const result = (data: unknown) => Response.json({ ok: true, data })
+  const page = (pending: boolean) => result({ scope, unavailable: 0, report: { ...source, initiatives: [
+    { ...group, update: { revision: 'current', kind: 'computed', pending } },
+  ] } })
+  let finish!: (response: Response) => void
+  const late = new Promise<Response>(resolve => { finish = resolve })
+  const edit = 'Review of the samples continues.'
+  const fetcher = vi.fn().mockResolvedValueOnce(page(false)).mockResolvedValueOnce(page(true))
+    .mockReturnValueOnce(late).mockResolvedValueOnce(result({ sentence: edit, supportingIds: group.supportingIds,
+      update: { revision: 'current', kind: 'owner' } }))
+  vi.stubGlobal('fetch', fetcher)
+  render(<ExecutiveRoute/>)
+  fireEvent.click(await screen.findByText('Refresh report'))
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3))
+  fireEvent.click(screen.getByRole('button', { name: 'Sources and edit for Orchard' }))
+  const dialog = screen.getByRole('dialog')
+  expect(within(dialog).getAllByRole('link')).toHaveLength(group.supportingIds.length)
+  fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: edit } })
+  fireEvent.click(within(dialog).getByText('Save update'))
+  expect(await screen.findByText(edit, { selector: '.ex-hero p' })).toBeVisible()
+  expect(JSON.parse(fetcher.mock.calls[3]![1].body)).toEqual({
+    action: 'sentence', groupId: group.id, scope, revision: 'current', text: edit,
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Present' }))
+  finish(result({ sentence: 'Too late.', supportingIds: [] }))
+  await late
+  fireEvent(window, new Event('beforeprint'))
+  const paper = document.querySelector<HTMLElement>('.ev-paper')!
+  expect(within(paper).getByText(edit)).toBeInTheDocument()
+  expect(document.querySelector('.ex-sources')).toBeNull()
+  expect(screen.queryByText('Too late.')).toBeNull()
+  fireEvent(window, new Event('afterprint'))
+})

@@ -210,3 +210,7 @@
 @media print {
   .executive :is(.ex-strip,.ex-panel,.ex-list,.ex-tools,.ex-epic,footer,.ex-print) { display:none }
 }
+.executive .ex-sources { position:relative; margin-left:6px; width:32px; color:#bbd4e4; letter-spacing:2px; border-radius:5px }
+.executive .ex-sources:hover { background:#ffffff25; color:white }
+.ex-panel textarea { width:100%; padding:10px; border:1px solid #cfdbe3; border-radius:8px; font:inherit; line-height:1.45; resize:vertical }
+@media print { .executive .ex-sources { display:none } }
