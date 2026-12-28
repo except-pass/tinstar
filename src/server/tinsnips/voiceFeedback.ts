@@ -9,11 +9,10 @@ import { fail, ok } from '../api/envelope'
 
 // Clean up even when the speech service is stopped. The worker independently
 // expires jobs while the web server is down. Neither discards an unread result.
-function expire(dir: string, created: number) {
+function expire(dir: string, created: number): NodeJS.Timeout | undefined {
   const remaining = created + voiceDay - Date.now()
   if (remaining > 0) {
-    setTimeout(() => expire(dir, created), remaining).unref()
-    return
+    return setTimeout(() => expire(dir, created), remaining).unref()
   }
   if (!existsSync(join(dir, 'ready'))) void rm(dir, { recursive: true, force: true }).catch(() => {})
   void rm(dir + '.closed', { force: true }).catch(() => {})
@@ -47,6 +46,7 @@ async function upload(req: IncomingMessage, dir: string, created: number) {
   // together so even simultaneous uploads cannot mix subjects and recordings.
   const temp = join(dir, '..', '.upload-' + created + '-' + randomUUID())
   await mkdir(temp, { recursive: true, mode: 0o700 })
+  const stagingExpiry = expire(temp, created)
   try {
     const subject = Buffer.alloc(size)
     let offset = 0
@@ -97,6 +97,7 @@ async function upload(req: IncomingMessage, dir: string, created: number) {
     }
     if (existsSync(dir + '.closed')) await rm(dir, { recursive: true, force: true })
   } finally {
+    clearTimeout(stagingExpiry)
     await rm(temp, { recursive: true, force: true })
   }
 }
