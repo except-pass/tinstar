@@ -34,7 +34,7 @@ export function loadOwnerRouting(path = process.env.TINSTAR_JIRA_OWNER_ROUTING_F
   } catch {
     throw new OwnerRoutingConfigurationError('cannot read the private Jira Owner routing file at an absolute path')
   }
-  const { owners, enabledHomes, defaultHome, actors } = config ?? {}
+  const { owners, enabledHomes, defaultHome, actors, selfStatusOwners = [] } = config ?? {}
   if (!owners || typeof owners !== 'object' || Array.isArray(owners) ||
       Object.entries(owners).some(([owner, mate]) => !owner || owner !== owner.trim() ||
         (mate !== null && (typeof mate !== 'string' || !mateToken.test(mate))))) {
@@ -48,6 +48,10 @@ export function loadOwnerRouting(path = process.env.TINSTAR_JIRA_OWNER_ROUTING_F
   if (!Array.isArray(enabledHomes) || new Set(enabledHomes).size !== enabledHomes.length ||
       enabledHomes.some(mate => typeof mate !== 'string' || !destinations.includes(mate))) {
     throw new OwnerRoutingConfigurationError('enabledHomes must list unique inbox tokens present in the Owner map')
+  }
+  if (!Array.isArray(selfStatusOwners) || new Set(selfStatusOwners).size !== selfStatusOwners.length ||
+      selfStatusOwners.some(owner => typeof owner !== 'string' || !Object.hasOwn(owners, owner))) {
+    throw new OwnerRoutingConfigurationError('selfStatusOwners must list unique Owner names present in the Owner map')
   }
   if (defaultHome !== undefined && (typeof defaultHome !== 'string' || !destinations.includes(defaultHome))) {
     throw new OwnerRoutingConfigurationError('defaultHome must be an inbox token present in the Owner map')
@@ -73,6 +77,7 @@ export function loadOwnerRouting(path = process.env.TINSTAR_JIRA_OWNER_ROUTING_F
   }
   return {
     owners: /** @type {Record<string, string | null>} */ (owners),
+    ...(selfStatusOwners.length ? { selfStatusOwners: new Set(/** @type {string[]} */ (selfStatusOwners)) } : {}),
     enabledHomes: new Set(/** @type {string[]} */ (enabledHomes)),
     ...(defaultHome === undefined ? {} : { defaultHome: /** @type {string} */ (defaultHome) }),
     ...(actorMap === undefined ? {} : { actors: actorMap }),

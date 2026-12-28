@@ -590,6 +590,11 @@ it('keeps native Start off the browser workflow even when the Jira ID matches th
     expect(await result.json()).toMatchObject({ data: { outcome: 'not-saved', code: 'source-unavailable' } })
     expect(f.requests).toHaveLength(before)
     expect(await call('start_work', input)).toMatchObject({ outcome: 'saved' })
+    const moves = f.history.get(card.id.split(':').at(-1))!.filter(row => row.items.some((item: any) => item.fieldId === 'status'))
+    expect(moves.slice(-2).map(row => row.historyMetadata)).toEqual([
+      { type: 'tinstar.caller', extraData: { caller: 'Fixture agent' } },
+      { type: 'tinstar.caller', extraData: { caller: 'Fixture agent' } },
+    ])
   } finally {
     await new Promise<void>((resolve, reject) => http.close(error => error ? reject(error) : resolve()))
   }
@@ -2410,7 +2415,7 @@ it('reconciles a completion and lost Jira response through one durable pickup ac
   const propertyPath = `issue/${f.successor.id}/properties/${followOnProperty}`
   expect(f.requests.filter(request => request.path === propertyPath).map(request => request.method)).toEqual(['PUT', 'GET'])
   expect(f.successor.properties[followOnProperty]).toMatchObject({ operation_id: receipt.operation_id })
-  expect(f.history.get(f.successor.id)?.at(-1)?.historyMetadata).toMatchObject({ extraData: { operationId: receipt.operation_id } })
+  expect(f.history.get(f.successor.id)?.at(-1)?.historyMetadata).toMatchObject({ type: 'tinstar:follow-on', extraData: { operationId: receipt.operation_id } })
   await f.sync()
   expect(f.queueWrites()).toHaveLength(1)
 

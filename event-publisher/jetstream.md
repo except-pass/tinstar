@@ -43,6 +43,12 @@ during and after rollout, even when fallback delivery succeeds. Optional
 `defaultHome` must be an inbox token in `owners`. It receives notices for
 unmapped, non-blank Owners when enabled. Blank Owners have no fallback.
 
+Optional `selfStatusOwners` lists unique names from `owners` and defaults to
+`[]`. The publisher journals every status change and skips the Owner notice
+only when the Tin Star caller exactly matches a listed card Owner. If a
+webhook omits `historyMetadata`, the publisher can look up the changelog
+entry by ID. If it cannot confirm the caller, normal delivery continues.
+
 Optional `actors` maps Actor blocker targets to inbox tokens in `owners`.
 Matching ignores case, spaces, hyphens, and underscores. It strips a leading
 `mate:` or a `firstmate` prefix separated from the target by a colon, space,
@@ -101,8 +107,8 @@ publisher journals the comment but skips Owner delivery if the caller in a
 `via Tin Star (<caller>)` audit line matches the Owner exactly.
 For attachment notes, the generated header on the first non-blank line
 determines the caller. For other comments, the publisher checks the last
-and then the first non-blank line before preview truncation. Status
-changes stay routed. For a routed comment on a `Waiting For` ticket without
+and then the first non-blank line before preview truncation.
+For a routed comment on a `Waiting For` ticket without
 a matching caller, the notice opens with
 `Someone else commented on <card>, which is in Waiting For. This may be what it waits on.`
 Restricted comments stay in the journal and are excluded from both outbound relays.

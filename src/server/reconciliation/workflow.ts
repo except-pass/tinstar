@@ -167,7 +167,7 @@ export class WorkflowOperations {
       if (!recorded) await this.content.note(id, note, marker)
       let saved = card
       if (Object.keys(properties).length) {
-        await this.content.patchProperties(id, properties, async () => {
+        await this.content.patchProperties(id, properties, actor, async () => {
           const latest = await this.reader.card(id, true)
           if (recorded && decisionPropertyRevision(latest) !== source.propertyRevision) {
             throw new Error('The card changed before the answer handoff could be applied')
@@ -485,7 +485,7 @@ export class WorkflowOperations {
       let saved: WorkCard
       if (card.source?.provider === 'jira') {
         const patch = jira ? properties : Object.fromEntries(Object.entries(properties).filter(([field]) => !same(current.properties[field]?.value, desired[field])))
-        saved = await this.content.patchProperties(input.card_id, patch, undefined, plan.preserveStatus ? plan.targetStatus : undefined) as WorkCard
+        saved = await this.content.patchProperties(input.card_id, patch, actor, undefined, plan.preserveStatus ? plan.targetStatus : undefined) as WorkCard
       } else {
         await this.content.patchProperties(input.card_id, Object.fromEntries(Object.entries(properties).filter(([field]) => !same(current.properties[field]?.value, desired[field]))))
         saved = await readCard()
@@ -1204,7 +1204,7 @@ export class WorkflowOperations {
         if (Object.keys(missing).length) {
           attempted = true
           stage = 'write card properties'
-          const patched = await this.content.patchProperties(card.id, missing)
+          const patched = await this.content.patchProperties(card.id, missing, actor)
           card = card.source?.provider === 'jira' ? patched as WorkCard : await this.reader.card(card.id, true)
         }
         this.reader.confirm(card)

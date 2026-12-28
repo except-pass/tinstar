@@ -702,6 +702,8 @@ it.each(['answer_decision', 'return_to_mate'])('rejects confirmation when Jira c
     expect(await call(tool, input)).toMatchObject({ outcome: 'partially-saved', code: 'unconfirmed' })
   }
   expect(f.requests.filter(r => r.method === 'POST' && r.path.endsWith('/transitions'))).toHaveLength(1)
+  expect(f.requests.find(r => r.method === 'POST' && r.path.endsWith('/transitions'))!.body.historyMetadata)
+    .toEqual({ type: 'tinstar.caller', extraData: { caller: 'Decision reviewer' } })
   expect(f.issues.get('60060')!.comments).toHaveLength(0)
   expect(sources.leases.events().filter(row =>
     row.type === 'decision-answered' || row.type === 'decision-returned',

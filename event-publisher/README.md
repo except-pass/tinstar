@@ -344,6 +344,7 @@ the three Waiting For fields.
 and `suppressSelfComments` defaults to `true`. Set either flag to `false` to
 disable dependency-change notices or self-comment filtering without removing
 [direct Jira Owner delivery](jetstream.md#direct-jira-owner-delivery).
+See the same guide for `selfStatusOwners` in the Owner routing file.
 
 Inject the admin webhook secret into `EVENTS_JIRA_WEBHOOK_SECRET` at process
 start from Clavis. Run `events serve` to open the fixed loopback listener at
