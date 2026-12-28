@@ -2257,20 +2257,30 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
       delivery_ids: [resumed.delivery!.delivery_id],
     })
 
-    // Timeout without a match writes no history entry.
+    const timeoutAt = iso(now + 1_000)
     const beforeTimeoutHistoryCount = store.getSnapshot(now).recent_history.length
-    store.registerWatch({
+    const timeout = store.registerWatch({
       operation_id: 'op-timeout-no-match',
       label: 'Timeout only',
       condition: { type: 'next_occurrence', family: 'ci', event_type: 'never.arrives', filters: [] },
-      lifetime: { kind: 'once_with_deadline', deadline_at: iso(now + 1_000), notify_on_timeout: true },
+      lifetime: { kind: 'once_with_deadline', deadline_at: timeoutAt, notify_on_timeout: true },
       action: { kind: 'wake_me', target_id: 'target:mate:mate-alpha', message: 'Timed out' },
       caller: { id: 'mate-alpha', kind: 'mate', verification: 'proven' },
       target: targetMate('mate-alpha'),
     }, now)
-    now += 1_000
-    expect(store.processTicks(now).deliveries).toHaveLength(1)
-    expect(store.getSnapshot(now).recent_history).toHaveLength(beforeTimeoutHistoryCount)
+    now += 2_000
+    const timeoutTick = store.processTicks(now)
+    expect(timeoutTick.deliveries).toMatchObject([{ cause: 'timeout', match_event_id: null }])
+    const timeoutDeliveryId = timeoutTick.deliveries[0]!.delivery_id
+    expect(store.getSnapshot(now).recent_history).toHaveLength(beforeTimeoutHistoryCount + 1)
+    const timeoutId = `timeout:${timeout.listener.listener_id}:${timeout.listener.revision}:${timeoutAt}`
+    expect(eventerHistoryEntrySchema.parse(store.inspectHistoryEntry(timeoutId))).toMatchObject({
+      event: { event_type: 'timer.deadline_missed', occurred_at: timeoutAt, summary: 'Timeout only' },
+      evaluation_status: 'complete',
+      outcome_summary: 'no_match',
+      outcomes: [{ listener_id: timeout.listener.listener_id, result: 'no_match', delivery_id: timeoutDeliveryId }],
+      delivery_ids: [timeoutDeliveryId],
+    })
     expect(store.listDeliveriesForListener(wildcard.listener.listener_id)).toHaveLength(0)
 
     // armCardWaitListener: overdue timer writes history with card key, and missed-fact replay skips timer entries.
@@ -2327,9 +2337,23 @@ describe('EventerStore SQLite persistence, atomicity, restart & cursor retention
       affected_card_keys: ['DEMO-101'],
       delivery_ids: [armedTimer.deliveries[0]!.delivery_id],
     })
+    store.ingestFact({
+      kind: 'fact',
+      event_id: 'incoming-timer',
+      source_id: 'eventer:timer',
+      environment: 'prod',
+      family: 'timer',
+      event_type: 'timer.fired',
+      subject: { type: 'listener', id: 'external' },
+      observed_at: iso(now),
+      occurred_at: iso(now),
+      timing_honesty: 'source_occurred',
+      summary: 'Incoming timer',
+      evidence_pointer: null,
+    }, now)
     const armedAny = store.armCardWaitListener('op-card-any', now)
-    expect(armedAny.listener.status).toBe('armed')
-    expect(armedAny.deliveries).toHaveLength(0)
+    expect(armedAny.listener.status).toBe('matched')
+    expect(armedAny.deliveries).toMatchObject([{ match_event_id: 'incoming-timer' }])
 
     store.close()
   })
