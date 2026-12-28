@@ -60,6 +60,26 @@ export function privatePeer(address = '') {
   const match = /^100\.(\d+)\.\d+\.\d+$/.exec(ip)
   return !!match && Number(match[1]) >= 64 && Number(match[1]) <= 127 || /^fd7a:115c:a1e0:/i.test(ip)
 }
+export function authorizeMcpBearer(
+  req: IncomingMessage,
+  res: ServerResponse,
+  token: string | null,
+  headers: Record<string, string>,
+): boolean {
+  if (!privatePeer(req.socket.remoteAddress)) {
+    fail(res, 'FORBIDDEN', 'Unauthorized private interface', { headers })
+    return false
+  }
+  if (!token) {
+    fail(res, 'CONFIG_UNAVAILABLE', 'MCP token unavailable; check private config permissions', { headers })
+    return false
+  }
+  if (!secretEquals(String(req.headers.authorization ?? ''), `Bearer ${token}`)) {
+    fail(res, 'FORBIDDEN', 'unauthorized', { headers, status: 401 })
+    return false
+  }
+  return true
+}
 function isLoopbackAddress(ip: string): boolean {
   return ip === '::1' || (isIP(ip) === 4 && ip.startsWith('127.'))
 }
@@ -688,8 +708,7 @@ export class ReconciliationMcp {
     if (!privatePeer(req.socket.remoteAddress) || req.headers.origin && !allowlist.includes(req.headers.origin)) return fail(res, 'FORBIDDEN', 'Unauthorized private interface', { headers })
     if (req.method === 'OPTIONS') { res.writeHead(204, headers); res.end(); return true }
     if (report) {
-      if (!this.token) return fail(res, 'CONFIG_UNAVAILABLE', 'MCP token unavailable; check private config permissions', { headers })
-      if (!secretEquals(String(req.headers.authorization ?? ''), `Bearer ${this.token}`)) return fail(res, 'FORBIDDEN', 'unauthorized', { headers, status: 401 })
+      if (!authorizeMcpBearer(req, res, this.token, headers)) return true
       if (req.method !== 'GET') return fail(res, 'BAD_REQUEST', 'Read-only endpoint; use GET', { headers, status: 405 })
       return ok(res, await this.readers.workerLinkReport(), { headers })
     }
@@ -811,9 +830,7 @@ export class ReconciliationMcp {
     }
     if (req.method !== 'POST') return fail(res, 'BAD_REQUEST', 'Use POST', { headers, status: 405 })
     if (path.endsWith('/mcp')) {
-      if (!this.token) return fail(res, 'CONFIG_UNAVAILABLE', 'MCP token unavailable; check private config permissions', { headers })
-      const authorization = String(req.headers.authorization ?? '')
-      if (!secretEquals(authorization, `Bearer ${this.token}`)) return fail(res, 'FORBIDDEN', 'unauthorized', { headers, status: 401 })
+      if (!authorizeMcpBearer(req, res, this.token, headers)) return true
       let parsed: unknown
       // Allow 16 MiB on the MCP route so a 10 MiB decoded base64 attachment (~13.33 MiB)
       // plus JSON-RPC framing fits, while keeping /api/reconciliation/workflow at 2 MiB.

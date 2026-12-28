@@ -249,6 +249,7 @@ body,button,dialog{overflow-wrap:anywhere}
 .reading:has(.test-records) .jump{scroll-margin-top:calc(100px + env(safe-area-inset-top))}
 .reading .card-layout:not(:has(> figure)){grid-template-columns:minmax(0,1fr)}
 .owner-note{display:grid;gap:12px;margin:16px 0}
+.owner-note>*{min-width:0}
 .owner-note strong{display:block;margin-bottom:4px}
 .reading .owner-question{margin:4px 0 0;padding:0;border:0;background:none;color:var(--ink);font-weight:550}
 .play-clip{position:absolute;inset:0;margin:auto;width:72px;height:72px;border-radius:50%;background:#101216cc;color:var(--ink);z-index:2}

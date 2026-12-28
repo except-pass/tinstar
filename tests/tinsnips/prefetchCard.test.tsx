@@ -65,9 +65,9 @@ it('keeps extra pictures and recordings of a prepared clip behind more', async (
   const dialog = await screen.findByRole('dialog', { name: answer.card.title })
   const copy = dialog.querySelector('.card-copy')!
   expect(dialog.querySelector('video')).toHaveAttribute('src', '/api/tinsnips/media/DEMO-202/prepared')
-  expect(within(copy as HTMLElement).getByText('You asked for')).toBeVisible()
+  expect(within(copy as HTMLElement).getByText('You asked')).toBeVisible()
   expect(within(copy as HTMLElement).getByText('You got')).toBeVisible()
-  expect(within(copy as HTMLElement).getByText('Still open')).toBeVisible()
+  expect(within(copy as HTMLElement).getByText('Doubt')).toBeVisible()
   expect(within(copy as HTMLElement).queryByText('Not perfect')).toBeNull()
   expect(dialog.querySelector('.card-layout')?.textContent).not.toContain('Accept this?')
   const visual = dialog.querySelector('#visual') as HTMLElement
@@ -82,13 +82,13 @@ it('keeps extra pictures and recordings of a prepared clip behind more', async (
   expect(within(dialog).getByRole('button', { name: 'Enlarge' })).toBeVisible()
 })
 
-it('shows Still open instead of Not perfect on a card that has an open point', async () => {
+it('shows Doubt instead of Not perfect on a card that has an open point', async () => {
   const client = new SampleTinSnipsClient()
   render(<TinSnipsApp client={client} />)
   fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
   fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
   const dialog = await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
-  expect(within(dialog).getByText('Still open')).toBeVisible()
+  expect(within(dialog).getByText('Doubt')).toBeVisible()
   expect(within(dialog).getByText('The footer still sits a little low.')).toBeVisible()
   expect(within(dialog).queryByText('Not perfect')).toBeNull()
 })

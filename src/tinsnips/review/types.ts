@@ -194,7 +194,7 @@ export interface CardDetail {
   fromCard: string | null
   problem: string
   askedFor: string
-  ownerNote: { askedFor: string; got: string; notPerfect: string | null; question: string; more: string } | null
+  ownerNote: { askedFor: string; got: string; lookingAt?: string | null; notPerfect: string | null; question: string; more: string } | null
   recordings: Array<{ src: string; label: string }>
   pictures: Array<{ src: string; label: string }>
   media: MediaView

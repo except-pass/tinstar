@@ -43,7 +43,7 @@ import { matchSavedInput, textChanged, textVersion } from './savedInput'
 import { faultLine, TinsnipsNotFoundError, TinsnipsReadError } from './errors'
 import { buildPresentationOverlay, cardArea, packetMediaFallback } from './overlay'
 import type { CardSource, CardFacts, CardListResult } from './source'
-import type { IntakeVerdictRecord, TinsnipsStore } from './store'
+import { hasPlacement, type IntakeVerdictRecord, type TinsnipsStore } from './store'
 import type { ChapterService } from './chapters/service'
 import { cardVoiceState } from './voice'
 import { getConfigRoot } from '../configRoot'
@@ -219,6 +219,31 @@ export function rankCard(input: Parameters<typeof rankReviewQueueCard>[0] & {
   if (input.packet && input.verdict && (input.packet.read_failed || textChanged(input.packet, input.verdict)))
     return { bucket: 'gathering' as const, eligible: false, destination: null, verdict_currency: 'stale' as const,
       decision: null, blocker: null, approvalText: null, openText: null }
+  const placement = (input.verdict as { placement?: { place?: string; doubt?: string | null } } | null)?.placement
+  if (placement && (placement.place === 'individual' || placement.place === 'bulk')) {
+    const currency = input.packet && input.readStatus === 'found'
+      ? reviewerVerdictCurrency(input.packet, input.verdict)
+      : 'missing'
+    if (currency !== 'current') {
+      return { bucket: 'gathering' as const, eligible: false, destination: null, verdict_currency: currency,
+        decision: null, blocker: null, approvalText: null, openText: null }
+    }
+    const destination = input.hold?.trim() ? null : approvalDestination(input.verdict!.recommendation.destination)
+    const openText = placement.place === 'individual'
+      ? (placement.doubt ?? readOwnerNote(input.verdict)?.not_perfect ?? null)
+      : null
+    const bulk = placement.place === 'bulk' && Boolean(destination)
+    return {
+      bucket: bulk ? 'recommended' as const : 'needs_input' as const,
+      eligible: bulk,
+      destination,
+      verdict_currency: 'current' as const,
+      decision: null,
+      blocker: input.hold?.trim() || null,
+      approvalText: null,
+      openText,
+    }
+  }
   const rank = rankReviewQueueCard(input)
   if (input.packet && input.readStatus === 'found' && inspectorProvedAll(input.packet, input.verdict, input.hold, input.secondLook))
     Object.assign(rank, { bucket: 'recommended', eligible: true, destination: input.verdict!.recommendation.destination })
@@ -375,7 +400,8 @@ export async function buildQueueAnswer(input: {
   const live = input.source.kind === 'live'
   const intakeEnabled = input.intakeEnabled ?? (live && loadTinsnipsConfigSync(root).intake)
   const now = input.now ?? (() => new Date().toISOString())
-  if (live && !intakeEnabled) {
+  const placedKeys = live && !intakeEnabled ? input.store.placedCardKeys() : null
+  if (placedKeys && placedKeys.length === 0) {
     input.onListed?.(0)
     const takenAt = now()
     const liveAllowed = input.liveActions && Boolean(input.liveActionCards?.length)
@@ -394,9 +420,18 @@ export async function buildQueueAnswer(input: {
   }
   const intakeTopics = new Map<string, TopicEntry>()
   const hiddenIntakeKeys = new Set<string>()
-  const listed = input.listed ?? await listCards(input.source)
+  let listed = input.listed ?? await listCards(input.source)
+  if (placedKeys) {
+    const placedSet = new Set(placedKeys)
+    const targets = listed.targets.filter(target => placedSet.has(target.key))
+    const excluded = listed.targets.length - targets.length
+    listed = { ...listed, targets, expected: listed.expected === null ? null : Math.max(0, listed.expected - excluded) }
+  }
   input.onListed?.(listed.targets.length)
-  const cards = await runWithConcurrency([...listed.targets, ...input.carried ?? []], 6, async (target): Promise<TinsnipsQueueCard> => {
+  const carriedTargets = placedKeys
+    ? (input.carried ?? []).filter(target => placedKeys.includes(target.key))
+    : (input.carried ?? [])
+  const cards = await runWithConcurrency([...listed.targets, ...carriedTargets], 6, async (target): Promise<TinsnipsQueueCard> => {
     const kept = input.keptRows?.get(target.key)
     if (kept) {
       const meta = input.keptMeta?.get(target.key)
@@ -404,7 +439,8 @@ export async function buildQueueAnswer(input: {
       if (meta?.hidden) hiddenIntakeKeys.add(target.key)
       return kept
     }
-    const saved = input.store.latestVerdict(target.key, target.id, live)
+    const rawSaved = input.store.latestVerdict(target.key, target.id, live)
+    const saved = live && !intakeEnabled && !hasPlacement(rawSaved) ? null : rawSaved
     const ready = live ? Boolean(saved) : true
     const allowed = input.source.kind === 'isolated' || (input.liveActionCards == null
       ? input.liveActions
@@ -494,7 +530,8 @@ export async function buildQueueAnswer(input: {
         || row.contract_version !== packet.contract_version || row.build_revision !== packet.build.revision
         || row.text_version !== textVersion(packet) || !sameComments(row.comment_marks, packet.comment_marks)
         || hold || row.hold || facts?.has_blocker) return
-      if (live && !input.store.intakeVerdictForPacket(packet)) return
+      const cachedIntake = input.store.intakeVerdictForPacket(packet)
+      if (live && (!cachedIntake || (!intakeEnabled && !hasPlacement(cachedIntake.verdict)))) return
       return row
     }
     const previousRow = failed ? shownRow() : undefined
@@ -504,12 +541,14 @@ export async function buildQueueAnswer(input: {
       input.onTargetRow?.(target, previousRow, restoredTopic, false)
       return previousRow
     }
-    const latest = input.store.latestVerdict(target.key, target.id, live)
+    const rawLatest = input.store.latestVerdict(target.key, target.id, live)
+    const latest = live && !intakeEnabled && !hasPlacement(rawLatest) ? null : rawLatest
     const match = () => matchSavedInput(input.source, input.store, target, packet!, latest)
     // Only a result with another version can need the source here.
     const matchedVerdict = !packet || !latest ? latest : (latest.packet_version === packet.packet_version && latest.review_cycle_id === packet.review_cycle_id)
       ? await match() : await withSourceRead(target.key, match)
-    const intakeRecord = packet ? input.store.intakeVerdictForPacket(packet) : null
+    const rawIntake = packet ? input.store.intakeVerdictForPacket(packet) : null
+    const intakeRecord = live && !intakeEnabled && !hasPlacement(rawIntake?.verdict) ? null : rawIntake
     const verdict = intakeRecord ? intakeRecord.verdict : matchedVerdict
     const hidden = live && !intakeRecord
     const revision = packet?.build.revision
@@ -548,7 +587,7 @@ export async function buildQueueAnswer(input: {
       ? input.store.latestIntakeJob(target.key)
       : null
     let snipReq = packet && ranked.verdict_currency !== 'stale'
-      ? input.store.snipRequest(target.key, packet.review_cycle_id, rv)
+      ? input.store.activeSnipRequest(target.key, packet.review_cycle_id, rv)
       : null
     const preparingInCycle = packet && !snipReq && live
       ? input.store.preparingSnipInCycle(target.key, packet.review_cycle_id)
@@ -585,7 +624,7 @@ export async function buildQueueAnswer(input: {
             })
           }
         }
-        snipReq = input.store.snipRequest(target.key, packet.review_cycle_id, rv)
+        snipReq = input.store.activeSnipRequest(target.key, packet.review_cycle_id, rv)
       }
     }
     const latestIntakeForCard = preparingInCycle && !intakeRecord
@@ -814,22 +853,23 @@ export async function buildCardAnswer(input: {
   const [sourceHold, facts, saved, listedMedia] = await Promise.all([
     input.source.readHold?.(target) ?? Promise.resolve(null),
     input.source.readFacts ? input.source.readFacts(target) : Promise.resolve(null),
-    matchSavedInput(input.source, input.store, target, raw, latestStored),
+    matchSavedInput(input.source, input.store, target, raw, live && !intakeEnabled && !hasPlacement(latestStored) ? null : latestStored),
     input.source.listMedia ? input.source.listMedia(target, raw).catch(() => null) : Promise.resolve(packetMediaFallback(raw)),
   ])
-  const intakeRecord = (live && !intakeEnabled) ? null : input.store.intakeVerdictForPacket(raw)
+  const rawIntake = input.store.intakeVerdictForPacket(raw)
+  const intakeRecord = (live && !intakeEnabled && !hasPlacement(rawIntake?.verdict)) ? null : rawIntake
   const verdict = live ? (intakeRecord ? intakeRecord.verdict : null) : (intakeRecord ? intakeRecord.verdict : saved)
-  const holdNow = live && (!intakeEnabled || !intakeRecord) ? null : cardHold(raw, sourceHold)
+  const holdNow = live && !intakeRecord ? null : cardHold(raw, sourceHold)
   const rankedNow = rankCard({
     packet: raw, readStatus: 'found', verdict, hold: holdNow?.text ?? null, secondLook: intakeRecord?.second_look,
   })
   const rv = resultVersion(verdict)
   const snipReq = rankedNow.verdict_currency !== 'stale'
-    ? input.store.snipRequest(target.key, raw.review_cycle_id, rv)
+    ? input.store.activeSnipRequest(target.key, raw.review_cycle_id, rv)
     : null
   const snipPacket = snipReq ? input.store.snipPacketVersion(target.key, raw.review_cycle_id, rv) : null
   const priorSnip = Boolean(rankedNow.verdict_currency === 'current' && input.store.hasSnipInCycle(target.key, raw.review_cycle_id))
-  const hidden = live && (!intakeEnabled || !intakeRecord)
+  const hidden = live && !intakeRecord
   const packet: ReviewPacket = hidden ? { ...raw, recommendation: { ...raw.recommendation, action: 'gathering',
     eligible: false, destination: null, remaining_question: null, intent: 'Still gathering evidence.', blockers: [] } }
     : reviewedPacket(raw, verdict, input.store.requests(target.key, raw.review_cycle_id), intakeRecord?.second_look)

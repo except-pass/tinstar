@@ -122,16 +122,45 @@ findings.
 
 Use the main server with [Jira work configured](jira-work.md#private-server-configuration)
 and Tailscale Serve forwarding to loopback. Set `ask.ownerLogins` in `config.json`
-to the owner's Tailscale login in a one-element array. The API checks the
-`Tailscale-User-Login` header from the local proxy. Allow the page's exact HTTPS
+to the owner's Tailscale login in a one-element array. For owner requests,
+the API checks the `Tailscale-User-Login` header from the local proxy. Allow the page's exact HTTPS
 origin in `TINSTAR_CORS_ORIGINS` if Reach hasn't registered it. The development
 proxy strips Tailscale identity headers.
 
 Keep settings, results, clips and pictures under the [private configuration
 root](../../README.md#access-and-configuration), outside the checkout.
-Automatic review is off by default and the live queue stays empty while it
-is off. To enable it, set `tinsnips.intake` to `true` in `config.json` before
-starting the server. The main server checks the board at startup and uses
+
+### Agent placement
+
+Leave `tinsnips.intake` off (the default). Only agent placements populate the
+live queue in this mode. Earlier automatic reviews stay hidden.
+
+After reading a finished card and opening its proof, send one JSON request
+to `POST /api/tinsnips/place` from loopback or Tailscale. Use the
+[private MCP installation bearer](reconciliation-mcp.md#start-and-connect).
+The optional `X-Tinstar-Caller` header labels the log entry. Placement
+does not accept the card or authorize owner actions.
+
+Use the card’s Jira key as `card_key`, the time you read it as `read_at`
+and the intended status after acceptance as `destination`. Choose `place`
+according to your review. The [placement request schema](../../src/shared/tinsnipsApi.ts)
+defines the accepted values, required fields and text limits.
+
+- For `individual`, use `looking_at` to explain what the proof shows and
+  where to look. Express any `doubt` in one plain sentence.
+- For `bulk`, group easy cards under a shared `topic` and give each a short
+  `line`. Use Individual if there is any doubt.
+
+The server checks that the card is still in review and readable. A blocking
+hold keeps it out of the queue. If the text, comments, files or review cycle
+change, read the card and proof again before placing the new version.
+A new placement supersedes earlier skips and clip requests. To remove a
+placement, send only `card_key` and `"place": "off"` to the same endpoint.
+
+### Automatic review
+
+When `tinsnips.intake` is enabled in `config.json`, the following automatic
+checks apply. The main server checks the board at startup and uses
 board notifications for subsequent changes. Set `tinsnips.reviews_per_hour`
 and `tinsnips.snips_per_day` to limit production. Excess work waits in the
 queue. Within each priority, automatic review takes cards with the newest
@@ -215,6 +244,8 @@ reviewers and clip planner give current proof priority over older comparisons
 when sampling images. If the earlier view is missing, the narration says so.
 Complex topics get explanations with sources. Routine cards get a short
 summary unless the owner requests a clip.
+
+### Prepared media and owner controls
 
 For prepared media, put the [clip metadata](../../src/server/tinsnips/prepared.ts)
 in `prepared-clips/<card-key>.json` alongside the video, captions and optional

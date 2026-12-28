@@ -25,7 +25,7 @@ import { evaluateBulkRule } from './bulkRule'
 import { IsolatedSource } from './isolated'
 import type { InspectorCardTarget } from '../inspector/reader'
 import type { CardSource } from './source'
-import type { TinsnipsStore } from './store'
+import { hasPlacement, type TinsnipsStore } from './store'
 import { TinsnipsNotFoundError } from './errors'
 
 export class Conflict extends Error {
@@ -153,14 +153,8 @@ export class Actions {
     if (!scope.store.clearSkip(cardKey, skipId)) throw new Conflict(changed)
   }
 
-  private snipActive(scope: Scope, cardKey: string, cycle: string | null | undefined, rv: string | null | undefined): boolean {
-    return Boolean(cycle && rv && scope.store.snipRequest(cardKey, cycle, rv))
-  }
-
-  private snipBatchBlocked(scope: Scope, cardKey: string, cycle: string | null | undefined, rv: string | null | undefined): boolean {
-    return Boolean(cycle && (this.snipActive(scope, cardKey, cycle, rv)
-      || scope.store.hasSnipInCycle(cardKey, cycle)
-      || scope.store.latestFallbackClip(cardKey, cycle)))
+  private snipBatchBlocked(scope: Scope, cardKey: string, cycle: string | null | undefined): boolean {
+    return Boolean(cycle && scope.store.hasSnipInCycle(cardKey, cycle))
   }
 
   /** Saves one Make Snip request per card result version; sending twice makes one request. */
@@ -356,12 +350,21 @@ export class Actions {
     return next
   }
 
+  private activeIntakeRecord(scope: Scope, packet: ReviewPacket) {
+    const record = scope.store.intakeVerdictForPacket(packet)
+    if (!record) return null
+    if (scope.source.kind === 'live' && !loadTinsnipsConfigSync(this.root).intake && !hasPlacement(record.verdict)) {
+      return null
+    }
+    return record
+  }
+
   private async resolveLiveTopicEntry(scope: Scope, target: InspectorCardTarget, raw: ReviewPacket, hold: ReturnType<typeof cardHold>,
     verdict: ReviewerVerdictRef | null, skip: TinsnipsSkipRequest | null): Promise<TopicEntry | null> {
-    const intakeRecord = scope.store.intakeVerdictForPacket(raw)
+    const intakeRecord = this.activeIntakeRecord(scope, raw)
     if (!intakeRecord) return null
     const rv = resultVersion(verdict)
-    const snipState = this.snipActive(scope, target.key, raw.review_cycle_id, rv) ? 'preparing' : null
+    const snipState = scope.store.activeSnipRequest(target.key, raw.review_cycle_id, rv) ? 'preparing' : null
     const priorSnip = scope.store.hasSnipInCycle(target.key, raw.review_cycle_id)
     const packet = reviewedPacket(raw, verdict, scope.store.requests(target.key, raw.review_cycle_id), intakeRecord.second_look)
     const rule = evaluateBulkRule({
@@ -509,7 +512,7 @@ export class Actions {
     }
     const live = scope.source.kind === 'live'
     const skip = scope.store.skip(target.key, raw.review_cycle_id, raw.packet_version)
-    const intakeRecord = live ? scope.store.intakeVerdictForPacket(raw) : scope.store.intakeVerdictForPacket(raw)
+    const intakeRecord = this.activeIntakeRecord(scope, raw)
     const verdict = live ? (intakeRecord?.verdict ?? null) : (intakeRecord?.verdict ?? scope.store.latestVerdict(target.key, target.id, false))
     const rv = resultVersion(verdict)
     if (frozen.result_version !== undefined && rv !== frozen.result_version) {
@@ -522,7 +525,7 @@ export class Actions {
     }
     const entry = await this.resolveLiveTopicEntry(scope, target, raw, hold, verdict, skip)
     if (!entry) {
-      if (this.snipBatchBlocked(scope, frozen.card_key, raw.review_cycle_id, rv)) {
+      if (this.snipBatchBlocked(scope, frozen.card_key, raw.review_cycle_id)) {
         this.logRefusal('snip_requested', frozen.card_key)
         throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
       }
@@ -539,10 +542,7 @@ export class Actions {
   private async checkApproval(scope: Scope, frozen: Selection['items'][number], purpose: Selection['purpose']) {
     if (purpose === 'topic') {
       const raw = await this.checkTopicApproval(scope, frozen, true)
-      const live = scope.source.kind === 'live'
-      const intakeRecord = scope.store.intakeVerdictForPacket(raw)
-      const verdict = live ? (intakeRecord?.verdict ?? null) : (intakeRecord?.verdict ?? scope.store.latestVerdict(frozen.card_key, frozen.target_id ? String(frozen.target_id) : undefined, false))
-      if (this.snipBatchBlocked(scope, frozen.card_key, raw.review_cycle_id, resultVersion(verdict))) {
+      if (this.snipBatchBlocked(scope, frozen.card_key, raw.review_cycle_id)) {
         this.logRefusal('snip_requested', frozen.card_key)
         throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
       }
@@ -555,13 +555,13 @@ export class Actions {
     }
     const { target, raw, hold } = read
     const live = scope.source.kind === 'live'
-    const intakeRecord = scope.store.intakeVerdictForPacket(raw)
+    const intakeRecord = this.activeIntakeRecord(scope, raw)
     const latest = live ? (intakeRecord?.verdict ?? null) : (intakeRecord?.verdict ?? scope.store.latestVerdict(target.key, target.id, false))
     const verdict = latest
     const isIntake = Boolean(intakeRecord && verdict && intakeRecord.logged_at === verdict.logged_at)
     const rv = resultVersion(verdict)
-    const snipRec = raw.review_cycle_id ? scope.store.snipRequest(target.key, raw.review_cycle_id, rv) : null
-    const batchSnip = this.snipBatchBlocked(scope, target.key, raw.review_cycle_id, rv)
+    const snipRec = raw.review_cycle_id ? scope.store.activeSnipRequest(target.key, raw.review_cycle_id, rv) : null
+    const batchSnip = this.snipBatchBlocked(scope, target.key, raw.review_cycle_id)
     if (purpose === 'batch' && batchSnip) {
       this.logRefusal('snip_requested', frozen.card_key)
       throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
@@ -685,7 +685,7 @@ export class Actions {
         for (const ref of request.items) {
           const listed = snapshot.data.topics?.flatMap(group => group.cards).find(card => card.card_key === ref.card_key)
           const row = snapshot.data.cards.find(card => card.card_key === ref.card_key)
-          if (row && (Boolean(row.snip_state) || this.snipBatchBlocked(scope, ref.card_key, row.review_cycle_id, ref.result_version ?? row.result_version))) {
+          if (row && (Boolean(row.snip_state) || this.snipBatchBlocked(scope, ref.card_key, row.review_cycle_id))) {
             this.logRefusal('snip_requested', ref.card_key)
             refused.push({ card_key: ref.card_key, card_title: row.card_title, reason: `${ref.card_key}: A Snip was requested for this card.` })
             continue
@@ -745,7 +745,7 @@ export class Actions {
             throw err
           }
           if (request.purpose === 'batch' && row && (Boolean(row.snip_state)
-            || this.snipBatchBlocked(scope, ref.card_key, row.review_cycle_id, ref.result_version ?? row.result_version))) {
+            || this.snipBatchBlocked(scope, ref.card_key, row.review_cycle_id))) {
             this.logRefusal('snip_requested', ref.card_key)
             rejectBatchItem(`${ref.card_key}: A Snip was requested for this card.`)
             continue
@@ -900,7 +900,7 @@ export class Actions {
       if (request.path !== 'later') {
         if (packet.read_failed) throw new Refused(unread)
         if (!sameComments(packet.comment_marks, request.comment_marks)) throw new Conflict(changed)
-        const intakeVerdict = live ? scope.store.intakeVerdictForPacket(packet) : null
+        const intakeVerdict = live ? this.activeIntakeRecord(scope, packet) : null
         const verdict = live ? (intakeVerdict?.verdict ?? null) : scope.store.latestVerdict(target.key, target.id, false)
         const isIntake = Boolean(intakeVerdict && verdict && intakeVerdict.logged_at === verdict.logged_at)
         if (!verdict || (live && !isIntake)

@@ -2,7 +2,7 @@ import type { ReviewPacket } from '../../shared/reviewPacket'
 import { LIVE_ACTIONS_OFF_MESSAGE, TINSNIPS_API_SCHEMA, tinsnipsQueueAnswerSchema, type TinsnipsCardAnswer, type TinsnipsQueueAnswer, type TinsnipsQueueCard, type TinsnipsScope } from '../../shared/tinsnipsApi'
 import type { ChapterService } from './chapters/service'
 import type { CardListResult, CardSource } from './source'
-import type { TinsnipsStore } from './store'
+import { hasPlacement, type TinsnipsStore } from './store'
 import { buildCardAnswer, buildQueueAnswer, hiddenTestCard, listCards, localInputs, openFirst, resultVersion, topicAnswer, withSourceRead, type QueueCopy } from './queue'
 import { runWithConcurrency } from '../inspector/reader'
 import { TinsnipsNotFoundError } from './errors'
@@ -81,6 +81,7 @@ export class SnapshotKeeper {
   private readonly early = new Map<TinsnipsScope, Promise<CachedSnapshot>>()
   private readonly latestListed = new Map<TinsnipsScope, { targets: Map<string, CardListResult['targets'][number]>; complete: boolean }>()
   private readonly readyRows = new Map<TinsnipsScope, Map<string, { row: TinsnipsQueueCard; topicEntry?: TopicEntry }>>()
+  private readonly dropped = new Set<TinsnipsScope>()
   private minStartMs = 0
 
   constructor(
@@ -129,7 +130,9 @@ export class SnapshotKeeper {
       }
 
       let card = baseCard
-      const verdict = fastLast ? this.store.latestVerdict(card.card_key, String(card.target_id), scope === 'live') : null
+      const intakeOn = scope !== 'live' || (this.isIntakeEnabled?.() ?? loadTinsnipsConfigSync(this.root).intake)
+      const rawVerdict = fastLast ? this.store.latestVerdict(card.card_key, String(card.target_id), scope === 'live') : null
+      const verdict = rawVerdict && (intakeOn || hasPlacement(rawVerdict)) ? rawVerdict : null
       // After a rule change a saved list can still contain results that need a new check.
       if (fastLast && scope === 'live' && card.verdict_at && !verdict) {
         changed = true
@@ -278,7 +281,7 @@ export class SnapshotKeeper {
 
   async queue(source: CardSource, options: { fresh?: boolean; wait?: boolean; onListed?: (count: number) => void } = {}): Promise<CachedSnapshot> {
     const scope = source.kind
-    const last = this.restore(scope)
+    const last = this.dropped.has(scope) ? null : this.restore(scope)
     if (!options.fresh && !options.wait && last) {
       options.onListed?.(last.answer.cards.length)
       const response = this.withAge(last)
@@ -306,12 +309,20 @@ export class SnapshotKeeper {
   private current(snapshot: CachedSnapshot) {
     const { scope, cards } = snapshot.answer
     if (this.memory.get(scope) !== snapshot || !snapshot.valid) return false
+    const intakeOn = scope !== 'live' || (this.isIntakeEnabled?.() ?? loadTinsnipsConfigSync(this.root).intake)
     return cards.every(row => {
       if (row.packet_version && !row.comment_marks) return false
-      const verdict = this.store.latestVerdict(row.card_key, String(row.target_id), scope === 'live')
+      const rawVerdict = this.store.latestVerdict(row.card_key, String(row.target_id), scope === 'live')
+      const verdict = rawVerdict && (intakeOn || hasPlacement(rawVerdict)) ? rawVerdict : null
       return row.verdict_at === (verdict?.logged_at ?? null)
         && row.result_version === resultVersion(verdict)
     })
+  }
+
+  dropList(scope: TinsnipsScope, keys: string[] = []) {
+    this.dropped.add(scope)
+    this.memory.delete(scope)
+    this.invalidate(scope, keys)
   }
 
   invalidate(scope: TinsnipsScope, keys: string[] = []) {
@@ -397,6 +408,7 @@ export class SnapshotKeeper {
       onListed?.(count)
     }, emitEarly, () => this.inflight.get(scope) === pending).then(snapshot => {
       if (this.inflight.get(scope) === pending) {
+        this.dropped.delete(scope)
         this.memory.set(scope, snapshot)
         this.store.invalidateSnapshots(scope)
         this.store.saveSnapshot(snapshot.answer.snapshot_id, scope, snapshot.answer)
@@ -426,10 +438,9 @@ export class SnapshotKeeper {
     const liveActionCards = source.kind === 'isolated' ? null : config.liveActionCards
     const intakeEnabled = source.kind === 'live' ? (this.isIntakeEnabled?.() ?? config.intake) : false
     if (source.kind === 'live' && !intakeEnabled) {
-      onListed(0)
       const answer = await buildQueueAnswer({
         source, store: this.store, liveActions, liveActionCards, root: this.root ?? getConfigRoot(), intakeEnabled: false,
-        now: () => startedAt,
+        onListed, now: () => startedAt,
       })
       return { valid: true, answer, packets: new Map(), copies: new Map(), inputs: new Map() }
     }

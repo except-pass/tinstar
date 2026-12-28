@@ -256,6 +256,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   const originalMedia = answer.media.find(item => item.media_url === chapter?.original_url) ?? media
   const beforeOriginal = chapter?.current && originalMedia && chapter.before_media_ids?.includes(originalMedia.media_id)
   const originalPicture = originalMedia?.mime_type.startsWith('image/')
+  const originalVideo = originalMedia?.mime_type.startsWith('video/')
   const sourceState = mediaState(
     chapter?.fallback_reason === 'access_denied' ? 'inaccessible'
       : chapter?.fallback_reason === 'stale_build' || (originalMedia?.current === false && !beforeOriginal) ? 'stale'
@@ -275,7 +276,9 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
   const listed = criteria.length
   criteria.push(...(answer.checks ?? []).filter(item => !item.on_card).map(foundCheck))
 
-  const independentCurrent = Boolean(verdict) && independent.length > 0
+  const placedCurrent = answer.verdict_currency === 'current'
+    && Boolean((verdict as { placement?: { place?: unknown } } | null)?.placement?.place)
+  const independentCurrent = placedCurrent || (Boolean(verdict) && independent.length > 0)
   // A hold or missing evidence comes before the question.
   const decision = answer.hold || !verdict || verdict.recommendation.action === 'gathering' ? null : answer.decision
   const asked = decision?.answerable ? decision : null
@@ -336,14 +339,21 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     askedFor: recorded(context?.original_design_intent, 'Not recorded'),
     ownerNote: (() => {
       const note = answer.verdict_currency === 'current' ? readOwnerNote(answer.owner_note ?? verdict) : null
-      return note ? { askedFor: note.asked_for, got: note.got, notPerfect: note.not_perfect ?? null, question: note.question, more: note.more } : null
+      return note ? {
+        askedFor: note.asked_for,
+        got: note.got,
+        lookingAt: note.looking_at ?? null,
+        notPerfect: note.not_perfect ?? null,
+        question: note.question,
+        more: note.more,
+      } : null
     })(),
     recordings: answer.media.filter(item => item.current && item.access === 'available' && item.mime_type.startsWith('video/'))
       .map(item => ({ src: item.media_url, label: item.filename })),
     pictures: answer.media.filter(item => item.current && item.access === 'available' && item.mime_type.startsWith('image/'))
       .map(item => ({ src: item.media_url, label: item.filename })),
     media: {
-      kind: clipSrc ? 'video' : !originalSrc ? 'none' : originalPicture ? 'image' : 'video',
+      kind: clipSrc ? 'video' : !originalSrc ? 'none' : originalPicture ? 'image' : originalVideo ? 'video' : 'none',
       originalSrc,
       clipSrc,
       label: !originalSrc && !clipSrc ? 'No media' : chapter?.original_url && !originalPicture ? 'Full recording · Original audio' : media?.filename ?? chapter?.title ?? 'Evidence',

@@ -198,7 +198,7 @@ export function DetailView({
   const captionShownText = card.media.kind === 'video' && mediaSrc
     ? subtitle ?? activeChapter?.captions.map(c => c.text).join(' ') ?? activeChapter?.decisiveMoment ?? ''
     : ''
-  const leadSentence = !hasAnyClip
+  const leadSentence = card.ownerNote?.lookingAt ? null : !hasAnyClip
     ? [topicLine?.trim(), card.line?.trim(), card.ownerNote?.got?.trim(), firstSentence(findingCandidate)]
         .find((text): text is string => Boolean(text && !normEq(text, heading))) ?? null
     : card.ownerNote?.got
@@ -584,10 +584,11 @@ export function DetailView({
         ) : null}
         {card.ownerNote ? (
           <div className="owner-note">
-            {card.ownerNote.askedFor ? <div><strong>You asked for</strong><p>{prose(card.ownerNote.askedFor)}</p></div> : null}
-            {card.ownerNote.got && !normEq(card.ownerNote.got, leadSentence) && !normEq(card.ownerNote.got, heading) && !normEq(card.ownerNote.got, captionShownText) ? <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div> : null}
-            {card.ownerNote.notPerfect ? <div><strong>Still open</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
-            {!card.finding.reservedQuestion && card.ownerNote.question && card.ownerNote.question.trim() !== 'Accept this?' ? <p className="owner-question">{card.ownerNote.question}</p> : null}
+            {card.ownerNote.askedFor ? <div><strong>You asked</strong><p>{prose(card.ownerNote.askedFor)}</p></div> : null}
+            {card.ownerNote.got && (card.ownerNote.lookingAt || (!normEq(card.ownerNote.got, leadSentence) && !normEq(card.ownerNote.got, heading) && !normEq(card.ownerNote.got, captionShownText))) ? <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div> : null}
+            {card.ownerNote.lookingAt ? <div><strong>You are looking at</strong><p>{prose(card.ownerNote.lookingAt)}</p></div> : null}
+            {card.ownerNote.notPerfect ? <div><strong>Doubt</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
+            {!card.finding.reservedQuestion && card.ownerNote.question && (card.ownerNote.lookingAt || card.ownerNote.question.trim() !== 'Accept this?') ? <p className="owner-question">{card.ownerNote.question}</p> : null}
           </div>
         ) : null}
         {actionsEnabled && ((!hasAnyClip && !gathering && !card.stale && onMakeSnip) || onSendBack) ? (
