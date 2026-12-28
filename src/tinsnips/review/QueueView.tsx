@@ -6,7 +6,7 @@ import { displayedVersion, Feedback } from './Feedback'
 import { Fragment, useContext, useEffect, useState, type ReactNode } from 'react'
 import { ProtoIcon } from './icons'
 import { acceptedVersionKey } from './pendingDecisions'
-import { bulkGroups, cardDisplayTitle, individualCards, preparingCards, topicVisual } from './queue'
+import { bulkGroups, cardDisplayTitle, emptyQueue, individualCards, initialQueueTab, preparingCards, readingTopics, topicVisual } from './queue'
 import type { QueueAnswer, QueueCard, TopicCard, TopicGroup } from './types'
 
 export type QueueTab = 'bulk' | 'single' | 'prep'
@@ -20,7 +20,7 @@ export interface FailedSaveNotice {
 
 interface QueueViewProps {
   answer: QueueAnswer
-  tab: QueueTab
+  tab: QueueTab | null
   onTab: (tab: QueueTab) => void
   acceptedCount: number
   sessionTotalCount?: number
@@ -48,7 +48,7 @@ interface QueueViewProps {
 
 export function QueueView({
   answer,
-  tab,
+  tab: chosenTab,
   onTab,
   acceptedCount,
   sessionTotalCount = 0,
@@ -84,6 +84,7 @@ export function QueueView({
       snipStep: answer.manualSnips ? card.snipStep ?? waitingStep : undefined })),
     ...(answer.pendingRemakes ?? []).map(row => ({ ...row, snipStep: row.snipStep ?? waitingStep, key: 'remake:' + row.requestId, title: 'Remake Snip' })),
   ]
+  const tab = chosenTab ?? initialQueueTab(answer) ?? 'bulk'
   const details = progress.filter(row => row.snipStep || row.snipReadyAt)
   const savingSet = savingCardIds ?? new Set<string>()
   const acceptedIdSet = acceptedCardIds ?? new Set<string>()
@@ -132,7 +133,7 @@ export function QueueView({
   const emptyMessage = tab === 'prep'
     ? 'No Snips in progress'
     : tab === 'bulk'
-      ? (answer.refreshing || answer.topicsReading ? 'Reading the review queue'
+      ? (emptyQueue(answer) && readingTopics(answer) ? 'Reading the review queue'
         : acceptedThisVisit ? 'Bulk review complete' : 'Nothing to accept right now')
       : 'No individual reviews waiting'
   const emptyTarget: QueueTab = tab !== 'single' && individualList.length > 0 ? 'single' : 'bulk'

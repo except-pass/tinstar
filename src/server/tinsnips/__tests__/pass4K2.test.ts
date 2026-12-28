@@ -457,7 +457,7 @@ describe('Part K2 server fixes', () => {
     isoStore.close()
   })
 
-  it('R8 & R9 & R16: cold small queue warms up in priority order, keeps phase-2 identical to one-pass with hidden cards, and loads listMedia even when poster image exists', async () => {
+  it('R8 & R9 & R16: cold small queue warms up in priority order, matches direct queue assembly with hidden cards, and loads listMedia even when poster image exists', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
       tinsnips: { intake: true, liveActions: true, owner_devices: ['demo-phone'] },
@@ -511,15 +511,15 @@ describe('Part K2 server fixes', () => {
     }
     const clips = new ChapterService({ dir: join(dir, 'chapters') })
     const keeper = new SnapshotKeeper(store, () => true, clips, dir)
-    const twoPhase = await keeper.queue(source, { wait: true })
+    const snapshot = await keeper.queue(source, { wait: true })
     expect(listMediaCalls).toBeGreaterThan(0)
-    expect(twoPhase.answer.topics?.length).toBeGreaterThan(0)
-    expect(twoPhase.answer.cards.length).toBe(14)
+    expect(snapshot.answer.topics?.length).toBeGreaterThan(0)
+    expect(snapshot.answer.cards.length).toBe(14)
     const onePass = await buildQueueAnswer({ source, store, liveActions: true, clips, root: dir, intakeEnabled: true })
-    expect((twoPhase.answer.topics ?? []).map(t => ({ name: t.name, cards: t.cards.map(c => c.card_key).sort() })))
+    expect((snapshot.answer.topics ?? []).map(t => ({ name: t.name, cards: t.cards.map(c => c.card_key).sort() })))
       .toEqual((onePass.topics ?? []).map(t => ({ name: t.name, cards: t.cards.map(c => c.card_key).sort() })))
-    expect(twoPhase.answer.counts).toEqual(onePass.counts)
-    expect(twoPhase.answer.cards.map(c => c.card_key).sort()).toEqual(onePass.cards.map(c => c.card_key).sort())
+    expect(snapshot.answer.counts).toEqual(onePass.counts)
+    expect(snapshot.answer.cards.map(c => c.card_key).sort()).toEqual(onePass.cards.map(c => c.card_key).sort())
 
     // R9: small queue (<= 5 cards) still emits early partial answer on slow reads, sorted by topic+liveAction first
     const smallDir = makeRoot({

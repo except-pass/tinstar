@@ -55,39 +55,7 @@ import { preparedChapter, preparedClip } from './prepared'
 import { groupTopics, sameComments, type TopicEntry } from './topics'
 import { evaluateBulkRule } from './bulkRule'
 import { canonicalVerdictForHash } from './verdictMedia'
-
-interface Waiting { key: string; go: () => void }
-let sourceReads = 0
-const openingWait: Waiting[] = []
-const priorityWait: Waiting[] = []
-const otherWait: Waiting[] = []
-
-/**
- * At most two cards are read at once for openings, warming and queue rows, and an opening goes first.
- * Decision checks and clips read the source outside this limit. So does the topic reader, which has its own places.
- */
-export async function withSourceRead<T>(key: string, read: () => Promise<T>, opening: boolean | 'queue' = false): Promise<T> {
-  // Interactive card openings get extra concurrency so background warming or queue reads never stall a tap.
-  const limit = opening === true ? 4 : 2
-  if (sourceReads >= limit) {
-    const queue = opening === true ? openingWait : opening === 'queue' ? priorityWait : otherWait
-    await new Promise<void>(go => queue.push({ key, go }))
-  } else {
-    sourceReads++
-  }
-  try {
-    return await read()
-  } finally {
-    const next = openingWait.shift() ?? (sourceReads <= 2 ? (priorityWait.shift() ?? otherWait.shift()) : undefined)
-    if (next) next.go()
-    else sourceReads--
-  }
-}
-
-/** The owner opens a card whose read is still waiting in the line. */
-export function openFirst(key: string) {
-  for (const item of otherWait.splice(0)) (item.key === key ? openingWait : otherWait).push(item)
-}
+import { sourceReads } from './sourceReads'
 
 function fileBits(path: string): string {
   try {
@@ -386,6 +354,12 @@ export const listCards = (source: CardSource): Promise<CardListResult> => source
   targets: [], complete: false, expected: null, reason: 'Queue search failed',
 }))
 
+export function placedList(listed: CardListResult, placed: ReadonlySet<string>): CardListResult {
+  const targets = listed.targets.filter(target => placed.has(target.key))
+  const excluded = listed.targets.length - targets.length
+  return { ...listed, targets, expected: listed.expected === null ? null : Math.max(0, listed.expected - excluded) }
+}
+
 export const hiddenTestCard = (title: string, key: string, placed: ReadonlySet<string>) =>
   title.startsWith('TEST CARD') && !placed.has(key)
 
@@ -405,20 +379,12 @@ export async function buildQueueAnswer(input: {
   inputs?: Map<string, string>
   packets?: Map<string, ReviewPacket>
   root?: string
+  placement?: NonNullable<ReturnType<TinsnipsStore['placement']>>
   placed?: ReadonlySet<string>
   /** The board as it was listed before. Without it the board is listed now. */
   listed?: CardListResult
   /** Cards that an incomplete listing did not return. They stay on the page. */
   carried?: CardListResult['targets']
-  /** Rows of an earlier answer for the same listing. */
-  keptRows?: Map<string, TinsnipsQueueCard>
-  /** Classification state carried alongside reused rows so topic membership and follow-up hiding match one-pass assembly. */
-  keptMeta?: Map<string, { topicEntry?: TopicEntry; hidden: boolean }>
-  rows?: Map<string, TinsnipsQueueCard>
-  /** When true for a target, emits a gathering placeholder without reading the card source yet. */
-  deferTarget?: (target: CardListResult['targets'][number]) => boolean
-  /** When true, puts the target's source read in the priority lane ahead of queued background reads. */
-  priorityTarget?: (target: CardListResult['targets'][number]) => boolean
   /** Invoked as each non-placeholder target settles, before the full queue finishes building. */
   onTargetRow?: (target: CardListResult['targets'][number], row: TinsnipsQueueCard, topicEntry?: TopicEntry, hidden?: boolean) => void
   /** When true, intake mode classifies live cards and hides pending/unreviewed gathering cards and follow-ups from the page. */
@@ -449,37 +415,23 @@ export async function buildQueueAnswer(input: {
   const intakeTopics = new Map<string, TopicEntry>()
   const hiddenIntakeKeys = new Set<string>()
   let listed = input.listed ?? await listCards(input.source)
-  if (placedOnly) {
-    const targets = listed.targets.filter(target => placed.has(target.key))
-    const excluded = listed.targets.length - targets.length
-    listed = { ...listed, targets, expected: listed.expected === null ? null : Math.max(0, listed.expected - excluded) }
-  }
+  if (placedOnly) listed = placedList(listed, placed)
   input.onListed?.(listed.targets.length)
   const carriedTargets = placedOnly
     ? (input.carried ?? []).filter(target => placed.has(target.key))
     : (input.carried ?? [])
   const cards = await runWithConcurrency([...listed.targets, ...carriedTargets], 6, async (target): Promise<TinsnipsQueueCard> => {
-    const kept = input.keptRows?.get(target.key)
-    if (kept) {
-      const meta = input.keptMeta?.get(target.key)
-      if (meta?.topicEntry) intakeTopics.set(target.key, meta.topicEntry)
-      if (meta?.hidden) hiddenIntakeKeys.add(target.key)
-      return kept
-    }
     const rawSaved = input.store.latestVerdict(target.key, target.id, live)
     const saved = live && !intakeEnabled && !hasPlacement(rawSaved) ? null : rawSaved
-    const ready = live ? Boolean(saved) : true
     const allowed = !live || (input.liveActions && placed.has(target.key))
-    if (!ready || input.deferTarget?.(target)) {
-      if (live) {
-        hiddenIntakeKeys.add(target.key)
-      }
+    if (live && !saved) {
+      hiddenIntakeKeys.add(target.key)
       return {
         card_key: target.key,
         card_title: target.title,
         contract_version: null,
         target_id: target.id,
-        verdict_at: saved?.logged_at ?? null,
+        verdict_at: null,
         result_version: resultVersion(saved),
         area: '',
         poster_url: null,
@@ -498,7 +450,7 @@ export async function buildQueueAnswer(input: {
         media_status: 'missing',
         record_kind: input.source.kind,
         record_label: input.source.label,
-        verdict_currency: saved ? 'stale' : 'missing',
+        verdict_currency: 'missing',
         verdict_stale_reason: null,
         read_status: 'found',
         live_action_allowed: allowed,
@@ -512,8 +464,9 @@ export async function buildQueueAnswer(input: {
     const previous = input.previous?.get(target.id)
     const inputs = JSON.stringify([target.lastEdited, localInputs(target.key, input.store, root)])
     let failed = false
+    const placement = input.placement?.packet.card_key === target.key ? input.placement : null
     try {
-      [packet, hold, facts] = await withSourceRead(target.key, async () => {
+      [packet, hold, facts] = placement ? [placement.packet, null, placement.facts] : await sourceReads(input.source).run(target.key, async () => {
         const cached = listed.complete && target.lastEdited && previous?.lastEdited === target.lastEdited
           && !previous.hold && previous.packet.card_key === target.key
           && (!live || (saved?.packet_version === previous.packet.packet_version && saved.review_cycle_id === previous.packet.review_cycle_id
@@ -523,7 +476,7 @@ export async function buildQueueAnswer(input: {
         const ownHold = await input.source.readHold?.(target).catch(() => ({ kind: 'unreadable' as const, text: 'Card hold could not be read' }))
         const details = cached ? cached.facts : await input.source.readFacts?.(target).catch(() => null) ?? null
         return [read, cardHold(read, ownHold), details] as const
-      }, input.priorityTarget?.(target) ? 'queue' : false)
+      }, 'queue')
       failed = !readComplete(packet, hold, facts, input.source)
       if (!failed && target.lastEdited && reusable(packet, hold, facts, Boolean(input.source.readFacts)))
         input.copies?.set(target.id, { lastEdited: target.lastEdited, packet, facts, hold })
@@ -571,7 +524,7 @@ export async function buildQueueAnswer(input: {
     const match = () => matchSavedInput(input.source, input.store, target, packet!, latest)
     // Only a result with another version can need the source here.
     const matchedVerdict = !packet || !latest ? latest : (latest.packet_version === packet.packet_version && latest.review_cycle_id === packet.review_cycle_id)
-      ? await match() : await withSourceRead(target.key, match)
+      ? await match() : await sourceReads(input.source).run(target.key, match)
     const rawIntake = packet ? input.store.intakeVerdictForPacket(packet) : null
     const intakeRecord = live && !intakeEnabled && !hasPlacement(rawIntake?.verdict) ? null : rawIntake
     const verdict = intakeRecord ? intakeRecord.verdict : matchedVerdict
@@ -581,8 +534,8 @@ export async function buildQueueAnswer(input: {
       && item.access.status === 'available' && item.media.some(media => media.kind === 'image')
       && (item.build_revision === 'unreported' || revision === 'unreported' || item.build_revision === revision))
     const prepared = live ? preparedClip(target.key, verdict?.logged_at, root) : null
-    const clipMedia = !prepared && packet && verdict && input.clips && input.source.listMedia
-      ? await withSourceRead(target.key, () => input.source.listMedia!(target, packet!)).catch(() => null) : []
+    const clipMedia = placement?.media ?? (!prepared && packet && verdict && input.clips && input.source.listMedia
+      ? await sourceReads(input.source).run(target.key, () => input.source.listMedia!(target, packet!)).catch(() => null) : [])
     if (!clipMedia) {
       const row = shownRow()
       if (row) {
@@ -750,6 +703,7 @@ export async function buildQueueAnswer(input: {
       area: facts?.area ? cardArea(facts.area) : '',
       poster_url: input.source.kind === 'live' ? poster ?? null : null,
       prepared_title: prepared?.title ?? null,
+      owner_note: !hidden && hasPlacement(verdict) && ranked.verdict_currency === 'current' ? readOwnerNote(verdict) : null,
       fallback_line: fallbackLine ?? null,
       card_url: facts?.card_url ?? null,
       review_cycle_id: packet?.review_cycle_id ?? null,
@@ -801,8 +755,6 @@ export async function buildQueueAnswer(input: {
     input.onTargetRow?.(target, builtRow, intakeTopics.get(target.key), hiddenIntakeKeys.has(target.key))
     return builtRow
   })
-
-  for (const card of cards) input.rows?.set(card.card_key, card)
 
   const visible = cards.filter(card => {
     if (input.source.kind === 'live' && hiddenTestCard(card.card_title, card.card_key, placed)) return false

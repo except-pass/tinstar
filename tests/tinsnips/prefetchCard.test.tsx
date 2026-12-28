@@ -21,7 +21,7 @@ it('loads ready card details once after the queue and opens the clip from that c
   fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
   expect(await screen.findByText(opened.title)).toBeInTheDocument()
   await waitFor(() => {
-    for (const card of ready) expect(read).toHaveBeenCalledWith(card.id)
+    for (const card of ready) expect(read).toHaveBeenCalledWith(card.id, false, true)
   })
   await Promise.all(read.mock.results.map(result => result.value))
   expect(read.mock.calls.length).toBe(ready.length)

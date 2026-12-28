@@ -4,7 +4,7 @@ import { TINSNIPS_API_FIXTURE_V1 } from '../../src/shared/tinsnipsApi.fixture'
 import { SelectionChanged, UnknownOutcome, type ApproveIntent, type ApproveItem, type ApproveProgress, type SkipInput, type TinSnipsClient } from '../../src/tinsnips/review/client'
 import { mapCardAnswer } from '../../src/tinsnips/review/mapAnswer'
 import { TinSnipsApp } from '../../src/tinsnips/review/TinSnipsApp'
-import { readCachedQueue } from '../../src/tinsnips/review/queueCache'
+import { readCachedQueue, writeCachedQueue } from '../../src/tinsnips/review/queueCache'
 import type { CardAnswer, CardDetail, CardReceipt, QueueAnswer, QueueCard, TopicCard, TopicGroup } from '../../src/tinsnips/review/types'
 import { SAMPLE_QUEUE } from './sampleClient'
 
@@ -129,6 +129,38 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(client.approveCalls[0]!.ids).toEqual([a.id])
   })
 
+  it('polls quickly through gathering placeholders and slows down at the first usable card', async () => {
+    vi.useFakeTimers()
+    const card = { ...SAMPLE_QUEUE.cards[0]!, group: 'needs_input' as const, topic: null }
+    const placeholder = { ...card, group: 'gathering' as const, packetVersion: null, snipState: undefined }
+    const partial = { ...makeQueue([], [placeholder]), refreshing: true, topicsReading: { done: 0, total: 2 } }
+    const client = new FaultClient(partial)
+    const reads = vi.spyOn(client, 'loadQueue')
+    render(<TinSnipsApp client={client} />)
+    await act(async () => { await Promise.resolve() })
+    expect(screen.getByText('Reading the review queue')).toBeVisible()
+    expect(screen.queryByText('Nothing to accept right now')).toBeNull()
+    client.queue = { ...partial, cards: [card], topicsReading: { done: 1, total: 2 } }
+    await act(async () => { await vi.advanceTimersByTimeAsync(400) })
+    expect(screen.getByRole('button', { name: 'Individual 1' })).toHaveClass('on')
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500) })
+    expect(reads).toHaveBeenCalledTimes(2)
+    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    expect(reads).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps Bulk selected when accepting the last cached topic before refresh completes', () => {
+    const topic = makeTopicCard('DEMO-401', 'One', 'First line.')
+    const queue = makeQueue([{ name: 'Fleet', cards: [topic] }])
+    writeCachedQueue(queue)
+    const client = new FaultClient(queue)
+    client.loadQueueImpl = () => new Promise(() => {})
+    render(<TinSnipsApp client={client} />)
+    expect(screen.getByRole('button', { name: /^Individual [1-9]/ })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
+    expect(screen.getByRole('button', { name: 'Bulk 0' })).toHaveClass('on')
+  })
+
   it('shows reading while results are pending and picks up new results within seconds', async () => {
     vi.useFakeTimers()
     const client = new FaultClient({ ...makeQueue([], []), refreshing: true, topicsReading: { done: 0, total: 1 } })
@@ -163,7 +195,9 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
   it('renders a cached queue on device immediately while refreshing in the background, and drops mismatched versions', async () => {
     const t1 = makeTopicCard('DEMO-401', 'First', 'Sample topic line one.')
     const initial = makeQueue([{ name: 'Fleet portal', cards: [t1] }])
+    initial.cards[0]!.ownerNote = { askedFor: 'Private request', got: 'Private result', more: '', question: '', notPerfect: null }
     localStorage.setItem('tinsnips.queueCache.v1', JSON.stringify({ version: 1, queue: initial }))
+    expect(readCachedQueue(false)?.cards[0]?.ownerNote).toBeUndefined()
 
     let releaseRefresh!: (q: QueueAnswer) => void
     const client = new FaultClient(initial)
@@ -173,6 +207,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     // Usable immediately from frame 1 even before server responds.
     expect(screen.getByRole('button', { name: 'Accept 1 card' })).toBeEnabled()
     await act(async () => { releaseRefresh(initial) })
+    expect(localStorage.getItem('tinsnips.queueCache.v1')).not.toContain('Private result')
     first.unmount()
 
     // Mismatched cache version or shape is dropped cleanly.
@@ -205,6 +240,8 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     fireEvent.click(box2)
     expect(box2).toHaveAttribute('aria-checked', 'false')
 
+    expect(reads).toBe(1)
+    fireEvent(document, new Event('visibilitychange'))
     await act(async () => { finishRefresh(q2) })
     // Late card stays out of open topic; unticked box stays unticked; existing topic order does not jump.
     expect(screen.queryByText('Late arrival joins only after closing.')).toBeNull()
@@ -396,7 +433,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(screen.getByRole('button', { name: 'Accept 1 card' })).toBeInTheDocument()
 
     step = 2
-    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
     expect(screen.getByText('Second door line')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Accept 2 cards' })).toBeInTheDocument()
 
@@ -406,7 +443,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
 
     // Later arrival (c3, c4) must NOT join the touched open topic selection
     step = 3
-    await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
     expect(screen.queryByText('Third door line')).toBeNull()
     expect(screen.getByRole('button', { name: 'Accept 1 card' })).toBeInTheDocument()
     first.unmount()
@@ -765,7 +802,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(screen.getByText('3 of 3 accepted · 0 saving')).toBeInTheDocument()
 
     fourthReady = true
-    await act(async () => { await vi.advanceTimersByTimeAsync(700) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
 
     expect(screen.getByText('3 of 4 accepted · 0 saving')).toBeInTheDocument()
     const topicHeader = screen.getByRole('button', { name: /Fleet portal/ })

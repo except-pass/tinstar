@@ -3,8 +3,8 @@ import { LIVE_ACTIONS_OFF_MESSAGE, TINSNIPS_API_SCHEMA, tinsnipsQueueAnswerSchem
 import type { ChapterService } from './chapters/service'
 import type { CardListResult, CardSource } from './source'
 import { hasPlacement, type TinsnipsStore } from './store'
-import { buildCardAnswer, buildQueueAnswer, hiddenTestCard, listCards, localInputs, openFirst, resultVersion, topicAnswer, withSourceRead, type QueueCopy } from './queue'
-import { runWithConcurrency } from '../inspector/reader'
+import { buildCardAnswer, buildQueueAnswer, hiddenTestCard, listCards, localInputs, placedList, resultVersion, topicAnswer, type QueueCopy } from './queue'
+import { sourceReads } from './sourceReads'
 import { TinsnipsNotFoundError } from './errors'
 import { loadTinsnipsConfig, loadTinsnipsConfigSync } from './config'
 import { getConfigRoot } from '../configRoot'
@@ -59,17 +59,7 @@ interface CachedSnapshot {
   /** The local inputs that each row was built from. */
   inputs: Map<string, string>
   /** What the answer was built from. A list restored after a restart has none. */
-  built?: ListInput
-}
-
-interface ListInput {
-  listed: CardListResult
-  carried: CardListResult['targets']
-  rows: Map<string, TinsnipsQueueCard>
-  readyRows?: Map<string, { row: TinsnipsQueueCard; topicEntry?: TopicEntry }>
-  keptMeta?: Map<string, { topicEntry?: TopicEntry; hidden: boolean }>
-  liveActions: boolean
-  placed: ReadonlySet<string>
+  targets?: CardListResult['targets']
 }
 
 export class SnapshotKeeper {
@@ -79,7 +69,6 @@ export class SnapshotKeeper {
   private readonly early = new Map<TinsnipsScope, Promise<CachedSnapshot>>()
   private readonly latestListed = new Map<TinsnipsScope, { targets: Map<string, CardListResult['targets'][number]>; complete: boolean }>()
   private readonly readyRows = new Map<TinsnipsScope, Map<string, { row: TinsnipsQueueCard; topicEntry?: TopicEntry }>>()
-  private readonly dropped = new Set<TinsnipsScope>()
   private minStartMs = 0
 
   constructor(
@@ -113,7 +102,7 @@ export class SnapshotKeeper {
 
     const mappedCards: TinsnipsQueueCard[] = []
     const rows = [...answer.cards]
-    const previous = new Map(snapshot.built?.listed.targets.map(target => [target.key, target]))
+    const previous = new Map(snapshot.targets?.map(target => [target.key, target]))
     const displayed = new Set(answer.cards.map(card => card.card_key))
     readyMap?.forEach(({ row }, key) => {
       if (!displayed.has(key)) rows.push(row)
@@ -146,9 +135,12 @@ export class SnapshotKeeper {
 
       const target = listed?.targets.get(card.card_key)
       const prior = previous.get(card.card_key)
+      // A restored placement has no prior board timestamp. Keep its checked display until a change is known.
+      const edited = hasPlacement(verdict) ? prior?.lastEdited && target?.lastEdited !== prior.lastEdited
+        : !target?.lastEdited || target.lastEdited !== prior?.lastEdited
       const revisionChanged = scope === 'live' && ((!snapshot.valid && !snapshot.inputs.has(card.card_key))
         || (listed && (!target || target.id !== card.target_id
-          || (target !== prior && (!target.lastEdited || target.lastEdited !== prior?.lastEdited)))))
+          || (target !== prior && edited))))
       const ready = readyMap?.get(card.card_key)
       if (verdictChanged || revisionChanged || (ready && (!card.packet_version || !displayed.has(card.card_key)))) {
         if (ready && ready.row.target_id === target?.id && ready.row.verdict_at === (verdict?.logged_at ?? null) && ready.row.result_version === rv) {
@@ -165,9 +157,11 @@ export class SnapshotKeeper {
             eligible: false,
             destination: null,
             bucket: 'gathering',
+            packet_version: null,
             verdict_currency: verdict ? 'stale' : 'missing',
             verdict_at: verdict?.logged_at ?? null,
             result_version: rv,
+            owner_note: null,
             snip_version: undefined,
             snip_state: null,
             has_clip: false,
@@ -180,8 +174,12 @@ export class SnapshotKeeper {
       const cycle = card.review_cycle_id
         ?? verdict?.review_cycle_id
         ?? null
-      const skip = fastLast && cycle && card.packet_version
-        ? this.store.skip(card.card_key, cycle, card.packet_version)
+      // Skip invalidates the cached input itself. Match the decision against
+      // the row it came from until the replacement packet arrives.
+      const skipVersion = card.packet_version ?? (!verdictChanged && target?.id === baseCard.target_id
+        && (target === prior || !edited) ? baseCard.packet_version : null)
+      const skip = fastLast && cycle && skipVersion
+        ? this.store.skip(card.card_key, cycle, skipVersion)
         : null
       if (skip?.path === 'request_changes') {
         changed = true
@@ -200,7 +198,7 @@ export class SnapshotKeeper {
         changed = true
       }
 
-      if (cycle && !verdictChanged && !revisionChanged) {
+      if (cycle && card.packet_version && !verdictChanged && !revisionChanged) {
         const exact = card.result_version
           ? this.store.snipRequestReconciled(card.card_key, cycle, card.result_version)
           : null
@@ -250,6 +248,12 @@ export class SnapshotKeeper {
 
     if (!changed) return snapshot
 
+    return this.withRows(snapshot, mappedCards, replacedTopics, replaced)
+  }
+
+  private withRows(snapshot: CachedSnapshot, mappedCards: TinsnipsQueueCard[], replacedTopics: Map<string, TopicEntry>, replaced: boolean) {
+    const { answer } = snapshot
+    const { scope } = answer
     const visibleTopicIds = new Set(mappedCards.filter(card => Boolean(card.topic)).map(card => card.card_key))
     const topicGroups = new Map((answer.topics ?? []).map(group => [group.name, {
       ...group,
@@ -285,13 +289,16 @@ export class SnapshotKeeper {
 
   async queue(source: CardSource, options: { fresh?: boolean; wait?: boolean; onListed?: (count: number) => void } = {}): Promise<CachedSnapshot> {
     const scope = source.kind
-    const last = this.dropped.has(scope) ? null : this.restore(scope)
-    if (!options.fresh && !options.wait && last) {
+    const last = this.restore(scope)
+    // A list read queues behind an open of the same card. Use the checked list
+    // while that open runs. Decisions still re-read the selected card.
+    const opening = options.wait && last && this.current(last)
+      && last.answer.cards.some(row => sourceReads(source).isOpening(row.card_key))
+    if (!options.fresh && (!options.wait || opening) && last) {
       options.onListed?.(last.answer.cards.length)
-      const response = this.withAge(last)
-      if (this.inflight.has(scope)) {
-        response.answer.topics_reading = { done: this.readyRows.get(scope)?.size ?? 0, total: this.latestListed.get(scope)?.targets.size ?? 0 }
-      } else void this.start(source).catch(() => {})
+      const completed = !opening && !this.inflight.has(scope) && this.current(last)
+      const response = this.withAge(last, !completed)
+      if (!this.inflight.has(scope)) void this.start(source).catch(() => {})
       return this.serve(response, true)
     }
     const allowPartial = !options.fresh && !options.wait && !last
@@ -312,7 +319,7 @@ export class SnapshotKeeper {
 
   private current(snapshot: CachedSnapshot) {
     const { scope, cards } = snapshot.answer
-    if (this.memory.get(scope) !== snapshot || !snapshot.valid) return false
+    if (this.memory.get(scope) !== snapshot || !snapshot.valid || snapshot.answer.refreshing) return false
     const intakeOn = scope !== 'live' || (this.isIntakeEnabled?.() ?? loadTinsnipsConfigSync(this.root).intake)
     return cards.every(row => {
       if (row.packet_version && !row.comment_marks) return false
@@ -323,10 +330,58 @@ export class SnapshotKeeper {
     })
   }
 
-  dropList(scope: TinsnipsScope, keys: string[] = []) {
-    this.dropped.add(scope)
-    this.memory.delete(scope)
-    this.invalidate(scope, keys)
+  async updatePlacement(source: CardSource, key: string, target?: CardListResult['targets'][number]) {
+    const last = this.restore('live')
+    const placement = target && this.store.placement(key)
+    if (!last && (!placement || this.store.placedCardKeys().length > 1)) {
+      this.invalidate('live', [key])
+      return
+    }
+    const topics = new Map<string, TopicEntry>()
+    const inputs = new Map<string, string>()
+    // The placement already checked and saved this packet. No board read belongs on the display path.
+    const placed = target && placement && await buildQueueAnswer({
+      source, store: this.store, liveActions: last?.answer.live_actions_enabled ?? await this.liveActions(), root: this.root, inputs, clips: this.clips,
+      listed: { targets: [target], complete: true, expected: 1, reason: null },
+      placement,
+      onTargetRow: (_, row, topic) => { if (row.topic && topic) topics.set(key, topic) },
+    })
+    const stored = this.memory.get('live')
+    if (target && (!placed || placed.cards[0]?.result_version !== resultVersion(this.store.latestVerdict(key, target.id, true)))) return
+    if (!stored) {
+      this.invalidate('live', [key])
+      if (placed) {
+        this.memory.set('live', { valid: true, answer: { ...placed, refreshing: true }, inputs, packets: new Map(), copies: new Map() })
+        this.store.saveSnapshot(placed.snapshot_id, 'live', placed)
+      }
+      return
+    }
+    const current = this.serve(stored, true)
+    this.invalidate('live', [key])
+    const cards = current.answer.cards.filter(card => card.card_key !== key)
+    if (placed) cards.push(...placed.cards)
+    const listed = this.latestListed.get('live')
+    if (target && listed) {
+      const known = listed.targets.get(key)
+      const lastEdited = target.lastEdited || (known?.id === target.id && known.lastEdited)
+        || current.targets?.find(row => row.key === key && row.id === target.id)?.lastEdited
+      listed.targets.set(key, { ...target, lastEdited })
+    } else listed?.targets.delete(key)
+    const delta = cards.length - stored.answer.cards.length
+    const coverage = current.answer.coverage
+    const expected = coverage.expected === null ? null : Math.max(0, coverage.expected + delta)
+    const read = cards.filter(card => card.read_status === 'found' && card.packet_version).length
+    const complete = coverage.complete && read === cards.length && (expected === null || read === expected)
+    const progress = current.answer.topics_reading && read < cards.length ? { done: read, total: cards.length } : undefined
+    const updated = this.withRows({
+      ...current, valid: true, targets: listed ? [...listed.targets.values()] : current.targets,
+      inputs: new Map([...current.inputs, ...inputs]),
+      answer: { ...current.answer, refreshing: true, topics_reading: progress, coverage: {
+        ...coverage, read, expected, complete,
+        reason: complete ? null : (coverage.reason ?? 'Building remaining cards'),
+      } },
+    }, cards, topics, true)
+    this.memory.set('live', updated)
   }
 
   invalidate(scope: TinsnipsScope, keys: string[] = []) {
@@ -366,15 +421,15 @@ export class SnapshotKeeper {
     if (!saved) return null
     const parsed = tinsnipsQueueAnswerSchema.safeParse(saved.payload)
     if (!parsed.success) return null
-    const restored = { valid: true, answer: parsed.data, packets: new Map<string, ReviewPacket>(), copies: new Map<string, QueueCopy>(),
+    const restored = { valid: true, answer: { ...parsed.data, refreshing: true }, packets: new Map<string, ReviewPacket>(), copies: new Map<string, QueueCopy>(),
       inputs: new Map<string, string>() }
     this.memory.set(scope, restored)
     return restored
   }
 
-  private withAge(snapshot: CachedSnapshot): CachedSnapshot {
+  private withAge(snapshot: CachedSnapshot, refreshing = true): CachedSnapshot {
     const age = Math.max(0, Date.now() - Date.parse(snapshot.answer.taken_at))
-    return { ...snapshot, answer: { ...snapshot.answer, age_ms: age, refreshing: true } }
+    return { ...snapshot, answer: { ...snapshot.answer, age_ms: age, refreshing } }
   }
 
   private start(source: CardSource, onListed?: (count: number) => void, allowPartial = false): Promise<CachedSnapshot> {
@@ -412,7 +467,6 @@ export class SnapshotKeeper {
       onListed?.(count)
     }, emitEarly, () => this.inflight.get(scope) === pending).then(snapshot => {
       if (this.inflight.get(scope) === pending) {
-        this.dropped.delete(scope)
         this.memory.set(scope, snapshot)
         this.store.invalidateSnapshots(scope)
         this.store.saveSnapshot(snapshot.answer.snapshot_id, scope, snapshot.answer)
@@ -441,17 +495,20 @@ export class SnapshotKeeper {
     const config = await loadTinsnipsConfig(this.root ?? getConfigRoot())
     const placed = new Set(source.kind === 'live' ? this.store.placedCardKeys() : [])
     const intakeEnabled = source.kind === 'live' ? (this.isIntakeEnabled?.() ?? config.intake) : false
-    if (source.kind === 'live' && !intakeEnabled) {
+    const placedOnly = source.kind === 'live' && !intakeEnabled
+    if (placedOnly && !placed.size) {
       const answer = await buildQueueAnswer({
         source, store: this.store, liveActions, placed, root: this.root ?? getConfigRoot(), intakeEnabled: false,
         onListed, now: () => startedAt,
       })
       return { valid: true, answer, packets: new Map(), copies: new Map(), inputs: new Map() }
     }
-    const rawListed = await listCards(source)
+    const board = await listCards(source)
+    const rawListed = placedOnly ? placedList(board, placed) : board
     const currentRead = active() && priorListing === this.latestListed.get(source.kind)
     const targets = currentRead ? this.observeListing(source.kind, rawListed) : [...rawListed.targets]
-    if (currentRead) this.readyRows.set(source.kind, new Map())
+    const readyRows = new Map<string, { row: TinsnipsQueueCard; topicEntry?: TopicEntry }>()
+    if (currentRead) this.readyRows.set(source.kind, readyRows)
     if (currentRead && source.kind === 'live') {
       this.onTargetsListed?.(rawListed.targets, undefined, rawListed.complete)
     }
@@ -474,143 +531,61 @@ export class SnapshotKeeper {
     const carried = listed.complete ? [] : (previous?.answer.cards ?? [])
       .filter(row => !listed.targets.some(item => item.key === row.card_key))
       .map(row => ({ id: String(row.target_id), key: row.card_key, title: row.card_title }))
-    const inputBase: ListInput = { listed, carried, readyRows: currentRead ? this.readyRows.get(source.kind) : undefined, rows: new Map(), liveActions, placed }
-    const readableTargets = listed.targets.filter(target => {
-      if (source.kind !== 'live') return true
-      return Boolean(this.store.latestVerdict(target.key, target.id, true))
-    })
-
-    if (!previous && readableTargets.length > 0) {
-      const firstBatch = readableTargets.slice(0, 12)
-      const phase1Targets = new Set(firstBatch.map(target => target.key))
-      const deferredAny = readableTargets.some(r => !phase1Targets.has(r.key))
-      const builtPartial = new Map<string, TinsnipsQueueCard>()
-      const earlyTopicEntries: Record<string, TopicEntry> = {}
-      const earlyHidden = new Set<string>()
-      const earlyMeta = new Map<string, { topicEntry?: TopicEntry; hidden: boolean }>()
-      const partialPromise = this.build(source, inputBase, {
-        previous,
-        startedAt,
-        deferTarget: target => readableTargets.some(r => r.key === target.key) && !phase1Targets.has(target.key),
-        priorityTarget: target => phase1Targets.has(target.key),
+    const packets = new Map<string, ReviewPacket>()
+    const copies = new Map<string, QueueCopy>()
+    const inputs = new Map<string, string>()
+    const hiddenKeys = new Set<string>()
+    const emitPartial = () => {
+      const fastCards = listed.targets
+        .filter(target => !hiddenKeys.has(target.key) && (source.kind !== 'live' || !hiddenTestCard(target.title, target.key, placed)))
+        .map(target => readyRows.get(target.key)?.row ?? placeholderRow(target, source, this.store, liveActions, placed))
+      const single = fastCards.filter(card => !card.topic)
+      const dropped = listed.targets.length - fastCards.length
+      const expected = listed.expected === null ? null : Math.max(0, listed.expected - dropped)
+      const entries: Record<string, TopicEntry> = {}
+      for (const [key, { topicEntry }] of readyRows) if (topicEntry) entries[key] = topicEntry
+      const answer = tinsnipsQueueAnswerSchema.parse({
+        schema: TINSNIPS_API_SCHEMA,
+        snapshot_id: `snap-${source.kind}-${crypto.randomUUID()}`,
+        taken_at: startedAt,
+        scope: source.kind,
+        refreshing: true,
+        topics_reading: { done: readyRows.size + hiddenKeys.size, total: listed.targets.length },
+        coverage: { complete: false, expected, read: readyRows.size, reason: 'Building remaining cards' },
+        counts: {
+          needs_input: single.filter(card => card.bucket === 'needs_input').length,
+          recommended: single.filter(card => card.bucket === 'recommended').length,
+          gathering: single.filter(card => card.bucket === 'gathering').length,
+        },
+        topics: topicAnswer(entries, fastCards),
+        live_actions_enabled: liveActions,
+        live_actions_notice: liveActions ? null : LIVE_ACTIONS_OFF_MESSAGE,
+        cards: fastCards,
+      })
+      onEarly({ valid: true, answer, packets: new Map(), copies: new Map(), inputs: new Map(), targets })
+    }
+    const timer = previous ? undefined : setTimeout(emitPartial, COLD_PARTIAL_WAIT_MS)
+    try {
+      const answer = await buildQueueAnswer({
+        listed, carried, liveActions, placed, source, store: this.store, clips: this.clips, packets, copies, inputs,
+        previous: previous?.copies, previousAnswer: previous?.answer, previousInputs: previous?.inputs,
+        root: this.root ?? getConfigRoot(), intakeEnabled,
         onTargetRow: (target, row, topicEntry, hidden) => {
-          builtPartial.set(target.key, row)
-          if (topicEntry) earlyTopicEntries[target.key] = topicEntry
-          else delete earlyTopicEntries[target.key]
-          if (hidden) earlyHidden.add(target.key)
-          else earlyHidden.delete(target.key)
-          earlyMeta.set(target.key, { topicEntry, hidden: Boolean(hidden) })
+          if (hidden || (source.kind === 'live' && hiddenTestCard(row.card_title, row.card_key, placed))) {
+            hiddenKeys.add(target.key)
+          } else {
+            readyRows.set(target.key, { row, topicEntry })
+          }
         },
+        now: () => startedAt,
       })
-      const emitTimerEarly = () => {
-        const fastRows = new Map(listed.targets.map(target => [
-          target.key,
-          builtPartial.get(target.key) ?? placeholderRow(target, source, this.store, liveActions, placed),
-        ]))
-        const fastCards = listed.targets
-          .map(target => fastRows.get(target.key)!)
-          .filter(card => !earlyHidden.has(card.card_key) && (source.kind !== 'live' || !hiddenTestCard(card.card_title, card.card_key, placed)))
-        const single = fastCards.filter(card => !card.topic)
-        const dropped = listed.targets.length - fastCards.length
-        const expected = listed.expected === null ? null : Math.max(0, listed.expected - dropped)
-        const earlyAnswer = tinsnipsQueueAnswerSchema.parse({
-          schema: TINSNIPS_API_SCHEMA,
-          snapshot_id: `snap-${source.kind}-${startedAt.replace(/[:.]/g, '-')}-${Math.random().toString(36).slice(2, 8)}`,
-          taken_at: startedAt,
-          scope: source.kind,
-          refreshing: true,
-          topics_reading: { done: builtPartial.size, total: listed.targets.length },
-          coverage: { complete: false, expected, read: builtPartial.size, reason: 'Building remaining cards' },
-          counts: {
-            needs_input: single.filter(card => card.bucket === 'needs_input').length,
-            recommended: single.filter(card => card.bucket === 'recommended').length,
-            gathering: single.filter(card => card.bucket === 'gathering').length,
-          },
-          topics: topicAnswer(earlyTopicEntries, fastCards),
-          live_actions_enabled: liveActions,
-          live_actions_notice: liveActions ? null : LIVE_ACTIONS_OFF_MESSAGE,
-          cards: fastCards,
-        })
-        onEarly({ valid: true, answer: earlyAnswer, packets: new Map(), copies: new Map(), inputs: new Map(), built: { ...inputBase, rows: new Map(builtPartial) } })
+      if (source.kind === 'live' && readyRows === this.readyRows.get(source.kind)) {
+        this.onTargetsListed?.(listed.targets, packets, listed.complete)
       }
-      const timer = setTimeout(emitTimerEarly, COLD_PARTIAL_WAIT_MS)
-      let phase1Snap: CachedSnapshot
-      try {
-        phase1Snap = await partialPromise
-      } finally {
-        clearTimeout(timer)
-      }
-      if (!deferredAny && phase1Snap.answer.coverage.complete) {
-        onEarly(phase1Snap)
-        return phase1Snap
-      }
-      const keptRows = new Map<string, TinsnipsQueueCard>()
-      const keptMeta = new Map<string, { topicEntry?: TopicEntry; hidden: boolean }>()
-      for (const [key, row] of phase1Snap.built?.rows ?? []) {
-        if (phase1Targets.has(key)) {
-          keptRows.set(key, row)
-          const meta = earlyMeta.get(key)
-          if (meta) keptMeta.set(key, meta)
-        }
-      }
-      onEarly({
-        ...phase1Snap,
-        answer: {
-          ...phase1Snap.answer,
-          refreshing: true,
-          coverage: {
-            ...phase1Snap.answer.coverage,
-            complete: false,
-            reason: phase1Snap.answer.coverage.reason ?? 'Building remaining cards',
-          },
-        },
-      })
-      return this.build(source, { ...inputBase, rows: keptRows, keptMeta }, { held: phase1Snap, previous, startedAt })
+      return { valid: true, answer, packets, copies, inputs, targets }
+    } finally {
+      clearTimeout(timer)
     }
-
-    return this.build(source, inputBase, { previous, startedAt })
-  }
-
-  private async build(
-    source: CardSource,
-    input: ListInput,
-    from: {
-      previous?: CachedSnapshot
-      held?: CachedSnapshot
-      startedAt?: string
-      deferTarget?: (target: CardListResult['targets'][number]) => boolean
-      priorityTarget?: (target: CardListResult['targets'][number]) => boolean
-      onTargetRow?: (target: CardListResult['targets'][number], row: TinsnipsQueueCard, topicEntry?: TopicEntry, hidden?: boolean) => void
-    },
-  ): Promise<CachedSnapshot> {
-    const { held, previous, startedAt } = from
-    const packets = new Map(held?.packets)
-    const copies = held?.copies ?? new Map<string, QueueCopy>()
-    const inputs = held?.inputs ?? new Map<string, string>()
-    const rows = new Map<string, TinsnipsQueueCard>()
-    const answer = await buildQueueAnswer({
-      ...input, source, store: this.store, clips: this.clips, packets, copies, inputs,
-      previous: previous?.copies, previousAnswer: previous?.answer, previousInputs: previous?.inputs,
-      root: this.root ?? getConfigRoot(),
-      intakeEnabled: source.kind === 'live' ? (this.isIntakeEnabled?.() ?? loadTinsnipsConfigSync(this.root).intake) : false,
-      keptRows: held ? input.rows : input.rows.size ? input.rows : undefined,
-      keptMeta: held ? input.keptMeta : input.keptMeta?.size ? input.keptMeta : undefined,
-      rows,
-      deferTarget: from.deferTarget,
-      priorityTarget: from.priorityTarget,
-      onTargetRow: (target, row, topicEntry, hidden) => {
-        if (!hidden && (source.kind !== 'live' || !hiddenTestCard(row.card_title, row.card_key, input.placed))) {
-          input.readyRows?.set(target.key, { row, topicEntry })
-        }
-        from.onTargetRow?.(target, row, topicEntry, hidden)
-      },
-      // Record when the reading started (or keep held start time on phase 2).
-      now: held ? () => held.answer.taken_at : startedAt ? () => startedAt : undefined,
-    })
-    if (source.kind === 'live' && !from.deferTarget && input.readyRows && input.readyRows === this.readyRows.get(source.kind)) {
-      this.onTargetsListed?.(input.listed.targets, packets, input.listed.complete)
-    }
-    return { valid: true, answer, packets, copies, inputs, built: { ...input, rows } }
   }
 }
 
@@ -661,14 +636,14 @@ export class CardKeeper {
     }
   }
 
-  async answer(cardKey: string, snapshotId: string, fresh = false): Promise<TinsnipsCardAnswer> {
+  async answer(cardKey: string, snapshotId: string, mode: 'prefetch' | 'open' | 'fresh'): Promise<TinsnipsCardAnswer> {
     const kept = this.memory.get(cardKey)
-    if (kept && !fresh && kept.inputs === this.inputs(cardKey)) {
-      void this.build(cardKey, snapshotId, false).catch(() => {})
+    if (kept && mode !== 'fresh' && kept.inputs === this.inputs(cardKey)) {
+      if (mode === 'open') void this.warmCard(cardKey, snapshotId)
       return kept.answer
     }
     try {
-      return await this.build(cardKey, snapshotId, true)
+      return await this.build(cardKey, snapshotId, mode !== 'prefetch')
     } catch (error) {
       const last = this.memory.get(cardKey)
       if (last && last.inputs === this.inputs(cardKey)) return last.answer
@@ -676,38 +651,39 @@ export class CardKeeper {
     }
   }
 
+  warmCard(cardKey: string, snapshotId: string) {
+    return this.build(cardKey, snapshotId, false).catch(() => {})
+  }
+
   /** Builds the cards that are not kept yet or that changed, starting with the first five Individual cards. */
   async warm(cards: TinsnipsQueueAnswer['cards'], snapshotId: string, stopped: () => boolean) {
-    const warmOne = async (card: TinsnipsQueueAnswer['cards'][number]) => {
+    const { firstIndividual, rest } = prioritizeWarmCards(cards)
+    for (const card of [...firstIndividual, ...rest]) {
       if (stopped()) return
       const kept = this.memory.get(card.card_key)
       if (kept && kept.inputs === this.inputs(card.card_key)
         && (card.packet_version == null || kept.answer.packet.packet_version === card.packet_version)
         && (card.text_version == null || kept.answer.text_version === card.text_version)
-        && (card.comment_marks == null || sameComments(kept.answer.comment_marks, card.comment_marks))) return
-      await this.build(card.card_key, snapshotId, false).catch(() => {})
+        && (card.comment_marks == null || sameComments(kept.answer.comment_marks, card.comment_marks))) continue
+      await this.warmCard(card.card_key, snapshotId)
     }
-    const { firstIndividual, rest } = prioritizeWarmCards(cards)
-    if (firstIndividual.length) await runWithConcurrency(firstIndividual, 2, warmOne)
-    if (stopped() || !rest.length) return
-    await runWithConcurrency(rest, 2, warmOne)
   }
 
   private build(cardKey: string, snapshotId: string, opening: boolean): Promise<TinsnipsCardAnswer> {
     const inputs = this.inputs(cardKey)
     const running = this.inflight.get(cardKey)
     if (running?.inputs === inputs) {
-      if (opening) openFirst(cardKey)
+      if (opening) sourceReads(this.source).openFirst(cardKey)
       return running.pending
     }
     const generation = this.generation.get(cardKey)
     const live = this.source.kind === 'live'
-    const pending: Promise<TinsnipsCardAnswer> = withSourceRead(cardKey, () => buildCardAnswer({
+    const pending: Promise<TinsnipsCardAnswer> = sourceReads(this.source).run(cardKey, () => buildCardAnswer({
       source: this.source, store: this.store, liveActions: false, cardKey, snapshotId,
       clips: live ? this.clips : undefined,
       root: this.root,
       intakeEnabled: live ? (this.isIntakeEnabled?.() ?? loadTinsnipsConfigSync(this.root).intake) : false,
-    }), opening).then(({ answer, complete }) => {
+    }), opening ? 'open' : 'warm').then(({ answer, complete }) => {
       if (this.generation.get(cardKey) !== generation || this.inputs(cardKey) !== inputs) return answer
       if (complete) this.memory.set(cardKey, { answer, inputs })
       const kept = this.memory.get(cardKey)

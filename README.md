@@ -37,7 +37,9 @@ For Jira decision review from a conversational client, use the [Jira decision-re
 
 Use the [Inspector reviewer CLI](docs/features/review-packet.md#inspector-reviewer-cli) to preview recommendations for a review queue or replay past decisions. Only the owner acts on the recommendations.
 
-Open [TinSnips](docs/features/review-packet.md#private-tinsnips-review) at `/tinsnips` on your phone or desktop. A reviewing agent [places finished cards](docs/features/review-packet.md#agent-placement) in the **Review queue**. Only you can accept them. The queue has three tabs.
+Open [TinSnips](docs/features/review-packet.md#private-tinsnips-review) at `/tinsnips` on your phone or desktop. A reviewing agent [places finished cards](docs/features/review-packet.md#agent-placement) in the **Review queue**. Only you can accept them.
+
+Cards appear as they become ready. The first usable list, even a saved copy, opens **Bulk** if it has cards. Otherwise, it opens **Individual** as soon as an individual review is ready. **Preparing** opens only when neither has cards, topic reading has finished and Snips are in progress. Reviewing cards and refreshing the list keep you on the same tab. TinSnips remembers your manual selection across reloads in the same browser tab.
 
 - **Bulk** opens the first topic with its cards checked. Untick any you want to review separately. One tap on **Accept N cards** confirms just the checked cards and opens the next topic while the decision saves. Unchecked cards move to Individual when you accept.
 - **Individual** shows the agent’s note even without a clip. For cards placed here, read **You asked**, **You got**, **You are looking at**, any **Doubt**, then **Accept this?** Expand **more** for evidence. **Accept card** moves on immediately. **Skip** puts the card at the end of Individual. **Send Back** requires a written reason.
