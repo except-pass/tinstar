@@ -690,7 +690,7 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
   })
 
   it('stops before judgment for an oversized pull request linked beyond the text preview', async () => {
-    const root = makeRoot()
+    const root = makeRoot({ tinsnips: { review_size_ceiling: 40_000 } })
     const store = new TinsnipsStore(join(root, 'linked.sqlite'))
     const base = makePacket({ evidence: [], findings: [] })
     const packet = {
@@ -758,7 +758,7 @@ describe('TinSnips intake newest-first order and review_size_ceiling', () => {
   })
 
   it('leaves the hourly slot for the next check after an oversized card', async () => {
-    const root = makeRoot({ tinsnips: { reviews_per_hour: 1 } })
+    const root = makeRoot({ tinsnips: { reviews_per_hour: 1, review_size_ceiling: 40_000 } })
     const store = new TinsnipsStore(join(root, 'hourly.sqlite'))
     const packets = ['DEMO-963', 'DEMO-964', 'DEMO-965'].map(card_key => makePacket({ card_key }))
     const source: CardSource = new MemoryCardSource('live', packets)
