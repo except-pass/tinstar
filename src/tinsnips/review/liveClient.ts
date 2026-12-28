@@ -217,9 +217,9 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     })
   }
 
-  async loadCard(cardId: string, fresh = false): Promise<CardAnswer> {
+  async loadCard(cardId: string, fresh = false, prefetch = false): Promise<CardAnswer> {
     return readWithRetry(async () => {
-      const response = await apiFetch(`${TINSNIPS_API_BASE}/card/${encodeURIComponent(cardId)}?scope=${this.scope}${fresh ? '&wait=1' : ''}`, { headers: UI_HEADERS })
+      const response = await apiFetch(`${TINSNIPS_API_BASE}/card/${encodeURIComponent(cardId)}?scope=${this.scope}${prefetch ? '&prefetch=1' : fresh ? '&wait=1' : ''}`, { headers: UI_HEADERS })
       const parsed = await readOk(response, (value) => tinsnipsCardOkSchema.parse(value))
       if (parsed.data.record_kind !== this.scope) throw new Error('This card belongs to a different record set.')
       return mapCardAnswer(parsed.data)

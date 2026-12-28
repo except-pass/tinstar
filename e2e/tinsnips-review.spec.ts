@@ -24,9 +24,11 @@ test('opens all twelve individual reviews while a picture is pending and after i
   const firstDetail = new Promise<void>(resolve => { finishDetail = resolve })
   const reads: number[] = []
   let waited = false
+  let posterRequested = false
   await page.route('**/api/**', async route => {
     const path = new URL(route.request().url()).pathname
     if (path.endsWith('/slow-picture')) {
+      posterRequested = true
       await picture
       return route.fulfill({ status: 503 })
     }
@@ -47,6 +49,11 @@ test('opens all twelve individual reviews while a picture is pending and after i
   })
   try {
     await server.listen()
+    const firstCard = (url: URL) => url.pathname.endsWith('/card/' + cards[0]!.card_key)
+    const prefetch = page.waitForRequest(request => {
+      const url = new URL(request.url())
+      return firstCard(url) && url.searchParams.get('prefetch') === '1'
+    })
     const requested = page.waitForRequest('**/slow-picture')
     const failed = page.waitForResponse('**/slow-picture')
     await page.goto(server.resolvedUrls!.local[0] + 'tinsnips.html?scope=isolated', { waitUntil: 'domcontentloaded' })
@@ -55,13 +62,20 @@ test('opens all twelve individual reviews while a picture is pending and after i
     const cached = await page.evaluate(() => localStorage.getItem('tinsnips.queueCache.v1.sample'))
     expect(cached).toContain(cards[0]!.card_key)
     expect(cached).not.toContain('All sample tiles fit.')
-    await requested
+    await prefetch
+    const opening = page.waitForRequest(request => {
+      const url = new URL(request.url())
+      return firstCard(url) && !url.searchParams.has('prefetch')
+    })
     for (const [index, card] of cards.entries()) {
       await rows.nth(index).click()
       if (index === 0) {
         await expect(page.getByText('All sample tiles fit.')).toBeVisible()
         await expect(page.getByRole('button', { name: 'Accept card' })).toHaveCount(0)
+        await opening
+        expect(posterRequested).toBe(false)
         finishDetail()
+        await requested
       }
       const dialog = page.getByRole('dialog', { name: card.card_title, exact: true })
       await expect(dialog.locator('summary').filter({ hasText: /^more$/ })).toBeVisible()

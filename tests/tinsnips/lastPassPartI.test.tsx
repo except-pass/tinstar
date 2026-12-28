@@ -602,6 +602,8 @@ describe('Part I UI repairs', () => {
 
     render(<TinSnipsApp client={client} />)
     await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(calls).toBe(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
     expect(calls).toBe(2)
 
     await act(async () => { await vi.advanceTimersByTimeAsync(2100) })

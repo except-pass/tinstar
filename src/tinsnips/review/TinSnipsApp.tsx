@@ -458,10 +458,9 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     if (lockTimerRef.current) clearTimeout(lockTimerRef.current)
   }, [])
 
-  const fetchCard = (cardId: string, fresh = false) => {
-    const running = cardLoads.current.get(cardId)
-    if (running && !fresh) return running
-    const pendingLoad = (fresh ? client.loadCard(cardId, true) : client.loadCard(cardId)).finally(() => {
+  const fetchCard = (cardId: string, fresh = false, prefetch = false) => {
+    const request = prefetch ? client.loadCard(cardId, false, true) : client.loadCard(cardId, fresh)
+    const pendingLoad = request.finally(() => {
       if (cardLoads.current.get(cardId) === pendingLoad) cardLoads.current.delete(cardId)
     })
     cardLoads.current.set(cardId, pendingLoad)
@@ -527,7 +526,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
 
   const queueRead = useRef(0)
   const queueLoadInFlight = useRef<Promise<QueueAnswer> | null>(null)
-  const reloadQueue = async (onCount?: (count: number) => void, background = false) => {
+  const reloadQueue = async (onCount?: (count: number) => void) => {
     const gen = authGen.current
     const read = ++queueRead.current
     while (queueLoadInFlight.current) {
@@ -544,7 +543,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     }
     if (gen !== authGen.current || read !== queueRead.current) return next
     setQueueError(null)
-    applyQueue(next, background || !next.refreshing)
+    applyQueue(next, !next.refreshing)
     return next
   }
 
@@ -623,7 +622,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     }
     setQueueError(errorMessage(err, fallback))
   }
-  const refreshQueue = (background = false) => reloadQueue(undefined, background).catch((err: unknown) => {
+  const refreshQueue = () => reloadQueue().catch((err: unknown) => {
     if (isAuthError(err)) applyAuthClearIfNeeded(err, LIST_NOT_REFRESHED)
     else setQueueError(LIST_NOT_REFRESHED)
     return null
@@ -635,14 +634,6 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     if (!queue || initialRead.current !== client) return
     const reading = Boolean(queue.topicsReading && queue.topicsReading.done < queue.topicsReading.total)
     const firstRead = reading && !queue.cards.length && !queue.topics.some(group => group.cards.length)
-    if (!reading && !listIsFresh.current && queue.refreshing && queue.ageMs == null) {
-      void refreshQueue(true).then(next => {
-        if (next) return
-        listIsFresh.current = true
-        setLookAgain(count => count + 1)
-      })
-      return
-    }
     const unreadTopics = Boolean(queue.topicUnread?.length)
     const delay = firstRead ? 400 : reading || queue.refreshing ? REFRESHING_POLL_MS : unreadTopics ? RETRY_MS : hasPreparing ? PREPARING_POLL_MS : IDLE_POLL_MS
     let currentView = true
@@ -980,16 +971,16 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
   const prefetchCards = useCallback(async (cards: QueueCard[]) => {
     const gen = authGen.current
     const loadOne = async (card: QueueCard) => {
-      if (gen !== authGen.current) return
+      if (gen !== authGen.current || cardLoads.current.has(card.id)) return
       const version = card.id + selectionVersion(card)
       const cached = detailCache.current.get(card.id)
       if (prefetched.current.has(version) && cached && !versionsDiffer(card, cached.card)) return
       prefetched.current.add(version)
-      if (card.poster) new Image().src = card.poster
       try {
-        const answer = await fetchCard(card.id)
-        if (gen !== authGen.current) return
-        if (!versionsDiffer(card, answer.card)) rememberCard(answer)
+        const answer = await fetchCard(card.id, false, true)
+        if (gen !== authGen.current || versionsDiffer(card, answer.card)) return
+        rememberCard(answer)
+        if (card.poster) new Image().src = card.poster
       } catch (err: unknown) {
         if (gen !== authGen.current) return
         if (isAuthError(err)) {
