@@ -16,7 +16,8 @@ import { inspect, type InspectOptions } from './review'
 import { openSecondLookProof, runSecondLook, type RunSecondLookOptions, type SecondLookInvoker, type SecondLookResult } from './secondLook'
 import { evaluateBulkRule, NO_CRITERIA_FOLLOW_UP } from './bulkRule'
 import { isOwnCriterion } from './inspectorPlan'
-import { cardHold, hiddenTestCard, isCardReadComplete, resultVersion, reviewedPacket, withSourceRead } from './queue'
+import { cardHold, hiddenTestCard, isCardReadComplete, resultVersion, reviewedPacket } from './queue'
+import { sourceReads } from './sourceReads'
 import type { CardListResult, CardSource } from './source'
 import { commentsMarksHash, intakeVersionKey, isCurrentIntakeVersion, type ClipJobRecord, type IntakeJobRecord, type TinsnipsStore } from './store'
 import { textVersion } from './savedInput'
@@ -290,7 +291,7 @@ export class IntakeWorker {
         continue
       }
       const freshPacket = cached
-        ?? await withSourceRead(cardKey, () => this.source.readPacket(target), false).catch(() => null)
+        ?? await sourceReads(this.source).run(cardKey, () => this.source.readPacket(target)).catch(() => null)
       if (!freshPacket) {
         const attempts = (pendingFail && pendingFail.lastEdited === (target.lastEdited ?? null) ? pendingFail.attempts : 0) + 1
         const delayIdx = Math.min(attempts - 1, Math.max(0, this.retryDelaysMs.length - 1))

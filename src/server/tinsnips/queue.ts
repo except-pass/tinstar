@@ -55,39 +55,7 @@ import { preparedChapter, preparedClip } from './prepared'
 import { groupTopics, sameComments, type TopicEntry } from './topics'
 import { evaluateBulkRule } from './bulkRule'
 import { canonicalVerdictForHash } from './verdictMedia'
-
-interface Waiting { key: string; go: () => void }
-let sourceReads = 0
-const openingWait: Waiting[] = []
-const priorityWait: Waiting[] = []
-const otherWait: Waiting[] = []
-
-/**
- * At most two cards are read at once for openings, warming and queue rows, and an opening goes first.
- * Decision checks and clips read the source outside this limit. So does the topic reader, which has its own places.
- */
-export async function withSourceRead<T>(key: string, read: () => Promise<T>, opening: boolean | 'queue' = false): Promise<T> {
-  // Interactive card openings get extra concurrency so background warming or queue reads never stall a tap.
-  const limit = opening === true ? 4 : 2
-  if (sourceReads >= limit) {
-    const queue = opening === true ? openingWait : opening === 'queue' ? priorityWait : otherWait
-    await new Promise<void>(go => queue.push({ key, go }))
-  } else {
-    sourceReads++
-  }
-  try {
-    return await read()
-  } finally {
-    const next = openingWait.shift() ?? (sourceReads <= 2 ? (priorityWait.shift() ?? otherWait.shift()) : undefined)
-    if (next) next.go()
-    else sourceReads--
-  }
-}
-
-/** The owner opens a card whose read is still waiting in the line. */
-export function openFirst(key: string) {
-  for (const item of otherWait.splice(0)) (item.key === key ? openingWait : otherWait).push(item)
-}
+import { sourceReads } from './sourceReads'
 
 function fileBits(path: string): string {
   try {
@@ -517,7 +485,7 @@ export async function buildQueueAnswer(input: {
     let failed = false
     const placement = input.placement?.packet.card_key === target.key ? input.placement : null
     try {
-      [packet, hold, facts] = placement ? [placement.packet, null, placement.facts] : await withSourceRead(target.key, async () => {
+      [packet, hold, facts] = placement ? [placement.packet, null, placement.facts] : await sourceReads(input.source).run(target.key, async () => {
         const cached = listed.complete && target.lastEdited && previous?.lastEdited === target.lastEdited
           && !previous.hold && previous.packet.card_key === target.key
           && (!live || (saved?.packet_version === previous.packet.packet_version && saved.review_cycle_id === previous.packet.review_cycle_id
@@ -527,7 +495,7 @@ export async function buildQueueAnswer(input: {
         const ownHold = await input.source.readHold?.(target).catch(() => ({ kind: 'unreadable' as const, text: 'Card hold could not be read' }))
         const details = cached ? cached.facts : await input.source.readFacts?.(target).catch(() => null) ?? null
         return [read, cardHold(read, ownHold), details] as const
-      }, input.priorityTarget?.(target) ? 'queue' : false)
+      }, input.priorityTarget?.(target) ? 'queue' : 'other')
       failed = !readComplete(packet, hold, facts, input.source)
       if (!failed && target.lastEdited && reusable(packet, hold, facts, Boolean(input.source.readFacts)))
         input.copies?.set(target.id, { lastEdited: target.lastEdited, packet, facts, hold })
@@ -575,7 +543,7 @@ export async function buildQueueAnswer(input: {
     const match = () => matchSavedInput(input.source, input.store, target, packet!, latest)
     // Only a result with another version can need the source here.
     const matchedVerdict = !packet || !latest ? latest : (latest.packet_version === packet.packet_version && latest.review_cycle_id === packet.review_cycle_id)
-      ? await match() : await withSourceRead(target.key, match)
+      ? await match() : await sourceReads(input.source).run(target.key, match)
     const rawIntake = packet ? input.store.intakeVerdictForPacket(packet) : null
     const intakeRecord = live && !intakeEnabled && !hasPlacement(rawIntake?.verdict) ? null : rawIntake
     const verdict = intakeRecord ? intakeRecord.verdict : matchedVerdict
@@ -586,7 +554,7 @@ export async function buildQueueAnswer(input: {
       && (item.build_revision === 'unreported' || revision === 'unreported' || item.build_revision === revision))
     const prepared = live ? preparedClip(target.key, verdict?.logged_at, root) : null
     const clipMedia = placement?.media ?? (!prepared && packet && verdict && input.clips && input.source.listMedia
-      ? await withSourceRead(target.key, () => input.source.listMedia!(target, packet!)).catch(() => null) : [])
+      ? await sourceReads(input.source).run(target.key, () => input.source.listMedia!(target, packet!)).catch(() => null) : [])
     if (!clipMedia) {
       const row = shownRow()
       if (row) {

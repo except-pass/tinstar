@@ -52,6 +52,9 @@ test('opens all twelve individual reviews while a picture is pending and after i
     await page.goto(server.resolvedUrls!.local[0] + 'tinsnips.html?scope=isolated', { waitUntil: 'domcontentloaded' })
     const rows = page.getByRole('button', { name: /Review sample layout/ })
     await expect(rows).toHaveCount(12, { timeout: 1000 })
+    const cached = await page.evaluate(() => localStorage.getItem('tinsnips.queueCache.v1.sample'))
+    expect(cached).toContain(cards[0]!.card_key)
+    expect(cached).not.toContain('All sample tiles fit.')
     await requested
     for (const [index, card] of cards.entries()) {
       await rows.nth(index).click()
@@ -61,7 +64,7 @@ test('opens all twelve individual reviews while a picture is pending and after i
         finishDetail()
       }
       const dialog = page.getByRole('dialog', { name: card.card_title, exact: true })
-      await expect(dialog).toBeVisible()
+      await expect(dialog.locator('summary').filter({ hasText: /^more$/ })).toBeVisible()
       await dialog.getByRole('button', { name: 'Close', exact: true }).click()
       if (index === 5) {
         release()

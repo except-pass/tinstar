@@ -78,7 +78,6 @@ export function QueueView({
   const bulkList = bulkGroups(answer)
   const bulkCount = bulkList.reduce((sum, group) => sum + group.cards.length, 0)
   const individualList = individualCards(answer)
-  const tab = chosenTab ?? (!bulkCount && individualList.length ? 'single' : 'bulk')
   const preparingList = preparingCards(answer)
   // A remake can outlast approval. Show its progress without counting the card again.
   const progress = [
@@ -86,6 +85,7 @@ export function QueueView({
       snipStep: answer.manualSnips ? card.snipStep ?? waitingStep : undefined })),
     ...(answer.pendingRemakes ?? []).map(row => ({ ...row, snipStep: row.snipStep ?? waitingStep, key: 'remake:' + row.requestId, title: 'Remake Snip' })),
   ]
+  const tab = chosenTab ?? (bulkCount ? 'bulk' : individualList.length ? 'single' : progress.length ? 'prep' : 'bulk')
   const details = progress.filter(row => row.snipStep || row.snipReadyAt)
   const savingSet = savingCardIds ?? new Set<string>()
   const acceptedIdSet = acceptedCardIds ?? new Set<string>()

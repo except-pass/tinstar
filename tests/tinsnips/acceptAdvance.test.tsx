@@ -577,7 +577,7 @@ describe('accept and immediate advance', () => {
     expect(client.approveCalls).toHaveLength(2)
   })
 
-  it('keeps saved revisions through a refreshing wait response and reload until the review cycle changes', async () => {
+  it('keeps saved revisions through a refreshing display response and reload until the review cycle changes', async () => {
     const { a, b, queue, details } = threeCards()
     const client = new ControlledClient(queue, details)
     const first = render(<TinSnipsApp client={client} />)
@@ -590,7 +590,7 @@ describe('accept and immediate advance', () => {
       return reads.length === 1 ? makeQueue([b.row], { refreshing: true }) : queue
     }
     await act(async () => client.approveCalls[0]!.resolve([receipt(a.row.id, 'accepted')]))
-    expect(reads).toEqual([true, true])
+    expect(reads).toEqual([false, false])
     expect(readPendingDecisions(false)[0]).toMatchObject({ state: 'saved', item: { reviewCycleId: a.detail.reviewCycleId } })
     first.unmount()
     const second = render(<TinSnipsApp client={new ControlledClient(queue, details)} />)
@@ -753,7 +753,12 @@ describe('accept and immediate advance', () => {
     const partial = makeQueue([scenario === 'current' ? b.row : a.row, c.row], { refreshing: true })
     const client = new ControlledClient(partial, details)
     let finish!: (answer: QueueAnswer) => void
-    client.loadQueueImpl = async (_, wait) => wait ? new Promise<QueueAnswer>(resolve => { finish = resolve }) : partial
+    let reads = 0
+    client.loadQueueImpl = async (_, wait) => {
+      expect(wait).toBeFalsy()
+      if (++reads === 1) return partial
+      return new Promise<QueueAnswer>(resolve => { finish = resolve })
+    }
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     const row = await screen.findByRole('button', { name: new RegExp(c.row.title) })

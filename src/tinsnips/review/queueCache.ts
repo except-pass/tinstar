@@ -1,6 +1,7 @@
 import type { QueueAnswer, QueueCard, TopicCard, TopicGroup } from './types'
 
 const QUEUE_CACHE_VERSION = 1
+const withoutOwnerNotes = (key: string, value: unknown) => key === 'ownerNote' ? undefined : value
 
 const cacheKey = (sample: boolean) => sample ? 'tinsnips.queueCache.v1.sample' : 'tinsnips.queueCache.v1'
 
@@ -70,7 +71,7 @@ export function readCachedQueue(sample: boolean): QueueAnswer | null {
   try {
     const raw = localStorage.getItem(cacheKey(sample))
     if (!raw) return null
-    const parsed: unknown = JSON.parse(raw)
+    const parsed: unknown = JSON.parse(raw, withoutOwnerNotes)
     if (!isRecord(parsed) || parsed.version !== QUEUE_CACHE_VERSION || !isValidQueueAnswer(parsed.queue, sample)) {
       dropCachedQueue(sample)
       return null
@@ -90,6 +91,6 @@ export function writeCachedQueue(answer: QueueAnswer): void {
   // Partial snapshots during initial loading still belong to the same device display only when usable cards exist.
   const payload: CachedQueueRecord = { version: QUEUE_CACHE_VERSION, queue: answer }
   try {
-    localStorage.setItem(cacheKey(answer.sample), JSON.stringify(payload))
+    localStorage.setItem(cacheKey(answer.sample), JSON.stringify(payload, withoutOwnerNotes))
   } catch { /* Keep operating without persisting if storage is full or disabled. */ }
 }

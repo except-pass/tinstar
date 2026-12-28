@@ -532,7 +532,7 @@ function Review({ client }: { client: TinSnipsClient }) {
       await queueLoadInFlight.current.catch(() => null)
       if (gen !== authGen.current) return null as unknown as QueueAnswer
     }
-    const active = client.loadQueue(onCount, true)
+    const active = client.loadQueue(onCount)
     queueLoadInFlight.current = active
     let next: QueueAnswer
     try {
@@ -632,11 +632,8 @@ function Review({ client }: { client: TinSnipsClient }) {
   useEffect(() => {
     if (!queue || initialRead.current !== client) return
     const reading = Boolean(queue.topicsReading && queue.topicsReading.done < queue.topicsReading.total)
-    const firstRead = reading && (!queue.refreshing || !queue.cards.length)
-    // A wait request can be stuck behind a slow card. Keep picking up placement changes
-    // from the saved list unless a topic or pending decision needs a complete read.
-    const pollSaved = queue.refreshing && queue.ageMs != null && !queue.topics.length && !pendingRef.current.length
-    if (!reading && !pollSaved && !listIsFresh.current && (queue.refreshing || (queue.ageMs ?? 0) > 0)) {
+    const firstRead = reading && !queue.cards.length && !queue.topics.some(group => group.cards.length)
+    if (!reading && !listIsFresh.current && queue.refreshing && queue.ageMs == null) {
       void refreshQueue(true).then(next => {
         if (next) return
         listIsFresh.current = true
@@ -664,13 +661,12 @@ function Review({ client }: { client: TinSnipsClient }) {
       }
       const gen = authGen.current
       const read = ++queueRead.current
-      const wait = !reading && !pollSaved && (hasPreparing || unreadTopics || queue.refreshing)
-      const active = wait ? client.loadQueue(undefined, true) : client.loadQueue()
+      const active = client.loadQueue()
       queueLoadInFlight.current = active
       void active.then(next => {
         if (!currentView || gen !== authGen.current || read !== queueRead.current) return
         setQueueError(null)
-        applyQueue(next, !reading && !pollSaved)
+        applyQueue(next, true)
       }).catch((err: unknown) => {
         if (!currentView || gen !== authGen.current) return
         if (isAuthError(err)) {
@@ -1521,7 +1517,7 @@ function Review({ client }: { client: TinSnipsClient }) {
         if (confirmedNotSaved) {
           const freshQ = queueLoadInFlight.current && queueRef.current && cardOpenInAnswer(queueRef.current, decision.cardId)
             ? queueRef.current
-            : await reloadQueue().catch((err: unknown) => {
+            : await client.loadQueue(undefined, !isSkip).catch((err: unknown) => {
               if (isAuthError(err)) throw err
               return null
             })

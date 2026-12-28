@@ -753,9 +753,8 @@ export class TinsnipsApi {
     }
     this.cards.live.drop([data.card_key])
     await this.snapshots.live.updatePlacement(this.liveSource, data.card_key, target)
-    // Start this detail in the opening lane, ahead of the background queue and warm-up.
     const snapshotId = this.snapshots.live.latestId('live')
-    if (snapshotId) void this.cards.live.answer(data.card_key, snapshotId, true).catch(() => {})
+    if (snapshotId) void this.cards.live.warmCard(data.card_key, snapshotId)
     log.info('tinsnips', 'placement', {
       card_key: data.card_key,
       place: data.place,

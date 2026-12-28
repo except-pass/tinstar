@@ -8,7 +8,7 @@ import { tinsnipsCardOkSchema, tinsnipsOperationOkSchema, tinsnipsQueueOkSchema,
 import { seedOriginAllowlist } from '../../api/originAllowlist'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
-import { openFirst, withSourceRead } from '../queue'
+import { sourceReads } from '../sourceReads'
 import { SnapshotKeeper } from '../snapshot'
 import { JiraCardSource, RemoteTinStarSource, type CardSource } from '../source'
 import { TinsnipsStore } from '../store'
@@ -542,12 +542,28 @@ it.each(['card', 'hold'])('offers no decision when the list and each %s read are
   expect(cards.find(card => card.card_key === 'DEMO-202')).toBeUndefined()
 })
 
-it('moves every waiting read of an opened card to the front', async () => {
-  const order: string[] = []
-  const reads = ['A', 'B', 'C', 'D', 'D'].map(key => withSourceRead(key, async () => { order.push(key) }))
-  openFirst('D')
-  await Promise.all(reads)
-  expect(order).toEqual(['A', 'B', 'D', 'D', 'C'])
+it('opens a queued warm card immediately and serializes reads of the same card', async () => {
+  const started: string[] = []
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  const scheduler = sourceReads({})
+  const reads = [
+    scheduler.run('A', async () => { started.push('warm A'); await held }, 'warm'),
+    scheduler.run('B', async () => { started.push('warm B') }, 'warm'),
+    scheduler.run('A', async () => { started.push('queue A') }, 'queue'),
+    scheduler.run('C', async () => { started.push('queue C'); await held }, 'queue'),
+  ]
+  try {
+    await Promise.resolve()
+    expect(started).toEqual(['warm A', 'queue C'])
+    scheduler.openFirst('B')
+    await Promise.resolve()
+    expect(started).toEqual(['warm A', 'queue C', 'warm B'])
+  } finally {
+    release()
+    await Promise.all(reads)
+  }
+  expect(started.at(-1)).toBe('queue A')
 })
 
 const recording = { media_id: '7', card_key: 'DEMO-202', filename: 'sample.mp4', mime_type: 'video/mp4', size_bytes: 10, duration_s: null,

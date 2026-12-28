@@ -280,7 +280,8 @@ describe('TinSnips action honesty', () => {
     const client = new FakeClient(queue, detailsFromQueue(queue))
     const later = { ...queue, refreshing: false, cards: queue.cards.map(card => card.id === 'DEMO-202' ? { ...card, packetVersion: 'pkt-later' } : card) }
     let list = (_next: QueueAnswer) => {}
-    client.loadQueue = (async (_count?: unknown, fresh?: boolean) => fresh ? new Promise<QueueAnswer>(resolve => { list = resolve }) : queue) as typeof client.loadQueue
+    let reads = 0
+    client.loadQueue = async () => ++reads === 1 ? queue : new Promise<QueueAnswer>(resolve => { list = resolve })
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     const row = await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ })
