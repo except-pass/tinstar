@@ -2,10 +2,10 @@ import { snapshotTime } from './views/Summary'
 import { epicCount as countEpics, type ViewCatalog } from '../shared/executiveViews'
 import { useState, type ReactNode } from 'react'
 import type { ExecutiveReport } from '../shared/executiveReport'
-import { count, displayDate } from './Progress'
+import { count } from './Progress'
 import { InitiativeCard } from './InitiativeCard'
 import { Ungrouped, type RegistryWriter } from './Ungrouped'
-import { SymbolIcon } from './Artwork'
+import { ReportHeader } from './ReportHeader'
 import { Panel } from './Panel'
 import './executive.css'
 
@@ -28,16 +28,7 @@ export function ExecutivePage({ report, scope, controls, presenting, catalog, on
   const epicCount = groups.reduce((sum, group) => sum + countEpics(group), 0)
   const ungrouped = !presenting && report.ungrouped
   return <div className="executive" data-presenting={presenting}>
-    <header><div className="ex-wrap">
-      <a href="?" aria-label="Tin Star Overview">
-        {report.brand?.logoUrl && <img src={report.brand.logoUrl} width="32" height="34" alt="" />}
-        {report.brand?.name || 'Tin Star'}
-      </a><span>Engineering</span>
-      <time dateTime={report.observedAt}><SymbolIcon icon="calendar" size={18} />Snapshot <b>{displayDate(report.asOf)}</b></time>
-      {!presenting && <button className="ex-print" aria-label="Print report" title="Print report" disabled={!onPrint} onClick={onPrint}>
-        <SymbolIcon icon="print" size={18} />
-      </button>}
-    </div></header>
+    <ReportHeader report={report} presenting={presenting} onPrint={onPrint} />
     <main className="ex-wrap">
       <div className="ex-heading">
         <div><h1>{presenting && scope.name && scope.name !== 'Executive' ? scope.name : 'Executive overview'}</h1>

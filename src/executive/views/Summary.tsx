@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { createPortal, flushSync } from 'react-dom'
 import type { ExecutiveReport } from '../../shared/executiveReport'
 import { epicCount, type ViewScope } from '../../shared/executiveViews'
+import { ReportHeader } from '../ReportHeader'
 import { count } from '../Progress'
 import { InitiativeCard } from '../InitiativeCard'
 
@@ -27,6 +28,7 @@ export function Summary({ report, scope }: { report: ExecutiveReport; scope: Vie
   }, [])
   if (!printing) return null
   return createPortal(<div className="executive ev-paper">
+    <ReportHeader report={report} paper />
     <h1>Executive overview{scope.name !== 'Executive' && ' · ' + scope.name}</h1>
     <p>{report.stale && 'Stale snapshot · '}{snapshotTime(report.observedAt)} · {count(report.initiatives.length, 'initiative')} · {count(report.initiatives.reduce((sum, group) => sum + epicCount(group), 0), 'epic')} · Through {scope.depth} level</p>
     {report.initiatives.map(group => <InitiativeCard key={group.id} group={group}

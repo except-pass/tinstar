@@ -4,6 +4,7 @@ import { executiveReportFixture as source } from '../../shared/executiveReportFi
 import { presets } from '../../shared/executiveViews'
 import { ExecutiveRoute } from '../ExecutiveRoute'
 import { Editor } from './Editor'
+import { Summary } from './Summary'
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -126,4 +127,19 @@ it('keeps the applied preview while reopening and renaming the updated selection
   expect(JSON.parse(fetcher.mock.calls[4]![1].body)).toMatchObject({
     action: 'save', previous: updated, scope: { name: 'Studio', groups: updated.groups },
   })
+})
+
+it('prints the report identity, department and snapshot without navigation or controls', () => {
+  const scope = presets(source)[0]!
+  const { rerender } = render(<Summary report={source} scope={scope} />)
+  fireEvent(window, new Event('beforeprint'))
+  const header = document.querySelector('.ev-paper header')!
+  expect(header).toHaveTextContent(source.brand!.name)
+  expect(header.querySelector('img')).toHaveAttribute('src', source.brand!.logoUrl)
+  expect(header).toHaveTextContent('Engineering')
+  expect(header.querySelector('time')).toHaveAttribute('datetime', source.observedAt)
+  expect(header.querySelector('button, a[href]')).toBeNull()
+  rerender(<Summary report={{ ...source, brand: undefined }} scope={scope} />)
+  expect(header).toHaveTextContent('Tin Star')
+  expect(header.querySelector('img')).toBeNull()
 })
