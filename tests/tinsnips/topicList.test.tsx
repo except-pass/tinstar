@@ -304,6 +304,7 @@ describe('TinSnips inline topic lists', () => {
     render(<TinSnipsApp client={client} />)
     await screen.findByText('Checkout')
     expect(screen.getByRole('button', { name: 'Accept 2 cards' })).toBeDisabled()
+    expect(screen.getAllByRole('button', { name: 'Make Snip' })).toHaveLength(1)
     fireEvent.click(screen.getByRole('checkbox', { name: 'The pay button stays reachable.' }))
     expect(screen.getByRole('button', { name: 'Accept 1 card' })).toBeEnabled()
   })

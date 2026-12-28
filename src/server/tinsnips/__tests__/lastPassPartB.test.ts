@@ -404,7 +404,7 @@ describe('Last pass Part B: arrivals, prompt trimming, hourly limits, and clip j
   it('Point 7: re-queues clip jobs on same-round packet changes and retries transient read failures before written fallback', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: false, liveActions: true, no_write_hosts: ['demo-computer'], live_action_cards: ['DEMO-821', 'DEMO-822'] },
+      tinsnips: { intake: false, liveActions: true, no_write_hosts: ['demo-computer'] },
     })
     const ffmpeg = typeof ffmpegStatic === 'string' && ffmpegStatic.length > 0 ? ffmpegStatic : 'ffmpeg'
     const pngPath = join(dir, 'pic.png')

@@ -25,7 +25,7 @@ import type { CardFacts, CardSource } from './source'
 import { IsolatedSource } from './isolated'
 import { CardKeeper, SnapshotKeeper, prioritizeWarmCards } from './snapshot'
 import { intakeVersionKey, TinsnipsStore } from './store'
-import { loadTinsnipsConfig, loadTinsnipsConfigSync, liveActionAllowed } from './config'
+import { loadTinsnipsConfig, loadTinsnipsConfigSync } from './config'
 import type { TestIdentity } from './config'
 import { IntakeWorker, type IntakeWorkerOptions } from './intake'
 import { WriteGate, type Whois } from './writeGate'
@@ -243,7 +243,6 @@ export class TinsnipsApi {
     if (this.warming) return
     this.warming = true
     try {
-      const config = await loadTinsnipsConfig(this.root)
       const rank = (card: TinsnipsQueueAnswer['cards'][number]) => {
         if (!card.topic && card.bucket === 'needs_input') return 0
         if (!card.topic && card.bucket !== 'skipped' && card.bucket !== 'gathering') return 1
@@ -251,12 +250,10 @@ export class TinsnipsApi {
         if (!card.topic) return 3
         return 4
       }
-      const first = (card: { card_key: string }) => Number(liveActionAllowed(config, card.card_key))
       while (this.toWarm) {
         const { cards, snapshot_id } = this.toWarm
         this.toWarm = undefined
-        const withLiveOrder = cards.map(card => ({ ...card, live_action_allowed: first(card) === 1 }))
-        const sorted = withLiveOrder.sort((a, b) => Number(b.live_action_allowed) - Number(a.live_action_allowed) || rank(a) - rank(b))
+        const sorted = [...cards].sort((a, b) => Number(b.live_action_allowed) - Number(a.live_action_allowed) || rank(a) - rank(b))
         const { firstIndividual, rest } = prioritizeWarmCards(sorted)
         const ordered = [...firstIndividual, ...rest]
         await this.cards.live.warm(ordered, snapshot_id, () => Boolean(this.toWarm))
@@ -267,7 +264,8 @@ export class TinsnipsApi {
   private async serveCard(req: IncomingMessage, scope: 'live' | 'isolated', cardKey: string, snapshotId: string, fresh: boolean) {
     const card = await this.cards[scope].answer(cardKey, snapshotId, fresh)
     // These depend on the visitor and on the settings of this moment, so they are never kept.
-    const allowed = Boolean(this.sourceFor(scope).jiraTarget) && liveActionAllowed(await loadTinsnipsConfig(this.root), cardKey, scope === 'isolated')
+    const allowed = Boolean(this.sourceFor(scope).jiraTarget) && (scope === 'isolated'
+      || ((await loadTinsnipsConfig(this.root)).liveActions && this.actions.scopes.live.store.placedCardKeys().includes(cardKey)))
       && card.packet.read_failed !== true
     return { ...card, live_actions_enabled: allowed && !(scope === 'live' && await this.refuseWrite(req)) }
   }
@@ -425,8 +423,10 @@ export class TinsnipsApi {
         const config = await loadTinsnipsConfig(this.root)
         const source = this.sourceFor(query.scope)
         const isolated = query.scope === 'isolated'
-        const liveOn = Boolean(source.jiraTarget) && (isolated || (config.liveActions && config.liveActionCards.length > 0))
+        const liveOn = Boolean(source.jiraTarget) && (isolated || config.liveActions)
         const { store } = this.actions.scopes[query.scope]
+        const placed = new Set(isolated ? [] : store.placedCardKeys())
+        const allowed = (key: string) => isolated || (liveOn && placed.has(key))
         const cards = snapshot.answer.cards.filter(card => {
           if (query.filter !== 'all' && card.bucket !== query.filter) return false
           if (!search) return true
@@ -437,7 +437,7 @@ export class TinsnipsApi {
           return {
             ...card,
             ...(request ? snipProgress(store.db, request.operation_id) : {}),
-            live_action_allowed: isolated || liveActionAllowed(config, card.card_key),
+            live_action_allowed: allowed(card.card_key),
           }
         })
         if (req.method === 'HEAD') {
@@ -459,7 +459,7 @@ export class TinsnipsApi {
             needs_input: cards.filter(card => !card.topic && card.bucket === 'needs_input').length,
           },
           topics: snapshot.answer.topics?.map(group => ({ ...group, cards: group.cards.map(card =>
-            ({ ...card, live_action_allowed: isolated || liveActionAllowed(config, card.card_key) })) })),
+            ({ ...card, live_action_allowed: allowed(card.card_key) })) })),
           age_ms: snapshot.answer.age_ms ?? Math.max(0, Date.now() - Date.parse(snapshot.answer.taken_at)),
         }, { headers })
       }

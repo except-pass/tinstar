@@ -31,7 +31,6 @@ async function setupLiveAndIsolated(withTopics = false) {
     tinsnips: {
       liveActions: true,
       intake: withTopics,
-      live_action_cards: ['DEMO-201', 'DEMO-202', 'DEMO-203'],
       no_write_hosts: ['demo-computer'],
     },
   }))
@@ -66,6 +65,7 @@ async function setupLiveAndIsolated(withTopics = false) {
         note: 'Verified.',
       }))
       const verdict = {
+        placement: { place: 'bulk' },
         schema: 'tinstar.inspector-verdict.v1',
         card_key: pkt.card_key,
         review_cycle_id: pkt.review_cycle_id,

@@ -121,7 +121,6 @@ async function setupPlaceEnv(packets: ReviewPacket[], existingRoot?: string, hol
         liveActions: true,
         intake: false,
         no_write_hosts: ['demo-computer'],
-        live_action_cards: packets.map(p => p.card_key),
       },
     }))
   }
@@ -259,7 +258,7 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
   })
 
   it('shows individual doubt, removes the card, then places and accepts it with an unreadable private list', async () => {
-    const pkt = makeInventedPacket()
+    const pkt = makeInventedPacket({ card_title: 'TEST CARD Show battery reserve on summary tile' })
     const env = await setupPlaceEnv([pkt])
     try {
       const logSpy = vi.spyOn(log, 'info')
@@ -289,8 +288,10 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
 
       // Queue (even without wait=1) immediately returns the placed card in Individual
       const q = tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live')).json).data
+      expect(q).toMatchObject({ live_actions_enabled: true, live_actions_notice: null })
       expect(q.cards).toHaveLength(1)
       expect(q.cards[0]).toMatchObject({
+        live_action_allowed: true,
         card_key: 'DEMO-901',
         bucket: 'needs_input',
         eligible: false,
@@ -303,6 +304,7 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       // Single card endpoint shows owner_note with doubt and open_text without duplicating approval_text
       const cardRes = tinsnipsCardOkSchema.parse((await env.ownerCall('card/DEMO-901?scope=live')).json).data
       expect(cardRes).toMatchObject({
+        live_actions_enabled: true,
         bucket: 'needs_input',
         destination: 'Done',
         open_text: 'The percentage label wraps onto two lines on narrow phones.',
@@ -332,6 +334,13 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
 
       const qAfterOff = tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live')).json).data
       expect(qAfterOff.cards).toEqual([])
+      expect(qAfterOff.live_actions_enabled).toBe(true)
+      const refused = await env.ownerCall('skip', {
+        operation_id: 'skip-after-off', scope: 'live', path: 'later', card_key: pkt.card_key,
+        review_cycle_id: pkt.review_cycle_id, packet_version: pkt.packet_version, result_version: q.cards[0]!.result_version,
+      })
+      expect(refused.status).toBe(403)
+      expect(env.liveCards.writes).toEqual([])
       expect(qAfterOff.counts).toEqual({ needs_input: 0, recommended: 0, gathering: 0 })
 
       vi.stubEnv('TINSTAR_CONFIG_HOME', env.root)
@@ -437,6 +446,7 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       expect(q.topics).toHaveLength(1)
       expect(q.topics![0]!.name).toBe('Exports')
       expect(q.topics![0]!.cards).toHaveLength(2)
+      expect(q.topics![0]!.cards.every(card => card.live_action_allowed)).toBe(true)
       // Bulk topic cards are excluded from the single-card counts per tinsnipsQueueAnswerSchema
       expect(q.counts).toEqual({ needs_input: 0, recommended: 0, gathering: 0 })
 

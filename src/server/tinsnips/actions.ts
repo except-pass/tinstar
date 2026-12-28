@@ -12,7 +12,7 @@ import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import type { JiraWork } from '../reconciliation/jiraWork'
 import type { JiraTransition } from '../reconciliation/jiraWorkRules'
-import { loadTinsnipsConfig, loadTinsnipsConfigSync, liveActionAllowed } from './config'
+import { loadTinsnipsConfig, loadTinsnipsConfigSync } from './config'
 import type { TestIdentity } from './config'
 import { testActor, writeAs } from './testIdentity'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed } from './identity'
@@ -126,24 +126,24 @@ export class Actions {
     await this.authorizeOwner(req, login)
     if (scope.source.kind === 'live') {
       const config = await loadTinsnipsConfig(this.root)
-      if (!config.liveActions || !config.liveActionCards.length || !scope.target)
-        throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
+      if (!config.liveActions || !scope.target) throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
     }
     const refused = await scope.refuseWrite(req)
     if (refused) throw new Refused(refused)
   }
 
-  /** Rechecked immediately before a write so a card taken off the list cannot move. */
+  /** Rechecked immediately before a write so a card taken off the page cannot move. */
   private async assertLiveCard(scope: Scope, cardKey: string) {
     if (scope.source.kind !== 'live') return
     const config = await loadTinsnipsConfig(this.root)
-    if (!liveActionAllowed(config, cardKey) || !scope.target) {
+    if (!config.liveActions || !scope.target) throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
+    if (!scope.store.placedCardKeys().includes(cardKey)) {
       this.logRefusal('live_card_not_allowed', cardKey)
-      throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
+      throw new Refused(changed)
     }
     if (scope.test && (config.testIdentity?.name !== scope.test.name || !config.testIdentity.cards.includes(cardKey))) {
       this.logRefusal('live_test_card_not_allowed', cardKey)
-      throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
+      throw new Refused(changed)
     }
   }
 
