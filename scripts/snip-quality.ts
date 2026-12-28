@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { feedbackCategories } from '../src/shared/snipFeedback'
 import { getConfigRoot } from '../src/server/configRoot'
 import { qualityRows } from '../src/server/tinsnips/quality'
 import { proposal } from '../src/server/tinsnips/qualityReport'
@@ -19,7 +20,9 @@ const lines = ['# Snip writing proposals', '', 'Human approval required before c
   '', `Last ${days} days ending ${report.asOf} · Minimum ${minimum} complaints`, '']
 if (!report.proposals.length) lines.push('No complaints meet the threshold.')
 for (const g of report.proposals) {
-  lines.push(`## ${g.reason} (${g.count})`, '', `${g.type} · Instructions ${g.template} · Model ${g.model}`, '', g.edit, '')
+  const reason = feedbackCategories[g.reason as keyof typeof feedbackCategories]
+  const type = { snip: 'With clip', summary: 'Written summary', group: 'Group' }[g.type]
+  lines.push(`## ${reason} (${g.count})`, '', `${type} · Instructions ${g.template} · Model ${g.model}`, '', g.edit, '')
   for (const example of g.examples) lines.push('    ' + example.replaceAll('\n', '\n    '), '')
 }
 await mkdir(dir, { mode: 0o700 })

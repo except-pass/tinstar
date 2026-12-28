@@ -699,6 +699,32 @@ describe('optional Snip feedback', () => {
     } finally { await srv.close() }
   }, 15000)
 
+  it('rates one written summary separately without changing the bulk selection', async () => {
+    const srv = await startRealServer({ bulkKeys: ['DEMO-241', 'DEMO-242'], singleKeys: [] })
+    try {
+      render(<TinSnipsApp client={new LiveTinSnipsClient('isolated')} />)
+      const ticks = await screen.findAllByRole('checkbox')
+      fireEvent.click(ticks[0]!)
+      fireEvent.click(button('Thumbs up'))
+      fireEvent.click(button('Rate summary DEMO-242'))
+      const single = screen.getByRole('group', { name: 'Was this a good Snip?' })
+      fireEvent.click(within(single).getByRole('button', { name: 'Thumbs down' }))
+      fireEvent.click(button('Too long'))
+      fireEvent.click(button('Dismiss'))
+      expect(ticks[0]).toHaveAttribute('aria-checked', 'false')
+      expect(ticks[1]).toHaveAttribute('aria-checked', 'true')
+      await waitFor(() => expect(records(srv.store)).toMatchObject([
+        { subject_type: 'group', kind: 'group_snapshot' },
+        { subject_type: 'group', kind: 'rating', payload: '{"value":"up"}' },
+        { subject_type: 'summary', card_key: 'DEMO-242', kind: 'rating', payload: '{"value":"down"}' },
+        { subject_type: 'summary', card_key: 'DEMO-242', kind: 'categories' },
+      ]))
+      const rows = records(srv.store)
+      expect(JSON.parse(String(rows[0]!.payload)).members[1].snipVersionId).toBe(rows[2]!.subject_id)
+      expect(srv.source.writes).toEqual([])
+    } finally { await srv.close() }
+  }, 15000)
+
   it.each([false, true])('advances before feedback settles and keeps the draft on its original card (remake %s)', async remake => {
     const srv = await startRealServer({ singleKeys: ['DEMO-201', 'DEMO-202'] })
     const release = deferred<void>()

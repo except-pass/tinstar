@@ -50,6 +50,9 @@ it('counts shown versions, current ratings and exportable examples separately', 
     expect(report.proposals[0]).toMatchObject({ count: 19, reason: 'jargon', template: 'v1' })
     expect(report.proposals[0]!.examples).toHaveLength(3)
     expect(JSON.stringify(report)).not.toContain('Excluded')
+    const repeated = rows.versions.get(ids[3]!)!.attempt!
+    repeated.payload.final = 'Output 2'
+    expect(proposal(rows, 30, 2).proposals[0]!.examples).toEqual(['Output 2', 'Output 4', 'Output 5'])
   } finally {
     store.close()
     rmSync(root, { recursive: true, force: true })

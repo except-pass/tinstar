@@ -2,12 +2,14 @@
 .quality a, .quality summary {font-size:14px;color:var(--mint);text-decoration:none;cursor:pointer}
 .quality h1 {margin:0;font-size:clamp(24px,6vw,32px)}
 .quality h2 {font-size:18px;margin:0 0 12px}
-.quality select {color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:9px;padding:10px;max-width:100%;font:inherit;font-size:14px}
+.quality summary {min-height:44px;line-height:44px}
+.quality select {min-height:44px;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:9px;padding:10px;max-width:100%;font:inherit;font-size:14px}
 .quality .filters,.quality .week-labels {display:flex;flex-wrap:wrap;gap:8px}
 .quality .metrics {display:flex;gap:10px;text-align:center;padding:24px 0;color:var(--dim);font-size:14px}
 .quality .metrics div {flex:1;display:grid;grid-template-rows:1fr auto 21px;align-items:end}
 .quality .metrics strong {font-size:clamp(26px,6vw,36px);color:var(--ink);font-variant-numeric:tabular-nums}
 .quality section,.quality details {border-top:1px solid var(--line);padding:22px 0}
+.quality section > small + h2 {margin-top:24px}
 .quality .trend {width:100%;height:auto;color:var(--mint)}
 .quality .week-labels {justify-content:space-around;margin:0 0 24px;max-height:100px;overflow:auto}
 .quality .week-labels small {font-size:12px}

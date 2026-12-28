@@ -83,6 +83,7 @@ export function QueueView({
   acceptedThisVisit = false,
   pendingNotice = null,
 }: QueueViewProps) {
+  const [ratingCard, setRatingCard] = useState<string>()
   const bulkList = bulkGroups(answer)
   const bulkCount = bulkList.reduce((sum, group) => sum + group.cards.length, 0)
   const individualList = individualCards(answer)
@@ -149,7 +150,7 @@ export function QueueView({
           <ProtoIcon id="logo" />
           TinSnips
         </div>
-        <a className="mint" href={answer.sample ? '?scope=isolated&quality' : '?quality'}>Snip quality</a>
+        <a className="mint quality-link" href={answer.sample ? '?scope=isolated&quality' : '?quality'}>Snip quality</a>
       </header>
       {feedbackQueue && <VoiceInbox queue={feedbackQueue} />}
       <h1>Review queue</h1>
@@ -233,6 +234,7 @@ export function QueueView({
                     <>
                       {group.cards.map(card => {
                         const ticked = ticks[card.id] !== false
+                        const ratingOpen = ratingCard === card.id
                         return (
                           <div className="row" key={card.id}>
                             <button
@@ -249,7 +251,12 @@ export function QueueView({
                             </button>
                             <div className="grow">
                               <div className="title">{card.line}</div>
-                              <div className="meta">{card.id}</div>
+                              <div className="meta">{card.id}
+                                {feedbackQueue && <button type="button" className="rate-summary" aria-expanded={ratingOpen}
+                                  aria-label={'Rate summary ' + card.id} onClick={() => setRatingCard(ratingOpen ? undefined : card.id)}>
+                                  {ratingOpen ? 'Hide rating' : 'Rate'}
+                                </button>}
+                              </div>
                             </div>
                             <button
                               type="button"
@@ -259,6 +266,7 @@ export function QueueView({
                               <ProtoIcon id="film" />
                               Make Snip
                             </button>
+                            {ratingOpen && <Feedback subject={{ type: 'summary', version: displayedVersion(card, card.line) }} />}
                           </div>
                         )
                       })}

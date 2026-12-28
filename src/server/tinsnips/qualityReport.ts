@@ -31,8 +31,8 @@ export function proposal({ versions }: ReturnType<typeof qualityRows>, days: num
       group.count++
       if (a?.eligible && !a.omissions.length && group.examples.length < 3) {
         const output = a.payload.final
-        const example = typeof output === 'string' ? output : JSON.stringify(output)
-        if (example) group.examples.push(example.slice(0, 360))
+        const example = (typeof output === 'string' ? output : JSON.stringify(output))?.slice(0, 360)
+        if (example && !group.examples.includes(example)) group.examples.push(example)
       }
       groups.set(key, group)
     }
