@@ -70,7 +70,11 @@ export function ExecutiveRoute() {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ revision: projected.report.registryRevision, changes: [change] }),
-      })
+      }).catch(() => undefined)
+      if (!response || response.status === 408 || response.status >= 500) {
+        unavailable('Report unavailable. Retry to check the reporting map.')
+        return
+      }
       if (response.status === 403 || response.status === 401) {
         unavailable('Access to this report is unavailable.')
         return

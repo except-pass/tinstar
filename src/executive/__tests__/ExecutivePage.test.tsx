@@ -189,20 +189,20 @@ it('reports mapping exceptions and keeps conflicted or closed epics read-only', 
   expect(screen.queryByRole('combobox')).toBeNull()
 })
 
-it('blocks Present during unmapping and retries only the applied scope without restoring the old printout', async () => {
+it.each(['PATCH', 'reload'])('blocks Present and retries the applied scope after losing the %s response to an unmap', async lost => {
   const pottery = fixture.initiatives[1]!
   const before = { ...report, initiatives: [group, pottery] }
   const reply = (data: unknown) => Response.json({ ok: true, data })
-  let commit!: (response: Response) => void
+  let acknowledge!: (response: Response) => void
   let disconnect!: (error: Error) => void
-  const patch = new Promise<Response>(resolve => { commit = resolve })
-  const reload = new Promise<Response>((_, reject) => { disconnect = reject })
+  const patch = new Promise<Response>((resolve, reject) => { acknowledge = resolve; disconnect = reject })
   const request = vi.fn().mockResolvedValueOnce(reply({ report: before }))
     .mockResolvedValueOnce(reply({ catalog: before.initiatives, views: [] }))
     .mockResolvedValueOnce(reply({ report: before }))
     .mockResolvedValueOnce(reply(before.initiatives))
-    .mockReturnValueOnce(patch).mockReturnValueOnce(reload)
-    .mockResolvedValueOnce(reply({ report }))
+    .mockReturnValueOnce(patch)
+  if (lost === 'reload') request.mockImplementationOnce(() => new Promise<Response>((_, reject) => { disconnect = reject }))
+  request.mockResolvedValueOnce(reply({ report }))
   vi.stubGlobal('fetch', request)
   render(<ExecutiveRoute />)
   fireEvent.click(await screen.findByRole('button', { name: 'Choose initiatives' }))
@@ -222,12 +222,16 @@ it('blocks Present during unmapping and retries only the applied scope without r
   expect(screen.getByText('Updating report…')).toBeVisible()
   click('Present')
   expect(screen.queryByText('Exit presentation')).toBeNull()
-  commit(reply({ report: before }))
-  await screen.findByText(/Reloading the selected view/)
-  expect(button('Present')).toBeDisabled()
-  expect(screen.queryByText(/Pottery/)).toBeNull()
+  expect(JSON.parse(request.mock.calls[4]![1].body).changes).toEqual([{ op: 'unmap', epicId: '9010' }])
+  if (lost === 'reload') {
+    acknowledge(reply({ report }))
+    await screen.findByText(/Reloading the selected view/)
+    expect(button('Present')).toBeDisabled()
+    expect(screen.queryByText(/Pottery/)).toBeNull()
+  }
   disconnect(new Error('Offline'))
-  await screen.findByText(/Report unavailable. Try refreshing/)
+  await screen.findByText(/Report unavailable\. (Retry|Try refreshing)/)
+  expect(button('Retry')).toBeEnabled()
   expect(screen.queryByText(/Pottery/)).toBeNull()
   expect(screen.queryByText('Present')).toBeNull()
   expect(screen.queryByRole('button', { name: 'Print report' })).toBeNull()
@@ -238,7 +242,8 @@ it('blocks Present during unmapping and retries only the applied scope without r
   fireEvent.click(await screen.findByRole('button', { name: 'Present' }))
   const applied = JSON.parse(request.mock.calls[2]![1].body)
   expect(applied).toMatchObject({ action: 'project', scope: { trend: false } })
-  for (const index of [5, 6]) expect(JSON.parse(request.mock.calls[index]![1].body)).toEqual({ ...applied, refresh: true })
+  expect(request).toHaveBeenCalledTimes(lost === 'reload' ? 7 : 6)
+  for (const call of request.mock.calls.slice(5)) expect(JSON.parse(call[1].body)).toEqual({ ...applied, refresh: true })
   expect(button(/Orchard 3 epics/)).toBeVisible()
   expect(screen.queryByText(/Pottery/)).toBeNull()
   fireEvent(window, new Event('beforeprint'))
