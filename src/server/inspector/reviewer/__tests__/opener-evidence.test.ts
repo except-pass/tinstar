@@ -6479,7 +6479,7 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     'Unknown JSON field: attempt failed',
   ])('propagates unrelated GitHub errors without retrying: %s', async message => {
     const error = new Error(message)
-    const calls: string[] = []
+    const calls: (string | undefined)[] = []
     const execCmd = async (_file: string, args: string[]) => {
       if (args[0] === 'run') calls.push(args[1])
       throw error
