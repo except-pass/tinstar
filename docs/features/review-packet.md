@@ -140,8 +140,8 @@ After reading a finished card and opening its proof, follow the
 and link it to the placement. Then send one JSON request
 to `POST /api/tinsnips/place` from loopback or Tailscale. Use the
 [private MCP installation bearer](reconciliation-mcp.md#start-and-connect).
-The optional `X-Tinstar-Caller` header labels the log entry. Placement
-does not accept the card or authorize owner actions.
+The optional `X-Tinstar-Caller` header labels the log entry. Placing a card
+does not accept it or give the caller permission to act as the owner.
 
 Use the card’s Jira key as `card_key`, the time you read it as `read_at`
 and the intended status after acceptance as `destination`. Choose `place`
@@ -281,16 +281,15 @@ server answers. If the server refuses the login, TinSnips clears the cached
 queue but keeps pending and failed Accepts in the browser.
 Expand **more** to see when the card was last read. The server checks the
 review again before saving a decision and refuses decisions on superseded
-versions. For cards placed by an agent, see [Agent placement](#agent-placement).
+versions.
 
 Live actions default to off. To enable owner decisions, set `tinsnips.liveActions`
-to `true` and list
-devices that may only read in `tinsnips.no_write_hosts`. An empty host list
-or a failed `tailscale whois` lookup blocks owner writes.
-The owner can decide only on the version saved by the current placement
-while the card remains Ready for Review. Removing a placement revokes
-permission immediately. Cards whose
-title starts with `TEST CARD` stay hidden until placed.
+to `true` and list read-only devices in `tinsnips.no_write_hosts`. An empty
+host list or a failed `tailscale whois` lookup blocks owner writes.
+Only cards with a current [agent placement](#agent-placement) allow live
+decisions. TinSnips ignores the old `tinsnips.live_action_cards` setting.
+Cards whose titles start with `TEST CARD` appear in the live queue only
+while placed.
 
 For a separate test copy, run `npm run tinsnips` with a built client and a
 separate `TINSTAR_CONFIG_HOME`. The pilot listens on loopback port 8454 by
