@@ -16,22 +16,23 @@ function page(result: ViewResult, previous?: Selection): Page {
 }
 
 export function ExecutiveRoute() {
-  const [active, setActive] = useState<Page>()
+  const [active, setActive] = useState<Page | Pick<Page, 'selection'>>()
   const [catalog, setCatalog] = useState<ViewCatalog>()
   const [presenting, setPresenting] = useState(false)
-  const [readMode, setReadMode] = useState<'initial' | 'refresh' | 'idle'>('initial')
+  const [readMode, setReadMode] = useState<'initial' | 'refresh' | 'writing' | 'idle'>('initial')
   const loading = readMode !== 'idle'
+  const projected = active && 'report' in active ? active : undefined
   const [error, setError] = useState('')
 
   function unavailable(message: string) {
-    setActive(undefined)
+    setActive(current => current && { selection: current.selection })
     setCatalog(undefined)
     setPresenting(false)
     setError(message)
   }
 
   useEffect(() => {
-    if (readMode === 'idle') return
+    if (readMode === 'idle' || readMode === 'writing') return
     const controller = new AbortController()
     async function read() {
       try {
@@ -43,7 +44,7 @@ export function ExecutiveRoute() {
       } catch (error) {
         if (controller.signal.aborted) return
         if (error instanceof ViewError) unavailable(error.message)
-        else if (active) setActive({ ...active, report: { ...active.report, stale: true } })
+        else if (projected) setActive({ ...projected, report: { ...projected.report, stale: true } })
         else setError('Report unavailable. Try refreshing.')
       } finally {
         if (!controller.signal.aborted) setReadMode('idle')
@@ -51,7 +52,7 @@ export function ExecutiveRoute() {
     }
     void read()
     return () => controller.abort()
-  }, [readMode, active])
+  }, [readMode, active, projected])
 
   async function inventory() {
     try { setError(''); setCatalog(await request<ViewCatalog>({ action: 'catalog' })) }
@@ -62,41 +63,47 @@ export function ExecutiveRoute() {
   }
 
   async function write(change: RegistryChange) {
-    if (!active) return
-    const response = await apiFetch('/api/executive-report/registry', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ revision: active.report.registryRevision, changes: [change] }),
-    })
-    if (response.status === 403 || response.status === 401) {
-      unavailable('Access to this report is unavailable.')
-      return
+    if (!projected || loading || presenting) return
+    setReadMode('writing')
+    try {
+      const response = await apiFetch('/api/executive-report/registry', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ revision: projected.report.registryRevision, changes: [change] }),
+      })
+      if (response.status === 403 || response.status === 401) {
+        unavailable('Access to this report is unavailable.')
+        return
+      }
+      if (response.status === 409) throw new Error('The reporting map changed. Refresh and try again.')
+      if (!response.ok) throw new Error('Could not save the reporting map.')
+      setActive({ selection: projected.selection })
+      setCatalog(undefined)
+      setReadMode('refresh')
+    } finally {
+      setReadMode(mode => mode === 'writing' ? 'idle' : mode)
     }
-    if (response.status === 409) throw new Error('The reporting map changed. Refresh and try again.')
-    if (!response.ok) throw new Error('Could not save the reporting map.')
-    // The registry response has owner-wide data. Re-resolve the saved selection before rendering.
-    setReadMode('refresh')
-    await inventory()
   }
 
-  if (!active) return <main className="executive">
+  if (!projected) return <main className="executive">
     <div className="ex-wrap">
       <a href="?">Overview</a>
       <h1>Executive overview</h1>
-      <p role="status">{loading ? 'Reading report…' : error}</p>
-      {!loading && <button onClick={() => setReadMode('refresh')}>Retry</button>}
+      <p role="status">{loading ? active ? 'Report unavailable. Reloading the selected view…' : 'Reading report…' : error}</p>
+      {(!loading || active) && <button disabled={loading} onClick={() => setReadMode('refresh')}>Retry</button>}
+      {loading && active && <button disabled title="Reloading the selected view">Present</button>}
       {!loading && new URL(location.href).searchParams.has('audience') && <p>
         <a href="?view=executive">Open the Executive view</a>
       </p>}
     </div>
   </main>
 
-  const { report, selection, unavailable: missing } = active
+  const { report, selection, unavailable: missing } = projected
   return <ExecutivePage report={error ? { ...report, warnings: [...report.warnings, error] } : report} scope={selection.scope} catalog={catalog}
     presenting={presenting} onPrint={report.initiatives.length ? () => window.print() : undefined}
     controls={<ViewControls refreshing={loading} report={report} selection={selection} unavailable={missing} onUnavailable={unavailable}
       onScope={(report, _scope, selection, unavailable) => setActive({ report, selection, unavailable })}
       onPresent={setPresenting} />}
-    onOpenInventory={() => { setCatalog(undefined); void inventory() }} onRegistryChange={report.ungrouped && catalog && !loading ? write : undefined}
+    onOpenInventory={() => { setCatalog(undefined); void inventory() }} onRegistryChange={report.ungrouped && catalog && (!loading || readMode === 'writing') ? write : undefined}
     onRefresh={loading ? undefined : () => setReadMode('refresh')} />
 }

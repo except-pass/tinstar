@@ -148,6 +148,7 @@ export function ViewControls({ report, selection, unavailable, refreshing, onSco
         try { await navigator.clipboard.writeText(bookmark(savedId).href); setNotice('Private link copied.') }
         catch { setNotice('Copy the private link from the address bar.') }
       }}>Copy private link</button>}
+      {refreshing && <span role="status">Updating report…</span>}
       <button className="ev-primary" disabled={busy || refreshing || !snapshot.initiatives.length} onClick={enter}><SymbolIcon icon="present" size={18}/>Present</button>
     </>}
     <Summary report={snapshot} scope={current.scope}/>
