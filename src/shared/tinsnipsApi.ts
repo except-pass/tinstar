@@ -698,11 +698,11 @@ export const tinsnipsPlaceRequestSchema = z.object({
     if (!val.topic) ctx.addIssue({ code: 'custom', path: ['topic'], message: 'topic is required for bulk.' })
     if (!val.line) ctx.addIssue({ code: 'custom', path: ['line'], message: 'line is required for bulk.' })
     else {
-      if (val.line.length > 250) {
-        ctx.addIssue({ code: 'custom', path: ['line'], message: 'line must be at most 250 characters.' })
+      if (val.line.length > 400) {
+        ctx.addIssue({ code: 'custom', path: ['line'], message: 'line must be at most 400 characters.' })
       }
-      if (val.line.replace(/\s+/g, ' ').trim().split(' ').filter(Boolean).length > 30) {
-        ctx.addIssue({ code: 'custom', path: ['line'], message: 'line must be at most 30 words.' })
+      if (val.line.replace(/\s+/g, ' ').trim().split(' ').filter(Boolean).length > 45) {
+        ctx.addIssue({ code: 'custom', path: ['line'], message: 'line must be at most 45 words.' })
       }
     }
   } else {
