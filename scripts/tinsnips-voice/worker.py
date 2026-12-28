@@ -20,10 +20,9 @@ def verify():
             raise SystemExit("Unexpected speech model checksum")
 
 
-def transcribe(job):
+def decode(job):
     import av
     import numpy as np
-    from faster_whisper import WhisperModel
 
     # WebM often has no duration header. Bound decoded samples before inference.
     samples = np.empty(300 * 16000, dtype=np.float32)
@@ -38,15 +37,43 @@ def transcribe(job):
                 length += count
             if length == len(samples):
                 break
+    return samples[:length]
+
+
+def transcribe(samples):
+    from faster_whisper import WhisperModel
+
     model = WhisperModel(str(MODEL), device="cpu", compute_type="int8",
                          cpu_threads=4, local_files_only=True)
     # Suppress hallucinations in pauses, including completely silent recordings.
-    segments, info = model.transcribe(samples[:length], vad_filter=True,
+    segments, info = model.transcribe(samples, vad_filter=True,
                                       condition_on_previous_text=False)
-    text = "".join(s.text for s in segments).strip() if info.duration_after_vad else ""
+    return "".join(s.text for s in segments).strip() if info.duration_after_vad else ""
+
+
+def publish(job, text):
     (job / "partial").write_text(text, encoding="utf8")
     (job / "partial").replace(job / "ready")
     (job / "audio").unlink(missing_ok=True)
+
+
+# Only fixed stage codes cross the process boundary. Decoder diagnostics and
+# exception messages can contain private input and must stay out of the journal.
+FAILURES = {10: "model verification", 11: "audio decoding", 12: "inference", 13: "saving draft"}
+
+
+def run_job(job):
+    stage = 10
+    try:
+        verify()
+        stage = 11
+        samples = decode(job)
+        stage = 12
+        text = transcribe(samples)
+        stage = 13
+        publish(job, text)
+    except (Exception, SystemExit):
+        sys.exit(stage)
 
 
 def serve():
@@ -70,15 +97,19 @@ def serve():
             elif child is None and (job / "audio").exists() and not (job / "failed").exists():
                 current = job
                 child = subprocess.Popen([sys.executable, __file__, str(job)],
-                                         stderr=subprocess.DEVNULL)
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 started = time.monotonic()
         if child:
-            if not (current / "audio").exists() or time.monotonic() - started > 900:
+            timed_out = time.monotonic() - started > 900
+            if not (current / "audio").exists() or timed_out:
                 child.kill()
             if child.poll() is not None:
                 if child.returncode and (current / "audio").exists():
                     try:
                         (current / "failed").touch()
+                        code = child.returncode
+                        reason = FAILURES.get(code, f"signal {-code}" if code < 0 else f"exit {code}")
+                        print("Transcription failed:", "timeout" if timed_out else reason, file=sys.stderr)
                     except FileNotFoundError:
                         pass  # Cancelled concurrently.
                 child = None
@@ -87,8 +118,9 @@ def serve():
 
 if __name__ == "__main__":
     os.umask(0o077)
-    verify()
-    if len(sys.argv) == 1:
-        serve()
-    elif sys.argv[1] != "--verify":
-        transcribe(Path(sys.argv[1]))
+    if len(sys.argv) > 1 and sys.argv[1] != "--verify":
+        run_job(Path(sys.argv[1]))
+    else:
+        verify()
+        if len(sys.argv) == 1:
+            serve()

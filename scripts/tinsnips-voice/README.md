@@ -2,6 +2,8 @@
 
 On the review server, run `scripts/tinsnips-voice/install.sh` as the server account with the same config directory environment. Use Linux x86-64 with a user systemd manager, Python 3.12 with venv, and curl. The installer downloads the pinned wheels and model and starts the user service. Reload the review page after installation. No new listener is needed.
 
+Enable lingering for the server account with `loginctl enable-linger "$USER"` while signed in as that account. This lets the worker start at boot and continue after logout.
+
 Check `systemctl --user status tinsnips-voice.service`. For maintenance, stop or restart that unit. Queued recordings survive a restart. To remove the service, weights, uncollected drafts and recordings, run `scripts/tinsnips-voice/remove.sh` as the same account. This leaves confirmed feedback in the review database.
 
 Only the page's authenticated owner can upload or collect a job. The page keeps unsent audio in IndexedDB, drops it after upload acknowledgement, and stores a returned draft there before acknowledging receipt. An inactive browser cannot run cleanup code. Expired audio is discarded on resume before any retry. The server and worker independently expire recordings after one day and check again at startup. Finished audio is removed immediately. Only explicitly confirmed text enters the feedback history.
