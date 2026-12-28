@@ -103,7 +103,7 @@ export function DetailView({
   soundMuted = false,
   onSoundChange,
 }: DetailViewProps) {
-  const stalePreparedClip = Boolean(card.stale && card.chapters.some(ch => ch.id === 'prepared' || sameOriginMediaUrl(ch.clipSrc)?.includes('/prepared')))
+  const stalePreparedClip = Boolean(card.stale && card.chapters.some(ch => ch.id === 'prepared'))
   const actionsEnabled = enabled && !stalePreparedClip
   const showStillPreparing = gathering && !fromTopic && !card.stale && !card.fallbackLine && card.snipState !== 'fallback'
   const showArea = card.area && card.area !== 'Not recorded' &&
@@ -130,6 +130,7 @@ export function DetailView({
   const [recording, setRecording] = useState(restore?.recording ?? null)
   const [picture, setPicture] = useState(0)
   const [paused, setPaused] = useState(true)
+  const [videoSize, setVideoSize] = useState<{ src: string; width: number; height: number } | null>(null)
   const [moreOpen, setMoreOpen] = useState(Boolean(place?.parts?.[0]))
   const heading = topicLine?.trim() || card.line?.trim() || card.preparedTitle?.trim() || card.title
   const activeChapter = card.chapters.find(chapter => chapter.id === chapterId)
@@ -191,7 +192,7 @@ export function DetailView({
   const caption = activeChapter?.captions.find(atTime)?.text
   const cue = !silent ? activeChapter?.narrationCues.find(atTime)?.text : null
   const inChapter = activeChapter && containsTime(activeChapter, timeS)
-  const preparedClip = activeChapter?.id === 'prepared' || Boolean(clipSrc?.includes('/prepared'))
+  const preparedClip = activeChapter?.id === 'prepared'
   const spoken = recording || (!inChapter && activeChapter)
     ? null : cue ?? caption ?? silent?.reason ?? (preparedClip ? null : activeChapter?.decisiveMoment ?? card.media.caption)
   const subtitle = player === 'blocked' ? 'Press Play to listen.' : spoken
@@ -232,14 +233,17 @@ export function DetailView({
     : pictures.length > 1 && card.media.kind === 'image' ? 'Picture' : card.media.label
   const shot = still ?? leadPictures[picture] ?? leadPictures[0]
   const shotSrc = sameOriginMediaUrl(shot?.src ?? null)
+  const measuredSize = preparedClip && !recording && videoSize?.src === mediaSrc ? videoSize : null
   const sizedSource = [
     playback === 'clip' ? activeChapter : null,
     still,
     card.media,
+    measuredSize,
   ].find(item => Boolean(item?.width && item.width > 0 && item.height && item.height > 0))
   const videoAspectRatio = sizedSource?.width && sizedSource?.height
     ? `${sizedSource.width} / ${sizedSource.height}`
     : '16 / 10'
+  const tallClip = Boolean(preparedClip && !recording && sizedSource?.width && sizedSource?.height && sizedSource.height > sizedSource.width)
   const hasVisual = mediaSrc || shotSrc || formatBlocks.some(block =>
     block.format !== 'measurement' && block.format !== 'sequence')
   const missing = 'No recording or picture on this card.'
@@ -482,6 +486,7 @@ export function DetailView({
                         setFailure({ src: mediaSrc, reason: card.media.sourceNote ?? reason })
                       }}
                       ref={videoRef}
+                      className={tallClip ? 'tall' : undefined}
                       style={{ aspectRatio: videoAspectRatio }}
                       playsInline
                       controls={player !== 'initial'}
@@ -490,6 +495,12 @@ export function DetailView({
                       src={mediaSrc}
                       poster={playback === 'clip' ? sameOriginMediaUrl(activeChapter?.poster ?? null) ?? undefined : undefined}
                       aria-label={card.media.label}
+                      onLoadedMetadata={event => {
+                        const { videoWidth, videoHeight } = event.currentTarget
+                        if (preparedClip && !recording && mediaSrc && videoWidth > 0 && videoHeight > 0) {
+                          setVideoSize(videoHeight > videoWidth ? { src: mediaSrc, width: videoWidth, height: videoHeight } : null)
+                        }
+                      }}
                       onTimeUpdate={event => sync(event.currentTarget.currentTime)}
                       onPlay={() => {
                         setPaused(false)

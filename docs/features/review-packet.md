@@ -151,9 +151,12 @@ defines the accepted values, required fields and text limits.
 - For `bulk`, group easy cards under a shared `topic` and give each a short
   `line`. Use Individual if there is any doubt.
 
-The server checks that the card is still in review and readable. A blocking
-hold keeps it out of the queue. If the text, comments, files or review cycle
-change, read the card and proof again before placing the new version.
+The server checks readability, review status and holds before saving a
+placement. A hold blocks placement and the server returns the reason.
+The owner reviews the saved version. Later holds, comments and attachments
+leave that version and its clip unchanged and do not block acceptance.
+The placement ends when the owner decides, the agent removes it or the card
+leaves Ready for Review. Read the card and proof again before placing a new version.
 A new placement supersedes earlier skips and clip requests. To remove a
 placement, send only `card_key` and `"place": "off"` to the same endpoint.
 
@@ -253,6 +256,10 @@ JPEG poster. Set `result_at` to the current verdict's `logged_at`. An optional
 `title` of up to 80 characters supplies a fallback heading when there is no
 summary line. The original title remains under **more**. Longer titles are ignored.
 
+A current prepared clip plays even when none of the card’s attachments
+are current. On phones, portrait clips use their own aspect ratio and
+have more vertical space than landscape clips.
+
 Maintainers can read held cards and evidence gaps at
 `GET /api/tinsnips/follow-ups`. Use `GET /api/tinsnips/clips/usage` for the
 daily clip allowance and measured and estimated token totals. The optional
@@ -262,7 +269,8 @@ authentication and the `X-Tinstar-UI: 1` header.
 Use a private device. The page can show its last saved queue before the
 server answers and clears local review data if the server refuses the login.
 Expand **more** to see when the card was last read. The server checks the
-card again before saving a decision and refuses it if the card changed.
+review again before saving a decision and refuses decisions on superseded
+versions. For cards placed by an agent, see [Agent placement](#agent-placement).
 
 Live actions default to off. To enable owner decisions, set `tinsnips.liveActions`
 to `true`, list permitted Jira keys in `tinsnips.live_action_cards` and list

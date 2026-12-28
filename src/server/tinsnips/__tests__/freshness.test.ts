@@ -21,7 +21,7 @@ async function setup() {
     blocker: null, decision_questions: [], description: '## Acceptance criteria\n- AC-01: Display the timer' }
   const comments = [{ id: '1', body: 'PASS AC-01 Build: abc1234. All rows.', created_at: at }]
   const record = { card, comments, implementation_contract: { outcome: 'available', manifest: { version: '1', hash: 'contract' } } }
-  const remote = { attachmentsFail: false, reads: 0, pages: null as null | ((offset: number) => string[]), total: 1 }
+  const remote = { attachmentsFail: false, packetReads: 0, pages: null as null | ((offset: number) => string[]), total: 1 }
   const rpc = (data: unknown) => Response.json({ result: { content: [{ text: JSON.stringify(data) }] } })
   vi.stubGlobal('fetch', async (address: string | URL, init: RequestInit) => {
     if (new URL(address).pathname.endsWith('/attachments'))
@@ -34,7 +34,7 @@ async function setup() {
         coverage: { intentions: { status: 'fresh', coverage: 'complete' } },
         records: ids.map(id => ({ card: { id, source: { last_edited_time: card.updated_at, source: { displayKey: 'DEMO-' + id } } } })) })
     }
-    remote.reads++
+    if (params.name === 'get_work' && params.arguments.details === true) remote.packetReads++
     const id = params.arguments.card_id
     return rpc({ ...record, card: { ...card, id, key: 'DEMO-' + id } })
   })
@@ -158,7 +158,7 @@ it('reads a card again after its attachments could not be read', async () => {
   remote.attachmentsFail = false
   expect((await queue()).cards[0]).toMatchObject({ verdict_currency: 'current', bucket: 'recommended' })
   expect((await queue()).cards[0]?.bucket).toBe('recommended')
-  expect(remote.reads).toBe(2)
+  expect(remote.packetReads).toBe(2)
 })
 
 it('follows a blocker on another card although this card was not edited', async () => {

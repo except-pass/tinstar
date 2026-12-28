@@ -190,7 +190,7 @@ export const isCardReadComplete = (packet: ReviewPacket | null | undefined, hold
   Boolean(packet && cardReadComplete(packet) && hold?.kind !== 'unreadable')
 
 /** Jira names no web address and no blocker state when it refused the facts. */
-const readComplete = (packet: ReviewPacket, hold: TinsnipsHold | null, facts: CardFacts | null, source: CardSource) =>
+export const readComplete = (packet: ReviewPacket, hold: TinsnipsHold | null, facts: CardFacts | null, source: CardSource) =>
   isCardReadComplete(packet, hold) && (!source.jiraTarget || !source.readFacts
     || Boolean(facts?.card_url) || facts?.has_blocker !== undefined)
 

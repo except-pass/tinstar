@@ -5,7 +5,8 @@ import { dirname, join } from 'node:path'
 import type { DatabaseSync as SqliteDatabase } from 'node:sqlite'
 import { getConfigRoot } from '../configRoot'
 import type { EvidenceRequest, ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
-import type { TinsnipsFollowUpItem, TinsnipsFollowUpKind, TinsnipsReviewRun, TinsnipsChapter, TinsnipsOperationAnswer, TinsnipsSkipRequest, TinsnipsSnipAnswer, TinsnipsSnipState } from '../../shared/tinsnipsApi'
+import type { CardFacts } from './source'
+import type { TinsnipsMediaDescriptor, TinsnipsFollowUpItem, TinsnipsFollowUpKind, TinsnipsReviewRun, TinsnipsChapter, TinsnipsOperationAnswer, TinsnipsSkipRequest, TinsnipsSnipAnswer, TinsnipsSnipState } from '../../shared/tinsnipsApi'
 import { secondLookPassed, type BulkRuleClassification } from './bulkRule'
 import type { SecondLookResult } from './secondLook'
 import { rewriteVerdictAttachmentLinksJson } from './verdictMedia'
@@ -79,6 +80,12 @@ export interface AiUsageRow {
   recorded_at: string
 }
 
+interface PlacementSnapshot {
+  packet: ReviewPacket
+  facts: CardFacts
+  media: TinsnipsMediaDescriptor[]
+}
+
 export interface IntakeVerdictRecord {
   version_key: string
   card_key: string
@@ -94,6 +101,7 @@ export interface IntakeVerdictRecord {
   inspector_tokens: { input: number; output: number; cached?: number; total: number } | null
   verdict: ReviewerVerdictRef
   second_look: SecondLookResult | null
+  snapshot: PlacementSnapshot | null
 }
 
 export function commentsMarksHash(packet: ReviewPacket): string {
@@ -268,7 +276,8 @@ export class TinsnipsStore {
         second_look_logged_at TEXT,
         second_look_model TEXT,
         second_look_tokens_json TEXT,
-        second_look_json TEXT
+        second_look_json TEXT,
+        packet_json TEXT
       );
       CREATE INDEX IF NOT EXISTS intake_verdicts_card ON intake_verdicts (card_key, logged_at);
       CREATE TABLE IF NOT EXISTS intake_seen (
@@ -328,6 +337,8 @@ export class TinsnipsStore {
     if (!jobCols.includes('quota_pauses')) this.db.exec(`ALTER TABLE intake_jobs ADD COLUMN quota_pauses INTEGER NOT NULL DEFAULT 0;`)
     if (!jobCols.includes('follow_up_day')) this.db.exec(`ALTER TABLE intake_jobs ADD COLUMN follow_up_day TEXT;`)
     if (!jobCols.includes('priority')) this.db.exec(`ALTER TABLE intake_jobs ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;`)
+    const verdictCols = (this.db.prepare(`PRAGMA table_info(intake_verdicts)`).all() as Array<{ name: string }>).map(c => c.name)
+    if (!verdictCols.includes('packet_json')) this.db.exec(`ALTER TABLE intake_verdicts ADD COLUMN packet_json TEXT;`)
     const clipCols = (this.db.prepare(`PRAGMA table_info(clip_jobs)`).all() as Array<{ name: string }>).map(c => c.name)
     if (!clipCols.includes('quota_pauses')) this.db.exec(`ALTER TABLE clip_jobs ADD COLUMN quota_pauses INTEGER NOT NULL DEFAULT 0;`)
     if (!clipCols.includes('next_retry_at')) this.db.exec(`ALTER TABLE clip_jobs ADD COLUMN next_retry_at TEXT;`)
@@ -599,6 +610,7 @@ export class TinsnipsStore {
   completeIntakeResult(input: {
     versionKey: string
     packet: ReviewPacket
+    presentation?: Pick<PlacementSnapshot, 'facts' | 'media'>
     verdict: ReviewerVerdictRef
     secondLook: SecondLookResult | null
     inspectorTokens: { input: number; output: number; cached?: number; total: number } | null
@@ -623,8 +635,8 @@ export class TinsnipsStore {
       INSERT INTO intake_verdicts (
         version_key, card_key, review_cycle_id, packet_version, text_version, comments_hash,
         logged_at, model, topic, line, card_kind, inspector_tokens_json, verdict_json,
-        second_look_logged_at, second_look_model, second_look_tokens_json, second_look_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        second_look_logged_at, second_look_model, second_look_tokens_json, second_look_json, packet_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(version_key) DO UPDATE SET
         logged_at = excluded.logged_at,
         model = excluded.model,
@@ -636,7 +648,8 @@ export class TinsnipsStore {
         second_look_logged_at = excluded.second_look_logged_at,
         second_look_model = excluded.second_look_model,
         second_look_tokens_json = excluded.second_look_tokens_json,
-        second_look_json = excluded.second_look_json
+        second_look_json = excluded.second_look_json,
+        packet_json = excluded.packet_json
     `).run(
       input.versionKey,
       input.packet.card_key,
@@ -655,6 +668,7 @@ export class TinsnipsStore {
       input.secondLook?.model ?? null,
       slTokens ? JSON.stringify(slTokens) : null,
       input.secondLook ? JSON.stringify(input.secondLook) : null,
+      input.presentation ? JSON.stringify({ packet: input.packet, ...input.presentation }) : null,
     )
     this.saveVerdict(input.packet.card_key, input.verdict)
     if (input.followUp) {
@@ -688,6 +702,7 @@ export class TinsnipsStore {
     inspector_tokens_json: string | null
     verdict_json: string
     second_look_json: string | null
+    packet_json?: string | null
   }): IntakeVerdictRecord {
     return {
       version_key: row.version_key,
@@ -704,6 +719,7 @@ export class TinsnipsStore {
       inspector_tokens: row.inspector_tokens_json ? JSON.parse(row.inspector_tokens_json) : null,
       verdict: JSON.parse(rewriteVerdictAttachmentLinksJson(row.card_key, row.verdict_json)) as ReviewerVerdictRef,
       second_look: row.second_look_json ? JSON.parse(row.second_look_json) as SecondLookResult : null,
+      snapshot: row.packet_json ? JSON.parse(row.packet_json) as PlacementSnapshot : null,
     }
   }
 
@@ -717,6 +733,11 @@ export class TinsnipsStore {
       SELECT * FROM intake_verdicts WHERE card_key = ? ORDER BY logged_at DESC, rowid DESC LIMIT 1
     `).get(cardKey) as Parameters<TinsnipsStore['parseIntakeVerdictRow']>[0] | undefined
     return row ? this.parseIntakeVerdictRow(row) : null
+  }
+
+  placement(cardKey: string) {
+    const record = this.latestIntakeVerdictForCard(cardKey)
+    return record?.snapshot && hasPlacement(record.verdict) ? { ...record.snapshot, logged_at: record.logged_at } : null
   }
 
   pendingRemarkVersions(): Set<string> {

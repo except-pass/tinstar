@@ -8,6 +8,7 @@ import { readFile } from 'node:fs/promises'
 import type { ReviewPacket } from '../../shared/reviewPacket'
 import type { TinsnipsHold, TinsnipsMediaDescriptor } from '../../shared/tinsnipsApi'
 import { buildRelation, sourceBuild } from './chapters/plan'
+import { TinsnipsNotFoundError } from './errors'
 import { holdFromCard, holdFromText } from './hold'
 import { InspectorReader, parseContractReadback, type InspectorCardTarget, type InspectorContractReader } from '../inspector/reader'
 import { JiraWriteError } from '../reconciliation/jira'
@@ -190,6 +191,9 @@ export class JiraCardSource implements CardSource {
   }
 
   async resolveCard(cardKey: string): Promise<InspectorCardTarget | null> {
+    if (this.testCardKeys && !(await this.testCardKeys()).includes(cardKey)) {
+      throw new TinsnipsNotFoundError(`Card ${cardKey} is not in the current queue`)
+    }
     return this.targets.get(cardKey) ?? (await this.listReviewCards()).targets.find(row => row.key === cardKey) ?? null
   }
 
@@ -386,8 +390,14 @@ export class RemoteTinStarSource implements CardSource {
   }
 
   async readHold(target: InspectorCardTarget): Promise<TinsnipsHold | null> {
-    const card = this.copies.get(target.id)?.card
-    if (card?.status !== 'Ready for Review') return { kind: 'other', text: 'Card left review' }
+    const record = await mcpCall(this.remote.address, await this.token(), this.remote.callerName, 'get_work', {
+      card_id: target.id, details: false,
+    })
+    const { card } = record as unknown as RawWorkCardRecord
+    if ((record.outcome && record.outcome !== 'available') || card?.id !== target.id || card.key !== target.key || !card.status) {
+      return { kind: 'unreadable', text: 'Card hold could not be read' }
+    }
+    if (card.status !== 'Ready for Review') return { kind: 'other', text: 'Card left review' }
     return holdFromCard(card)
   }
 

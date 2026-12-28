@@ -43,7 +43,7 @@ Open [TinSnips](docs/features/review-packet.md#private-tinsnips-review) at `/tin
 - **Individual** shows the agent’s note even without a clip. For cards placed here, read **You asked**, **You got**, **You are looking at**, any **Doubt**, then **Accept this?** Expand **more** for evidence. **Accept card** moves on immediately. **Skip** puts the card at the end of Individual. **Send Back** requires a written reason.
 - **Preparing** tracks clip requests. Tap **Make Snip** to take a card out of Bulk and request a narrated clip. The request survives a reload. When the clip is ready, the card moves to Individual.
 
-**Saving** means a decision is still pending, even after the last card. If asked, keep the page open until it saves. For a failed save, use **Retry** beside the card in the queue or **Try again** in the single-card view. If a placed card changed, wait for the agent to review and place it again before deciding.
+**Saving** means a decision is still pending, even after the last card. If asked, keep the page open until it saves. For a failed save, use **Retry** beside the card in the queue or **Try again** in the single-card view.
 
 Use the speech-bubble **Ask** icon on a task, worker, PR, deployment target or receipt to open a blank question, or right-click a supported field or relationship for an editable draft. Review the question, then send. Questions and answers appear in **Discuss**, under **Needs you**, **Waiting** or **History**; opening an item returns to its originating context. The [Ask reference](docs/features/ask.md) covers gestures, semantic targeting, answer return, and the required owner-authenticated setup and outbound puller.
 
