@@ -203,10 +203,12 @@ it('writes Ready for Review only to Jira Review 10078 and reads that status back
   expect(written.properties.Status!.value).toBe('Ready for Review')
   expect(f.seed.fields.status).toEqual({ id: '10078', name: 'Review' })
   expect(transitions()).toHaveLength(1)
+  expect(transitions()[0]!.body).not.toHaveProperty('historyMetadata')
   await f.reader.jira!.patch(id, { Status: { status: { name: 'Ready for Review' } } })
   expect(transitions()).toHaveLength(1)
   f.seed.fields.status = { id: '10079', name: 'Review' }
-  const corrected = await f.reader.jira!.patch(id, { Status: { status: { name: 'Ready for Review' } } })
+  const corrected = await f.reader.jira!.patch(id, { Status: { status: { name: 'Ready for Review' } } }, 'Fixture')
+  expect(transitions()[1]!.body.historyMetadata).toEqual({ type: 'tinstar.caller', extraData: { caller: 'Fixture' } })
   expect(corrected.properties.Status!.value).toBe('Ready for Review')
   expect(f.seed.fields.status).toEqual({ id: '10078', name: 'Review' })
   expect(transitions()).toHaveLength(2)
@@ -225,6 +227,9 @@ it('reports confirmed partial fields and keeps ambiguous writes unknown', async 
   expect(await f.workflow.update({ card_id: id, kind: 'edit', operation_id: 'partial', properties: { Area: 'Product', Attention: 'High' } }, 'Fixture')).toMatchObject({ outcome: 'partially-saved', code: 'readback-mismatch', saved_fields: expect.arrayContaining(['Attention']) })
   f.controls.omitField = ''; f.controls.failTransition = true
   const partial = await f.workflow.update({ card_id: id, kind: 'assign', operation_id: 'transition-rejected', owner: 'Fixture coordinator', status: 'Queued' }, 'Fixture')
+  const moves = f.requests.filter(request => request.method === 'POST' && request.path.endsWith('/transitions'))
+  expect(moves).toHaveLength(1)
+  expect(moves[0]!.body.historyMetadata).toEqual({ type: 'tinstar.caller', extraData: { caller: 'Fixture' } })
   expect(partial).toMatchObject({ outcome: 'partially-saved', saved_fields: expect.arrayContaining(['Owner']), card: { properties: { Status: { value: 'Todo' } } } })
   expect(f.reader.leases!.pendingWrites()).toHaveLength(0)
   f.controls.failTransition = false; f.controls.lostEdit = true

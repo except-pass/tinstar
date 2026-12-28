@@ -373,6 +373,24 @@ async function actorWaitingNotice(config, token, issue, body, items, ownerValue,
   }
 }
 
+async function statusCaller(config, token, issueId, changelog, reads) {
+  let metadata = changelog.historyMetadata
+  if (!has(changelog, 'historyMetadata')) {
+    const id = nativeId(changelog.id)
+    if (!token || !id || !Number.isSafeInteger(Number(id))) return
+    try {
+      const page = await jiraPost(config, token, `issue/${issueId}/changelog/list`,
+        { changelogIds: [Number(id)] }, 'Jira changelog', reads)
+      if (!Array.isArray(page?.histories)) return
+      metadata = page.histories.find(row => nativeId(row?.id) === id)?.historyMetadata
+    } catch {
+      // Attribution is optional. Keep the notice when Jira cannot confirm it.
+      return
+    }
+  }
+  if (metadata?.type === 'tinstar.caller') return metadata.extraData?.caller
+}
+
 async function journalOwnerRoute(config, token, issue, body, deliveryId, observedAt, events, redact, reads) {
   if (!config.ownerRouting) return { events, unrouted: 0, unmappedActors: 0 }
   const items = body.changelog?.items
@@ -394,12 +412,16 @@ async function journalOwnerRoute(config, token, issue, body, deliveryId, observe
     if (issueStatus === undefined && read.status !== undefined) issueStatus = read.status
   }
 
+  const { route, unrouted: entryUnrouted } = resolveOwnerRoute(config.ownerRouting, typeof ownerValue === 'string' ? ownerValue : null)
+  const selfStatus = typeof route === 'string' && config.ownerRouting.selfStatusOwners?.has(ownerValue) &&
+    events.some(entry => entry.event_type === 'ticket.status.changed') &&
+    await statusCaller(config, token, issue.id, body.changelog, reads) === ownerValue
   let unrouted = 0
   const routedEvents = events.map(entry => {
     if (!routable(entry)) return entry
     const selfComment = isSelfAuthoredComment(entry, ownerValue, body.comment?.body)
     if (selfComment && config.suppressSelfComments) return entry
-    const { route, unrouted: entryUnrouted } = resolveOwnerRoute(config.ownerRouting, typeof ownerValue === 'string' ? ownerValue : null)
+    if (selfStatus && entry.event_type === 'ticket.status.changed') return entry
     if (entryUnrouted) unrouted += 1
     let next = entry
     if (entry.event_type === 'ticket.comment.created' && (issueStatus !== undefined || selfComment)) {
@@ -740,26 +762,30 @@ export async function readJiraIssue(config, token, identifier, { includeStatus =
   }
 }
 
+async function jiraPost(config, token, path, payload, errorContext, { signal, request = fetch } = {}) {
+  const url = `${jiraRestBase(config)}/${path}`
+  const response = await request(url, {
+    method: 'POST', redirect: 'error',
+    headers: {
+      Accept: 'application/json', 'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`, 'Accept-Language': 'en', 'X-Force-Accept-Language': 'true',
+    },
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000),
+    body: JSON.stringify(payload),
+  })
+  if (response.status !== 200) {
+    await response.body?.cancel()
+    throw new Error(`${errorContext} unavailable`)
+  }
+  const bytes = await readBounded(response)
+  return bytes && JSON.parse(decoder.decode(bytes))
+}
+
 export async function* searchJiraJql(config, token, { jql, fields, errorContext, signal, request = fetch }) {
-  const url = `${jiraRestBase(config)}/search/jql`
   const cursors = new Set()
   let nextPageToken
   do {
-    const response = await request(url, {
-      method: 'POST', redirect: 'error',
-      headers: {
-        Accept: 'application/json', 'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`, 'Accept-Language': 'en', 'X-Force-Accept-Language': 'true',
-      },
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000),
-      body: JSON.stringify({ jql, fields, maxResults: 100, nextPageToken }),
-    })
-    if (response.status !== 200) {
-      await response.body?.cancel()
-      throw new Error(`${errorContext} unavailable`)
-    }
-    const bytes = await readBounded(response)
-    const body = bytes && JSON.parse(decoder.decode(bytes))
+    const body = await jiraPost(config, token, 'search/jql', { jql, fields, maxResults: 100, nextPageToken }, errorContext, { signal, request })
     if (!Array.isArray(body?.issues)) throw new Error(`Incomplete ${errorContext}`)
     for (const issue of body.issues) {
       if (nativeId(issue.fields?.project?.id) !== config.source.project_id) throw new Error(`Unexpected ${errorContext} project`)

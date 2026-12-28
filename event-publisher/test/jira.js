@@ -762,6 +762,11 @@ test('owner routing supports defaultHome, actor normalization, and config valida
   }))
   const loaded = loadOwnerRouting(path)
   equal(loaded.defaultHome, 'main')
+  equal(loaded.selfStatusOwners, undefined)
+  for (const selfStatusOwners of [['Unknown'], ['Group A', 'Group A'], null, 'Group A']) {
+    await writeFile(path, JSON.stringify({ owners: loaded.owners, enabledHomes: ['alpha'], selfStatusOwners }))
+    throws(() => loadOwnerRouting(path), /selfStatusOwners/)
+  }
   deepEqual({ ...loaded.actors }, { teama: 'alpha', externalagent: 'main' })
   deepEqual(resolveOwnerRoute(loaded, 'Unknown Team'), { route: 'main', unrouted: true })
   deepEqual(resolveOwnerRoute(loaded, 'Individual'), { route: false, unrouted: false })
@@ -882,6 +887,69 @@ test('defaultHome routes unmapped non-blank Owners while preserving unrouted cou
   }
 })
 
+test('only matching opted-in status callers skip Owner delivery, with bounded changelog lookup', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'jira-self-status-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const configPath = join(dir, 'publisher.json')
+  const dbPath = join(dir, 'journal.sqlite')
+  const routingPath = join(dir, 'owner-routing.json')
+  const log = join(dir, 'reads')
+  const preload = await isolatedListener(dir)
+  const own = { type: 'tinstar.caller', extraData: { caller: 'Group A' } }
+  await writeFile(preload, `
+import { appendFileSync } from 'node:fs'
+globalThis.fetch = async (url, options) => {
+  const { changelogIds } = JSON.parse(options.body)
+  appendFileSync(${JSON.stringify(log)}, JSON.stringify(changelogIds) + '\\n')
+  if (!url.endsWith('/rest/api/3/issue/98765/changelog/list') || options.method !== 'POST' ||
+      options.headers.Authorization !== 'Bearer synthetic-token' || !options.signal) throw new Error('Unexpected read')
+  const [id] = changelogIds
+  if (id === 6) return new Response(null, { status: 503 })
+  if (id === 7) throw new DOMException('Slow read', 'TimeoutError')
+  if (id === 8) return Response.json({ histories: [] })
+  return Response.json({ histories: [{ id: String(id), historyMetadata: id === 2 ? ${JSON.stringify(own)} : undefined }] })
+}
+`, { flag: 'a' })
+  await writeFile(routingPath, JSON.stringify({
+    owners: { Desk: 'main', 'Group A': 'alpha', 'Group B': 'beta', Individual: null },
+    enabledHomes: ['alpha', 'beta'], selfStatusOwners: ['Group A', 'Desk'],
+  }))
+  await writeFile(configPath, JSON.stringify({ jira: { ...jira, dependencyNotices: false } }))
+  const publisher = start(t, ['serve', '--config', configPath, '--db', dbPath], {
+    ...process.env, EVENTS_JIRA_WEBHOOK_SECRET: secret, EVENTS_JIRA_READ_TOKEN: 'synthetic-token',
+    TINSTAR_JIRA_OWNER_ROUTING_FILE: routingPath, NODE_OPTIONS: `--import ${JSON.stringify(preload)}`,
+  })
+  const listening = /Jira webhook listening on (http:\/\/127\.0\.0\.1:\d+\/webhooks\/jira)\n/
+  await until(() => listening.test(publisher.logs.stderr), () => publisher.logs.stderr)
+  const url = publisher.logs.stderr.match(listening)[1]
+  async function move(id, historyMetadata, owner = 'Group A', extra = []) {
+    const payload = webhookEvent('jira:issue_updated', {
+      issue: { ...issue, fields: { ...issue.fields, [jira.fields.owner]: { value: owner } } },
+      changelog: { id, historyMetadata, items: [{ fieldId: 'status', fromString: 'Queued', toString: 'Done' }, ...extra] },
+    })
+    equal((await post('move-' + id, payload, { url })).status, 204)
+  }
+  await move('1', own)
+  await move('2')
+  await move('3', { ...own, extraData: { caller: 'group a' } })
+  await move('4', { ...own, type: 'other' })
+  for (const id of ['5', '6', '7', '8']) await move(id)
+  await move('9', undefined, 'Group B')
+  await move('10', undefined, 'Desk')
+  await move('11', own, 'Group B', [{ fieldId: jira.fields.owner, fromString: 'Group B', toString: 'Group A' }])
+  await publisher.stop()
+  deepEqual(readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)), [[2], [5], [6], [7], [8]])
+  const journal = new Journal(dbPath)
+  try {
+    const events = journal.events()
+    deepEqual(events.filter(e => e.event_type === 'ticket.status.changed').map(e => e.jiraOwnerRoute),
+      [undefined, undefined, 'alpha', 'alpha', 'alpha', 'alpha', 'alpha', 'alpha', 'beta', undefined, undefined])
+    deepEqual(events.filter(e => e.event_type === 'ticket.owner.changed').map(e => e.jiraOwnerRoute), ['alpha'])
+  } finally {
+    journal.close()
+  }
+})
+
 test('dependency notices alert waiting Owners on status change and warn-and-continue on search failure', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'jira-dependency-notices-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
@@ -927,7 +995,7 @@ globalThis.fetch = async (url, options = {}) => {
   await writeFile(routingPath, JSON.stringify({
     owners: { 'Duty Desk': 'main', 'Group A': 'alpha', 'Group B': 'beta', 'Individual': null },
     defaultHome: 'main',
-    enabledHomes: ['alpha', 'beta'],
+    enabledHomes: ['alpha', 'beta'], selfStatusOwners: ['Group A'],
   }))
   await writeFile(configPath, JSON.stringify({ jira }))
   let publisher = start(t, ['serve', '--config', configPath, '--db', dbPath], {
@@ -940,9 +1008,11 @@ globalThis.fetch = async (url, options = {}) => {
   let url = publisher.logs.stderr.match(listening)[1]
   const statusMove = (id, to) => webhookEvent('jira:issue_updated', {
     issue: { ...issue, fields: { ...issue.fields, [jira.fields.owner]: { value: 'Group A' } } },
-    changelog: { id, items: [{ fieldId: 'status', fromString: 'In Progress', toString: to }] },
+    changelog: { id, historyMetadata: { type: 'tinstar.caller', extraData: { caller: id === '7204' ? 'Group A' : 'Group B' } },
+      items: [{ fieldId: 'status', fromString: 'In Progress', toString: to }] },
   })
   equal((await post('dep-move', statusMove('7201', 'Done'), { url })).status, 204)
+  equal((await post('dep-own', statusMove('7204', 'Done'), { url })).status, 204)
   searchMode = 'fail'
   equal((await post('dep-search-fail', statusMove('7202', 'Ready for Review'), { url })).status, 204)
   await publisher.stop()
@@ -963,10 +1033,14 @@ globalThis.fetch = async (url, options = {}) => {
   const journal = new Journal(dbPath)
   try {
     const events = journal.events()
-    equal(events.length, 6)
-    equal(journal.sources()[0].counts.unrouted, 2)
+    equal(events.length, 10)
+    equal(journal.sources()[0].counts.unrouted, 4)
     deepEqual(events.map(e => [e.event_type, e.evidence.source_reference.issue_key, e.jiraOwnerRoute]), [
       ['ticket.status.changed', 'WORK-1', 'alpha'],
+      ['ticket.dependency.changed', 'WORK-2', 'alpha'],
+      ['ticket.dependency.changed', 'WORK-3', 'beta'],
+      ['ticket.dependency.changed', 'WORK-7', 'beta'],
+      ['ticket.status.changed', 'WORK-1', undefined],
       ['ticket.dependency.changed', 'WORK-2', 'alpha'],
       ['ticket.dependency.changed', 'WORK-3', 'beta'],
       ['ticket.dependency.changed', 'WORK-7', 'beta'],
@@ -1132,7 +1206,7 @@ test('suppressSelfComments skips self-echo comments while Waiting For highlights
   equal((await commentPost('other-active', '8104', 'In Progress', 'Human comment')).status, 204)
   equal((await post('status-self', webhookEvent('jira:issue_updated', {
     issue: issueIn('In Progress'),
-    changelog: { id: '8105', items: [{ fieldId: 'status', fromString: 'Waiting For', toString: 'In Progress' }] },
+    changelog: { id: '8105', historyMetadata: { type: 'tinstar.caller', extraData: { caller: 'Group A' } }, items: [{ fieldId: 'status', fromString: 'Waiting For', toString: 'In Progress' }] },
   }), { url })).status, 204)
   equal((await commentPost('self-attachment', '8107', 'In Progress', attachmentA)).status, 204)
   equal((await commentPost('other-attachment', '8108', 'In Progress', attachmentB + '\n\n' + attachmentA)).status, 204)

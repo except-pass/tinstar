@@ -128,6 +128,13 @@ export const decodeProperty = (wire: unknown, type: string): unknown => {
 
 type JiraFetcher = (input: string, init?: RequestInit) => Promise<Response>
 
+export function jiraTransitionBody(id: string, actor?: string) {
+  return {
+    transition: { id },
+    ...(actor ? { historyMetadata: { type: 'tinstar.caller', extraData: { caller: actor } } } : {}),
+  }
+}
+
 /** Jira's bounded REST transport is shared by the pilot and the native work project. */
 export class JiraClient {
   constructor(private baseUrl: string, private authorization: string, protected fetcher: JiraFetcher = fetch) {}
@@ -285,7 +292,7 @@ export class JiraAdapter extends JiraClient {
     return { fields, properties: metadata, status }
   }
   validateProperties(properties: Record<string, unknown>) { this.payload(properties) }
-  async patch(id: string, properties: Record<string, unknown>) {
+  async patch(id: string, properties: Record<string, unknown>, actor?: string) {
     // All input limits and available transitions are checked before any write.
     const payload = this.payload(properties), itemId = this.issueId(id)
     const before = await this.issue(id)
@@ -302,7 +309,7 @@ export class JiraAdapter extends JiraClient {
       }
       if (transition) {
         await this.issue(id)
-        await this.request(`issue/${itemId}/transitions`, 'POST', { transition: { id: transition } })
+        await this.request(`issue/${itemId}/transitions`, 'POST', jiraTransitionBody(transition, actor))
         mutated = true
       }
       return await this.read(id)

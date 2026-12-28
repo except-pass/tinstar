@@ -101,8 +101,9 @@ publisher journals the comment but skips Owner delivery if the caller in a
 `via Tin Star (<caller>)` audit line matches the Owner exactly.
 For attachment notes, the generated header on the first non-blank line
 determines the caller. For other comments, the publisher checks the last
-and then the first non-blank line before preview truncation. Status
-changes stay routed. For a routed comment on a `Waiting For` ticket without
+and then the first non-blank line before preview truncation. Status changes stay routed unless the Owner is listed in
+`selfStatusOwners` and the Tin Star caller matches exactly. Missing or unreadable
+caller metadata keeps the notice. The journal retains every status change. For a routed comment on a `Waiting For` ticket without
 a matching caller, the notice opens with
 `Someone else commented on <card>, which is in Waiting For. This may be what it waits on.`
 Restricted comments stay in the journal and are excluded from both outbound relays.

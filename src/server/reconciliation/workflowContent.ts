@@ -47,21 +47,21 @@ export class WorkflowContent {
     return this.reader.jira
   }
   recoverAppliedWrite(id: string) { return this.reader.leases?.recoverAppliedWrite(id, intent => this.reservationReadback(id, intent)) }
-  patchProperties(id: string, properties: Record<string, unknown>, alreadyApplied?: () => Promise<boolean>, expectedJiraStatus?: string) {
+  patchProperties(id: string, properties: Record<string, unknown>, actor?: string, alreadyApplied?: () => Promise<boolean>, expectedJiraStatus?: string) {
     return this.reader.mutate(id, async () => {
       // Desk retries can compute the same PATCH before either acquires this
       // reservation. Recheck inside it to avoid duplicate provider effects.
       if (alreadyApplied && await alreadyApplied()) return this.reader.card(id, true)
-      return this.performPatchProperties(id, properties, expectedJiraStatus)
+      return this.performPatchProperties(id, properties, actor, expectedJiraStatus)
     }, { kind: 'properties', properties }).catch(error => {
       if (error instanceof JiraStartWriteUnconfirmed) return error.card
       throw error
     })
   }
-  private async performPatchProperties(id: string, properties: Record<string, unknown>, expectedJiraStatus?: string) {
-    if (this.jiraWork?.owns(id)) return this.jiraWork.patchCardProperties(id, properties, expectedJiraStatus)
+  private async performPatchProperties(id: string, properties: Record<string, unknown>, actor?: string, expectedJiraStatus?: string) {
+    if (this.jiraWork?.owns(id)) return this.jiraWork.patchCardProperties(id, properties, expectedJiraStatus, actor)
     const jira = this.jira(id)
-    if (jira) return jira.patch(id, properties)
+    if (jira) return jira.patch(id, properties, actor)
     return this.request(`pages/${id}`, 'PATCH', { properties })
   }
   appendBlocks(id: string, children: WorkflowCreateBlock[], atStart = false, readbackCanSettle = false) { return this.reader.mutate(id, () => this.performAppendBlocks(id, children, atStart), { kind: 'append', readback_can_settle: readbackCanSettle, texts: children.map(createBlockText) }) }

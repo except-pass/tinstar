@@ -113,7 +113,7 @@ export async function writeReview(input: ReviewOperation, actor: string, deps: D
     const missing = Object.fromEntries(Object.entries(state.desired).filter(([field, value]) => !same(card!.properties[field]?.value ?? null, value)).map(([field, value]) => [field, deps.property(card!, field, value)]))
     if (Object.keys(missing).length) {
       attempted = true
-      const patched = await deps.content.patchProperties(card.id, missing)
+      const patched = await deps.content.patchProperties(card.id, missing, state.actor)
       card = card.source?.provider === 'jira' ? patched as WorkCard : await deps.reader.card(card.id, true)
     }
     deps.reader.confirm(card)

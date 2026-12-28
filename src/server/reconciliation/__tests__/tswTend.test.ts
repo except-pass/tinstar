@@ -2003,6 +2003,7 @@ describe('JiraWork tend integration', () => {
     }
 
     const rejections = new Map<string, number | Error>()
+    const transitionMetadata = new Map<string, unknown>()
     const requests: string[] = []
     const fetcher = async (input: string, init?: RequestInit): Promise<Response> => {
       const url = new URL(input)
@@ -2056,6 +2057,7 @@ describe('JiraWork tend integration', () => {
           if (transMatch[1] === '102') return jsonRes({ transitions: [{ id: '22', name: resolveNames.shift() ?? 'Resolve Wait', to: { name: 'Queued' }, isAvailable: true }] })
         }
         if (method === 'POST') {
+          transitionMetadata.set(transMatch[1]!, body.historyMetadata)
           if (transMatch[1] === '50' && body.transition?.id === '99') record.fields.status = { name: 'Done' }
           if (transMatch[1] === '102' && body.transition?.id === '22') record.fields.status = { name: 'Queued' }
           return new Response(null, { status: 204 })
@@ -2092,7 +2094,7 @@ describe('JiraWork tend integration', () => {
     })
 
     const burst = makeBurst(makeIssue({ issueId: '101', key: 'PROJ-101', status: 'Done' }), 'Queued', 'In Progress', 'evt-done-101')
-    return { handler, jiraWork, burst, db, wakes, rejections, requests }
+    return { handler, jiraWork, burst, db, wakes, rejections, requests, transitionMetadata }
   }
 
   it.each(['preflight', 'dispatch'])('rejects an Accept Final collision at %s', async phase => {
@@ -2188,11 +2190,12 @@ describe('JiraWork tend integration', () => {
   })
 
   it('executes setTendLabel, closeTendEpic, and Resolve Wait through JiraWork provenance and receipts without touching Flag', async () => {
-    const { handler, jiraWork, db, burst, wakes, rejections, requests } = setup()
+    const { handler, jiraWork, db, burst, wakes, rejections, requests, transitionMetadata } = setup()
     rejections.set('POST issue/50/transitions', 429)
     await expect(handler.evaluateAndHandle(burst)).rejects.toThrow('429')
     const res = await handler.evaluateAndHandle(burst)
     expect(db['50'].fields.status.name).toBe('Done')
+    expect(transitionMetadata.get('50')).toEqual({ type: 'tinstar.caller', extraData: { caller: 'Tin Star Tend' } })
     expect(db['50'].comments[0].body.content[0].content[0].text).toContain('PROJ-101 (Done)')
     expect(db['102'].fields.status.name).toBe('Queued')
     expect(db['102'].fields.customfield_11003).toBeNull()

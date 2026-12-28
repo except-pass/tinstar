@@ -15,7 +15,7 @@ import { jiraProjectCardIdSchema } from '../../shared/workIdentity'
 import { acquireLock } from '../infra/lock'
 import { log } from '../logger'
 import type { JiraWorkConfig } from './config'
-import { adfText, decodeProperty, JiraAttachmentPreflightError, JiraClient, JiraMappingError, jiraPropertyKey, JiraWriteError, jiraText, type JiraSection } from './jira'
+import { adfText, decodeProperty, JiraAttachmentPreflightError, JiraClient, JiraMappingError, jiraPropertyKey, jiraTransitionBody, JiraWriteError, jiraText, type JiraSection } from './jira'
 import { CachedObservation, retainMissing } from './observation'
 import { mergePublication } from './ownerRequestEvidence'
 import { FIRST_MATE_TASKS, readWorkerLinks, type WorkerLinks } from './workerLinks'
@@ -1550,7 +1550,7 @@ export class JiraWork extends JiraClient {
     this.recordConfirmedCard(card, evictionRevision)
   }
 
-  async patchCardProperties(cardId: string, properties: Record<string, unknown>, expectedStatus?: string): Promise<WorkCard> {
+  async patchCardProperties(cardId: string, properties: Record<string, unknown>, expectedStatus?: string, actor?: string): Promise<WorkCard> {
     const id = this.id(cardId)
     const issueProperties: Array<{ key: string; value: { type: 'rich_text'; value: string } }> = []
     let targetStatus: string | undefined
@@ -1625,7 +1625,7 @@ export class JiraWork extends JiraClient {
         await this.checkProject(id)
         step = 'the Start transition'
         dispatched = true
-        await this.request(`issue/${id}/transitions`, 'POST', { transition: { id: transitionId } })
+        await this.request(`issue/${id}/transitions`, 'POST', jiraTransitionBody(transitionId, actor))
         mutated = true
       }
       step = 'the final Start readback'
@@ -2797,7 +2797,7 @@ export class JiraWork extends JiraClient {
       const change = !options.suppressWaitChangeHook && (current.status === 'Waiting For' || to === 'Waiting For')
         ? `Jira ${input.verb} transition (${current.status} -> ${to}); old wait listener ended` : undefined
       await attempt.dispatch(to === requested ? undefined : to, history, change)
-      await attempt.write(`issue/${id}/transitions`, 'POST', { transition: { id: transitionId } }).catch(error => {
+      await attempt.write(`issue/${id}/transitions`, 'POST', jiraTransitionBody(transitionId, actor)).catch(error => {
         if (preferredTransition || !note || isWriteRejection(error)) throw error
       })
       const saved = await readDestination(to, history)
@@ -2983,7 +2983,7 @@ export class JiraWork extends JiraClient {
     if (issue.owner !== state.owner) throw new JiraWorkUnconfirmed('Jira did not preserve the original Owner')
   }
 
-  private async runDecisionTransition(current: Issue, state: DecisionToolReceiptState, saveState: () => Promise<void>, read: (id: string) => Promise<Issue>, canMove?: (issue: Issue) => boolean) {
+  private async runDecisionTransition(current: Issue, actor: string, state: DecisionToolReceiptState, saveState: () => Promise<void>, read: (id: string) => Promise<Issue>, canMove?: (issue: Issue) => boolean) {
     const { id: cardId, issue_id: id } = current
     this.checkDecisionOwner(current, state)
     if (!state.transition_dispatched) {
@@ -3000,7 +3000,7 @@ export class JiraWork extends JiraClient {
       }
       state.history = history
       await this.dispatchDecisionWrite(state, 'transition_dispatched', saveState,
-        () => this.request(`issue/${id}/transitions`, 'POST', { transition: { id: transitionId } }))
+        () => this.request(`issue/${id}/transitions`, 'POST', jiraTransitionBody(transitionId, actor)))
     }
     if (!state.history) throw new JiraWorkUnconfirmed('Jira Decision transition history is unavailable')
     const { changes } = await this.statusHistory(cardId, state.history, AbortSignal.timeout(2_000))
@@ -3182,7 +3182,7 @@ export class JiraWork extends JiraClient {
       this.checkDecisionOwner(saved, state)
       let remainingOpen = openQuestions(saved)
       if (state.transition_dispatched || (!state.audited && !remainingOpen.length)) {
-        saved = await this.runDecisionTransition(saved, state, saveState, read, live => !openQuestions(live).length)
+        saved = await this.runDecisionTransition(saved, actor, state, saveState, read, live => !openQuestions(live).length)
         remainingOpen = openQuestions(saved)
       }
       const movedToQueued = !!state.transition_dispatched
@@ -3625,7 +3625,7 @@ export class JiraWork extends JiraClient {
         `Status: Decision -> Queued (Owner: ${state.owner})`,
       ].join('\n')
 
-      const saved = await this.runDecisionTransition(current, state, saveState, read)
+      const saved = await this.runDecisionTransition(current, actor, state, saveState, read)
       await this.ensureDecisionComment(id, note, state, saveState)
       if (!state.notified) {
         state.notification = await this.notifyCoordinator(
@@ -3948,7 +3948,7 @@ export class JiraWork extends JiraClient {
         return { outcome: 'saved' as const, code: 'already-saved' as const, card_id: cardId, key: current.key, status: current.status } as any
       }
       await attempt.dispatch(destination)
-      await attempt.write(`issue/${id}/transitions`, 'POST', { transition: { id: matches[0].id } })
+      await attempt.write(`issue/${id}/transitions`, 'POST', jiraTransitionBody(matches[0].id, actor))
       const saved = await readEpic()
       if (saved.status !== destination) throw new JiraWorkUnconfirmed('Jira did not confirm Epic Close status')
       if (!await this.postTransitionAudit(id, note, false)) {

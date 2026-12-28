@@ -99,6 +99,17 @@ async function webhook(t, f) {
   }
 }
 
+test('catch-up uses the original status caller without a second history read', async t => {
+  const f = fixture(t)
+  f.restart({ ...f.config, ownerRouting: { ...routing, selfStatusOwners: new Set(['Group']) } })
+  const move = (id, caller) => ({ ...change(id, 6 - id), historyMetadata: { type: 'tinstar.caller', extraData: { caller } } })
+  f.changes = [move(1, 'Group'), move(2, 'Other'), change(3, 3)]
+  equal(await f.pass(f.journal), true)
+  deepEqual(f.journal.events().map(e => [e.evidence.source_reference.changelog_id, e.jiraOwnerRoute]),
+    [['3', 'main'], ['2', 'main'], ['1', undefined]])
+  equal(f.calls.some(call => call.kind === 'list'), false)
+})
+
 test('missed comment and multi-field change use webhook projections, routes and original times', async t => {
   const f = fixture(t)
   f.issues[0].self = `${jiraRestBase(f.config)}/issue/${card().id}`

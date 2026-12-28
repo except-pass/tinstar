@@ -113,7 +113,9 @@ async function recover({ config, token, secret, journal, retryBusy, reads, now, 
   const id = nativeId(row.id)
   if (!id || (kind === 'changelog' && !Array.isArray(row.items))) throw new Error('Incomplete Jira entry')
   const body = {
-    issue, timestamp, user: row.author, [kind]: row,
+    issue, timestamp, user: row.author,
+    // A complete history row with no metadata needs no further lookup.
+    [kind]: kind === 'changelog' ? { historyMetadata: null, ...row } : row,
     webhookEvent: kind === 'comment' ? 'comment_created' : 'jira:issue_updated',
   }
   // Spaces are outside the accepted HTTP delivery identifier alphabet.
