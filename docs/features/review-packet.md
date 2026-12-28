@@ -137,7 +137,9 @@ live queue in this mode. Earlier automatic reviews stay hidden.
 
 After reading a finished card and opening its proof, follow the
 [Snip writer workflow](snip-corpus.md#writer-workflow) to record the attempt
-and link it to the placement. Then send one JSON request
+and link it to the placement. For a pending manual Snip, send
+[progress updates](../snip-quality.md) separately from the final placement.
+To place the card, send one JSON request
 to `POST /api/tinsnips/place` from loopback or Tailscale. Use the
 [private MCP installation bearer](reconciliation-mcp.md#start-and-connect).
 The optional `X-Tinstar-Caller` header labels the log entry. Placing a card
