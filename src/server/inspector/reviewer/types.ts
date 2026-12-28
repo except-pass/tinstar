@@ -343,7 +343,7 @@ export const inspectorVerdictSchema = z.object({
   model_calls: z.number().int().positive().optional(),
   elapsed_seconds: z.number().nonnegative().optional(),
   topic: z.string().trim().min(1).max(120).optional(),
-  line: z.string().trim().min(1).max(400).optional(),
+  line: z.string().trim().min(1).optional(),
   card_kind: z.enum(['visual', 'hard', 'simple']).optional(),
   tokens: z.object({
     input: z.number().int().nonnegative(),

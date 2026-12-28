@@ -144,12 +144,15 @@ does not accept the card or authorize owner actions.
 Use the card’s Jira key as `card_key`, the time you read it as `read_at`
 and the intended status after acceptance as `destination`. Choose `place`
 according to your review. The [placement request schema](../../src/shared/tinsnipsApi.ts)
-defines the accepted values, required fields and text limits.
+defines the accepted values and required fields. Write in full sentences.
+The bulk line and card note fields have no word or character limits.
+The server’s size limit applies to the whole request body.
 
 - For `individual`, use `looking_at` to explain what the proof shows and
-  where to look. Express any `doubt` in one plain sentence.
-- For `bulk`, group easy cards under a shared `topic` and give each a short
-  `line`. Use Individual if there is any doubt.
+  where to look. Explain any `doubt` in plain language.
+- For `bulk`, group easy cards under a shared `topic`. Use each card’s
+  `line` to say what changed for the user. Aim for about 20 words and
+  use more when needed. Use Individual if there is any doubt.
 
 The server checks readability, review status and holds before saving a
 placement. A hold blocks placement and the server returns the reason.

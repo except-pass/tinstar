@@ -367,6 +367,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     const store1 = new TinsnipsStore(dbPath)
     let inspectorCalls = 0
     let failCount302 = 0
+    const longLine = 'The selected order stays saved after reloading the list. '.repeat(15).trim()
     const seenTopicsPrompts: Array<string[] | undefined> = []
 
     const whois = async () => ({ Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } })
@@ -387,6 +388,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
           }
           return makeVerdict(packet, {
             topic: 'Queue sorting',
+            line: longLine,
             tokens: { input: 100, output: 40, total: 140 },
           })
         },
@@ -422,6 +424,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     const q2Data = q2.json.data as TinsnipsQueueAnswer
     expect(q2Data.topics?.map(t => t.name)).toEqual(['Queue sorting'])
     expect(q2Data.topics?.[0]?.cards.map(c => c.card_key).sort()).toEqual(['DEMO-301', 'DEMO-303'])
+    expect(q2Data.topics?.[0]?.cards[0]?.line).toBe(longLine)
     expect(q2Data.cards.some(c => c.card_key === 'DEMO-302' || c.bucket === 'gathering')).toBe(false)
 
     expect(q2Data.cards.find(c => c.card_key === 'DEMO-304')).toMatchObject({ bucket: 'needs_input', eligible: false })
@@ -860,7 +863,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     storeDel.close()
   })
 
-  it('repairs 7 & 8: missing proof/fault before owner question, missing topic/kind or >20-word line re-asks then fails, visual without secondLook hidden', async () => {
+  it('repairs 7 & 8: missing proof/fault before owner question, missing topic/kind re-asks then fails, visual without secondLook hidden', async () => {
     // Point 7: return or gathering + owner question -> follow_up naming question
     const pktReturnQ = makePacket({
       card_key: 'DEMO-701',
@@ -908,7 +911,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
       packet: pktVisual, readStatus: 'found', readComplete: true, hold: null, verdict: vVisual, secondLook: null, skip: null, snipState: null,
     })).toMatchObject({ bucket: 'in_work', eligible: false })
 
-    // Point 8: missing topic or >20-word line asks once more; still invalid fails run instead of guessing/truncating
+    // Point 8: missing topic or kind asks once more; still invalid fails run instead of guessing/truncating
     const dir = makeRoot()
     const pktBad = makePacket({ card_key: 'DEMO-802' })
     const store = new TinsnipsStore(join(dir, 't.sqlite'))
@@ -918,8 +921,8 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
       retryDelaysMs: [60_000, 60_000, 60_000],
       runInspector: async (_s, _t, p) => {
         badCalls++
-        const tooLong = Array.from({ length: 24 }, (_, idx) => `word${idx + 1}`).join(' ')
-        return makeVerdict(p, { topic: undefined, card_kind: undefined, line: tooLong })
+        const longLine = Array.from({ length: 24 }, (_, idx) => `word${idx + 1}`).join(' ')
+        return makeVerdict(p, { topic: undefined, card_kind: undefined, line: longLine })
       },
       invokeSecondLook: async () => ({ criteria: [{ criterion_id: 'AC-01', confirmed: true, note: 'ok' }], line_supported: true, line_concern: null, concerns: [], summary: 'ok' }),
     })

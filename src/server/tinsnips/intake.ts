@@ -98,9 +98,7 @@ type IntakeVerdictShape = ReviewerVerdictRef & {
 
 function hasRequiredModelFields(verdict: IntakeVerdictShape): boolean {
   const topicOk = typeof verdict.topic === 'string' && verdict.topic.trim().length > 0
-  const lineText = typeof verdict.line === 'string' ? verdict.line.trim() : ''
-  const lineWords = lineText ? lineText.split(/\s+/).filter(Boolean).length : 0
-  const lineOk = lineWords > 0 && lineWords <= 20
+  const lineOk = typeof verdict.line === 'string' && verdict.line.trim().length > 0
   const kindOk = verdict.card_kind === 'visual' || verdict.card_kind === 'hard' || verdict.card_kind === 'simple'
   return topicOk && lineOk && kindOk
 }
@@ -901,7 +899,7 @@ export class IntakeWorker {
         if (!hasRequiredModelFields(rawVerdict)) {
           rawVerdict = await runFirstLook()
           if (!hasRequiredModelFields(rawVerdict)) {
-            throw new Error('Model response omitted required topic, card_kind, or 20-word line.')
+            throw new Error('Model response omitted required topic, card_kind, or line.')
           }
         }
         if (shortReading) {

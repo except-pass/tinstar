@@ -114,7 +114,7 @@ function makePlacedCardAnswer(doubt: string | null) {
 }
 
 describe('TinSnips review page placement rendering', () => {
-  it('shows empty text and counts without saying a check is running', () => {
+  it('shows empty counts and then the full bulk line when a card arrives', () => {
     const emptyQueue = mapQueueAnswer(tinsnipsQueueAnswerSchema.parse({
       schema: TINSNIPS_API_SCHEMA,
       snapshot_id: 'snap-empty',
@@ -128,15 +128,15 @@ describe('TinSnips review page placement rendering', () => {
       topics: [],
     }))
 
-    render(
+    const queue = (answer: typeof emptyQueue) => (
       <QueueView
-        answer={emptyQueue}
+        answer={answer}
         tab="bulk"
         onTab={vi.fn()}
         acceptedCount={0}
         savingCount={0}
         failedCards={[]}
-        openTopic={null}
+        openTopic="Settings"
         onToggleTopic={vi.fn()}
         topicTicks={{}}
         onToggleTick={vi.fn()}
@@ -144,17 +144,37 @@ describe('TinSnips review page placement rendering', () => {
         acceptLocked={false}
         onMakeSnip={vi.fn()}
         onOpenCard={vi.fn()}
-      />,
+      />
     )
 
+    const { rerender } = render(queue(emptyQueue))
     expect(screen.getByText('0 of 0 accepted · 0 saving')).toBeVisible()
     expect(screen.getByText('Nothing to accept right now')).toBeVisible()
     expect(document.body.textContent).not.toMatch(/check is running|checking this card/i)
+
+    const line = Array.from({ length: 120 }, (_, i) => `change${i}`).join(' ')
+    rerender(queue({
+      ...emptyQueue,
+      topics: [{ name: 'Settings', cards: [{
+        id: 'DEMO-951', title: 'Save settings', line, destination: 'Done',
+        cardUrl: null, liveActionAllowed: true, packetVersion: 'v1',
+      }] }],
+    }))
+    expect(screen.getByText(line)).toBeVisible()
   })
 
   it('shows the five individual parts in order with doubt once before accept and no empty video box when there is no clip', () => {
-    const doubt = 'The confirmation toast disappears quickly on narrow screens.'
-    const mapped = mapCardAnswer(makePlacedCardAnswer(doubt))
+    const doubt = 'D'.repeat(1500)
+    const answer = makePlacedCardAnswer(doubt)
+    const note = {
+      question: 'Accept this?',
+      not_perfect: doubt,
+      asked_for: 'A'.repeat(1500),
+      got: 'G'.repeat(1500),
+      looking_at: 'L'.repeat(1500),
+      more: 'M'.repeat(1500),
+    }
+    const mapped = mapCardAnswer({ ...answer, owner_note: note })
     render(
       <DetailView
         card={mapped.card}
@@ -189,7 +209,11 @@ describe('TinSnips review page placement rendering', () => {
     expect(doubtHeading.compareDocumentPosition(acceptThis) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(acceptThis.compareDocumentPosition(acceptButton) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
 
-    expect(screen.getAllByText('Toast appears after save.')).toHaveLength(1)
+    expect(screen.getByText(note.asked_for)).toBeVisible()
+    expect(screen.getAllByText(note.got)).toHaveLength(1)
+    expect(screen.getByText(note.looking_at)).toBeVisible()
+    fireEvent.click(screen.getByText('more'))
+    expect(screen.getByText(note.more)).toBeVisible()
     expect(document.querySelector('.lead')).toBeNull()
     expect(screen.getAllByText(doubt)).toHaveLength(1)
     expect(document.querySelector('video')).toBeNull()
