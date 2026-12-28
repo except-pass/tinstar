@@ -135,7 +135,9 @@ root](../../README.md#access-and-configuration), outside the checkout.
 Leave `tinsnips.intake` off (the default). Only agent placements populate the
 live queue in this mode. Earlier automatic reviews stay hidden.
 
-After reading a finished card and opening its proof, send one JSON request
+After reading a finished card and opening its proof, follow the
+[Snip writer workflow](snip-corpus.md#writer-workflow) to record the attempt
+and link it to the placement. Then send one JSON request
 to `POST /api/tinsnips/place` from loopback or Tailscale. Use the
 [private MCP installation bearer](reconciliation-mcp.md#start-and-connect).
 The optional `X-Tinstar-Caller` header labels the log entry. Placement
@@ -268,8 +270,9 @@ have more vertical space than landscape clips.
 
 Maintainers can read held cards and evidence gaps at
 `GET /api/tinsnips/follow-ups`. Use `GET /api/tinsnips/clips/usage` for the
-daily clip allowance and measured and estimated token totals. The optional
-`day=YYYY-MM-DD` defaults to today in UTC. Both routes require owner
+daily clip allowance, measured and estimated token totals, and
+[corpus health](snip-corpus.md#operations). The optional `day=YYYY-MM-DD`
+defaults to today in UTC and does not filter corpus health. Both routes require owner
 authentication and the `X-Tinstar-UI: 1` header.
 
 Use a private device. The page can show its last saved queue before the
