@@ -87,8 +87,8 @@ it('honors depth and trend settings and names stale and incomplete data', () => 
 
 it('writes the entire epic by stable ID, replaces totals from the response and clears revoked access', async () => {
   const updated = { ...fixture, ungrouped: { ...fixture.ungrouped!, openCount: 2, epics: [] } }
-  const request = vi.fn().mockResolvedValueOnce(Response.json({ ok: true, data: fixture }))
-    .mockResolvedValueOnce(Response.json({ report: updated }))
+  const request = vi.fn().mockResolvedValueOnce(Response.json({ ok: true, data: { report: fixture } }))
+    .mockResolvedValueOnce(Response.json({ ok: true, data: { report: updated } }))
     .mockResolvedValueOnce(new Response(null, { status: 403 }))
   vi.stubGlobal('fetch', request)
   render(<ExecutiveRoute />)
@@ -125,7 +125,7 @@ it('submits a rename by stable ID and never offers a label override', async () =
 })
 
 it('keeps a complete dated snapshot on transient errors, then retries', async () => {
-  const response = () => Response.json({ ok: true, data: report })
+  const response = () => Response.json({ ok: true, data: { report } })
   const request = vi.fn().mockResolvedValueOnce(response()).mockRejectedValueOnce(new Error()).mockResolvedValueOnce(response())
   vi.stubGlobal('fetch', request)
   render(<ExecutiveRoute />)

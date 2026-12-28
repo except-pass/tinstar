@@ -25,9 +25,9 @@ export function ExecutiveRoute() {
         }
         if (!response.ok) throw new Error()
         const result = await response.json()
-        if (!result.ok || !result.data) throw new Error()
+        if (!result.ok || !result.data?.report) throw new Error()
         if (!controller.signal.aborted) {
-          setReport(result.data)
+          setReport(result.data.report)
           setError('')
         }
       } catch {
@@ -57,9 +57,8 @@ export function ExecutiveRoute() {
     if (response.status === 409) throw new Error('The reporting map changed. Refresh and try again.')
     if (!response.ok) throw new Error('Could not save the reporting map.')
     const result = await response.json()
-    const updated = (result.data ?? result).report
-    if (!updated) throw new Error('Refresh to check the reporting map.')
-    setReport(updated)
+    if (!result.ok || !result.data?.report) throw new Error('Refresh to check the reporting map.')
+    setReport(result.data.report)
     setError('')
   }
 
