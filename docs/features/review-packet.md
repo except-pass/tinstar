@@ -143,10 +143,22 @@ for defaults. The [size calculation](../../src/server/tinsnips/intake.ts)
 counts characters in the description, contract, review packet, comments
 and attached text. Each picture or sampled recording frame counts as
 2,000 characters. Inspector rechecks the size as it opens linked proof.
-If the total exceeds the ceiling, the card goes to follow-up as `too_long`
-with the reason “too long for the automatic check”. There are no further
-model calls or retries for that version. A card that exceeds the ceiling
-before the first model call leaves the hourly slot available.
+
+If the material exceeds the ceiling before the first model call, TinSnips
+tries a short reading for both checks. It keeps the description, criteria,
+attached proof files, comments from the latest hand-in for review onward
+and earlier owner decisions, including relayed answers. For pull requests
+it keeps the summary, changed file list and check results, but includes
+diffs only for files named in the criteria. The same proof requirements
+apply. Cards that reach the queue this way appear only in **Individual**,
+with “checked on the short reading” in the queue and on the opened card.
+
+If even the short reading exceeds the ceiling, the card goes to follow-up
+as `too_long` with the reason “too long for the automatic check” and leaves
+the hourly slot available. If the material grows past the ceiling after a
+model call, TinSnips records the same follow-up without restarting the
+review. Cards with an unresolved `too_long` follow-up from before short
+readings became available get one recheck even if unchanged.
 
 For both waiting cards and new submissions, TinSnips requires acceptance
 criteria recorded in the card's contract or listed in its description.
