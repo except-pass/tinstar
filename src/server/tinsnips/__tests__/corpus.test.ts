@@ -57,6 +57,9 @@ it('captures failures, refusals and retries without waiting for storage and drai
   expect(retry.payload.messages).toEqual([{ role: 'user', content: 'exact\n' }])
   expect(retry.assets[0]?.hash).toBe(sha('fixture'))
   const failed = rows.find(r => r.id === retry.parent)!
+  expect(retry.payload).toMatchObject({ generation: 'retry', partial: true })
+  expect(retry.payload.raw).toBeUndefined()
+  expect(retry.omissions).toContain('raw output')
   expect(failed.outcome).toBe('failure')
   expect(rows.find(r => r.id === failed.parent)?.outcome).toBe('refusal')
 })
@@ -65,7 +68,7 @@ it('journals distinct requests even when the current version is reused and then 
   const { store, corpus } = await setup()
   for (const operation_id of ['a', 'a', 'b']) store.saveSnipRequest({
     operation_id, card_key: 'card', review_cycle_id: 'cycle', state: 'preparing', requested_at: at, result_version: 'current',
-  }, operation_id === 'a' ? {} : { result_version: 'shown' })
+  }, operation_id === 'a' ? {} : { snip_version: 'shown' })
   store.closeSnipRequest('card', 'cycle')
   await corpus.sweep(store)
   await corpus.sweep(store)
@@ -78,7 +81,7 @@ it('sweeps reconciled actions by original version and never makes a rating from 
     const item = { card_key: 'card', result }
     store.db.prepare('INSERT OR REPLACE INTO operations VALUES (?,?)').run(id, JSON.stringify({
       answer: { kind, recorded_at: at, items: [item], reconciled: result !== 'uncertain',
-        approval: { items: [{ ...item, result_version: 'frozen' }] } }, request: { path, result_version: 'seen' },
+        approval: { items: [{ ...item, snip_version: 'frozen' }] } }, request: { path, snip_version: 'seen' },
     }))
   }
   action('accept', 'approve', 'uncertain')
@@ -97,10 +100,11 @@ it('excludes secrets before persistence, groups related cards, pairs real correc
   await corpus.ingest(attempt)
   await corpus.ingest(attempt)
   const revised = { ...attempt, stage: 'correction', parent: attempt.id, version: 'second',
-    payload: { ...attempt.payload, raw: 'Red.', final: 'Red.' } }
+    payload: { ...attempt.payload, originalVersion: 'first', raw: 'Red.', final: 'Red.' } }
   await expect(corpus.ingest(revised)).rejects.toThrow('ID')
   await corpus.ingest({ ...revised, id: 'revised' })
-  await corpus.ingest({ ...attempt, id: 'related', card: 'other', group: 'card', version: 'third' })
+  await corpus.ingest({ ...attempt, id: 'related', card: 'other', version: 'third',
+    payload: { ...attempt.payload, related: ['card'] } })
   const bad = sanitize({ ...attempt, id: 'secret', payload: { ...attempt.payload, token: 'hidden',
     raw: 'Cookie: sid=dummy\nme@example.invalid\nghp_1234567890abcdefghijkl' } })
   expect(JSON.stringify(bad)).not.toMatch(/hidden|dummy|me@|ghp_/)
@@ -144,4 +148,50 @@ it('resolves request references and rollout tool responses without importing unr
   ])
   expect(rollout[0]?.payload.messages).toMatchObject([{ output: 'fact' }])
   expect(JSON.stringify(rollout)).not.toContain('irrelevant')
+})
+
+it('keeps malformed attempts but excludes them and unmatched edits from pairs', async () => {
+  const { corpus, root } = await setup()
+  await corpus.ingest(attempt)
+  for (const [i, patch] of [{ messages: [null] }, { model: 1 }, { tools: [null] }, { raw: ' ' },
+    { final: {} }, { system: 1 }, { parameters: [] }, { messages: [{ role: 'bad', content: 'text' }] }].entries()) {
+    await corpus.ingest({ ...attempt, id: String(i), payload: { ...attempt.payload, ...patch } })
+  }
+  await corpus.ingest({ ...attempt, id: 'time', end: 'invalid' })
+  await corpus.ingest({ ...attempt, id: 'early', end: '2025-01-01T00:00:00Z' })
+  await corpus.ingest({ ...attempt, id: 'edit', parent: attempt.id, stage: 'correction',
+    payload: { ...attempt.payload, final: 'edit', originalVersion: 'another' } })
+  expect(await exportDataset(corpus, join(root, 'export'))).toMatchObject({ records: 12, examples: 2, corrections: 0 })
+})
+
+it('redacts nested credentials, rejects disguised binary and groups packet relations', async () => {
+  const { corpus, root } = await setup()
+  const secret = 'a'.repeat(40)
+  await corpus.ingest({ ...attempt, payload: { ...attempt.payload, context: {
+    packet: { related_cards: [{ key: 'AAA' }] }, result: [{ TINSTAR_INSTALL_TOKEN: secret }],
+  } } })
+  await corpus.ingest({ ...attempt, id: 'other', version: 'other' })
+  expect(JSON.stringify(records(corpus))).not.toContain(secret)
+  for (const bytes of [Buffer.from('TINSTAR_INSTALL_TOKEN=' + secret), Buffer.from('x\0' + secret), Buffer.from([255, 0])]) {
+    await expect(corpus.object(sha(bytes), bytes)).rejects.toThrow()
+  }
+  await exportDataset(corpus, join(root, 'dataset'))
+  expect(JSON.parse(await readFile(join(root, 'dataset/examples.jsonl'), 'utf8')).provenance.group).toBe('AAA')
+})
+
+it('separates tool calls from later results and skips private-only responses', () => {
+  const rows = [
+    { type: 'session_meta', payload: { id: 'one' } },
+    { type: 'response_item', payload: { type: 'message', role: 'user', content: 'question' } },
+    { type: 'response_item', timestamp: at, payload: { type: 'function_call', call_id: 'a', name: 'read' } },
+    { type: 'response_item', payload: { type: 'function_call_output', call_id: 'a', output: 'fact' } },
+    { type: 'token_usage_record', timestamp: at, payload: {} },
+    { type: 'response_item', timestamp: at, payload: { type: 'message', role: 'assistant', content: 'answer' } },
+  ]
+  const convert = (items: unknown[]) => [...traceAttempts(items.map(r => JSON.stringify(r)).join('\n'), { card: 'c', stage: 's' })]
+  const calls = convert(rows)
+  expect(calls[0]?.payload.messages).toEqual([{ role: 'user', content: 'question' }])
+  expect(calls[1]?.payload.messages).toMatchObject([{ role: 'user' }, { type: 'function_call' }, { output: 'fact' }])
+  expect(convert([{ type: 'user', message: { content: 'question' } },
+    { type: 'assistant', message: { content: [{ type: 'thinking' }] } }])).toEqual([])
 })

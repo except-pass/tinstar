@@ -14,7 +14,7 @@ Schema 1 uses the following fields.
 | card, group | Card key and optional stable related-work identifier. List other keys in payload.related. |
 | kind, stage | attempt for a model call, event for actions and processing. Use separate task names for inspection, writing, narration and planning. |
 | at, end, outcome | ISO times and success, failure, refusal or partial, or the recorded action result. |
-| version | Displayed subject hash for ratings, result version for workflow actions. Unknown when unavailable. |
+| version | Displayed text and clip hash for review actions and ratings. Older clients record `unknown`. |
 | payload | Actual messages, system/developer instructions, tool definitions and results, context, revision, provider, model, parameters, template, outputSchema, usage, raw, parsed, edited and final values as available. Keep tool results in message order. |
 | assets | Array of role, hash and restricted. Include source evidence, transcript, storyboard, captions, poster and clip as applicable. Restricted defaults to true. |
 | eligible, omissions, quality | Explicit export permission, missing or redacted fields and quality label. Defaults are excluded and unrated. |
@@ -49,7 +49,9 @@ An example complete text attempt follows.
 }
 ```
 
-Include the optional `attempt_id` on placement. The placement event preserves the final verdict, result version, source facts and any pending Make Snip operation. The response supplies result_version. A prepared clip is matched by card and result_at even if its manifest appears later. Keep the manifest and files available through the sweep or submit objects explicitly. For an exact rating join supply the subject ID in version, or supply payload.displayedText, cycle, revision, resultVersion and the clip asset when staging after placement. Use the exact displayed string, including whitespace. The shared helper hashes canonical sorted keys with null for absent packet and clip. Never guess it from today's card. For a real edit stage a separate correction with parent pointing to the original attempt. For a regeneration use a fresh ID, parent and a regeneration stage or payload.generation.
+Hand in the attempt before placing the card. Wait for `Recorded writer-call-a` from send or local, then include `"attempt_id": "writer-call-a"` in the placement body. Stage only acknowledges the durable writer queue. If submission fails, resend the same ID and content. A placement without an attempt still works and counts as **generation missing** in manifest quality and as `generationMissing` in owner clip usage.
+
+The review store journals each placement with its verdict, request, facts and evidence. The child process matches prepared clips by card and result_at. Keep the files available through the sweep or submit objects explicitly. The page returns the server's `snip_version` for Accept, Skip, Send back and Make Snip. Supply an authentic version when available, or the exact displayedText, cycle, revision, resultVersion and clip asset for the shared hash. A correction names the original attempt in parent and its displayed version in payload.originalVersion. Only matching, changed pairs are exported. Give regenerations fresh IDs and record their known parent and payload.generation.
 
 For authorized historical session files dedicated to a Snip, use the following commands.
 
@@ -62,9 +64,13 @@ Trace accepts Claude Code JSONL with request shapes, message blobs and prefix re
 
 ## Operations
 
-The background sweep resumes from SQLite cursors and revisits pending operations. Accept, Skip and Send back come from durable operations including the frozen selection. Make Snip uses the action store's snip_history journal because placement can delete a request. No action waits for the corpus. The optional snip_feedback_events table supplies ratings, categories, comments, transcript states, remakes and group snapshots. Only explicit ratings affect preference pairs. Clearing a rating removes it from consideration. Group ratings stay on the group. Draft or discarded transcripts are never targets.
+The child process streams media into content-addressed storage. Its sweep resumes from SQLite cursors and revisits pending operations. Accept, Skip and Send back come from durable operations including the frozen selection. Make Snip uses the action store's snip_history journal because placement can delete a request. No action waits for the corpus. The optional snip_feedback_events table supplies ratings, categories, comments, transcript states, remakes and group snapshots. Only explicit ratings affect preference pairs. Clearing a rating removes it from consideration. Group ratings stay on the group. Draft or discarded transcripts are never targets.
 
-Automatic calls queue separately in `tinsnips/corpus-outbox`. Speech and render steps carry deterministic metadata. The owner clips/usage response includes corpus attempts, events, outbox and lastFailure. Check server warnings and free space on failure. Restore storage access and let the next sweep retry. Keep completed outbox directories until acknowledged. A missing or unwritable outbox itself requires operator attention. A crash before publication can leave a temporary directory, which is never treated as a complete attempt.
+The rating and remake reader uses the shared format of the upcoming feedback change.
+
+Automatic capture remains partial. Missing instructions, tool transcripts, raw outputs and clip evidence are listed as omissions. The chapter pilot keeps deterministic render records under its output directory. Unknown generation relationships stay unknown. Automatic calls queue separately in `tinsnips/corpus-outbox`. Speech and render steps carry deterministic metadata. The owner clips/usage response includes corpus attempts, events, outbox and lastFailure. Check server warnings and free space on failure. Restore storage access and let the next sweep retry. Keep completed outbox directories until acknowledged. A missing or unwritable outbox itself requires operator attention. A crash before publication can leave a temporary directory, which is never treated as a complete attempt.
+
+The backup command provides a consistent SQLite snapshot for the corpus store.
 
 For a running backup choose a fresh destination on protected storage.
 
@@ -81,3 +87,11 @@ npx tsx scripts/snip-corpus.ts export "$NEW_DATASET_DIR"
 ```
 
 The local command writes schema 1 examples.jsonl with messages and target, provenance, split, quality, asset references and eligibility. It also writes corrections.jsonl for changed, explicitly linked corrections and preferences.jsonl for a down-rated original and up-rated completed remake with the same inputs. Only complete eligible successes are exported. The manifest lists hashes, counts by stage, outcome, eligibility and quality, and partial and omitted coverage. Related cards and parent chains share a split determined by SHA-256 of the connected group's representative. Re-export the whole dataset when relationships change. The tool prints the manifest and copies only referenced eligible objects. Keep raw events in the protected database.
+
+## Review measurements and known limits
+
+The paired local HTTP Accept check measured 409.1 ms without a sweep and 470.1 ms with a concurrent sweep in a warmed child process. Both accepted the work. The worker recorded both batch items. This single pair does not establish a latency bound.
+
+Thirteen of fourteen focused checks passed. The writer authorization and immutable-ID HTTP test exceeded its five-second timeout and cleanup reported a nonempty directory. The FFmpeg-dependent planner fixture was outside this run because FFmpeg was unavailable.
+
+The first display of a local clip reads it to compute its version. Subsequent displays reuse the digest until the file changes. Unavailable clip bytes leave the displayed identity unknown. The review journal survives replacement of the current placement, but a prepared file removed before the sweep cannot be recovered from its manifest alone. Automatic jobs cannot recover a temporary asset lost before outbox publication.

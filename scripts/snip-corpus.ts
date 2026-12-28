@@ -1,6 +1,6 @@
 import { cp, mkdir, readFile, readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { Corpus, canonical, publish, recordSchema, sanitize, sha, type Capture } from '../src/server/tinsnips/corpus'
+import { Corpus, copyAsset, canonical, publish, recordSchema, sanitize, sha, type Capture } from '../src/server/tinsnips/corpus'
 import { exportDataset } from '../src/server/tinsnips/dataset'
 import { traceAttempts } from '../src/server/tinsnips/traces'
 
@@ -30,13 +30,15 @@ async function drain(base?: URL) {
     const path = join(queue, name)
     const entry = sanitize(recordSchema.parse(JSON.parse(await readFile(path, 'utf8'))))
     for (const { hash } of entry.assets) {
-      const bytes = await readFile(join(corpus.objects, hash))
-      if (sha(bytes) !== hash) throw new Error('Changed asset')
-      if (base) await send(base, '/objects/' + hash, bytes)
+      if (!base) continue
+      const path = join(corpus.objects, hash)
+      await copyAsset(path, undefined, hash)
+      await send(base, '/objects/' + hash, await readFile(path))
     }
     if (base) await send(base, '', canonical(entry))
     else await corpus.ingest(entry)
     await rm(path)
+    console.log('Recorded', entry.id)
   }
 }
 
@@ -48,9 +50,9 @@ async function main() {
   } else if (command === 'stage' && file) {
     console.log(await stageRecord(recordSchema.parse(JSON.parse(await readFile(file, 'utf8')))))
   } else if (command === 'object' && file) {
-    const bytes = await readFile(file)
-    const hash = sha(bytes)
-    await corpus.object(hash, bytes)
+    await mkdir(corpus.objects, { recursive: true, mode: 0o700 })
+    const { hash, omitted } = await copyAsset(file, corpus.objects)
+    if (omitted) throw new Error('Asset redacted. Mark it omitted in the attempt.')
     console.log(hash)
   } else if (command === 'send' && file) {
     const url = new URL(file)

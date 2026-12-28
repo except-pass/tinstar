@@ -7,6 +7,7 @@ export interface SnipRequestEntry {
   cardUrl: string | null
   destination: string | null
   reviewCycleId: string
+  snipVersion?: string
   resultVersion: string
   packetVersion: string
   operationId: string
@@ -67,6 +68,7 @@ export function snipEntryFromTopic(card: TopicCard, operationId: string, topic?:
     cardUrl: card.cardUrl,
     destination: card.destination,
     reviewCycleId: card.reviewCycleId ?? '',
+    snipVersion: card.snipVersion,
     resultVersion: card.resultVersion ?? '',
     packetVersion: card.packetVersion ?? '',
     operationId,
@@ -85,6 +87,7 @@ export function snipEntryFromCard(card: {
   cardUrl?: string | null
   destination: string | null
   reviewCycleId?: string | null
+  snipVersion?: string
   resultVersion?: string
   packetVersion: string | null
   liveActionAllowed?: boolean
@@ -98,6 +101,7 @@ export function snipEntryFromCard(card: {
     cardUrl: card.cardUrl ?? null,
     destination: card.destination,
     reviewCycleId: card.reviewCycleId ?? '',
+    snipVersion: card.snipVersion,
     resultVersion: card.resultVersion ?? '',
     packetVersion: card.packetVersion ?? '',
     operationId,
@@ -173,6 +177,7 @@ export function withSnipRequests(answer: QueueAnswer, requests: Record<string, S
       batchEligible: false,
       poster: null,
       reviewCycleId: req.reviewCycleId || null,
+      snipVersion: req.snipVersion,
       resultVersion: req.resultVersion || undefined,
       packetVersion: req.packetVersion || null,
       liveActionAllowed: req.liveActionAllowed,

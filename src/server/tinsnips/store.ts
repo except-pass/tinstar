@@ -139,7 +139,7 @@ export class TinsnipsStore {
   manualSnips = false
   private snapshotsRemovedAt = 0
 
-  constructor(path = tinsnipsStorePath()) {
+  constructor(readonly path = tinsnipsStorePath()) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(path)
     this.db.exec(`
@@ -188,9 +188,12 @@ export class TinsnipsStore {
         taken_at TEXT NOT NULL,
         payload TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS placement_history (
+        seq INTEGER PRIMARY KEY, version TEXT, attempt TEXT, request TEXT, verdict_json TEXT, packet_json TEXT
+      );
       CREATE TABLE IF NOT EXISTS snip_history (
         seq INTEGER PRIMARY KEY, operation_id TEXT UNIQUE, card_key TEXT,
-        review_cycle_id TEXT, result_version TEXT, packet_version TEXT, requested_at TEXT
+        review_cycle_id TEXT, snip_version TEXT, packet_version TEXT, requested_at TEXT
       );
       CREATE TABLE IF NOT EXISTS snip_requests (
         card_key TEXT NOT NULL,
@@ -307,6 +310,9 @@ export class TinsnipsStore {
         PRIMARY KEY (card_key, version_key)
       );
     `)
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('snip_history') WHERE name='snip_version'").get()) {
+      this.db.exec('ALTER TABLE snip_history ADD COLUMN snip_version TEXT')
+    }
     this.db.exec(`
       UPDATE intake_seen SET version_key = substr(version_key, -64)
       WHERE version_key IN (SELECT version_key FROM follow_ups WHERE kind = 'too_long' AND resolved_at IS NULL)
@@ -610,6 +616,23 @@ export class TinsnipsStore {
       reason: input.reason,
       recorded_at: nowIso,
     })
+  }
+
+  savePlacement(input: Parameters<TinsnipsStore['completeIntakeResult']>[0] & {
+    version: string; attempt: string | null; request: string | null
+  }) {
+    this.db.exec('SAVEPOINT placement')
+    try {
+      const saved = this.completeIntakeResult(input)
+      if (saved) this.db.prepare(`INSERT INTO placement_history(version,attempt,request,verdict_json,packet_json)
+        SELECT ?,?,?,verdict_json,packet_json FROM intake_verdicts WHERE version_key=?`)
+        .run(input.version, input.attempt, input.request, input.versionKey)
+      this.db.exec('RELEASE placement')
+      return saved
+    } catch (error) {
+      this.db.exec('ROLLBACK TO placement; RELEASE placement')
+      throw error
+    }
   }
 
   completeIntakeResult(input: {
@@ -1018,16 +1041,16 @@ export class TinsnipsStore {
   }
 
   /** Saves one Snip request per card result version; retrying an outdated or fallback version resets it cleanly. */
-  saveSnipRequest(record: TinsnipsSnipAnswer & { packet_version?: string | null }, shown: { result_version?: string; packet_version?: string | null } = record): TinsnipsSnipAnswer {
+  saveSnipRequest(record: TinsnipsSnipAnswer & { packet_version?: string | null }, shown: { snip_version?: string; packet_version?: string | null } = record): TinsnipsSnipAnswer {
     // Placement deletes pending requests and a fallback retry replaces the operation ID.
     // Keep the original action even when the current version is already being made.
     this.db.exec('SAVEPOINT snip_action')
     try {
       const answer = this.updateSnipRequest(record)
       this.db.prepare(`INSERT OR IGNORE INTO snip_history
-        (operation_id,card_key,review_cycle_id,result_version,packet_version,requested_at)
+        (operation_id,card_key,review_cycle_id,snip_version,packet_version,requested_at)
         VALUES (?,?,?,?,?,?)`).run(record.operation_id, record.card_key, record.review_cycle_id,
-        shown.result_version ?? null, shown.packet_version ?? null, record.requested_at)
+        shown.snip_version ?? null, shown.packet_version ?? null, record.requested_at)
       this.db.exec('RELEASE snip_action')
       return answer
     } catch (error) {

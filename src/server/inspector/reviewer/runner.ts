@@ -688,6 +688,12 @@ async function executeModel({
       child.stdin.end()
     })
 
+    let raw = ''
+    try {
+      raw = readFileSync(outputPath, 'utf8')
+    } catch { /* stand-in may write stdout */ }
+    if (!raw.trim()) raw = stdout
+    wireOutput(raw)
     if (code !== 0) {
       const combined = `${stderr}\n${stdout}`
       if (isQuotaRefusalText(combined)) {
@@ -696,12 +702,6 @@ async function executeModel({
       throw new Error(`codex exec exited with ${code}: ${combined.slice(-600)}`)
     }
 
-    let raw = ''
-    try {
-      raw = readFileSync(outputPath, 'utf8')
-    } catch { /* stand-in may write stdout */ }
-    if (!raw.trim()) raw = stdout
-    wireOutput(raw)
     const parsed = JSON.parse(raw) as unknown
     let output: unknown = parsed
     let wrapperTokens: unknown

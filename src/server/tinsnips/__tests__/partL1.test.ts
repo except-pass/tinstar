@@ -414,7 +414,9 @@ describe('Part L1 server, result and proof fixes', () => {
     }))
     await corpus.sweep()
     const plan = records(corpus).find(r => r.stage === 'snip_plan')!
-    expect(plan.payload.raw).toMatchObject({ missing_proof: 'No plan' })
+    expect(plan.payload.raw).toBeUndefined()
+    expect(plan.payload.partial).toBe(true)
+    expect(plan.payload.parsed).toMatchObject({ missing_proof: 'No plan' })
     expect(plan.assets.some(a => a.role === 'image-0')).toBe(true)
     expect(planned).toContain('att-cur')
     expect(planned.length).toBeLessThanOrEqual(12)

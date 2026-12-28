@@ -652,7 +652,9 @@ export class TinsnipsApi {
       findings: [],
       placement: { place: data.place, doubt: data.doubt ?? null, ...(answeringSnip ? { snip_requested: true } : {}) },
     }
-    const saved = store.completeIntakeResult({
+    const version = resultVersion(verdict)
+    const saved = store.savePlacement({
+      version, attempt: data.attempt_id?.trim() ? data.attempt_id : null, request: requested ? requested.operation_id : null,
       versionKey: intakeVersionKey(packet),
       presentation: { facts, media },
       packet,
@@ -664,15 +666,6 @@ export class TinsnipsApi {
     if (!saved) {
       return fail(res, 'CONFLICT', 'The card changed while placing it.', { headers })
     }
-    setImmediate(() => {
-      try {
-        const version = resultVersion(verdict)
-        this.corpus.enqueue({ schema: 1, id: 'placement:' + version, kind: 'event', card: target.key, version,
-          at: loggedAt, stage: 'placement', outcome: 'placed', parent: data.attempt_id,
-          payload: { revision: packet.packet_version, cycle: packet.review_cycle_id, final: verdict,
-            request: requested ? requested.operation_id : null, facts, evidence: packet.evidence, related: packet.related_cards?.map(card => card.key) } })
-      } catch (e) { this.corpus.failure(e) }
-    })
     if (requested) store.closeSnipRequest(target.key, packet.review_cycle_id)
     this.cards.live.drop([data.card_key])
     this.snapshots.live.dropList('live', [data.card_key])
@@ -687,7 +680,7 @@ export class TinsnipsApi {
       card_key: data.card_key,
       place: data.place,
       logged_at: loggedAt,
-      result_version: resultVersion(verdict),
+      result_version: version,
     }), { headers })
   }
 }

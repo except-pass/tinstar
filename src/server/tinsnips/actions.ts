@@ -716,7 +716,7 @@ export class Actions {
             continue
           }
           const destination = listed.destination
-          items.push({ comment_marks: listed.comment_marks ?? row.comment_marks, text_version: listed.text_version ?? row.text_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at ?? null,
+          items.push({ comment_marks: listed.comment_marks ?? row.comment_marks, text_version: listed.text_version ?? row.text_version, snip_version: ref.snip_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at ?? null,
             approval_text: null, open_text: null, question: row.owner_question ?? null, review_cycle_id: row.review_cycle_id, packet_version: row.packet_version, contract_version: row.contract_version,
             build_revision: row.build_revision, verdict_currency: row.verdict_currency, destination, skip_path: row.skip_path,
             verb: destination === 'Done' ? 'Accept Final' : 'Accept Review', topic: row.topic, line: listed.line })
@@ -787,7 +787,7 @@ export class Actions {
             }
             throw new Conflict(changed)
           }
-          const candidate = { comment_marks: row.comment_marks!, text_version: row.text_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at,
+          const candidate = { comment_marks: row.comment_marks!, text_version: row.text_version, snip_version: ref.snip_version, result_version: row.result_version, card_key: row.card_key, card_title: row.card_title, target_id: row.target_id, verdict_at: row.verdict_at,
             approval_text: row.approval_text, open_text: row.open_text ?? null, question: row.owner_question ?? null, hold: row.hold ?? null, review_cycle_id: row.review_cycle_id!, packet_version: row.packet_version!,
             contract_version: row.contract_version === null || typeof row.contract_version === 'string' ? row.contract_version : null,
             build_revision: row.build_revision!, verdict_currency: row.verdict_currency, destination: destination!, skip_path: row.skip_path,

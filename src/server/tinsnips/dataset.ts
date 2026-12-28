@@ -1,6 +1,6 @@
-import { mkdir, readFile } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { Corpus, canonical, publish, sanitize, sha, type Entry } from './corpus'
+import { Corpus, copyAsset, canonical, publish, sanitize, sha, type Entry } from './corpus'
 
 export function records(corpus: Corpus): Entry[] {
   const db = corpus.open()
@@ -69,7 +69,8 @@ export async function exportDataset(corpus: Corpus, dir: string) {
     examples.push({ ...common, target: final })
     const before = row.parent && byId.get(row.parent)
     if (row.stage === 'correction' && before && before.eligible && before.card === row.card &&
-        canonical(before.payload.final) !== canonical(final)) corrections.push({ ...common, original: before.payload.final, corrected: final })
+        before.version !== 'unknown' && row.payload.originalVersion === before.version &&
+        canonical(before.payload.final) !== canonical(final)) corrections.push({ ...common, originalVersion: before.version, original: before.payload.final, corrected: final })
     const remake = remakes.get(row.version)
     if (!remake || remake.omissions.length || rating(row.version) !== 'down') continue
     const data = remake.payload.data as { state: string; new_subject_id: string }
@@ -86,10 +87,9 @@ export async function exportDataset(corpus: Corpus, dir: string) {
     await publish(dir, name + '.jsonl', bytes)
     files[name + '.jsonl'] = sha(bytes)
   }
+  if (assets.size) await mkdir(join(dir, 'objects'), { mode: 0o700 })
   for (const hash of assets) {
-    const bytes = await readFile(join(corpus.objects, hash))
-    if (sha(bytes) !== hash) throw new Error('Invalid asset digest')
-    await publish(join(dir, 'objects'), hash, bytes)
+    await copyAsset(join(corpus.objects, hash), join(dir, 'objects'), hash)
     files['objects/' + hash] = hash
   }
   const manifest = { schema: 1, files, records: rows.length, examples: examples.length, corrections: corrections.length,

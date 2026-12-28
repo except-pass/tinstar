@@ -1,5 +1,6 @@
 import { records } from '../dataset'
 import { sha } from '../corpus'
+import { snipVersionId } from '../../../shared/snipVersion'
 import { createServer } from 'node:http'
 import { mkdirSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -560,7 +561,7 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       expect(initial.manual_snips).toBe(true)
       const first = initial.cards[0]!
       const body = {
-        scope: 'live', operation_id: 'manual-snip-901', card_key: packet.card_key,
+        scope: 'live', operation_id: 'manual-snip-901', snip_version: first.snip_version, card_key: packet.card_key,
         review_cycle_id: packet.review_cycle_id, result_version: first.result_version, packet_version: packet.packet_version,
       }
       if (withClip) {
@@ -601,7 +602,9 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       const event = captured.find(r => r.stage === 'placement' && r.at === resultAt)!
       expect(event.parent).toBe('writer-attempt')
       expect(event.payload.request).toBe(request.operation_id)
-      expect(captured.some(r => r.stage === 'make_snip')).toBe(true)
+      expect(first.snip_version).toMatch(/^[a-f0-9]{64}$/)
+      expect(captured.find(r => r.stage === 'make_snip')?.version).toBe(first.snip_version)
+      expect(env.api.corpus.health.generationMissing).toBe(1)
       if (withClip) expect(captured.find(r => r.parent === event.id)?.assets[0]?.hash).toBe(sha('mp4-bytes'))
       const finished = await queue()
       expect(finished.topics).toEqual([])
@@ -609,6 +612,10 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       const detail = tinsnipsCardOkSchema.parse((await env.ownerCall('card/DEMO-901?scope=live')).json).data
       expect(finished.cards[0]).toMatchObject({ has_clip: withClip, line: 'Reserve now shows percent' })
       expect(detail.review_line).toBe('Reserve now shows percent')
+      expect(detail.snip_version).toBe(snipVersionId({ card_key: packet.card_key, review_cycle_id: packet.review_cycle_id,
+        packet_version: packet.packet_version, result_version: detail.result_version!, text: 'Reserve now shows percent',
+        clip_sha256: withClip ? sha('mp4-bytes') : null }))
+      expect(finished.cards[0]?.snip_version).toBe(detail.snip_version)
       for (const row of [finished.cards[0], detail]) {
         expect(row).toMatchObject({
           bucket: 'needs_input', eligible: false, snip_state: withClip ? 'ready' : null,

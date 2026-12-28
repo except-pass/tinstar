@@ -11,6 +11,8 @@
  * cards    <KEY>.json card copies; a card without a packet gets one from its copy
  * media    <KEY>/<attachment id>.<ext>, <KEY>/<attachment id>-<name> or <KEY>/<name>
  */
+import { randomUUID } from 'node:crypto'
+import { Corpus } from '../corpus'
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -129,6 +131,7 @@ export async function runPilot(input: PilotInput, log: (line: string) => void = 
     return { results, problems, reel }
   }
   if (!input.media) throw new Error('Making clips requires a media folder.')
+  const corpus = new Corpus(resolve(input.out))
   for (const { packet, media } of cards) {
     const verdict = verdicts.get(packet.card_key) ?? null
     const made = await service.make({ packet, verdict, media, moments: moments[packet.card_key] }, localMedia(input.media, media))
@@ -136,12 +139,18 @@ export async function runPilot(input: PilotInput, log: (line: string) => void = 
       const file = chapter.current && chapter.media_url && chapter.media_id ? service.clipPath(packet.card_key, chapter.media_id) : null
       return file ? [{ chapter_id: chapter.chapter_id, file, bytes: statSync(file).size }] : []
     })
+    corpus.enqueue({ schema: 1, id: randomUUID(), card: packet.card_key, kind: 'event', stage: 'render',
+      at: new Date().toISOString(), outcome: files.length ? 'success' : 'no clip',
+      omissions: ['storyboard', 'transcript', 'source proof'],
+      payload: { partial: true, deterministic: true, revision: packet.packet_version, context: { packet }, final: made } },
+    Object.fromEntries(files.map(({ chapter_id, file }) => ['clip-' + chapter_id, file])))
     results.push({ ...made, files })
     if (!made.chapters.length) log(`${packet.card_key}  no clip  ${made.notes.join(' ')}`)
     for (const chapter of made.chapters) {
       log(`${packet.card_key}  ${chapter.media_url ? `clip ${chapter.duration_s.toFixed(1)} s` : chapter.fallback_reason}  ${chapter.title}  ${chapter.fallback_text ?? ''}`.trimEnd())
     }
   }
+  await corpus.sweep()
   writeFileAtomic(join(resolve(input.out), 'report.json'), JSON.stringify({ cards: results, problems }, null, 2))
   return { results, problems, reel: null }
 }

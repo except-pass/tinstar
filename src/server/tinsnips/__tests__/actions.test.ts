@@ -1,3 +1,4 @@
+import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -241,14 +242,22 @@ it.each([false, true])('measures Accept with a concurrent corpus sweep: %s', asy
   const request = { ...fixture.requests.approve, selection_id: selection.selection_id }
   // Exclude initial database creation, which runs at server startup.
   await corpus.sweep(store)
-  const sweep = enabled ? corpus.sweep(store) : null
+  const worker = enabled ? corpus.start(store) : null
+  if (worker) {
+    onTestFinished(() => { worker.kill() })
+    await once(worker, 'message')
+  }
+  const sweep = worker && once(worker, 'message')
+  worker?.send('sweep')
   const start = performance.now()
   const approved = await call('approve', request)
   console.info('Accept elapsed ms', performance.now() - start)
   expect(approved.data.items[0].result).toBe('accepted')
-  await sweep
-  if (enabled) {
-    await corpus.sweep(store)
+  if (worker) {
+    await sweep
+    const next = once(worker, 'message')
+    worker.send('sweep')
+    await next
     expect(corpus.health.events).toBe(2)
   }
 }, 20000)

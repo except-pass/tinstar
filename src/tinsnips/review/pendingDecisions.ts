@@ -30,6 +30,7 @@ export interface PendingDecision {
 
 export const pendingStoreKey = (sample: boolean) => sample ? 'tinsnips.pendingDecisions.sample' : 'tinsnips.pendingDecisions'
 export const approvalItem = (card: QueueCard | TopicCard | CardDetail) => ({
+  snipVersion: card.snipVersion,
   resultVersion: card.resultVersion,
   textVersion: card.textVersion,
   commentMarks: card.commentMarks ?? [],

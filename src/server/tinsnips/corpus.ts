@@ -1,6 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, closeSync, mkdirSync, openSync, readFile as readDescriptor } from 'node:fs'
+import { chmodSync, closeSync, createReadStream, createWriteStream, mkdirSync, openSync } from 'node:fs'
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { fork } from 'node:child_process'
+import { Writable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { isUtf8 } from 'node:buffer'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { z } from 'zod'
@@ -16,7 +20,7 @@ export const asset = z.object({ role: z.string(), hash: z.string().regex(/^[a-f0
 export const recordSchema = z.object({
   schema: z.literal(1), id: z.string().min(1), card: z.string().min(1), group: z.string().optional(),
   kind: z.enum(['attempt', 'event']), stage: z.string().min(1), parent: z.string().nullable().default(null),
-  version: z.string().default('unknown'), at: z.string().datetime({ offset: true }), end: z.string().optional(),
+  version: z.string().default('unknown'), at: z.string().catch(''), end: z.string().optional().catch(''),
   outcome: z.string(), quality: z.string().default('unrated'), eligible: z.boolean().default(false),
   omissions: z.array(z.string()).default([]), assets: z.array(asset).default([]),
   payload: z.record(z.string(), z.unknown()),
@@ -27,11 +31,39 @@ export class ContentConflict extends Error {}
 
 function clean(value: string) {
   return redactJiraText(value)
+    .replace(/\b[\w.-]*(?:token|secret|password|passwd|key|authorization|cookie)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\r\n,}]+)/gi, '[omitted]')
     .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/g, '[omitted]')
     .replace(/\b(?:set-cookie|cookie|authorization)\s*[:=][^\r\n]*/gi, '[omitted]')
     .replace(/\b[\w.+%-]+@[\w.-]+\.[a-z]{2,}\b/gi, '[omitted]')
     .replace(/data:[^,\s]+;base64,[a-z0-9+/=]+/gi, '[omitted]')
     .replace(/https?:\/\/[^\s/@]+:[^\s/@]+@/gi, '[omitted]')
+}
+
+const name = z.string().trim().min(1)
+const fields = z.record(z.string(), z.unknown())
+const content = z.union([name, z.array(z.object({ type: name }).passthrough().refine(
+  block => [block.text, block.content, block.input, block.image_url, block.source, block.output].some(nonempty),
+)).min(1)])
+function nonempty(value: unknown): boolean {
+  if (typeof value === 'string') return Boolean(value.trim())
+  return Boolean(value && typeof value === 'object' && Object.values(value).some(v =>
+    typeof v === 'number' || typeof v === 'boolean' || nonempty(v)))
+}
+const generation = z.object({
+  revision: name, model: name, provider: name, template: name, outputSchema: name, parameters: fields,
+  messages: z.array(z.object({
+    role: z.enum(['user', 'developer', 'system', 'assistant', 'tool']), content, name: name.optional(),
+  })).min(1),
+  tools: z.array(z.object({ name: name }).or(z.object({ type: name, function: z.object({ name }) }))).optional(),
+  system: content.optional(), instructions: content.optional(),
+  raw: z.unknown().refine(nonempty), final: z.unknown().refine(nonempty),
+})
+
+function relatedCards(payload: Entry['payload']) {
+  const packet = (payload.context as { packet?: { related_cards?: unknown } })?.packet
+  const related = Array.isArray(payload.related) ? [...payload.related] : []
+  if (Array.isArray(packet?.related_cards)) for (const card of packet.related_cards) related.push(card?.key)
+  return [...new Set(related.filter((key): key is string => typeof key === 'string' && !!key.trim() && key !== '[omitted]').map(key => key.trim()))]
 }
 
 export function sanitize(input: Capture): Entry {
@@ -56,20 +88,24 @@ export function sanitize(input: Capture): Entry {
     return Object.fromEntries(Object.entries(value).map(([k, v]) => {
       const key = clean(k)
       const field = path + '/' + key
-      if (key !== k || /(?:credential|password|passwd|secret|cookie|authorization|api[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|^token$|^env$|^signature$|^encrypted_content$)/i.test(k)) {
+      if (key !== k || /(?:credential|password|passwd|secret|cookie|authorization|api[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|token$|key$|^env$|^signature$|^encrypted_content$)/i.test(k)) {
         missing.add(field)
         return [key, '[omitted]']
       }
       return [key, walk(v, field)]
     }))
   }
+  const keys = relatedCards(entry.payload)
+  if (keys.length) entry.payload.related = keys
   const safe = walk(entry, '') as Entry
   const p = safe.payload
-  if (safe.kind === 'attempt' && safe.stage === 'correction' && !safe.parent) missing.add('missing original')
+  if (safe.kind === 'attempt' && safe.stage === 'correction' && (!safe.parent ||
+    !name.safeParse(p.originalVersion).success || p.originalVersion === 'unknown')) missing.add('missing original')
   if (safe.assets.some(a => a.restricted)) missing.add('restricted media')
   if (p.partial || p.restricted || (safe.stage === 'transcript' && (p.state ?? (p.data as { state?: string })?.state) !== 'confirmed')) missing.add('partial or restricted provenance')
-  if (safe.kind === 'attempt' && (!Array.isArray(p.messages) || !p.messages.length || !p.model || !p.provider ||
-    !p.parameters || !p.template || !p.outputSchema || !p.revision || p.raw == null || p.final == null || !safe.end)) missing.add('incomplete generation')
+  if (safe.kind === 'attempt' && (!generation.safeParse(p).success || !safe.end ||
+    ![safe.at, safe.end].every(t => z.string().datetime({ offset: true }).safeParse(t).success) ||
+    !(Date.parse(safe.at) <= Date.parse(safe.end)))) missing.add('incomplete generation')
   safe.omissions = [...new Set([...safe.omissions, ...missing])]
   safe.eligible &&= safe.kind === 'attempt' && safe.outcome === 'success' && !safe.omissions.length && !p.deterministic
   return safe
@@ -88,22 +124,56 @@ export async function publish(dir: string, name: string, bytes: string | Buffer)
   await rename(tmp, join(dir, name))
 }
 
-// The renderer removes its workspace immediately after a call. Keep a descriptor,
-// not a hard link to a mutable source file. Reads and all writes run asynchronously.
-function pin(path: string) {
-  const fd = openSync(path, 'r')
-  return new Promise<Buffer>((resolve, reject) => readDescriptor(fd, (error, bytes) => {
-    closeSync(fd)
-    if (error) reject(error)
-    else resolve(bytes)
-  }))
+function media(bytes: Buffer) {
+  const head = bytes.subarray(0, 12).toString('hex')
+  return /^(89504e470d0a1a0a|ffd8ff|474946383[79]61|1a45dfa3|4f676753|664c6143|494433|fff[23b]|52494646.{8}(57415645|57454250|41564920)|0000.{4}66747970)/.test(head)
 }
 
 function safeObject(bytes: Buffer) {
-  // Approved media stays byte-identical. Text objects follow the same rules as messages.
-  if (bytes.includes(0)) return bytes
-  const text = bytes.toString()
-  return Buffer.from(clean(text))
+  if (media(bytes)) return bytes
+  if (!isUtf8(bytes) || bytes.includes(0)) return null
+  return Buffer.from(clean(bytes.toString()))
+}
+
+export async function fileHash(path: string) {
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(path)) hash.update(chunk)
+  return hash.digest('hex')
+}
+
+export async function copyAsset(file: string, dir?: string, expected?: string, fd?: number, filename?: string) {
+  const stream = createReadStream(file, { fd })
+  const hash = createHash('sha256')
+  const tmp = dir && join(dir, randomUUID() + '.tmp')
+  let omitted = false
+  async function* chunks() {
+    let binary: boolean | undefined
+    const text: Buffer[] = []
+    for await (const chunk of stream) {
+      binary ??= media(chunk)
+      if (binary) { hash.update(chunk); yield chunk }
+      else text.push(chunk)
+    }
+    if (!binary) {
+      const bytes = Buffer.concat(text)
+      const safe = safeObject(bytes)
+      if (!safe) throw new ContentConflict('Unrecognized binary asset')
+      omitted = !safe.equals(bytes)
+      hash.update(safe)
+      yield safe
+    }
+  }
+  try {
+    if (tmp) await pipeline(chunks(), createWriteStream(tmp, { mode: 0o600, flush: true }))
+    else await pipeline(chunks(), new Writable({ write(_chunk, _encoding, done) { done() } }))
+    const digest = hash.digest('hex')
+    if (expected && (digest !== expected || omitted)) throw new ContentConflict('Invalid asset')
+    if (tmp && dir) await rename(tmp, join(dir, filename ?? digest))
+    return { hash: digest, omitted }
+  } finally {
+    stream.destroy()
+    if (tmp) await rm(tmp, { force: true })
+  }
 }
 
 export class Corpus {
@@ -112,10 +182,8 @@ export class Corpus {
   readonly queue: string
   private busy = false
   private prepared = new Map<string, string>()
-  readonly previous = new Map<string, string>()
-  private hydrated = false
   private pending = new Set<Promise<void>>()
-  readonly health = { attempts: 0, events: 0, outbox: 0, lastFailure: '' }
+  readonly health = { attempts: 0, generationMissing: 0, events: 0, outbox: 0, lastFailure: '' }
 
   constructor(readonly root = getConfigRoot()) {
     this.base = join(root, 'tinsnips')
@@ -140,7 +208,7 @@ export class Corpus {
   }
 
   async object(hash: string, bytes: Buffer) {
-    if (sha(bytes) !== hash || !bytes.equals(safeObject(bytes))) throw new ContentConflict('Object digest mismatch')
+    if (sha(bytes) !== hash || !safeObject(bytes)?.equals(bytes)) throw new ContentConflict('Object digest mismatch')
     await publish(this.objects, hash, bytes)
   }
 
@@ -156,7 +224,7 @@ export class Corpus {
         text: shown.displayedText, clip_sha256: entry.assets.find(a => a.role === 'clip')?.hash })
     }
     for (const a of entry.assets) {
-      if (sha(await readFile(join(this.objects, a.hash))) !== a.hash) throw new ContentConflict('Invalid asset')
+      await copyAsset(join(this.objects, a.hash), undefined, a.hash)
     }
     const db = this.open()
     try { return this.insert(db, entry) } finally { db.close() }
@@ -182,17 +250,29 @@ export class Corpus {
   enqueue(input: Capture, files: Record<string, string> = {}) {
     const task = (async () => {
       const dir = join(this.queue, randomUUID() + '.tmp')
-      const pinned = Object.entries(files).map(async ([role, path]) => {
-        try { return { role: clean(role), bytes: safeObject(await pin(path)) } }
-        catch (e) { this.failure(e); return { role: clean(role), bytes: null } }
+      const ready = mkdir(dir, { recursive: true, mode: 0o700 })
+      const pinned = Object.entries(files).map(async ([key, path], index) => {
+        const role = clean(key)
+        let fd: number | undefined
+        try {
+          fd = openSync(path, 'r')
+          await ready
+          const copy = copyAsset(path, dir, undefined, fd, String(index))
+          fd = undefined
+          return { role, ...await copy }
+        } catch (e) {
+          if (fd !== undefined) closeSync(fd)
+          this.failure(e)
+          return { role, hash: null, omitted: true }
+        }
       })
-      await new Promise<void>(resolve => setImmediate(resolve))
+      await ready
       const entry = sanitize(input)
-      await mkdir(dir, { recursive: true, mode: 0o700 })
-      for (const { role, bytes } of await Promise.all(pinned)) {
-        if (!bytes) { entry.omissions.push('missing asset ' + role); continue }
-        await publish(dir, String(entry.assets.length), bytes)
-        entry.assets.push({ role, hash: sha(bytes), restricted: true })
+      for (const [index, { role, hash, omitted }] of (await Promise.all(pinned)).entries()) {
+        if (omitted) entry.omissions.push('omitted asset data ' + role)
+        if (!hash) continue
+        if (index !== entry.assets.length) await rename(join(dir, String(index)), join(dir, String(entry.assets.length)))
+        entry.assets.push({ role, hash, restricted: true })
       }
       await publish(dir, 'record.json', canonical(sanitize(entry)))
       await rename(dir, dir.slice(0, -4))
@@ -203,11 +283,20 @@ export class Corpus {
   }
 
   start(store: TinsnipsStore) {
-    const run = () => { void this.sweep(store) }
-    const timer = setInterval(run, 5000)
+    const dev = import.meta.url.endsWith('.ts')
+    const child = fork(new URL(dev ? './corpusWorker.ts' : './corpusWorker.js', import.meta.url),
+      [this.root, store.path], { execArgv: dev ? ['--import', 'tsx'] : [] })
+    child.on('message', (health: typeof this.health) => {
+      Object.assign(this.health, health, { lastFailure: health.lastFailure || this.health.lastFailure })
+    })
+    child.on('error', error => this.failure(error))
+    child.on('exit', code => { if (code) this.failure(new Error('Sweep stopped')) })
+    child.unref()
+    child.channel?.unref()
+    const timer = setInterval(() => { if (child.connected) child.send('sweep') }, 5000)
     timer.unref()
-    run()
-    return () => clearInterval(timer)
+    child.once('exit', () => clearInterval(timer))
+    return child
   }
 
   // The writer only learns result_at from the placement response. Match the
@@ -232,15 +321,21 @@ export class Corpus {
         const fingerprint = canonical([at, files, stamps])
         if (this.prepared.get(card) === fingerprint) continue
         const assets = []
+        const omissions = ['storyboard', 'transcript', 'source proof']
+        await mkdir(this.objects, { recursive: true, mode: 0o700 })
         for (const [role, file] of Object.entries(files)) {
-          const bytes = safeObject(await readFile(file))
-          const hash = sha(bytes)
-          await this.object(hash, bytes)
-          assets.push({ role, hash, restricted: true })
+          try {
+            const { hash, omitted } = await copyAsset(file, this.objects)
+            if (omitted) omissions.push('omitted asset data ' + role)
+            assets.push({ role, hash, restricted: true })
+          } catch (error) {
+            if (!(error instanceof ContentConflict)) throw error
+            omissions.push(role)
+          }
         }
         this.insert(db, sanitize({ schema: 1, id: 'prepared:' + sha(canonical([placement.id, assets])),
           kind: 'event', stage: 'prepared', parent: String(placement.id), version: String(placement.version),
-          at, card, assets, outcome: 'ready', payload: { deterministic: true, timestamp: 'placement' } }))
+          at, card, assets, omissions, outcome: 'ready', payload: { partial: true, deterministic: true, timestamp: 'placement' } }))
         this.prepared.set(card, fingerprint)
       } catch (error) { this.failure(error) }
     }
@@ -250,7 +345,7 @@ export class Corpus {
     await Promise.all(this.pending)
   }
 
-  async sweep(store?: TinsnipsStore) {
+  async sweep(store?: Pick<TinsnipsStore, 'db'>) {
     if (this.busy) return
     this.busy = true
     try {
@@ -262,7 +357,8 @@ export class Corpus {
         const dir = join(this.queue, name)
         try {
           const row = recordSchema.parse(JSON.parse(await readFile(join(dir, 'record.json'), 'utf8')))
-          for (const [i, a] of row.assets.entries()) await this.object(a.hash, await readFile(join(dir, String(i))))
+          await mkdir(this.objects, { recursive: true, mode: 0o700 })
+          for (const [i, a] of row.assets.entries()) await copyAsset(join(dir, String(i)), this.objects, a.hash)
           await this.ingest(row)
           await rm(dir, { recursive: true })
           this.health.outbox--
@@ -270,19 +366,14 @@ export class Corpus {
       }
       const db = this.open()
       try {
-        if (!this.hydrated) {
-          for (const r of db.prepare("SELECT id,card FROM records WHERE kind='attempt' ORDER BY at DESC").iterate()) {
-            if (!this.previous.has(String(r.card))) this.previous.set(String(r.card), String(r.id))
-          }
-          this.hydrated = true
-        }
         if (store) {
-          await this.preparedMedia(db)
           db.exec('BEGIN')
           sweepActions(db, store, row => this.insert(db, sanitize(row)))
           db.exec('COMMIT')
+          await this.preparedMedia(db)
         }
-        const counts = db.prepare("SELECT count(*) AS total, count(*) FILTER(WHERE kind='attempt') AS attempts FROM records").get()!
+        const counts = db.prepare("SELECT count(*) AS total, count(*) FILTER(WHERE kind='attempt') AS attempts, count(*) FILTER(WHERE stage='placement' AND parent IS NULL) AS missing FROM records").get()!
+        this.health.generationMissing = Number(counts.missing)
         this.health.attempts = Number(counts.attempts)
         this.health.events = Number(counts.total) - this.health.attempts
       } finally { db.close() }
@@ -290,8 +381,8 @@ export class Corpus {
   }
 }
 
-function sweepActions(db: InstanceType<typeof DatabaseSync>, store: TinsnipsStore, insert: (entry: Capture) => void) {
-  const tables = ['operations', 'snip_history']
+function sweepActions(db: InstanceType<typeof DatabaseSync>, store: Pick<TinsnipsStore, 'db'>, insert: (entry: Capture) => void) {
+  const tables = ['operations', 'snip_history', 'placement_history']
   if (store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='snip_feedback_events'").get()) tables.push('snip_feedback_events')
   for (const source of tables) {
     const cursor = Number(db.prepare('SELECT position FROM cursors WHERE source=?').get(source)?.position ?? 0)
@@ -305,7 +396,16 @@ function sweepActions(db: InstanceType<typeof DatabaseSync>, store: TinsnipsStor
       }
     }
     for (const row of rows) {
-      if (source === 'snip_feedback_events') {
+      if (source === 'placement_history') {
+        const { packet, facts } = JSON.parse(String(row.packet_json))
+        const final = JSON.parse(String(row.verdict_json))
+        insert({ schema: 1, id: 'placement:' + row.version, kind: 'event', card: packet.card_key,
+          parent: row.attempt as string | null, version: String(row.version), at: final.logged_at,
+          stage: 'placement', outcome: 'placed', quality: row.attempt ? 'unrated' : 'generation missing',
+          omissions: [...(row.attempt ? [] : ['generation missing']), 'source proof'],
+          payload: { partial: true, revision: packet.packet_version, cycle: packet.review_cycle_id, final,
+            request: row.request, facts, evidence: packet.evidence, related: packet.related_cards?.map((card: { key: string }) => card.key) } })
+      } else if (source === 'snip_feedback_events') {
         const data = JSON.parse(String(row.payload))
         insert({ schema: 1, kind: 'event', stage: String(row.kind), id: 'feedback:' + row.event_id,
           card: String(row.card_key ?? 'group:' + row.subject_id), version: String(row.subject_id), at: String(row.at),
@@ -313,7 +413,7 @@ function sweepActions(db: InstanceType<typeof DatabaseSync>, store: TinsnipsStor
             feedback: row.feedback_id, schema: row.schema_version } })
       } else if (source === 'snip_history') {
         insert({ schema: 1, kind: 'event', stage: 'make_snip', id: 'make:' + row.operation_id,
-          card: String(row.card_key), version: String(row.result_version ?? 'unknown'), at: String(row.requested_at),
+          card: String(row.card_key), version: String(row.snip_version ?? 'unknown'), at: String(row.requested_at),
           outcome: 'requested', payload: { cycle: row.review_cycle_id, revision: row.packet_version } })
       } else {
         const { answer, request } = JSON.parse(String(row.payload))
@@ -326,7 +426,7 @@ function sweepActions(db: InstanceType<typeof DatabaseSync>, store: TinsnipsStor
             const frozen = approve ? answer.approval?.items.find((v: { card_key: string }) => v.card_key === item.card_key) : request
             insert({ schema: 1, kind: 'event', id: 'action:' + row.operation_id + ':' + item.card_key,
               stage: approve ? 'accept_work' : request?.path === 'request_changes' ? 'send_back' : 'skip',
-              card: item.card_key, version: frozen?.result_version ?? 'unknown', at: answer.recorded_at,
+              card: item.card_key, version: frozen?.snip_version ?? 'unknown', at: answer.recorded_at,
               outcome: item.result, payload: { cycle: frozen?.review_cycle_id, revision: frozen?.packet_version,
                 reason: request?.reason ?? item.reason, selection: answer.selection_id } })
           }
