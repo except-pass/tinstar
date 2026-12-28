@@ -39,7 +39,7 @@ it('shows a prepared clip without empty labels, with its poster and no chapter b
   expect(within(dialog).queryByText('Prepared clip')).toBeNull()
   expect(dialog.querySelector('.chapters')).toBeNull()
   expect(dialog.querySelector('.card-layout figure')).toBeTruthy()
-  expect(dialog.querySelector('.card-copy')).toHaveTextContent('You asked for')
+  expect(within(dialog.querySelector<HTMLElement>('.card-copy')!).getByText('You asked')).toBeVisible()
   expect(within(dialog).queryByText('1 of 1')).toBeNull()
   expect(dialog.querySelector('.caption-room')).toBeTruthy()
   expect(within(dialog).queryByRole('button', { name: /Captions/ })).toBeNull()
