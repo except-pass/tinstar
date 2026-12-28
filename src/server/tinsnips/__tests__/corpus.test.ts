@@ -301,10 +301,11 @@ it('keeps the displayed ID through feedback, remake placement, corpus sweep and 
   const exported = await exportDataset(corpus, join(root, 'export'))
   expect(stats.dataset).toEqual({ examples: 3, pairs: 2 })
   expect(exported).toMatchObject({ examples: stats.dataset!.examples, preferences: stats.dataset!.pairs })
-  saveFeedback(store.db, original, [{ event_id: 'again', kind: 'remake', payload: { state: 'requested' } }])
+  const stale = saveFeedback(store.db, original, [{ event_id: 'again', kind: 'remake', payload: { state: 'requested' } }])
+  expect(stale.remake).toMatchObject({ state: 'ready', subject: next })
   await corpus.sweep(store)
-  expect(quality(qualityRows(store.db, root), new URLSearchParams('days=0&type=summary')).dataset?.pairs).toBe(0)
-  expect((await exportDataset(corpus, join(root, 'pending'))).preferences).toBe(0)
+  expect(quality(qualityRows(store.db, root), new URLSearchParams('days=0&type=summary')).dataset?.pairs).toBe(2)
+  expect((await exportDataset(corpus, join(root, 'after-stale-request'))).preferences).toBe(2)
 })
 
 const privateText = 'Vexa Q.+ at 42 North Glimmer Lane'
