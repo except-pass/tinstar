@@ -93,5 +93,5 @@ export function VoiceFeedback({ queue, subject, onRecording }: Props) {
 export function VoiceWarning({ queue }: { queue: FeedbackQueue }) {
   const { voice } = queue
   useSyncExternalStore(voice.subscribe, voice.snapshot)
-  return voice.failed ? <small role="alert">A spoken comment is not saved yet. Keep this tab open while it retries.</small> : null
+  return voice.failed ? <small role="alert">A spoken comment is not saved yet. It is kept and tried again.</small> : null
 }

@@ -101,7 +101,7 @@ it('shows only a server failure warning after reopening with no local jobs', asy
   const stop = queue.voice.start('live', memory())
   try {
     render(<VoiceWarning queue={queue} />)
-    expect(await screen.findByRole('alert')).toHaveTextContent('A spoken comment is not saved yet. Keep this tab open while it retries.')
+    expect(await screen.findByRole('alert')).toHaveTextContent('A spoken comment is not saved yet. It is kept and tried again.')
     expect(screen.queryByRole('button')).toBeNull()
     failed = 0
     act(() => window.dispatchEvent(new Event('online')))
