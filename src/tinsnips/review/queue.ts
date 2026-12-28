@@ -7,8 +7,8 @@ export function readingTopics(answer: QueueAnswer) {
 }
 
 export function emptyQueue(answer: QueueAnswer) {
-  return !answer.cards.length && !answer.takenOut?.length && !answer.pendingRemakes?.length
-    && !answer.topics.some(group => group.cards.length)
+  return !answer.pendingRemakes?.length && !preparingCards(answer).length
+    && !bulkGroups(answer).length && !individualCards(answer).length
 }
 
 export function initialQueueTab(answer: QueueAnswer) {

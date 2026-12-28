@@ -513,7 +513,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       updateTaken(saved => stillTakenOut(saved, next))
       updateSnips(saved => stillSnipRequested(saved, next))
     }
-    if (!next.refreshing || next.cards.length > 0) writeCachedQueue(next)
+    if (!next.refreshing || !emptyQueue(next)) writeCachedQueue(next)
     for (const group of next.topics) {
       if (!topicOrderRef.current.includes(group.name)) topicOrderRef.current.push(group.name)
     }
@@ -631,11 +631,11 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
   })
 
   const [lookAgain, setLookAgain] = useState(0)
+  const firstRead = Boolean(liveQueue && readingTopics(liveQueue) && emptyQueue(liveQueue))
   const hasPreparing = Boolean(liveQueue && preparingCards(liveQueue).length > 0)
   useEffect(() => {
     if (!queue || initialRead.current !== client) return
     const reading = readingTopics(queue)
-    const firstRead = reading && emptyQueue(queue)
     const unreadTopics = Boolean(queue.topicUnread?.length)
     const delay = firstRead ? 400 : reading || queue.refreshing ? REFRESHING_POLL_MS : unreadTopics ? RETRY_MS : hasPreparing ? PREPARING_POLL_MS : IDLE_POLL_MS
     let currentView = true
@@ -689,7 +689,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       if (timer) clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [client, queue, hasPreparing, lookAgain])
+  }, [client, queue, hasPreparing, firstRead, lookAgain])
 
   const markHandled = (ids: string[]) => {
     for (const id of ids) forgetCard(id)
@@ -900,7 +900,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     prefetched.current = new Set()
     authRefusedRef.current = false
     setAuthRefused(false)
-    setTab(readSavedTab(client.sample))
+    setTab(readSavedTab(client.sample) ?? (liveQueue?.sample === client.sample ? initialQueueTab(liveQueue) : null))
     const offline = typeof navigator !== 'undefined' && navigator.onLine === false
     const stored = readPendingDecisions(client.sample).map(entry => {
       const normalized = entry.failureKind === 'uncertain' && entry.state === 'failed' && client.followOperation

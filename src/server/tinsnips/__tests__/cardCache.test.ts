@@ -615,6 +615,34 @@ it('promotes a browser prefetch on tap without reading the same card twice', asy
   }
 })
 
+it('returns a refreshing queue when an open joins a running prefetch', async () => {
+  const { source, live, root, cards } = await startLive()
+  const snapshots = new SnapshotKeeper(live, () => false, undefined, root)
+  const keeper = new CardKeeper(source, live, undefined, root)
+  const { answer } = await snapshots.queue(source, { wait: true })
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  const read = vi.fn(async (target: Parameters<typeof source.readPacket>[0]) => {
+    await held
+    return cards.readPacket(target)
+  })
+  source.readPacket = read
+  const prefetch = keeper.answer('DEMO-202', answer.snapshot_id, 'prefetch')
+  await viWait(() => read.mock.calls.length === 1)
+  const opening = keeper.answer('DEMO-202', answer.snapshot_id, 'open')
+  try {
+    expect(sourceReads(source).isOpening('DEMO-202')).toBe(true)
+    const cached = await snapshots.queue(source, { wait: true })
+    expect(cached.answer.refreshing).toBe(true)
+    expect(read).toHaveBeenCalledTimes(1)
+  } finally {
+    release()
+    await Promise.all([opening, prefetch])
+    await snapshots.queue(source, { wait: true })
+  }
+  expect(sourceReads(source).isOpening('DEMO-202')).toBe(false)
+})
+
 it('opens a queued warm card immediately and serializes reads of the same card', async () => {
   const started: string[] = []
   let release!: () => void

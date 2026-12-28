@@ -13,17 +13,17 @@ export function sourceReads(source: object) {
 }
 
 class SourceReads {
-  private readonly active = new Map<string, Lane>()
+  private readonly active = new Map<string, { lane: Lane; opening: boolean }>()
   private readonly waiting: Waiting[] = []
 
   private dispatch() {
     for (const lane of ['open', 'queue', 'other', 'warm'] as const) {
       while (this.active.size < (lane === 'open' ? 4 : 2)) {
-        if (lane === 'warm' && [...this.active.values()].includes('warm')) break
+        if (lane === 'warm' && [...this.active.values()].some(read => read.lane === 'warm')) break
         const index = this.waiting.findIndex(job => job.lane === lane && !this.active.has(job.key))
         if (index === -1) break
         const job = this.waiting.splice(index, 1)[0]!
-        this.active.set(job.key, lane)
+        this.active.set(job.key, { lane, opening: lane === 'open' })
         job.go()
       }
     }
@@ -43,7 +43,7 @@ class SourceReads {
   }
 
   isOpening(key: string) {
-    return this.active.get(key) === 'open'
+    return this.active.get(key)?.opening === true
   }
 
   openFirst(key: string) {
@@ -51,6 +51,9 @@ class SourceReads {
     if (job) {
       job.lane = 'open'
       this.dispatch()
+      return
     }
+    const active = this.active.get(key)
+    if (active?.lane === 'warm') active.opening = true
   }
 }
