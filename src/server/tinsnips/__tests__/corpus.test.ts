@@ -1,8 +1,7 @@
 import { proposal } from '../qualityReport'
-import { saveFeedback } from '../feedback'
+import { saveFeedback, saveRecording } from '../feedback'
 import { finishRemake } from '../remakes'
 import { quality, qualityRows } from '../quality'
-import { voiceModel } from '../../../shared/snipVoice'
 import { tinsnipsPlaceRequestSchema } from '../../../shared/tinsnipsApi'
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -276,9 +275,14 @@ it('keeps the displayed ID through feedback, remake placement, corpus sweep and 
     { event_id: 'rating', kind: 'rating', payload: { value: 'down' } },
     { event_id: 'reason', kind: 'categories', payload: { taxonomy: 1, ids: ['jargon'] } },
     { event_id: 'comment', kind: 'text', payload: { text: 'Use ordinary words' } },
-    { event_id: 'spoken', kind: 'transcript', payload: { job_id: 'job', state: 'confirmed', text: 'Shorter', model: voiceModel } },
+  ])
+  saveRecording(store.db, original, 'job', 'Sample')
+  saveFeedback(store.db, original, [
     { event_id: 'request', kind: 'remake', payload: { state: 'requested' } },
   ])
+  const cutoff = store.db.prepare(`SELECT json_extract(payload,'$.feedback_seq') AS seq FROM snip_feedback_events
+    WHERE event_id='request'`).get()
+  expect(cutoff).toEqual(store.db.prepare("SELECT seq FROM snip_feedback_events WHERE event_id='comment'").get())
   const result = finishRemake(store.db, tinsnipsPlaceRequestSchema.parse({
     card_key: attempt.card, place: 'individual', line: 'Red', remake_request_id: 'request',
   }), at, null)
@@ -294,7 +298,7 @@ it('keeps the displayed ID through feedback, remake placement, corpus sweep and 
   await corpus.sweep(store)
   const events = records(corpus).filter(r => r.kind === 'event')
   expect(events.filter(r => r.version === version.snip_version).map(r => r.stage))
-    .toEqual(['rating', 'categories', 'text', 'transcript', 'remake', 'remake'])
+    .toEqual(['rating', 'categories', 'text', 'remake', 'remake'])
   expect(events.find(r => r.stage === 'group_snapshot')?.payload.data)
     .toMatchObject({ members: [{ snipVersionId: version.snip_version }] })
   await corpus.ingest({ ...attempt, id: 'another-original', payload: { ...attempt.payload, final: 'Blue' } })

@@ -1367,9 +1367,7 @@ it('keeps feedback reads available on a read-only device without writing display
       { event_id: 'again', kind: 'remake', payload: { state: 'requested' } },
     ] })).toMatchObject(refusal)
     expect(env.liveStore.db.prepare('SELECT * FROM snip_versions').all()).toEqual([])
-    for (const action of ['', '/ack', '/cancel', '/retry']) {
-      expect(await env.ownerCall('voice/' + Date.now() + '-' + crypto.randomUUID() + action, {})).toMatchObject(refusal)
-    }
+    expect(await env.ownerCall('voice/' + Date.now() + '-' + crypto.randomUUID(), {})).toMatchObject(refusal)
     expect((await env.ownerCall('feedback', { scope: 'isolated', subject, events })).status).toBe(200)
   } finally { await env.close() }
 })

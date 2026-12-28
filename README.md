@@ -45,11 +45,11 @@ Open [TinSnips](docs/features/review-packet.md#private-tinsnips-review) at `/tin
 
 The queue estimates the ready time in your time zone using the median duration of the last five successful requests (or fewer if available), counting new Snips and remakes together. Until there’s a measurement, it shows no time. If the estimate passes, you’ll see **Taking longer than usual**. For manual requests and remakes, **Waiting to start** gives way to the latest step the writer reports. Automatic clips show no step.
 
-Use **Rate** on a Bulk summary or the thumbs on an open card. Thumbs down opens the reasons and comment box. Ratings, reasons, comments and spoken feedback save automatically. **Saved** appears briefly. Accepting a card still takes a separate tap.
+Use **Rate** on a Bulk summary or the thumbs on an open card. Thumbs down opens the reasons and comment box. Feedback saves automatically. Accepting a card takes a separate tap.
 
-If **Speak feedback** is available, tap it to record, then tap **Stop recording**. Open **Spoken feedback** to correct or delete a transcript even after accepting the card. Clearing the text leaves the field editable. Use **Delete transcript** to remove it.
+If **Speak feedback** is available, tap it to record. Tap **Stop recording** to save privately in the background or **Cancel** to discard the recording. You can record again immediately. If a save warning appears, keep the tab open while TinSnips retries. Reopening the page in the same browser resumes only uploads the browser could store.
 
-Choose **Remake Snip** beside **Dismiss** to request a new version using your selected reasons, comment and latest saved transcript. You can accept or move on while it’s pending. A remake leaves the card and your decision unchanged. Open [Snip quality](docs/snip-quality.md) from the queue to compare versions or see rating trends.
+Choose **Remake Snip** beside **Dismiss** to request a new version immediately using your selected reasons and typed comment. You can accept or move on while it’s pending. A remake leaves the card and your decision unchanged. Open [Snip quality](docs/snip-quality.md) from the queue to compare versions or see rating trends.
 
 **Saving** means a decision is still pending, even after the last card. TinSnips keeps **Accept** taps in your browser, including offline. If you close the page, reopen it in the same browser on the same device. When online, TinSnips checks what reached the server and sends any missing Accepts. If asked, keep the page open until the decision saves.
 

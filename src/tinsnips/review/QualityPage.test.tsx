@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { TinSnipsApp } from './TinSnipsApp'
 import { VoiceQueue } from './voiceQueue'
@@ -23,18 +23,17 @@ it('shows half coverage when one of two generated versions was displayed and rat
 
 it('keeps a memory-only recording through a trip to quality and back', async () => {
   vi.stubGlobal('indexedDB', { open() { throw new DOMException('Denied', 'SecurityError') } })
-  vi.stubGlobal('fetch', async () => Response.json({ data: { state: 'waiting', generated: 0, weeks: [], complaints: [], templates: [], models: [] } }))
+  vi.stubGlobal('fetch', async (path: string) => path.includes('/voice/') ? Response.error() : Response.json({ data: { state: 'waiting', generated: 0, weeks: [], complaints: [], templates: [], models: [] } }))
   const start = vi.spyOn(VoiceQueue.prototype, 'start')
   render(<TinSnipsApp client={{ sample: true, loadCard: vi.fn(), skip: vi.fn(), approve: vi.fn(), restoreSkip: vi.fn(),
     loadQueue: async () => ({ sample: true, snapshotId: 'sample', liveActionsEnabled: false, liveActionsNotice: null,
       cards: [], topics: [], counts: { needs: 0, recommended: 0, gathering: 0 } }) }} />)
   const voice = start.mock.contexts[0] as VoiceQueue
-  await waitFor(() => expect(voice.storageError).toBe(true))
   act(() => voice.record({ type: 'summary', version: { card_key: 'sample', review_cycle_id: 'cycle',
     packet_version: null, result_version: 'one', text: 'Example', clip_sha256: null } }, new Blob(['audio']), Date.now()))
-  await screen.findByText('Spoken feedback (1)')
+  await screen.findByText(/A spoken comment/)
   fireEvent.click(screen.getByText('Snip quality'))
   fireEvent.click(await screen.findByText('← Review queue'))
-  expect(await screen.findByText('Spoken feedback (1)')).toBeTruthy()
+  expect(await screen.findByText(/A spoken comment/)).toBeTruthy()
   expect(start).toHaveBeenCalledTimes(1)
 })

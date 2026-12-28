@@ -28,13 +28,11 @@ function Rating({ queue, subject }: { queue: FeedbackQueue; subject: FeedbackSub
   const [, refresh] = useReducer(n => n + 1, 0)
   useEffect(() => queue.watch(snapshot, refresh), [queue, snapshot])
   const [open, setOpen] = useState(false)
-  const { rating, ids, text, status, remake, transcript } = queue.view(snapshot)
+  const { rating, ids, text, status, remake } = queue.view(snapshot)
   const question = snapshot.type === 'group' ? 'Were these summaries helpful?' : 'Was this a good Snip?'
   const [recording, setRecording] = useState(false)
-  const [choosing, choose] = useState(false)
   function request() {
     queue.add(snapshot, { kind: 'remake', payload: { state: 'requested' } })
-    choose(false)
     if (!recording) setOpen(false)
   }
   function rate(next: 'up' | 'down') {
@@ -50,8 +48,7 @@ function Rating({ queue, subject }: { queue: FeedbackQueue; subject: FeedbackSub
     <div className="feedback" role="group" aria-label={question}>
       <div className="feedback-row">
         <strong>{question}</strong>
-        {(!open || !transcript || transcript.state === 'deleted') &&
-          <small role="status">{status || (queue.recentlySaved(snapshot) ? 'Saved' : '')}</small>}
+        <small role="status">{status || (queue.recentlySaved(snapshot) ? 'Saved' : '')}</small>
         <button type="button" aria-label="Thumbs up" aria-pressed={rating === 'up'} onClick={() => rate('up')}>
           <Icon id="thumb" />
         </button>
@@ -79,17 +76,9 @@ function Rating({ queue, subject }: { queue: FeedbackQueue; subject: FeedbackSub
         </label>
         <VoiceFeedback onRecording={setRecording} subject={snapshot} queue={queue} />
         <div className="voice-actions">
-          {snapshot.type !== 'group' && (!remake || remake.state === 'failed') && (choosing ? <>
-            <small>Spoken feedback is still pending. Wait for it or continue without it.</small>
-            <button type="button" onClick={() => choose(false)}>Wait</button>
-            <button type="button" onClick={request}>Use current feedback</button>
-          </> : <button type="button" className="snip" onClick={() => {
-            const pending = queue.voice.jobs.some(job => job.action !== 'cancel' && job.action !== 'ack' &&
-              job.draft === undefined && job.id !== transcript?.job_id && JSON.stringify(job.subject) === JSON.stringify(snapshot))
-            if (recording || pending) choose(true)
-            else request()
-          }}>Remake Snip</button>)}
-          <button type="button" className="dismiss" onClick={() => { choose(false); setOpen(false) }}>Dismiss</button>
+          {snapshot.type !== 'group' && (!remake || remake.state === 'failed') &&
+            <button type="button" className="snip" onClick={request}>Remake Snip</button>}
+          <button type="button" className="dismiss" onClick={() => setOpen(false)}>Dismiss</button>
         </div>
       </>}
       {remake?.state === 'requested' && <small role="status">Remake pending · <SnipTime

@@ -1,3 +1,4 @@
+import { voiceModel } from '../../shared/snipVoice'
 import { expectedSnipTime } from './snipProgress'
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
@@ -14,13 +15,42 @@ function displayedId(version: Extract<FeedbackSubject, { version: unknown }>['ve
   return version.snip_version && version.snip_version !== 'unknown' ? version.snip_version : snipVersionId(version)
 }
 
-// The queue may already have moved on by the time an offline edit arrives.
-export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events: FeedbackEvent[], readOnly = false) {
-  const group = subject.type === 'group' ? {
+export function saveRecording(db: DatabaseSync, subject: FeedbackSubject, job_id: string, text: string) {
+  const event_id = 'voice:' + job_id
+  const event: Recording = { event_id, kind: 'transcript', payload: { job_id, text, state: 'automatic', model: voiceModel } }
+  saveEvents(db, subject, [event])
+  // A replay after commit can hit ON CONFLICT. Verify the committed row before releasing the audio.
+  const row = db.prepare(`SELECT subject_id, subject_type, card_key, payload FROM snip_feedback_events
+    WHERE event_id=? AND kind='transcript'`).get(event_id)
+  const payload = row && JSON.parse(String(row.payload))
+  if (!row || row.subject_id !== subjectId(subject) || row.subject_type !== subject.type ||
+      row.card_key !== (subject.type === 'group' ? null : subject.version.card_key) ||
+      payload.job_id !== job_id || payload.state !== 'automatic' || payload.text !== text) {
+    throw new Error('Recording readback failed')
+  }
+}
+
+function groupSnapshot(subject: Extract<FeedbackSubject, { type: 'group' }>) {
+  return {
     topic: subject.topic,
     members: subject.members.map(v => ({ card_key: v.card_key, snipVersionId: displayedId(v) })),
-  } : null
-  const id = subject.type === 'group' ? digest(group) : displayedId(subject.version)
+  }
+}
+
+function subjectId(subject: FeedbackSubject) {
+  return subject.type === 'group' ? digest(groupSnapshot(subject)) : displayedId(subject.version)
+}
+
+// The queue may already have moved on by the time an offline edit arrives.
+export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events: FeedbackEvent[], readOnly = false) {
+  return saveEvents(db, subject, events, readOnly)
+}
+
+type Recording = { event_id: string; kind: 'transcript'; payload: { job_id: string; text: string; state: 'automatic'; model: string } }
+
+function saveEvents(db: DatabaseSync, subject: FeedbackSubject, events: (FeedbackEvent | Recording)[], readOnly = false) {
+  const group = subject.type === 'group' ? groupSnapshot(subject) : null
+  const id = subjectId(subject)
   const card = subject.type === 'group' ? null : subject.version.card_key
   const feedbackId = digest(['owner', subject.type, id])
   if (readOnly) return readFeedback(db, feedbackId)
@@ -48,23 +78,6 @@ export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events:
           .get(feedbackId, edit?.id ?? event.event_id, edit?.revision ?? 0)
         if (newer) continue
       }
-      if (event.kind === 'transcript') {
-        const { state, text, job_id, revision } = event.payload
-        const original = state === 'automatic' && revision === undefined
-        if (original && !text.trim()) continue
-        const prior = db.prepare(`SELECT json_extract(payload,'$.state') AS state,
-          json_extract(payload,'$.revision') AS revision,
-          FIRST_VALUE(json_extract(payload,'$.text')) OVER (ORDER BY seq) AS initial,
-          FIRST_VALUE(json_extract(payload,'$.state')) OVER (ORDER BY seq) AS initial_state
-          FROM snip_feedback_events WHERE feedback_id=? AND kind='transcript'
-          AND json_extract(payload,'$.job_id')=? ORDER BY seq DESC LIMIT 1`).get(feedbackId, job_id)
-        if (prior && (original || prior.state === 'deleted' || Number(prior.revision ?? -1) >= (revision ?? 0))) continue
-        const provenance = prior?.initial_state === 'automatic' ? (prior.initial === text ? 'automatic' : 'confirmed') : state
-        append(original ? 'voice:' + job_id : event.event_id, event.kind,
-          state === 'deleted' ? { ...event.payload, text: '' } :
-            { ...event.payload, state: provenance })
-        continue
-      }
       if (event.kind !== 'remake') {
         append(event.event_id, event.kind, event.payload)
         continue
@@ -72,7 +85,8 @@ export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events:
       const last = db.prepare("SELECT payload FROM snip_feedback_events WHERE feedback_id=? AND kind='remake' ORDER BY seq DESC LIMIT 1").get(feedbackId)
       if (group || (last && JSON.parse(String(last.payload)).state !== 'failed')) continue
       // Freeze the correction at the tap, even if more edits arrive in this batch.
-      const tip = db.prepare('SELECT MAX(seq) AS seq FROM snip_feedback_events WHERE feedback_id=?').get(feedbackId)
+      const tip = db.prepare(`SELECT MAX(seq) AS seq FROM snip_feedback_events
+        WHERE feedback_id=? AND kind IN ('rating','categories','text')`).get(feedbackId)
       const requestedAt = new Date().toISOString()
       append(event.event_id, 'remake', { request_id: event.event_id, feedback_seq: tip?.seq ?? 0,
         state: 'requested', expected_at: expectedSnipTime(db, requestedAt), new_subject_id: null }, requestedAt)
@@ -90,7 +104,7 @@ export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events:
 function readFeedback(db: DatabaseSync, feedbackId: string) {
   const rows = db.prepare(`SELECT seq, kind, payload FROM snip_feedback_events WHERE seq IN (
     SELECT MAX(seq) FROM snip_feedback_events WHERE feedback_id = ?
-    AND kind IN ('rating','categories','text','transcript','remake') GROUP BY kind, CASE WHEN kind='transcript' THEN json_extract(payload,'$.job_id') END
+    AND kind IN ('rating','categories','text','remake') GROUP BY kind
   ) ORDER BY seq`).all(feedbackId)
   let state = emptyFeedback
   for (const row of rows) {
@@ -103,22 +117,7 @@ function readFeedback(db: DatabaseSync, feedbackId: string) {
     }
     const event = { kind: row.kind, payload: JSON.parse(String(row.payload)) } as FeedbackChange
     state = { ...state, seq: Number(row.seq) }
-    if (event.kind === 'transcript') {
-      if (event.payload.state !== 'deleted' || !state.transcript) state = { ...state, transcript: event.payload }
-    } else state = applyFeedback(state, event)
+    state = applyFeedback(state, event)
   }
   return state
-}
-
-export function recentTranscripts(db: DatabaseSync) {
-  const since = new Date(Date.now() - 7 * 86400000).toISOString()
-  return db.prepare(`SELECT feedback_id, subject_type, subject, MAX(seq) AS latest
-    FROM snip_feedback_events JOIN snip_versions ON subject_id=id
-    WHERE seq IN (SELECT MAX(seq) FROM snip_feedback_events WHERE kind='transcript' AND at>=?
-      GROUP BY feedback_id, json_extract(payload,'$.job_id'))
-    AND json_extract(payload,'$.state') <> 'deleted'
-    GROUP BY feedback_id ORDER BY latest DESC`).all(since).map(row => ({
-      subject: { ...JSON.parse(String(row.subject)), type: row.subject_type },
-      state: readFeedback(db, String(row.feedback_id)),
-    })).filter(row => row.state.transcript?.text.trim())
 }
