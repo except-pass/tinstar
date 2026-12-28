@@ -174,8 +174,12 @@ export class SnapshotKeeper {
       const cycle = card.review_cycle_id
         ?? verdict?.review_cycle_id
         ?? null
-      const skip = fastLast && cycle && card.packet_version
-        ? this.store.skip(card.card_key, cycle, card.packet_version)
+      // Skip invalidates the cached input itself. Match the decision against
+      // the row it came from until the replacement packet arrives.
+      const skipVersion = card.packet_version ?? (!verdictChanged && target?.id === baseCard.target_id
+        && (target === prior || !edited) ? baseCard.packet_version : null)
+      const skip = fastLast && cycle && skipVersion
+        ? this.store.skip(card.card_key, cycle, skipVersion)
         : null
       if (skip?.path === 'request_changes') {
         changed = true
@@ -286,7 +290,11 @@ export class SnapshotKeeper {
   async queue(source: CardSource, options: { fresh?: boolean; wait?: boolean; onListed?: (count: number) => void } = {}): Promise<CachedSnapshot> {
     const scope = source.kind
     const last = this.restore(scope)
-    if (!options.fresh && !options.wait && last) {
+    // A list read queues behind an open of the same card. Use the checked list
+    // while that open runs. Decisions still re-read the selected card.
+    const opening = options.wait && last && this.current(last)
+      && last.answer.cards.some(row => sourceReads(source).isOpening(row.card_key))
+    if (!options.fresh && (!options.wait || opening) && last) {
       options.onListed?.(last.answer.cards.length)
       const completed = !this.inflight.has(scope) && this.current(last)
       const response = this.withAge(last, !completed)

@@ -42,6 +42,10 @@ class SourceReads {
     }
   }
 
+  isOpening(key: string) {
+    return this.active.get(key) === 'open'
+  }
+
   openFirst(key: string) {
     const job = [...this.waiting].reverse().find(item => item.key === key && item.lane === 'warm')
     if (job) {
