@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
-import { emptyFeedback, type FeedbackSubject } from '../../shared/snipFeedback'
+import { saveFeedback } from '../../server/tinsnips/feedback'
+import { TinsnipsStore } from '../../server/tinsnips/store'
+import { emptyFeedback, feedbackRequest, type FeedbackSubject } from '../../shared/snipFeedback'
 import { FeedbackQueue } from './feedbackQueue'
 
 const subject = {
@@ -137,4 +139,44 @@ it('keeps the completed comment through another tab’s partial acknowledgement 
   await vi.waitFor(() => expect(localStorage.length).toBe(0))
   expect(remakeText).toBe('Part two')
   expect(seen.size).toBe(3)
+})
+
+it.each(['offline', 'in flight'])('keeps a completed comment at the remake cutoff when earlier edits arrive late (%s)', async mode => {
+  const store = new TinsnipsStore(':memory:')
+  try {
+    let release!: () => void
+    const delayed = new Promise<void>(resolve => { release = resolve })
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      const { subject, events } = feedbackRequest.parse(JSON.parse(String(init.body)))
+      const first = events[0]
+      if (first?.kind === 'text' && first.payload.text !== 'Complete') await delayed
+      return Response.json({ data: saveFeedback(store.db, subject, events) })
+    })
+    const author = new FeedbackQueue(false)
+    author.add(subject, { kind: 'text', payload: { text: 'C' } })
+    const early = new FeedbackQueue(false)
+    author.add(subject, { kind: 'text', payload: { text: 'Comp' } })
+    const middle = new FeedbackQueue(false)
+    if (mode === 'in flight') {
+      early.flush()
+      middle.flush()
+    }
+    author.add(subject, { kind: 'text', payload: { text: 'Complete' } })
+    author.flush()
+    await vi.waitFor(() => expect(author.view(subject).status).toBe(''))
+    release()
+    early.flush()
+    middle.flush()
+    await vi.waitFor(() => {
+      expect(early.view(subject).status).toBe('')
+      expect(middle.view(subject).status).toBe('')
+    })
+    expect(saveFeedback(store.db, subject, []).text).toBe('Complete')
+    author.add(subject, { kind: 'remake', payload: { state: 'requested' } })
+    await vi.waitFor(() => expect(author.view(subject).status).toBe(''))
+    const row = store.db.prepare(`SELECT json_extract(payload,'$.text') AS text FROM snip_feedback_events
+      WHERE kind='text' AND seq <= (SELECT json_extract(payload,'$.feedback_seq') FROM snip_feedback_events
+        WHERE kind='remake') ORDER BY seq DESC LIMIT 1`).get()
+    expect(row?.text).toBe('Complete')
+  } finally { store.close() }
 })

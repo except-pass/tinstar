@@ -66,6 +66,7 @@ export class VoiceQueue {
   enabled = false
   storageError = false
   private store?: ReturnType<typeof voiceStore>
+  private unsaved = new WeakMap<VoiceJob, Pick<VoiceJob, 'id' | 'revision'> | undefined>()
   private busy = new Map<string, AbortController>()
   private uploading = false
   private listeners = new Set<() => void>()
@@ -119,21 +120,35 @@ export class VoiceQueue {
     this.notify()
   }
 
-  private async change(previous: VoiceJob | undefined, next: VoiceJob | undefined) {
+  isCurrent(job: VoiceJob) {
+    return this.change(job, job, true)
+  }
+
+  private async change(previous: VoiceJob | undefined, next: VoiceJob | undefined, checkOnly = false) {
     const id = (previous ?? next!).id
     if (this.jobs.find(item => item.id === id) !== previous) return false
     if (next && previous !== next) next.revision = crypto.randomUUID()
     if (previous !== next) this.display(id, next)
+    const baseline = () => previous && this.unsaved.has(previous) ? this.unsaved.get(previous) : previous
     try {
       let matched = false
       const current = await this.store!.change(id, stored => {
-        matched = stored?.id === previous?.id && stored?.revision === previous?.revision
-        return matched && previous !== next ? next : stored
+        const committed = stored?.id === previous?.id && stored?.revision === previous?.revision
+        const expected = baseline()
+        matched = committed || (stored?.id === expected?.id && stored?.revision === expected?.revision)
+        if (!matched || checkOnly || (previous === next && committed)) return stored
+        if (next) this.unsaved.set(next, stored && { id, revision: stored.revision })
+        return next
       })
+      if (matched && next && !checkOnly) this.unsaved.delete(next)
       if (this.jobs.find(item => item.id === id) !== next) return false
       if (matched) return true
       this.display(id, current)
     } catch {
+      if (next && previous !== next && !this.unsaved.has(next)) {
+        const expected = baseline()
+        this.unsaved.set(next, expected && { id, revision: expected.revision })
+      }
       this.warn()
     }
     return false

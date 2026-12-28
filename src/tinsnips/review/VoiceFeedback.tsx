@@ -91,8 +91,8 @@ function Recorder({ queue, subject, onRecording }: Props) {
 function Draft({ queue, job }: { queue: FeedbackQueue; job: VoiceJob }) {
   const { voice } = queue
   const { draft, subject } = job
-  function confirm() {
-    if (!draft?.trim()) return
+  async function confirm() {
+    if (!draft?.trim() || !await voice.isCurrent(job)) return
     queue.add(subject, { kind: 'transcript', payload: {
       text: draft.trim(), state: 'confirmed', job_id: job.id, model: voiceModel,
     } }, () => {

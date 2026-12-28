@@ -42,7 +42,10 @@ export const feedbackEvent = z.discriminatedUnion('kind', [
   z.object({ event_id: z.string().min(1), kind: z.literal('transcript'), payload: transcript }),
   z.object({ event_id: z.string().min(1), kind: z.literal('rating'), payload: z.object({ value: rating }) }),
   z.object({ event_id: z.string().min(1), kind: z.literal('categories'), payload: z.object({ ids: categories, taxonomy: z.literal(1) }) }),
-  z.object({ event_id: z.string().min(1), kind: z.literal('text'), payload: z.object({ text: z.string() }) }),
+  z.object({ event_id: z.string().min(1), kind: z.literal('text'), payload: z.object({
+    text: z.string(),
+    edit: z.object({ id: z.string().min(1), revision: z.number().int().positive() }).optional(),
+  }) }),
 ])
 export const feedbackRequest = z.object({
   scope: z.enum(['live', 'isolated']),

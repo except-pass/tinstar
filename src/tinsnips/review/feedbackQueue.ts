@@ -164,7 +164,13 @@ export class FeedbackQueue {
     const draft = rejected?.event?.kind === change.kind ? rejected :
       change.kind === 'text' && this.draft?.subject === subject ? this.draft : undefined
     const id = newOperationId()
-    const event = { ...change, event_id: id }
+    const event: FeedbackEvent = { ...change, event_id: id }
+    if (event.kind === 'text' && draft?.event?.kind === 'text') {
+      const edit = draft.event.payload.edit
+      event.payload = { text: event.payload.text, edit: {
+        id: edit?.id ?? draft.event.event_id, revision: (edit?.revision ?? 0) + 1,
+      } }
+    }
     if (((change.kind === 'text' || change.kind === 'transcript') && change.payload.text.length > feedbackTextLimit) ||
         !this.fits(subject, [event])) return this.tooLarge(subject)
     if (rejected && draft === rejected) this.rejected.delete(key)

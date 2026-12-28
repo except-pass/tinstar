@@ -40,6 +40,13 @@ export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events:
       insert.run(eventId, feedbackId, new Date().toISOString(), subject.type, id, card, kind, JSON.stringify(payload))
     if (group && events.length) append('group:' + id, 'group_snapshot', group)
     for (const event of events) {
+      if (event.kind === 'text') {
+        const edit = event.payload.edit
+        const newer = db.prepare(`SELECT 1 FROM snip_feedback_events WHERE feedback_id=? AND kind='text'
+          AND json_extract(payload,'$.edit.id')=? AND json_extract(payload,'$.edit.revision')>=? LIMIT 1`)
+          .get(feedbackId, edit?.id ?? event.event_id, edit?.revision ?? 0)
+        if (newer) continue
+      }
       if (event.kind !== 'remake') {
         append(event.event_id, event.kind, event.payload)
         continue

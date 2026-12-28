@@ -13,14 +13,16 @@ const first: FeedbackSubject = { type: 'summary', version: {
 } }
 const second: FeedbackSubject = { ...first, version: { ...first.version, result_version: 'two' } }
 
-function memory() {
+function memory(full = () => false) {
   const rows = new Map<string, VoiceJob>()
   return {
     all: async () => Array.from(rows.values()),
     put: async (job: VoiceJob) => { rows.set(job.id, job); return job.id },
     change: async (id: string, update: (current?: VoiceJob) => VoiceJob | undefined) => {
       const current = rows.get(id)
-      const next = update(current && { ...current })
+      const stored = current && { ...current }
+      const next = update(stored)
+      if (next !== stored && full()) throw new DOMException('Full', 'QuotaExceededError')
       if (next) rows.set(id, { ...next })
       else rows.delete(id)
       return next
@@ -164,6 +166,7 @@ it.each(['card', 'inbox'])('preserves the corrected %s draft across offline relo
   })
   fireEvent.click(screen.getByText('Confirm transcript'))
   expect(await store.all()).toMatchObject([{ id, draft: 'Keep this edit' }])
+  await waitFor(() => expect(acknowledge).toBeDefined())
   await act(async () => acknowledge())
   await waitFor(async () => expect(await store.all()).toEqual([]))
   finish()
@@ -222,6 +225,86 @@ it('rejects an obsolete acknowledgement, edit and cancellation after another tab
   await waitFor(() => expect(b.jobs[0]?.draft).toBe('Final'))
   expect(await store.all()).toMatchObject([{ id, draft: 'Final' }])
   expect(fetch.mock.calls.some(([url]) => url.endsWith('/cancel'))).toBe(false)
+  stopA()
+  stopB()
+})
+
+it('collects the transcript when the initial audio write exceeds IndexedDB quota', async () => {
+  const store = memory(() => true)
+  const queue = new FeedbackQueue(false)
+  const paths: string[] = []
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    paths.push(url)
+    if (url.endsWith('/voice')) return Response.json({ data: { enabled: true } })
+    return Response.json({ data: init.body ? { state: 'waiting' } : { state: 'ready', text: 'Recovered' } })
+  })
+  const stop = queue.voice.start('live', store)
+  queue.voice.record(first, new Blob(['audio']), Date.now())
+  await waitFor(() => {
+    expect(queue.voice.storageError).toBe(true)
+    expect(queue.voice.jobs).toHaveLength(1)
+    expect(queue.voice.jobs[0]?.audio).toBeUndefined()
+  })
+  window.dispatchEvent(new Event('online'))
+  await waitFor(() => expect(queue.voice.jobs[0]?.draft).toBe('Recovered'))
+  expect(paths.some(path => path.endsWith('/ack'))).toBe(false)
+  stop()
+})
+
+it('keeps a corrected draft usable when IndexedDB rejects edits and acknowledgement writes', async () => {
+  const store = memory(() => true)
+  const id = Date.now() + '-' + crypto.randomUUID()
+  await store.put({ id, subject: first, draft: 'Original', action: 'ack' })
+  const queue = new FeedbackQueue(false)
+  const writes: string[] = []
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/voice')) return Response.json({ data: { enabled: true } })
+    if (url.endsWith('/feedback')) {
+      writes.push(JSON.parse(String(init.body)).events[0].payload.text)
+      return Response.json({ data: emptyFeedback })
+    }
+    throw new Error('Offline')
+  })
+  const stop = queue.voice.start('live', store)
+  render(<VoiceFeedback queue={queue} subject={first} />)
+  const field = await screen.findByLabelText('Transcript draft')
+  fireEvent.change(field, { target: { value: 'Correct' } })
+  await screen.findByRole('alert')
+  fireEvent.change(field, { target: { value: 'Corrected' } })
+  await act(async () => { window.dispatchEvent(new Event('online')) })
+  expect(field).toHaveValue('Corrected')
+  fireEvent.click(screen.getByText('Confirm transcript'))
+  await waitFor(() => expect(writes).toEqual(['Corrected']))
+  stop()
+})
+
+it.each(['card', 'inbox'])('rejects stale %s confirmation after another tab confirms an edit', async surface => {
+  const store = memory()
+  const id = Date.now() + '-' + crypto.randomUUID()
+  await store.put({ id, subject: first, draft: 'Obsolete' })
+  const a = new FeedbackQueue(false)
+  const b = new FeedbackQueue(false)
+  const writes: string[] = []
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/feedback')) {
+      writes.push(JSON.parse(String(init.body)).events[0].payload.text)
+      return Response.json({ data: emptyFeedback })
+    }
+    return Response.json({ data: { state: 'expired' } })
+  })
+  const stopA = a.voice.start('live', store)
+  const stopB = b.voice.start('live', store)
+  const view = render(<VoiceFeedback queue={a} subject={first} />)
+  const field = await screen.findByLabelText('Transcript draft')
+  await waitFor(() => expect(b.voice.jobs[0]?.draft).toBe('Obsolete'))
+  fireEvent.change(field, { target: { value: 'Corrected' } })
+  fireEvent.click(screen.getByText('Confirm transcript'))
+  await waitFor(async () => expect(await store.all()).toEqual([]))
+  view.rerender(surface === 'card' ? <VoiceFeedback queue={b} subject={first} /> : <VoiceInbox queue={b} />)
+  fireEvent.click(screen.getByText('Confirm transcript'))
+  await waitFor(() => expect(b.voice.jobs).toHaveLength(0))
+  expect(writes).toEqual(['Corrected'])
+  expect(b.view(first).transcript).toBeUndefined()
   stopA()
   stopB()
 })
