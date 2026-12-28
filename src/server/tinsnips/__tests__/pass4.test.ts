@@ -977,7 +977,8 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
       packet_version: p440.packet_version,
     })
     expect(snipNoPlan.status).toBe(200)
-    expect(snipNoPlan.json.data).toMatchObject({ state: 'preparing', snip_ready_at: expect.any(String) })
+    expect(snipNoPlan.json.data).toMatchObject({ state: 'preparing' })
+    expect(snipNoPlan.json.data).not.toHaveProperty('snip_ready_at')
     storeNoPlan.close()
 
     // R19: intake: false WITH planner config/invoker starts NO worker (checks and clips use one setting `intake`)
@@ -1017,7 +1018,8 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
       packet_version: p441.packet_version,
     })
     expect(snip441.status).toBe(200)
-    expect(snip441.json.data).toMatchObject({ state: 'preparing', snip_ready_at: expect.any(String) })
+    expect(snip441.json.data).toMatchObject({ state: 'preparing' })
+    expect(snip441.json.data).not.toHaveProperty('snip_ready_at')
     store441.close()
 
     // Point 16: card leaving queue drops clip quietly; transient read retries once; round change closes Preparing

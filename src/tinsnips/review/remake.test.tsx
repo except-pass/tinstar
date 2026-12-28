@@ -9,7 +9,7 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals(); localStorage.clear() })
 
 it('waits for explicit consent and leaves the next version usable during a slow write', () => {
   const queue = new FeedbackQueue(false)
-  vi.stubGlobal('fetch', () => new Promise(resolve => setTimeout(resolve, 5000)))
+  vi.stubGlobal('fetch', () => new Promise(() => {}))
   const first = { type: 'summary', version: { card_key: 'DEMO', review_cycle_id: 'one', packet_version: null,
     result_version: 'one', text: 'First', clip_sha256: null } } as const
   queue.voice.jobs = [{ subject: first, id: 'one' }]
@@ -23,9 +23,9 @@ it('waits for explicit consent and leaves the next version usable during a slow 
   expect(queue.view(first).remake).toBeUndefined()
   tap('Remake Snip')
   tap('Use current feedback')
-  expect(screen.getByText('Remake pending')).toBeTruthy()
+  expect(screen.getByText('Remake pending · Waiting to start.')).toBeTruthy()
   ui.rerender(view({ ...first, version: { ...first.version, card_key: 'OTHER', result_version: 'two', text: 'Second' } }))
-  expect(screen.queryByText('Remake pending')).toBeNull()
+  expect(screen.queryByText(/Remake pending/)).toBeNull()
   expect(new FeedbackQueue(false).view(first).remake?.state).toBe('requested')
 })
 

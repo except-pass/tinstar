@@ -36,6 +36,8 @@ const transcript = z.object({
   model: z.literal(voiceModel), revision: z.number().int().nonnegative().optional(),
 })
 export const remakeState = z.object({
+  expected_at: z.string().optional(),
+  step: z.string().optional(),
   state: z.enum(['requested', 'ready', 'failed']),
   reason: z.string().optional(),
   subject: feedbackSubject.optional(),

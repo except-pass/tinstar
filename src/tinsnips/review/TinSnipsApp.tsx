@@ -3,7 +3,6 @@ import { FeedbackContext } from './Feedback'
 import { FeedbackQueue } from './feedbackQueue'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
-import { snipReadyAt } from '../../shared/tinsnipsApi'
 import { SelectionChanged, UnknownOutcome, type ApproveIntent, type ApproveProgress, type TinSnipsClient } from './client'
 import { DetailView, type PlaybackSnapshot } from './DetailView'
 import { Icon } from './icons'
@@ -849,7 +848,7 @@ function Review({ client }: { client: TinSnipsClient }) {
     }).then(result => {
       if (gen !== authGen.current) return
       updateSnips(saved => saved[entry.cardId]
-        ? { ...saved, [entry.cardId]: { ...saved[entry.cardId]!, state: result.state, snipReadyAt: result.snipReadyAt, confirmed: true } }
+        ? { ...saved, [entry.cardId]: { ...saved[entry.cardId]!, state: result.state, snipReadyAt: result.snipReadyAt, snipStep: result.snipStep, confirmed: true } }
         : saved)
       void refreshQueue()
     }).catch((err: unknown) => {
@@ -876,7 +875,6 @@ function Review({ client }: { client: TinSnipsClient }) {
     const persistedEntry: SnipRequestEntry = {
       ...entry,
       confirmed: !client.makeSnip,
-      snipReadyAt: liveQueue.manualSnips ? snipReadyAt(Date.now()) : undefined,
     }
     updateSnips(saved => ({ ...saved, [entry.cardId]: persistedEntry }))
     if (fromDetail) {

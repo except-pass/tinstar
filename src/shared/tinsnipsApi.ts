@@ -127,6 +127,7 @@ export const tinsnipsQueueCardSchema = z.object({
   /** The approved list this card is shown in, when it needs no look. */
   topic: shortLabel.nullable().optional(),
   snip_ready_at: isoDateTime.optional(),
+  snip_step: z.string().optional(),
   snip_state: z.enum(['preparing', 'ready', 'fallback']).nullable().optional(),
   has_clip: z.boolean().optional(),
   short_reading: z.boolean().optional(),
@@ -224,6 +225,9 @@ export const tinsnipsQueueAnswerSchema = z.object({
   coverage: queueCoverageSchema,
   counts: tinsnipsQueueCountsSchema,
   manual_snips: z.boolean().optional(),
+  pending_remakes: z.array(z.object({
+    request_id: shortLabel, card_key: shortLabel, snip_ready_at: isoDateTime.optional(), snip_step: z.string().optional(),
+  })).optional(),
   live_actions_enabled: z.boolean(),
   live_actions_notice: nullableText,
   cards: z.array(tinsnipsQueueCardSchema),
@@ -634,9 +638,6 @@ export const tinsnipsSnipRequestSchema = z.object({
 }).passthrough()
 export type TinsnipsSnipRequest = z.infer<typeof tinsnipsSnipRequestSchema>
 
-const MANUAL_SNIP_MS = 30 * 60 * 1000
-export const snipReadyAt = (requestedAt: string | number) => new Date(new Date(requestedAt).getTime() + MANUAL_SNIP_MS).toISOString()
-
 export const tinsnipsSnipAnswerSchema = z.object({
   card_key: shortLabel,
   review_cycle_id: shortLabel,
@@ -644,6 +645,7 @@ export const tinsnipsSnipAnswerSchema = z.object({
   operation_id: operationIdSchema,
   requested_at: isoDateTime,
   snip_ready_at: isoDateTime.optional(),
+  snip_step: z.string().optional(),
   state: tinsnipsSnipStateSchema,
 }).passthrough()
 export type TinsnipsSnipAnswer = z.infer<typeof tinsnipsSnipAnswerSchema>
@@ -664,6 +666,12 @@ export type TinsnipsDestination = z.infer<typeof tinsnipsDestinationSchema>
 
 const blankToNull = <T extends z.ZodTypeAny>(schema: T) =>
   z.preprocess(value => (typeof value === 'string' && !value.trim() ? null : value), schema.nullable().optional().default(null))
+
+export const tinsnipsStepSchema = z.object({
+  card_key: shortLabel,
+  step: z.string().trim().min(1).max(60),
+  remake_request_id: z.string().regex(/^[a-zA-Z0-9_-]+$/).optional(),
+}).strict()
 
 export const tinsnipsPlaceRequestSchema = z.object({
   remake_request_id: z.string().regex(/^[a-zA-Z0-9_-]+$/).optional(),

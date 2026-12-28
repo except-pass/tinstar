@@ -204,7 +204,7 @@ describe('Pass 4 playback autoplay, sound memory, and AC-05 flow', () => {
     expect((document.querySelector('video')!).muted).toBe(true)
   })
 
-  it('shows the local manual Snip estimate before the reply, after reload and when overdue', async () => {
+  it('waits for the server estimate and keeps the step visible when overdue', async () => {
     const now = new Date(2026, 11, 27, 14, 15).getTime()
     const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
     const topic = makeTopicCard('DEMO-918', 'Reserve shows percent')
@@ -215,21 +215,52 @@ describe('Pass 4 playback autoplay, sound memory, and AC-05 flow', () => {
     vi.spyOn(client, 'makeSnip').mockImplementation(() => new Promise(() => {}))
     const view = render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: 'Make Snip' }))
-    expect(screen.getByText('Snip is being made, ready about 14:45')).toBeVisible()
+    expect(screen.getByText('Making 1 Snip: Waiting to start.')).toBeVisible()
     view.unmount()
     localStorage.clear()
     client.queue = {
       ...client.queue, topics: [], cards: [{
         ...makeClipCard(topic.id, topic.line, null).row, group: 'gathering', hasClip: false,
-        snipState: 'preparing', snipReadyAt: new Date(now + 31 * 60_000).toISOString(),
+        snipState: 'preparing', snipStep: 'Writing and filming', snipReadyAt: new Date(now + 31 * 60_000).toISOString(),
       }],
     }
     const reload = render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: /^Preparing\s*1$/ }))
-    expect(screen.getByText('DEMO-918 · Snip is being made, ready about 14:46')).toBeVisible()
+    const time = new Date(now + 31 * 60_000).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+    expect(screen.getByText(`${topic.id} · Writing and filming. Ready about ${time}.`)).toBeVisible()
     clock.mockReturnValue(now + 32 * 60_000)
     reload.rerender(<TinSnipsApp client={client} />)
-    expect(screen.getByText('DEMO-918 · Snip is being made, a little later than planned')).toBeVisible()
+    expect(screen.getByText(`${topic.id} · Writing and filming. Taking longer than usual.`)).toBeVisible()
+  })
+
+  it('shows only the time for automatic makes alongside a remake with only a step', async () => {
+    const client = new Pass4Client({
+      ...SAMPLE_QUEUE, sample: false, manualSnips: false, topics: [],
+      cards: [{
+        ...makeClipCard('DEMO-919', 'Automatic', null).row, group: 'gathering', hasClip: false,
+        snipState: 'preparing', snipReadyAt: new Date(Date.now() + 240_000).toISOString(),
+      }],
+      pendingRemakes: [{ id: 'DEMO-920', requestId: 'request', snipStep: 'Last check' }],
+    }, {})
+    render(<TinSnipsApp client={client} />)
+    expect(await screen.findByText(/Making 2 Snips: DEMO-919 · Ready about .* DEMO-920 · Last check\.$/)).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /^Preparing\s*2$/ }))
+    expect(screen.getByText(/^DEMO-919 · Ready about/)).toBeVisible()
+    expect(screen.getByText('DEMO-920 · Last check.')).toBeVisible()
+  })
+
+  it('refreshes a remake step in the notice and Preparing after the card leaves review', async () => {
+    const remake = { id: 'card', requestId: 'request', snipReadyAt: new Date(Date.now() + 240_000).toISOString() }
+    const client = new Pass4Client({
+      ...SAMPLE_QUEUE, sample: false, cards: [], topics: [], pendingRemakes: [remake],
+    }, {})
+    render(<TinSnipsApp client={client} />)
+    expect(await screen.findByText(/Making 1 Snip: Waiting to start. Ready about/)).toBeVisible()
+    client.queue = { ...client.queue, pendingRemakes: [{ ...remake, snipStep: 'Last check' }] }
+    fireEvent(document, new Event('visibilitychange'))
+    expect(await screen.findByText(/Making 1 Snip: Last check. Ready about/)).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /^Preparing\s*1$/ }))
+    expect(screen.getByText(/card · Last check. Ready about/)).toBeVisible()
   })
 
   it('AC-05: 3 topics, 4 checked -> uncheck 1, Make Snip 1, Accept 2 once -> next topic opens -> unchecked/Preparing/Narrated/fallback', async () => {
