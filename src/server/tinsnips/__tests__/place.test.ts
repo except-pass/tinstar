@@ -258,7 +258,7 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
     expect(tinsnipsPlaceRequestSchema.safeParse({ card_key: 'DEMO-901', place: 'off' }).success).toBe(true)
   })
 
-  it('places an individual card with doubt, shows the doubt, and accepts through the owner path; off removes it', async () => {
+  it('shows individual doubt, removes the card, then places and accepts it with an unreadable private list', async () => {
     const pkt = makeInventedPacket()
     const env = await setupPlaceEnv([pkt])
     try {
@@ -334,7 +334,9 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       expect(qAfterOff.cards).toEqual([])
       expect(qAfterOff.counts).toEqual({ needs_input: 0, recommended: 0, gathering: 0 })
 
-      // Re-place and accept via owner path
+      vi.stubEnv('TINSTAR_CONFIG_HOME', env.root)
+      const list = join(env.root, 'tinsnips', 'private-words.txt')
+      mkdirSync(list, { recursive: true })
       const rePlaced = await env.placeCall({
         card_key: 'DEMO-901',
         read_at: '2026-12-27T10:10:00Z',
@@ -372,7 +374,18 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       })).json).data
       expect(appRes.items[0]).toMatchObject({ card_key: 'DEMO-901', result: 'accepted', destination: 'Waiting for Prod Release' })
       expect(env.liveCards.writes).toEqual(['DEMO-901'])
+      await env.api.corpus.sweep(env.liveStore)
+      expect(env.api.corpus.health.lastFailure).toContain('EISDIR')
+      await rm(list, { recursive: true })
+      await writeFile(list, 'Summary tile')
+      await env.api.corpus.sweep(env.liveStore)
+      await rm(list)
+      const placement = records(env.api.corpus).filter(row => row.stage === 'placement').at(-1)
+      expect(placement?.payload.final).toMatchObject({
+        owner_note: { got: '[omitted] displays 20% reserve in the top corner.' },
+      })
     } finally {
+      vi.unstubAllEnvs()
       await env.close()
     }
   })
