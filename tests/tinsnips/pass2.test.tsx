@@ -170,9 +170,11 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     client.loadQueueImpl = () => new Promise(resolve => { releaseRefresh = resolve })
 
     const first = render(<TinSnipsApp client={client} />)
-    // Usable immediately from frame 1 even before server responds.
-    expect(screen.getByRole('button', { name: 'Accept 1 card' })).toBeEnabled()
+    // Show the cached list immediately, but only decide after a server answer.
+    const accept = screen.getByRole('button', { name: 'Accept 1 card' })
+    expect(accept).toBeDisabled()
     await act(async () => { releaseRefresh(initial) })
+    expect(accept).toBeEnabled()
     first.unmount()
 
     // Mismatched cache version or shape is dropped cleanly.

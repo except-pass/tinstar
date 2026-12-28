@@ -437,6 +437,7 @@ describe('TinSnips review Accept tap persistence (real server)', () => {
     const srv = await startRealServer({ bulkKeys: keys, singleKeys: [] })
     try {
       const client = new LiveTinSnipsClient('isolated')
+      expect((await client.loadQueue(undefined, true)).counts.waiting).toBe(keys.length)
       const receipt = (id: string, result: 'failed' | 'uncertain' | 'accepted') =>
         ({ id, result, title: id, destination: 'Done', reason: null, receipt: null })
       const approve = vi.spyOn(client, 'approve')
