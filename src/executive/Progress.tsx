@@ -1,3 +1,4 @@
+import { dayCount } from '../shared/executiveViews'
 import type { ReportBucket, ReportMetrics } from '../shared/executiveReport'
 
 export const labels: Record<ReportBucket, string> = {
@@ -47,17 +48,17 @@ export function Weeks({ metrics, select, active }: {
   active?: number
 }) {
   const { days, previous, latest, delta } = metrics
-  const peak = Math.max(1, ...days.map(day => day.taskIds.length))
+  const peak = Math.max(1, ...days.map(day => dayCount(day)))
   return <section className="ex-trend" aria-label="Tasks completed in the last two weeks">
     <div><strong>{latest}</strong> Done in 7 days <small>{delta > 0 && '+'}{delta} vs prior week</small></div>
     <div>{[previous, latest].map((total, index) => {
       const week = days.slice(index * 7, index * 7 + 7)
       const label = weekLabel(week)
-      const daily = week.map(day => displayDate(day.date, false) + ' · ' + day.taskIds.length + ' done')
+      const daily = week.map(day => displayDate(day.date, false) + ' · ' + dayCount(day) + ' done')
       return <button key={index} disabled={!select} onClick={() => select?.(index)} aria-pressed={active === index}
         aria-label={`Show ${count(total, 'task')} completed ${label}. ${daily.join('. ')}`}>
-        <span className="ex-days">{week.map(({ date, taskIds }, i) =>
-          <span key={date} title={daily[i]} style={{ height: taskIds.length * 100 / peak + '%', opacity: taskIds.length ? 1 : 0.36 }} />)}</span>
+        <span className="ex-days">{week.map((day, i) =>
+          <span key={day.date} title={daily[i]} style={{ height: dayCount(day) * 100 / peak + '%', opacity: dayCount(day) ? 1 : 0.36 }} />)}</span>
         <span>{label} <b>{total}</b></span>
       </button>
     })}</div>

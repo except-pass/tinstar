@@ -88,6 +88,9 @@ it('honors depth and trend settings and names stale and incomplete data', () => 
 it('writes the entire epic by stable ID, replaces totals from the response and clears revoked access', async () => {
   const updated = { ...fixture, ungrouped: { ...fixture.ungrouped!, openCount: 2, epics: [] } }
   const request = vi.fn().mockResolvedValueOnce(Response.json({ ok: true, data: { report: fixture } }))
+    .mockResolvedValueOnce(Response.json({ ok: true, data: fixture.initiatives }))
+    .mockResolvedValueOnce(Response.json({ ok: true, data: { report: updated } }))
+    .mockResolvedValueOnce(Response.json({ ok: true, data: fixture.initiatives }))
     .mockResolvedValueOnce(Response.json({ ok: true, data: { report: updated } }))
     .mockResolvedValueOnce(new Response(null, { status: 403 }))
   vi.stubGlobal('fetch', request)
@@ -95,10 +98,10 @@ it('writes the entire epic by stable ID, replaces totals from the response and c
   fireEvent.click(await screen.findByRole('button', { name: /Ungrouped 3 open/ }))
   click(/Unmapped epics/)
   search('Gallery')
-  fireEvent.change(screen.getByRole('combobox'), { target: { value: group.id } })
+  fireEvent.change(await screen.findByRole('combobox'), { target: { value: group.id } })
   click('Assign epic')
   expect(await screen.findByText('Reporting map updated.')).toBeVisible()
-  expect(request).toHaveBeenLastCalledWith('/api/executive-report/registry', expect.objectContaining({
+  expect(request).toHaveBeenCalledWith('/api/executive-report/registry', expect.objectContaining({
     method: 'PATCH', body: JSON.stringify({ revision: fixture.registryRevision, changes: [{ op: 'map', epicId: '99003', initiativeId: group.id }] }),
   }))
   click('Close')
@@ -130,7 +133,7 @@ it('keeps a complete dated snapshot on transient errors, then retries', async ()
   vi.stubGlobal('fetch', request)
   render(<ExecutiveRoute />)
   fireEvent.click(await screen.findByRole('button', { name: 'Refresh report' }))
-  expect(await screen.findByText(/Stale snapshot/)).toHaveTextContent(report.observedAt)
+  expect(await screen.findByText(/Stale snapshot/)).toHaveTextContent('Mar 14, 2031, 2:00 PM Eastern')
   expect(button(/Orchard 3 epics/)).toBeVisible()
   click('Refresh report')
   await screen.findByRole('button', { name: 'Refresh report' })
@@ -139,6 +142,7 @@ it('keeps a complete dated snapshot on transient errors, then retries', async ()
 
 it('keeps the selected destination and inventory on a revision conflict', async () => {
   const request = vi.fn().mockResolvedValueOnce(Response.json({ ok: true, data: { report: fixture } }))
+    .mockResolvedValueOnce(Response.json({ ok: true, data: fixture.initiatives }))
     .mockResolvedValueOnce(Response.json({
       ok: false, error: { code: 'conflict', message: 'Revision changed', details: { revision: 'new' } },
     }, { status: 409 }))
@@ -147,12 +151,12 @@ it('keeps the selected destination and inventory on a revision conflict', async 
   fireEvent.click(await screen.findByRole('button', { name: /Ungrouped 3 open/ }))
   click(/Unmapped epics/)
   search('Gallery')
-  fireEvent.change(screen.getByRole('combobox'), { target: { value: group.id } })
+  fireEvent.change(await screen.findByRole('combobox'), { target: { value: group.id } })
   click('Assign epic')
   expect(await screen.findByText(/reporting map changed/)).toBeVisible()
   expect(screen.getByRole('combobox')).toHaveValue(group.id)
   expect(button(/Ungrouped 3 open/)).toBeInTheDocument()
-  expect(request).toHaveBeenCalledTimes(2)
+  expect(request).toHaveBeenCalledTimes(3)
 })
 
 it('reports mapping exceptions and keeps conflicted or closed epics read-only', () => {

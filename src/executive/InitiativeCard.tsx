@@ -1,3 +1,4 @@
+import { epicCount as countEpics } from '../shared/executiveViews'
 import { Fragment, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { ReportBucket, ReportEpic, ReportInitiative } from '../shared/executiveReport'
 import { Landscape, SymbolIcon } from './Artwork'
@@ -60,7 +61,7 @@ export function InitiativeCard({ group, scope }: { group: ReportInitiative; scop
       <button className="ex-title" disabled={scope.depth === 'initiative'} aria-expanded={open} aria-controls={id}
         onClick={() => { setOpen(!open); setSelection(undefined) }}>
         <SymbolIcon icon={group.icon} />
-        {group.name} <small>{count(epics.length, 'epic')}</small>{scope.depth !== 'initiative' && <span><SymbolIcon icon="down" size={18} /></span>}
+        {group.name} <small>{count(countEpics(group), 'epic')}</small>{scope.depth !== 'initiative' && <span><SymbolIcon icon="down" size={18} /></span>}
       </button>
       <div>
         <div className="ex-readout">
@@ -75,7 +76,7 @@ export function InitiativeCard({ group, scope }: { group: ReportInitiative; scop
     <div hidden={!open} id={id}>
       {open && scope.depth !== 'initiative' && <>
         <div className="ex-tools ex-between">
-          <h2>{week !== undefined ? 'Done · ' + weekLabel(metrics.days.slice(week * 7)) : global ? group.name + ' tasks' : count(epics.length, 'epic')}</h2>
+          <h2>{week !== undefined ? 'Done · ' + weekLabel(metrics.days.slice(week * 7)) : global ? group.name + ' tasks' : count(countEpics(group), 'epic')}</h2>
           {tasks && <button onClick={() => { find.current = !global; show(global ? undefined : {}) }}>{global ? 'Show epics' : 'Find a task'}</button>}
         </div>
         {global ? list : <>

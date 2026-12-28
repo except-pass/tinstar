@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react'
-import type { ReportInitiative, ReportTask, Ungrouped as Inventory } from '../shared/executiveReport'
+import type { ViewCatalog } from '../shared/executiveViews'
+import type { ReportTask, Ungrouped as Inventory } from '../shared/executiveReport'
 import { Badge, issueMatches, Panel, taskMatches } from './Panel'
 import { count } from './Progress'
 import { SymbolIcon } from './Artwork'
@@ -14,7 +15,7 @@ export type RegistryWriter = (change: RegistryChange) => Promise<void>
 
 function Assignment({ epicId, catalog, original, save }: {
   epicId: string
-  catalog: ReportInitiative[]
+  catalog: ViewCatalog
   original?: string
   save: RegistryWriter
 }) {
@@ -31,7 +32,7 @@ function Assignment({ epicId, catalog, original, save }: {
   </form>
 }
 
-function Registry({ catalog, save }: { catalog: ReportInitiative[]; save: RegistryWriter }) {
+function Registry({ catalog, save }: { catalog: ViewCatalog; save: RegistryWriter }) {
   const [id, setId] = useState('')
   const group = catalog.find(item => item.id === id)
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -69,10 +70,11 @@ function OpenTasks({ tasks }: { tasks: ReportTask[] }) {
 
 const reasons = { unmapped: 'Unmapped', closed: 'Closed epic', conflict: 'Conflicting assignments' }
 
-export function Ungrouped({ inventory, catalog, write }: {
+export function Ungrouped({ inventory, catalog, write, onOpen }: {
   inventory: Inventory
-  catalog: ReportInitiative[]
+  catalog: ViewCatalog
   write?: RegistryWriter
+  onOpen?(): void
 }) {
   const [open, setOpen] = useState(false)
   const [tab, setTab] = useState('tasks')
@@ -105,7 +107,7 @@ export function Ungrouped({ inventory, catalog, write }: {
   ]
   if (write) tabs.push(['manage', 'Manage initiatives'])
   return <>
-    <button className="ex-strip" onClick={() => { setOpen(true); setSearch(''); setTab('tasks'); setNotice('') }}>
+    <button className="ex-strip" onClick={() => { onOpen?.(); setOpen(true); setSearch(''); setTab('tasks'); setNotice('') }}>
       <SymbolIcon icon="layers" size={19} /><strong>Ungrouped</strong> <b>{openCount} open</b> <span>{noEpic.length} without an epic</span>
       <span>{openCount - noEpic.length} in {count(epics.length, 'unmapped epic')}</span>
       <em>View tasks</em> <SymbolIcon icon="right" size={16} />

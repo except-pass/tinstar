@@ -1,68 +1,85 @@
 import { useEffect, useState } from 'react'
 import { apiFetch } from '../apiClient'
-import type { ExecutiveReport } from '../shared/executiveReport'
+import { presets, type ViewCatalog, type ViewResult } from '../shared/executiveViews'
 import { ExecutivePage } from './ExecutivePage'
 import type { RegistryChange } from './Ungrouped'
+import { ViewControls } from './views'
+import { loadView, request, ViewError } from './views/client'
+import type { Selection } from './views/Editor'
 
-const endpoint = '/api/executive-report'
+interface Page extends ViewResult { selection: Selection }
+
+function page(result: ViewResult, previous?: Selection): Page {
+  const selection = result.view ? { scope: result.view, saved: result.view }
+    : result.scope ? { scope: result.scope } : previous ?? { scope: presets(result.report)[0]! }
+  return { ...result, selection }
+}
 
 export function ExecutiveRoute() {
-  const [report, setReport] = useState<ExecutiveReport>()
+  const [active, setActive] = useState<Page>()
+  const [catalog, setCatalog] = useState<ViewCatalog>()
+  const [presenting, setPresenting] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+
+  function unavailable(message: string) {
+    setActive(undefined)
+    setCatalog(undefined)
+    setPresenting(false)
+    setError(message)
+  }
 
   useEffect(() => {
     if (!loading) return
     const controller = new AbortController()
     async function read() {
       try {
-        const response = await apiFetch(endpoint, { signal: controller.signal })
-        if (controller.signal.aborted) return
-        if (response.status === 403 || response.status === 401) {
-          setReport(undefined)
-          setError('Access to this report is unavailable.')
-          return
-        }
-        if (!response.ok) throw new Error()
-        const result = await response.json()
-        if (!result.ok || !result.data?.report) throw new Error()
+        const result = await loadView(active?.selection, false, !!active, controller.signal)
         if (!controller.signal.aborted) {
-          setReport(result.data.report)
+          setActive(page(result, active?.selection))
+          setCatalog(undefined)
           setError('')
         }
-      } catch {
-        if (!controller.signal.aborted) {
-          setError('Report unavailable. Try refreshing.')
-          setReport(previous => previous && { ...previous, stale: true })
-        }
+      } catch (error) {
+        if (controller.signal.aborted) return
+        if (error instanceof ViewError) unavailable(error.message)
+        else if (active) setActive({ ...active, report: { ...active.report, stale: true } })
+        else setError('Report unavailable. Try refreshing.')
       } finally {
         if (!controller.signal.aborted) setLoading(false)
       }
     }
     void read()
     return () => controller.abort()
-  }, [loading])
+  }, [loading, active])
+
+  async function inventory() {
+    try { setCatalog(await request<ViewCatalog>({ action: 'catalog' })) }
+    catch (error) {
+      if (error instanceof ViewError) unavailable(error.message)
+      else setError('Could not load the initiative catalog.')
+    }
+  }
 
   async function write(change: RegistryChange) {
-    const response = await apiFetch(endpoint + '/registry', {
+    if (!active) return
+    const response = await apiFetch('/api/executive-report/registry', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ revision: report?.registryRevision, changes: [change] }),
+      body: JSON.stringify({ revision: active.report.registryRevision, changes: [change] }),
     })
     if (response.status === 403 || response.status === 401) {
-      setReport(undefined)
-      setError('Access to this report is unavailable.')
+      unavailable('Access to this report is unavailable.')
       return
     }
     if (response.status === 409) throw new Error('The reporting map changed. Refresh and try again.')
     if (!response.ok) throw new Error('Could not save the reporting map.')
-    const result = await response.json()
-    if (!result.ok || !result.data?.report) throw new Error('Refresh to check the reporting map.')
-    setReport(result.data.report)
-    setError('')
+    // The registry response has owner-wide data. Re-resolve the saved selection before rendering.
+    setLoading(true)
+    await inventory()
   }
 
-  if (!report) return <main className="executive">
+  if (!active) return <main className="executive">
     <div className="ex-wrap">
       <a href="?">Overview</a>
       <h1>Executive overview</h1>
@@ -71,8 +88,12 @@ export function ExecutiveRoute() {
     </div>
   </main>
 
-  return <ExecutivePage report={{ ...report, initiatives: report.initiatives.filter(group => group.executive) }}
-    scope={{ depth: 'task', trend: true }} catalog={report.initiatives}
-    onRegistryChange={report.ungrouped && !loading ? write : undefined}
+  const { report, selection, unavailable: missing } = active
+  return <ExecutivePage report={report} scope={selection.scope} catalog={catalog}
+    presenting={presenting} onPrint={report.initiatives.length ? () => window.print() : undefined}
+    controls={<ViewControls report={report} selection={selection} unavailable={missing} onUnavailable={unavailable}
+      onScope={(report, _scope, selection, unavailable) => setActive({ report, selection, unavailable })}
+      onPresent={setPresenting} />}
+    onOpenInventory={inventory} onRegistryChange={report.ungrouped && catalog && !loading ? write : undefined}
     onRefresh={loading ? undefined : () => setLoading(true)} />
 }

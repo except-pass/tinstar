@@ -36,6 +36,7 @@ import { createTelemetryRoutes } from './api/telemetry'
 import { handleCoreApi } from './api/coreRoutes'
 import { seedOriginAllowlist, sessionUpgradeOrigins } from './api/originAllowlist'
 import { handleScreenshotUpload } from './api/screenshotsRoute'
+import { handleExecutiveViews } from './executive/views'
 import { getConfigRoot } from './configRoot'
 import { acquireBackendSingleton, describeSingletonFailure, formatSingletonFailureForConsole } from './infra/lock'
 import { openListeners, resolveBindTargets } from './bind'
@@ -267,6 +268,7 @@ export function startServer(opts: ServerOptions) {
       if (await reconciliationMcp.handle(req, res)) return
       if (await releases.handle(req, res)) return
       if (await pulls.handle(req, res)) return
+      if (await handleExecutiveViews(reconciliation, req, res)) return
       if (await handleReconciliationRequest(reconciliation, req, res)) return
       if (await handleScreenshotUpload(req, res, { configRoot: getConfigRoot() })) return
       if (await handleCoreApi(coreApi, req, res)) return

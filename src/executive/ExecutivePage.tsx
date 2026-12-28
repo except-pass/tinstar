@@ -1,3 +1,5 @@
+import { snapshotTime } from './views/Summary'
+import { epicCount as countEpics, type ViewCatalog } from '../shared/executiveViews'
 import { useState, type ReactNode } from 'react'
 import type { ExecutiveReport } from '../shared/executiveReport'
 import { count, displayDate } from './Progress'
@@ -12,17 +14,18 @@ export interface ExecutivePageProps {
   report: ExecutiveReport & { brand?: { name: string; logoUrl?: string } }
   scope: { depth: Depth; trend: boolean }
   controls?: ReactNode
-  catalog?: ExecutiveReport['initiatives']
+  catalog?: ViewCatalog
+  onOpenInventory?(): void
   onRegistryChange?: RegistryWriter
   onPrint?: () => void
   onRefresh?: () => void
   presenting?: boolean
 }
 
-export function ExecutivePage({ report, scope, controls, presenting, catalog, onRegistryChange, onPrint, onRefresh }: ExecutivePageProps) {
+export function ExecutivePage({ report, scope, controls, presenting, catalog, onOpenInventory, onRegistryChange, onPrint, onRefresh }: ExecutivePageProps) {
   const [about, setAbout] = useState(false)
-  const groups = report.initiatives.filter(group => group.epics.length)
-  const epicCount = groups.reduce((sum, group) => sum + group.epics.length, 0)
+  const groups = report.initiatives.filter(group => countEpics(group))
+  const epicCount = groups.reduce((sum, group) => sum + countEpics(group), 0)
   const ungrouped = !presenting && report.ungrouped
   return <div className="executive" data-presenting={presenting}>
     <header><div className="ex-wrap">
@@ -42,17 +45,17 @@ export function ExecutivePage({ report, scope, controls, presenting, catalog, on
         </div>
         <div className="ex-actions">{controls}</div>
       </div>
-      {report.stale && <p role="alert">Stale snapshot · {report.observedAt}</p>}
+      {report.stale && <p role="alert">Stale snapshot · {snapshotTime(report.observedAt)}</p>}
       {!!report.warnings.length && <p role="alert">
         {presenting ? 'Snapshot contains data warnings.' : report.warnings.join(' ')}
       </p>}
-      {ungrouped && <Ungrouped inventory={ungrouped} catalog={catalog ?? report.initiatives} write={onRegistryChange} />}
+      {ungrouped && <Ungrouped onOpen={onOpenInventory} inventory={ungrouped} catalog={catalog ?? report.initiatives} write={onRegistryChange} />}
       <div className="ex-cards">{groups.map(group => <InitiativeCard group={group} scope={scope} key={[group.id, scope.depth, scope.trend, presenting].join(':')} />)}</div>
       {!groups.length && !report.warnings.length && <p>No initiatives in this view.</p>}
       {!presenting && <footer>
         <button onClick={() => setAbout(true)}>ⓘ About the data</button>
         {onRefresh && <button onClick={onRefresh}>Refresh report</button>}
-        {about && <Panel title="About this snapshot" context={report.observedAt} close={() => setAbout(false)}>
+        {about && <Panel title="About this snapshot" context={snapshotTime(report.observedAt)} close={() => setAbout(false)}>
           <p>Done + Review counts linked tasks completed or awaiting review, release or production checks. Each task counts once. Canceled tasks are excluded.</p>
           <p>Done in 7 days compares two weeks by Jira resolution date in Eastern time. Select a week to see its tasks.</p>
           <p>Task filters leave both totals unchanged.</p>
