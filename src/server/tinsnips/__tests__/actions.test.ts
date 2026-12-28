@@ -1,3 +1,5 @@
+import { createRequire } from 'node:module'
+import { records } from '../dataset'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -261,3 +263,38 @@ it.each([false, true])('measures Accept with a concurrent corpus sweep: %s', asy
     expect(corpus.health.events).toBe(2)
   }
 }, 20000)
+
+it('commits Accept while a read-only connection holds a large review snapshot', async () => {
+  const { select, call, store } = await setup()
+  const selection = await select()
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
+  store.db.prepare('INSERT INTO operations VALUES (?, ?)').run('large', JSON.stringify({ data: 'x'.repeat(2 ** 20) }))
+  const reader = new DatabaseSync(store.path, { readOnly: true })
+  try {
+    reader.exec('BEGIN')
+    const rows = reader.prepare('SELECT * FROM operations').all()
+    expect(rows.some(row => String(row.payload).length > 2 ** 20)).toBe(true)
+    const request = { ...fixture.requests.approve, selection_id: selection.selection_id }
+    const result = tinsnipsOperationOkSchema.parse(await call('approve', request)).data
+    expect(result.items[0]?.result).toBe('accepted')
+    const lookup = reader.prepare('SELECT payload FROM operations WHERE operation_id=?')
+    expect(lookup.get(request.operation_id)).toBeUndefined()
+    reader.exec('COMMIT')
+    expect(lookup.get(request.operation_id)).toBeDefined()
+  } finally { reader.close() }
+})
+
+it('retains the shown version for a refused batch item through approval and sweep', async () => {
+  const { call, store, corpus } = await setup()
+  const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated&wait=1')).data
+  const items = fixture.requests.selection.items.map((item, i) => i
+    ? { ...item, snip_version: 'seen-before-change', packet_version: 'changed' } : item)
+  const selection = tinsnipsSelectionOkSchema.parse(await call('selection',
+    { ...fixture.requests.selection, snapshot_id: queue.snapshot_id, items })).data
+  expect(selection.refused?.[0]?.snip_version).toBe('seen-before-change')
+  const answer = tinsnipsOperationOkSchema.parse(await call('approve',
+    { ...fixture.requests.approve, selection_id: selection.selection_id })).data
+  expect(answer.items[1]?.result).toBe('skipped')
+  await corpus.sweep(store)
+  expect(records(corpus).find(row => row.card === items[1]!.card_key)?.version).toBe('seen-before-change')
+})

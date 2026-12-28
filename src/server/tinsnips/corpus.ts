@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, closeSync, createReadStream, createWriteStream, mkdirSync, openSync } from 'node:fs'
+import { chmodSync, closeSync, createReadStream, createWriteStream, mkdirSync, openSync, statSync } from 'node:fs'
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { fork } from 'node:child_process'
 import { Writable } from 'node:stream'
@@ -41,9 +41,19 @@ function clean(value: string) {
 
 const name = z.string().trim().min(1)
 const fields = z.record(z.string(), z.unknown())
-const content = z.union([name, z.array(z.object({ type: name }).passthrough().refine(
-  block => [block.text, block.content, block.input, block.image_url, block.source, block.output].some(nonempty),
-)).min(1)])
+const textBlock = z.object({ type: z.enum(['text', 'input_text', 'output_text']), text: name, name: name.optional() }).strict()
+const imageBlock = z.union([
+  z.object({ type: z.literal('image_url'), image_url: z.object({ url: name, detail: name.optional() }).strict() }).strict(),
+  z.object({ type: z.literal('input_image'), image_url: name, detail: name.optional() }).strict(),
+  z.object({ type: z.literal('image'), source: z.object({ type: z.literal('url'), url: name }).strict() }).strict(),
+])
+const resultContent = z.union([name, z.array(z.union([textBlock, imageBlock])).min(1)])
+const content = z.union([name, z.array(z.union([
+  textBlock, imageBlock,
+  z.object({ type: z.literal('tool_use'), id: name, name, input: fields }).strict(),
+  z.object({ type: z.literal('tool_result'), tool_use_id: name, content: resultContent, is_error: z.boolean().optional() }).strict(),
+  z.object({ type: z.literal('function_call_output'), call_id: name, output: resultContent }).strict(),
+])).min(1)])
 function nonempty(value: unknown): boolean {
   if (typeof value === 'string') return Boolean(value.trim())
   return Boolean(value && typeof value === 'object' && Object.values(value).some(v =>
@@ -286,8 +296,25 @@ export class Corpus {
     const dev = import.meta.url.endsWith('.ts')
     const child = fork(new URL(dev ? './corpusWorker.ts' : './corpusWorker.js', import.meta.url),
       [this.root, store.path], { execArgv: dev ? ['--import', 'tsx'] : [] })
-    child.on('message', (health: typeof this.health) => {
-      Object.assign(this.health, health, { lastFailure: health.lastFailure || this.health.lastFailure })
+    const clips = new Map<string, { stamp: string; hash?: string }>()
+    store.clipDigest = path => {
+      const stat = statSync(path, { bigint: true })
+      const stamp = [stat.dev, stat.ino, stat.size, stat.ctimeNs].join(':')
+      const known = clips.get(path)
+      if (known?.stamp === stamp) return known.hash
+      if (child.connected) {
+        clips.set(path, { stamp })
+        child.send({ path, stamp })
+      }
+    }
+    child.on('message', (message: typeof this.health | { path: string; stamp: string; hash?: string }) => {
+      if ('path' in message) {
+        if (clips.get(message.path)?.stamp !== message.stamp) return
+        if (message.hash) clips.set(message.path, message)
+        else clips.delete(message.path)
+        return
+      }
+      Object.assign(this.health, message, { lastFailure: message.lastFailure || this.health.lastFailure })
     })
     child.on('error', error => this.failure(error))
     child.on('exit', code => { if (code) this.failure(new Error('Sweep stopped')) })
@@ -397,14 +424,7 @@ function sweepActions(db: InstanceType<typeof DatabaseSync>, store: Pick<Tinsnip
     }
     for (const row of rows) {
       if (source === 'placement_history') {
-        const { packet, facts } = JSON.parse(String(row.packet_json))
-        const final = JSON.parse(String(row.verdict_json))
-        insert({ schema: 1, id: 'placement:' + row.version, kind: 'event', card: packet.card_key,
-          parent: row.attempt as string | null, version: String(row.version), at: final.logged_at,
-          stage: 'placement', outcome: 'placed', quality: row.attempt ? 'unrated' : 'generation missing',
-          omissions: [...(row.attempt ? [] : ['generation missing']), 'source proof'],
-          payload: { partial: true, revision: packet.packet_version, cycle: packet.review_cycle_id, final,
-            request: row.request, facts, evidence: packet.evidence, related: packet.related_cards?.map((card: { key: string }) => card.key) } })
+        insert(JSON.parse(String(row.payload)))
       } else if (source === 'snip_feedback_events') {
         const data = JSON.parse(String(row.payload))
         insert({ schema: 1, kind: 'event', stage: String(row.kind), id: 'feedback:' + row.event_id,
@@ -423,7 +443,7 @@ function sweepActions(db: InstanceType<typeof DatabaseSync>, store: Pick<Tinsnip
           for (const item of answer.items) {
             if (item.result === 'uncertain') continue
             const approve = answer.kind === 'approve'
-            const frozen = approve ? answer.approval?.items.find((v: { card_key: string }) => v.card_key === item.card_key) : request
+            const frozen = approve ? answer.approval?.items.find((v: { card_key: string }) => v.card_key === item.card_key) ?? item : request
             insert({ schema: 1, kind: 'event', id: 'action:' + row.operation_id + ':' + item.card_key,
               stage: approve ? 'accept_work' : request?.path === 'request_changes' ? 'send_back' : 'skip',
               card: item.card_key, version: frozen?.snip_version ?? 'unknown', at: answer.recorded_at,

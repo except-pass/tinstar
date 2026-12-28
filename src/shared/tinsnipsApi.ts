@@ -521,7 +521,7 @@ export const tinsnipsSelectionAnswerSchema = batchSelectionSchema.extend({
     destination: shortLabel,
   }).passthrough()),
   /** Cards of a topic that were gone or changed. The others can still be accepted. */
-  refused: z.array(z.object({ card_key: shortLabel, card_title: nonEmptyText, reason: nonEmptyText })).optional(),
+  refused: z.array(z.object({ card_key: shortLabel, snip_version: z.string().optional(), card_title: nonEmptyText, reason: nonEmptyText })).optional(),
 }).passthrough()
 export type TinsnipsSelectionAnswer = z.infer<typeof tinsnipsSelectionAnswerSchema>
 

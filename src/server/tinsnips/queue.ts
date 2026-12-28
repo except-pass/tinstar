@@ -1,5 +1,5 @@
 import { snipVersionId } from '../../shared/snipVersion'
-import { fileHash } from './corpus'
+import { cardDisplayTitle } from '../../shared/snipText'
 import { ownerOnlyCriterion } from '../../shared/ownerReservation'
 import {
   rankReviewQueueCard, reviewFindingSchema, reviewerVerdictCurrency, evidenceItemSchema,
@@ -216,27 +216,13 @@ function placedSnipReady(verdict: ReviewerVerdictRef | null, hasClip: boolean) {
   return hasClip && (verdict as { placement?: { snip_requested?: boolean } } | null)?.placement?.snip_requested
 }
 
-const clipHashes = new Map<string, { stamp: string; hash: Promise<string> }>()
-function clipHash(path: string) {
-  const stat = statSync(path, { bigint: true })
-  const stamp = [stat.ino, stat.size, stat.ctimeNs].join(':')
-  const cached = clipHashes.get(path)
-  if (cached?.stamp === stamp) return cached.hash
-  const hash = fileHash(path).catch(error => { clipHashes.delete(path); throw error })
-  clipHashes.set(path, { stamp, hash })
-  return hash
-}
-
-async function shownVersion(packet: ReviewPacket, result: string, text: string, prepared: ReturnType<typeof preparedClip>,
+function shownVersion(store: TinsnipsStore, packet: ReviewPacket, result: string, text: string, prepared: ReturnType<typeof preparedClip>,
   chapters: readonly { current: boolean; media_url?: string | null; media_id?: string | null }[], clips?: ChapterService) {
   try {
     const paths = prepared ? [prepared.videoPath] : chapters.filter(item => item.current && item.media_url)
       .map(item => item.media_id && clips?.clipPath(packet.card_key, item.media_id))
-    const hashes = []
-    for (const path of paths) {
-      if (!path) return 'unknown'
-      hashes.push(await clipHash(path))
-    }
+    const hashes = paths.map(path => path && store.clipDigest?.(path))
+    if (hashes.some(hash => !hash)) return 'unknown'
     return snipVersionId({ card_key: packet.card_key, review_cycle_id: packet.review_cycle_id,
       packet_version: packet.packet_version, result_version: result, text,
       clip_sha256: hashes.length > 1 ? createHash('sha256').update(JSON.stringify(hashes)).digest('hex') : hashes[0] })
@@ -803,9 +789,10 @@ export async function buildQueueAnswer(input: {
       read_status: readStatus,
       live_action_allowed: allowed,
     }
-    if (packet) builtRow.snip_version = await shownVersion(packet, rv,
-      intakeTopics.get(target.key)?.line ?? effectiveReviewLine ?? builtRow.open_text ?? builtRow.approval_text ?? builtRow.card_title,
-      prepared, queueChapters, input.clips)
+    if (packet) builtRow.snip_version = shownVersion(input.store, packet, rv, cardDisplayTitle({
+      line: intakeTopics.get(target.key)?.line ?? effectiveReviewLine,
+      preparedTitle: inTopic ? null : prepared?.title, title: builtRow.card_title,
+    }), prepared, queueChapters, input.clips)
     input.onTargetRow?.(target, builtRow, intakeTopics.get(target.key), hiddenIntakeKeys.has(target.key))
     return builtRow
   })
@@ -991,7 +978,8 @@ export async function buildCardAnswer(input: {
     : null
   if (intakeRecord && intakeRule) input.store.reconcileRemark(intakeRecord, intakeRule)
   const effectiveTopicLabel = intakeRecord?.topic ?? verdict?.topic
-  const effectiveReviewLine = intakeRecord?.line ?? (verdict as { line?: string | null } | null)?.line ?? null
+  const effectiveReviewLine = intakeRule?.bucket === 'bulk' ? intakeRule.line
+    : intakeRecord?.line ?? (verdict as { line?: string | null } | null)?.line ?? null
   const answer = tinsnipsCardAnswerSchema.parse({
     schema: TINSNIPS_API_SCHEMA,
     snapshot_id: input.snapshotId,
@@ -1037,9 +1025,9 @@ export async function buildCardAnswer(input: {
     text_version: textVersion(packet),
     comment_marks: packet.comment_marks ?? [],
     result_version: rv,
-    snip_version: await shownVersion(packet, rv, effectiveReviewLine ?? fallbackLine ??
-      (intakeRule?.bucket === 'individual' ? intakeRule.openText : ranked.openText) ?? ranked.approvalText ?? packet.card_title,
-    prepared, storedChapters, input.clips),
+    snip_version: shownVersion(input.store, packet, rv, cardDisplayTitle({
+      line: effectiveReviewLine, preparedTitle: prepared?.title, title: packet.card_title,
+    }), prepared, storedChapters, input.clips),
     approval_text: ranked.approvalText,
     open_text: fallbackLine ?? (intakeRule?.bucket === 'individual' ? intakeRule.openText : ranked.openText),
     second_look_remark: intakeRule?.bucket === 'individual' ? intakeRule.secondLookRemark : null,

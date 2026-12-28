@@ -11,6 +11,7 @@ import { secondLookPassed, type BulkRuleClassification } from './bulkRule'
 import type { SecondLookResult } from './secondLook'
 import { rewriteVerdictAttachmentLinksJson } from './verdictMedia'
 import { textVersion } from './savedInput'
+import { sanitize } from './corpus'
 import { hasAllComments } from './topics'
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
@@ -134,8 +135,22 @@ export function intakeVersionKey(packet: ReviewPacket): string {
   ])).digest('hex')
 }
 
+function placementRecord(packet: ReviewPacket, facts: CardFacts | undefined, verdict: ReviewerVerdictRef,
+  version: string, attempt: string | null, request: string | null) {
+  const { topic, line, owner_note, recommendation, placement } = verdict
+  return JSON.stringify(sanitize({
+    schema: 1, id: 'placement:' + version, kind: 'event', card: packet.card_key,
+    parent: attempt, version, at: verdict.logged_at, stage: 'placement', outcome: 'placed',
+    quality: attempt ? 'unrated' : 'generation missing', omissions: [...(attempt ? [] : ['generation missing']), 'source proof'],
+    payload: { partial: true, revision: packet.packet_version, cycle: packet.review_cycle_id,
+      final: { topic, line, owner_note, recommendation, placement }, request, facts,
+      evidence: packet.evidence, related: packet.related_cards?.map(card => card.key) },
+  }))
+}
+
 export class TinsnipsStore {
   readonly db: SqliteDatabase
+  clipDigest?: (path: string) => string | undefined
   manualSnips = false
   private snapshotsRemovedAt = 0
 
@@ -143,6 +158,8 @@ export class TinsnipsStore {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(path)
     this.db.exec(`
+      PRAGMA busy_timeout = 100;
+      PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS posters (version TEXT PRIMARY KEY, bytes BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS verdicts (
         card_key TEXT NOT NULL,
@@ -189,7 +206,7 @@ export class TinsnipsStore {
         payload TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS placement_history (
-        seq INTEGER PRIMARY KEY, version TEXT, attempt TEXT, request TEXT, verdict_json TEXT, packet_json TEXT
+        seq INTEGER PRIMARY KEY, payload TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS snip_history (
         seq INTEGER PRIMARY KEY, operation_id TEXT UNIQUE, card_key TEXT,
@@ -310,6 +327,22 @@ export class TinsnipsStore {
         PRIMARY KEY (card_key, version_key)
       );
     `)
+    if (this.db.prepare("SELECT 1 FROM pragma_table_info('placement_history') WHERE name='packet_json'").get()) {
+      this.db.exec(`BEGIN IMMEDIATE;
+        CREATE TABLE cleaned_placements (seq INTEGER PRIMARY KEY, payload TEXT NOT NULL)`)
+      try {
+        const insert = this.db.prepare('INSERT INTO cleaned_placements VALUES (?,?)')
+        for (const row of this.db.prepare('SELECT * FROM placement_history').iterate()) {
+          const { packet, facts } = JSON.parse(String(row.packet_json))
+          insert.run(row.seq!, placementRecord(packet, facts, JSON.parse(String(row.verdict_json)),
+            String(row.version), row.attempt as string | null, row.request as string | null))
+        }
+        this.db.exec('DROP TABLE placement_history; ALTER TABLE cleaned_placements RENAME TO placement_history; COMMIT')
+      } catch (error) {
+        this.db.exec('ROLLBACK')
+        throw error
+      }
+    }
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('snip_history') WHERE name='snip_version'").get()) {
       this.db.exec('ALTER TABLE snip_history ADD COLUMN snip_version TEXT')
     }
@@ -624,9 +657,8 @@ export class TinsnipsStore {
     this.db.exec('SAVEPOINT placement')
     try {
       const saved = this.completeIntakeResult(input)
-      if (saved) this.db.prepare(`INSERT INTO placement_history(version,attempt,request,verdict_json,packet_json)
-        SELECT ?,?,?,verdict_json,packet_json FROM intake_verdicts WHERE version_key=?`)
-        .run(input.version, input.attempt, input.request, input.versionKey)
+      if (saved) this.db.prepare('INSERT INTO placement_history(payload) VALUES (?)')
+        .run(placementRecord(input.packet, input.presentation?.facts, input.verdict, input.version, input.attempt, input.request))
       this.db.exec('RELEASE placement')
       return saved
     } catch (error) {

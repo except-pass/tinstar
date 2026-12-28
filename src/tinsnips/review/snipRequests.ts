@@ -1,3 +1,4 @@
+import { cardDisplayTitle } from '../../shared/snipText'
 import type { QueueAnswer, QueueCard, SnipState, TopicCard } from './types'
 
 export interface SnipRequestEntry {
@@ -93,7 +94,7 @@ export function snipEntryFromCard(card: {
   liveActionAllowed?: boolean
   area?: string
 }, operationId: string): SnipRequestEntry {
-  const displayTitle = card.line?.trim() || card.preparedTitle?.trim() || card.title
+  const displayTitle = cardDisplayTitle(card)
   return {
     cardId: card.id,
     title: displayTitle,

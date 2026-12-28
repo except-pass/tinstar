@@ -1,3 +1,4 @@
+import { cardDisplayTitle } from '../../shared/snipText'
 import type { ReactNode } from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
@@ -132,7 +133,7 @@ export function DetailView({
   const [paused, setPaused] = useState(true)
   const [videoSize, setVideoSize] = useState<{ src: string; width: number; height: number } | null>(null)
   const [moreOpen, setMoreOpen] = useState(Boolean(place?.parts?.[0]))
-  const heading = topicLine?.trim() || card.line?.trim() || card.preparedTitle?.trim() || card.title
+  const heading = cardDisplayTitle({ ...card, line: topicLine?.trim() || card.line })
   const activeChapter = card.chapters.find(chapter => chapter.id === chapterId)
   const stills = activeChapter?.stills ?? []
   const still = !recording && playback === 'clip' ? stills[Math.min(stills.length - 1, Math.floor(timeS * stills.length / (activeChapter?.durationS || 1)))] : undefined

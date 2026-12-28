@@ -23,10 +23,7 @@ function topicVisualHash(name: string): number {
   return hash
 }
 
-/** Picks the card's consistent plain title across Bulk, Individual, Preparing, and Detail. */
-export function cardDisplayTitle(card: { line?: string | null; preparedTitle?: string | null; title: string }): string {
-  return card.line?.trim() || card.preparedTitle?.trim() || card.title
-}
+export { cardDisplayTitle } from '../../shared/snipText'
 
 /** Maps words in a topic name to prototype icons and colours, with a deterministic prototype default. */
 export function topicVisual(name: string): { icon: ProtoIconId; color: string } {

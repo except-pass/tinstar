@@ -51,7 +51,7 @@ An example complete text attempt follows.
 
 Hand in the attempt before placing the card. Wait for `Recorded writer-call-a` from send or local, then include `"attempt_id": "writer-call-a"` in the placement body. Stage only acknowledges the durable writer queue. If submission fails, resend the same ID and content. A placement without an attempt still works and counts as **generation missing** in manifest quality and as `generationMissing` in owner clip usage.
 
-The review store journals each placement with its verdict, request, facts and evidence. The child process matches prepared clips by card and result_at. Keep the files available through the sweep or submit objects explicitly. The page returns the server's `snip_version` for Accept, Skip, Send back and Make Snip. Supply an authentic version when available, or the exact displayedText, cycle, revision, resultVersion and clip asset for the shared hash. A correction names the original attempt in parent and its displayed version in payload.originalVersion. Only matching, changed pairs are exported. Give regenerations fresh IDs and record their known parent and payload.generation.
+The review store journals cleaned placement identifiers, final review fields, facts and evidence. SQLite WAL lets review writes commit while the worker reads an earlier snapshot. The child process matches prepared clips by card and result_at. Keep the files available through the sweep or submit objects explicitly. The page returns the server's `snip_version` for Accept, Skip, Send back and Make Snip. Supply an authentic version when available, or the exact displayedText, cycle, revision, resultVersion and clip asset for the shared hash. A correction names the original attempt in parent and its displayed version in payload.originalVersion. Only matching, changed pairs are exported. Give regenerations fresh IDs and record their known parent and payload.generation.
 
 For authorized historical session files dedicated to a Snip, use the following commands.
 
@@ -78,7 +78,7 @@ For a running backup choose a fresh destination on protected storage.
 npx tsx scripts/snip-corpus.ts backup "$BACKUP_DIR"
 ```
 
-The command snapshots SQLite with VACUUM INTO and then copies immutable objects. Back up the ordinary action database and pending writer and server queues separately. Restore the snapshot and corpus directory together under tinsnips with the service stopped, restore pending queues, then restart. Replayed IDs deduplicate.
+The command snapshots SQLite with VACUUM INTO and then copies immutable objects. Use a SQLite snapshot for the action database so the backup includes committed WAL changes. Back up pending writer and server queues separately. Restore the snapshot and corpus directory together under tinsnips with the service stopped, restore pending queues, then restart. Replayed IDs deduplicate.
 
 ## Dataset
 
@@ -92,6 +92,8 @@ The local command writes schema 1 examples.jsonl with messages and target, prove
 
 The paired local HTTP Accept check measured 409.1 ms without a sweep and 470.1 ms with a concurrent sweep in a warmed child process. Both accepted the work. The worker recorded both batch items. This single pair does not establish a latency bound.
 
-Thirteen of fourteen focused checks passed. The writer authorization and immutable-ID HTTP test exceeded its five-second timeout and cleanup reported a nonempty directory. The FFmpeg-dependent planner fixture was outside this run because FFmpeg was unavailable.
+All 13 checks in the final focused review run passed with a 60-second test timeout, including writer authorization and immutable IDs, a held read during Accept, placement history migration, worker digest lookup, refused selections and content block validation.
 
-The first display of a local clip reads it to compute its version. Subsequent displays reuse the digest until the file changes. Unavailable clip bytes leave the displayed identity unknown. The review journal survives replacement of the current placement, but a prepared file removed before the sweep cannot be recovered from its manifest alone. Automatic jobs cannot recover a temporary asset lost before outbox publication.
+Queue, topic and detail answers use the displayed line, prepared title or card title in that order. When a clip digest is missing or the file changes, the answer carries `unknown` immediately. The worker computes the digest for subsequent answers. The cache is in memory only.
+
+The automatic inspector stays off. Its partial records can lack resolved instructions, tool transcripts, raw output and the link to a later edited verdict (R5). Retry parents can be unknown after a restart or quota pause (R6). A shorter plan or second judgment after a successful call can lose its parent and appear as unknown or retry (R22). Prepared and pilot clips can lack original proof, storyboards or transcripts (R10). A file removed before the sweep or lost before outbox publication cannot be recovered from metadata alone.

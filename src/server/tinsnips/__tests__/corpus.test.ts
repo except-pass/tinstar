@@ -195,3 +195,46 @@ it('separates tool calls from later results and skips private-only responses', (
   expect(convert([{ type: 'user', message: { content: 'question' } },
     { type: 'assistant', message: { content: [{ type: 'thinking' }] } }])).toEqual([])
 })
+
+it('stores malformed content blocks but exports only supported shapes', async () => {
+  const { root, corpus } = await setup()
+  const valid = [{ type: 'text', text: 'Look up the colour' },
+    { type: 'tool_use', id: 'lookup', name: 'read', input: { tile: 1 } },
+    { type: 'tool_result', tool_use_id: 'lookup', content: [{ type: 'text', text: 'blue' }] }]
+  const payload = (blocks: unknown[]) => ({ ...attempt.payload,
+    messages: [{ role: 'assistant', content: blocks }] })
+  await corpus.ingest({ ...attempt, payload: payload(valid) })
+  const bad = [
+    payload([{ type: 'text', text: { value: 1 } }]),
+    payload([{ ...valid[1], name: 3 }]),
+    payload([{ ...valid[1], input: 'bad' }]),
+    payload([{ ...valid[2], content: [{ type: 'text', text: 3 }] }]),
+    payload([{ type: 'image_url', image_url: { url: 3 } }]),
+    payload([{ type: 'image', source: { type: 'url', url: 1 } }]),
+    payload([{ type: 'function_call_output', call_id: 'a', output: 1 }]),
+    { ...attempt.payload, system: [{ type: 'text', text: true }] },
+    { ...attempt.payload, instructions: [{ type: 'unknown', text: 'bad' }] },
+  ]
+  for (const [i, value] of bad.entries()) await corpus.ingest({ ...attempt, id: 'bad-' + i, payload: value })
+  expect(await exportDataset(corpus, join(root, 'dataset'))).toMatchObject({ records: bad.length + 1, examples: 1 })
+  expect(records(corpus).filter(row => row.eligible).map(row => row.id)).toEqual([attempt.id])
+})
+
+it('cleans prior placement history without changing its sweep position', async () => {
+  const { root, store, corpus } = await setup()
+  store.db.exec(`DROP TABLE placement_history;
+    CREATE TABLE placement_history(seq INTEGER PRIMARY KEY, version TEXT, attempt TEXT, request TEXT, verdict_json TEXT, packet_json TEXT)`)
+  const sensitive = 'TINSTAR_INSTALL_TOKEN=' + 'b'.repeat(40)
+  store.db.prepare('INSERT INTO placement_history VALUES(7,?,?,?,?,?)').run('v', 'attempt', sensitive,
+    JSON.stringify({ logged_at: at, line: sensitive, comments_read: ['old comment'] }),
+    JSON.stringify({ packet: { card_key: 'c', packet_version: 'p', review_cycle_id: 'cycle', evidence: [] },
+      media: ['old media'], facts: { description: sensitive } }))
+  const reopened = new TinsnipsStore(join(root, 'store.sqlite'))
+  try {
+    const row = reopened.db.prepare('SELECT * FROM placement_history').get()
+    expect(row?.seq).toBe(7)
+    expect(JSON.stringify(row)).not.toMatch(/b{40}|old comment|old media/)
+    await corpus.sweep(reopened)
+    expect(records(corpus)[0]).toMatchObject({ stage: 'placement', card: 'c', parent: 'attempt', version: 'v' })
+  } finally { reopened.close() }
+})
