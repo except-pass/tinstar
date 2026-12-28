@@ -58,7 +58,6 @@ type Item = Operation['items'][number]
 type Selection = TinsnipsSelectionAnswer & { owner: string; purpose: 'single' | 'batch' | 'topic' }
 type RecordEntry = { request: unknown; login: string; answer: Operation; writes: Record<string, JiraTransition> }
 const now = () => new Date().toISOString()
-export const NO_TRANSITION_TARGET = 'No transition target is configured.'
 const changed = 'The card changed or is no longer eligible. Review it again.'
 const unread = 'The card could not be read. It stays on the list.'
 const notChecked = 'The card could not be checked just now. Nothing was changed.'
@@ -126,8 +125,7 @@ export class Actions {
     await this.authorizeOwner(req, login)
     if (scope.source.kind === 'live') {
       const config = await loadTinsnipsConfig(this.root)
-      if (!config.liveActions) throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
-      if (!scope.target) throw new Refused(NO_TRANSITION_TARGET)
+      if (!config.liveActions || !scope.target) throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
     }
     const refused = await scope.refuseWrite(req)
     if (refused) throw new Refused(refused)
@@ -137,8 +135,8 @@ export class Actions {
   private async assertLiveCard(scope: Scope, cardKey: string) {
     if (scope.source.kind !== 'live') return
     const config = await loadTinsnipsConfig(this.root)
-    if (!config.liveActions) throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
-    if (!scope.target || !scope.store.placedCardKeys().includes(cardKey)) {
+    if (!config.liveActions || !scope.target) throw new Refused(LIVE_ACTIONS_OFF_MESSAGE)
+    if (!scope.store.placedCardKeys().includes(cardKey)) {
       this.logRefusal('live_card_not_allowed', cardKey)
       throw new Refused(changed)
     }
@@ -938,7 +936,7 @@ export class Actions {
   }
 
   private async move(scope: Scope, entry: RecordEntry, item: Item, write: JiraTransition, check: () => Promise<void>, req: IncomingMessage) {
-    if (!scope.target) throw new Refused(NO_TRANSITION_TARGET)
+    if (!scope.target) throw new Refused('No transition target is configured.')
     entry.writes[item.card_key] = write
     item.receipt = write.operation_id
     const returned = item.reason === reasonMissing

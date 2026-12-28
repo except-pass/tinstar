@@ -27,12 +27,12 @@ import { intakeVersionKey, TinsnipsStore } from './store'
 import { loadTinsnipsConfig, loadTinsnipsConfigSync } from './config'
 import type { TestIdentity } from './config'
 import { IntakeWorker, type IntakeWorkerOptions } from './intake'
-import { DEVICE_UNKNOWN_MESSAGE, WriteGate, type Whois } from './writeGate'
+import { WriteGate, type Whois } from './writeGate'
 import { join } from 'node:path'
 import { getConfigRoot } from '../configRoot'
 import { readBody } from '../api/readBody'
 import type { Reviewer } from './review'
-import { Actions, AuthRefused, Conflict, NO_TRANSITION_TARGET, Refused } from './actions'
+import { Actions, AuthRefused, Conflict, Refused } from './actions'
 import { mediaResponseHeaders } from './mediaHeaders'
 import { Posters } from './poster'
 import { LiveClips } from './chapters/live'
@@ -154,12 +154,7 @@ export class TinsnipsApi {
     this.liveSource = liveSource
     this.posters = new Posters(store)
     const gate = new WriteGate(options.whois)
-    this.refuseWrite = async req => {
-      if (options.test) return null
-      const config = await loadTinsnipsConfig(root)
-      const reason = await gate.refusal(req, config.noWriteHosts)
-      return config.liveActions && reason === LIVE_ACTIONS_OFF_MESSAGE ? DEVICE_UNKNOWN_MESSAGE : reason
-    }
+    this.refuseWrite = async req => options.test ? null : gate.refusal(req, (await loadTinsnipsConfig(root)).noWriteHosts)
     this.clips = new LiveClips(liveSource, store, root ?? getConfigRoot())
     const cfg = loadTinsnipsConfigSync(root)
     const clipModelCommand = options.intake?.modelCommand ?? cfg.modelCommand ?? undefined
@@ -454,7 +449,7 @@ export class TinsnipsApi {
           ...snapshot.answer,
           ...(store.manualSnips ? { manual_snips: true } : {}),
           live_actions_enabled: liveOn && !refused,
-          live_actions_notice: refused ?? (liveOn ? null : !config.liveActions ? LIVE_ACTIONS_OFF_MESSAGE : NO_TRANSITION_TARGET),
+          live_actions_notice: refused ?? (liveOn ? null : isolated ? snapshot.answer.live_actions_notice : LIVE_ACTIONS_OFF_MESSAGE),
           cards,
           counts: {
             recommended: cards.filter(card => !card.topic && card.bucket === 'recommended').length,

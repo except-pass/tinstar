@@ -158,10 +158,11 @@ The server’s size limit applies to the whole request body.
 
 The server checks readability, review status and holds before saving a
 placement. A hold blocks placement and the server returns the reason.
-The owner reviews the saved version. Later holds, comments and attachments
-leave that version and its clip unchanged and do not block acceptance.
+The owner decides on the saved version. Later comments, holds and attachments
+leave that version and its clip unchanged and do not block a decision.
 The placement ends when the owner decides, the agent removes it or the card
-leaves Ready for Review. Read the card and proof again before placing a new version.
+leaves Ready for Review. Returning to Ready for Review does not restore the
+placement. Read the card and proof again before placing a new version.
 A new placement supersedes earlier skips and clip requests. If it answers
 a pending manual Snip request, even a `bulk` placement goes to Individual.
 Use the new placement’s `logged_at` for any [prepared media](#prepared-media-and-owner-controls).
@@ -286,8 +287,9 @@ Live actions default to off. To enable owner decisions, set `tinsnips.liveAction
 to `true` and list
 devices that may only read in `tinsnips.no_write_hosts`. An empty host list
 or a failed `tailscale whois` lookup blocks owner writes.
-Only placed cards still ready for review with the same review version can be
-decided on. Removing a placement revokes permission immediately. Cards whose
+The owner can decide only on the version saved by the current placement
+while the card remains Ready for Review. Removing a placement revokes
+permission immediately. Cards whose
 title starts with `TEST CARD` stay hidden until placed.
 
 For a separate test copy, run `npm run tinsnips` with a built client and a

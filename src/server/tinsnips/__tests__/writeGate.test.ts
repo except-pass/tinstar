@@ -103,9 +103,9 @@ it('refuses writes without a configured read-only host', { timeout: 15000 }, asy
   vi.spyOn(log, 'warn').mockImplementation(() => {})
   for (const tinsnips of [{}, { no_write_hosts: [] }, { no_write_hosts: 'demo-computer' }]) {
     const { queue, select, skip, cards } = await liveApi({ whois, tinsnips })
-    expect(await queue(phone)).toMatchObject({ live_actions_enabled: false, live_actions_notice: DEVICE_UNKNOWN_MESSAGE })
-    expect(await select(phone, 'DEMO-202')).toMatchObject(refused(DEVICE_UNKNOWN_MESSAGE))
-    expect(await skip(phone, 'DEMO-201')).toMatchObject(refused(DEVICE_UNKNOWN_MESSAGE))
+    expect(await queue(phone)).toMatchObject({ live_actions_enabled: false, live_actions_notice: LIVE_ACTIONS_OFF_MESSAGE })
+    expect(await select(phone, 'DEMO-202')).toMatchObject(refused(LIVE_ACTIONS_OFF_MESSAGE))
+    expect(await skip(phone, 'DEMO-201')).toMatchObject(refused(LIVE_ACTIONS_OFF_MESSAGE))
     expect(cards.writes).toEqual([])
   }
 })
