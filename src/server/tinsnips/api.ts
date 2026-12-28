@@ -1,7 +1,7 @@
 import { clipFiles } from './clipDigest'
 import { finishRemake, remakeHistory } from './remakes'
 import { quality, qualityRows } from './quality'
-import { restoreRecordingExpiry, voiceFeedback } from './voiceFeedback'
+import { watchRecordings, voiceFeedback } from './voiceFeedback'
 import { Corpus, ContentConflict, recordSchema } from './corpus'
 import { resultVersion } from './queue'
 import { pipeline } from 'node:stream/promises'
@@ -147,7 +147,7 @@ export class TinsnipsApi {
   ) {
     if (rawLiveSource.kind !== 'live' || isolatedSource.kind !== 'isolated' || isolatedStore === store)
       throw new Error('Isolated review data must have its own source and store')
-    void restoreRecordingExpiry(root ?? getConfigRoot())
+    watchRecordings(root ?? getConfigRoot(), { live: store.db, isolated: isolatedStore.db })
     this.corpus = options.intake?.corpus ?? new Corpus(root)
     this.rawLiveSource = rawLiveSource
     const liveSource = wrapPlacedLiveSource(rawLiveSource, store)

@@ -3,33 +3,56 @@ import { existsSync } from 'node:fs'
 import { mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
-import { feedbackSubject } from '../../shared/snipFeedback'
-import { voiceBytes, voiceDay, type VoiceResult } from '../../shared/snipVoice'
+import type { DatabaseSync } from 'node:sqlite'
+import { saveFeedback } from './feedback'
+import { automaticTranscript, feedbackSubject } from '../../shared/snipFeedback'
+import { voiceBytes, type VoiceResult } from '../../shared/snipVoice'
 import { fail, ok } from '../api/envelope'
 
-// Clean up even when the speech service is stopped. The worker independently
-// expires jobs while the web server is down. Neither discards an unread result.
-function expire(dir: string, created: number) {
-  const remaining = created + voiceDay - Date.now()
-  if (remaining > 0) {
-    setTimeout(() => expire(dir, created), remaining).unref()
-    return
-  }
-  if (!existsSync(join(dir, 'ready'))) void rm(dir, { recursive: true, force: true }).catch(() => {})
-  void rm(dir + '.closed', { force: true }).catch(() => {})
-}
+type Stores = { live: DatabaseSync; isolated: DatabaseSync }
 
-export async function restoreRecordingExpiry(root: string) {
+export async function collectRecordings(root: string, stores: Stores) {
   const jobs = join(root, 'tinsnips-voice', 'jobs')
   for (const id of await readdir(jobs).catch(() => [])) {
-    const match = /^(?:\.upload-)?(\d{13})-[a-f0-9-]{36}$/.exec(id)
-    if (match) expire(join(jobs, id), Number(match[1]))
+    if (!/^\d{13}-[a-f0-9-]{36}$/.test(id)) continue
+    const dir = join(jobs, id)
+    try {
+      if (!existsSync(join(dir, 'ready')) || !existsSync(join(dir, 'subject.json'))) continue
+      const raw = JSON.parse(await readFile(join(dir, 'subject.json'), 'utf8'))
+      const subject = feedbackSubject.parse(raw)
+      const text = await readFile(join(dir, 'ready'), 'utf8')
+      if (!existsSync(dir + '.closed')) {
+        if (text.trim()) {
+          const db = raw.scope === 'isolated' ? stores.isolated : stores.live
+          saveFeedback(db, subject, [automaticTranscript(id, text)])
+        }
+        // A lost upload response can cause a browser to replay the same audio.
+        await writeFile(dir + '.closed', text.trim() ? 'saved' : 'silent', { mode: 0o600, flag: 'wx' })
+      }
+      await rm(dir, { recursive: true, force: true })
+    } catch { /* Keep unread results for the next pass. Never log private inputs. */ }
   }
+}
+
+export function watchRecordings(root: string, stores: Stores) {
+  async function scan() {
+    if (!stores.live.isOpen) return
+    await collectRecordings(root, stores)
+    setTimeout(scan, 2000).unref()
+  }
+  void scan()
 }
 
 async function state(dir: string): Promise<VoiceResult> {
-  if (existsSync(dir + '.closed')) return { state: 'expired' }
-  if (existsSync(join(dir, 'ready'))) return { state: 'ready', text: await readFile(join(dir, 'ready'), 'utf8') }
+  if (existsSync(dir + '.closed')) {
+    const result = await readFile(dir + '.closed', 'utf8')
+    return { state: result === 'saved' || result === 'silent' ? result : 'expired' }
+  }
+  if (existsSync(join(dir, 'ready'))) {
+    // Only legacy uploads need the page to supply the subject.
+    if (existsSync(join(dir, 'subject.json'))) return { state: 'waiting' }
+    return { state: 'ready', text: await readFile(join(dir, 'ready'), 'utf8') }
+  }
   if (existsSync(join(dir, 'failed'))) return { state: 'failed' }
   return { state: existsSync(join(dir, 'audio')) ? 'waiting' : 'missing' }
 }
@@ -75,12 +98,11 @@ async function upload(req: IncomingMessage, dir: string, created: number) {
       } catch {
         return 400
       }
-      await writeFile(join(temp, 'subject.json'), JSON.stringify(parsed), { mode: 0o600 })
+      await writeFile(join(temp, 'subject.json'), JSON.stringify(req.headers['x-voice-scope'] === 'isolated' ? { ...parsed, scope: 'isolated' } : parsed), { mode: 0o600 })
     }
-    if (created + voiceDay <= Date.now() || existsSync(dir + '.closed')) return
+    if (existsSync(dir + '.closed')) return
     try {
       await rename(temp, dir)
-      expire(dir, created)
     } catch (error) {
       // A nonempty destination belongs to the first successful upload.
       const code = (error as NodeJS.ErrnoException).code
@@ -106,14 +128,14 @@ export async function voiceFeedback(root: string, route: string, req: IncomingMe
   const created = Number(id!.slice(0, 13))
   try {
     if (action === 'cancel' || action === 'ack') {
-      // Keep only a short-lived tombstone so a delayed POST cannot resurrect audio.
+      // Keep a receipt without audio or text so a delayed POST cannot resurrect audio.
       await writeFile(dir + '.closed', '', { mode: 0o600 })
       await rm(dir, { recursive: true, force: true })
       return ok(res, { state: 'expired' }, { headers })
     }
     const prior = await state(dir)
-    if (prior.state === 'ready') return ok(res, prior, { headers })
-    if (created > Date.now() + 60000 || created + voiceDay <= Date.now()) {
+    if (['ready', 'expired', 'saved', 'silent'].includes(prior.state)) return ok(res, prior, { headers })
+    if (created > Date.now() + 60000) {
       return ok(res, { state: 'expired' }, { headers })
     }
     if (action === 'retry') await rm(join(dir, 'failed'), { force: true })

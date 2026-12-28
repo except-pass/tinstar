@@ -48,10 +48,16 @@ export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events:
         if (newer) continue
       }
       if (event.kind === 'transcript') {
-        const confirmed = db.prepare(`SELECT 1 FROM snip_feedback_events WHERE feedback_id=? AND kind='transcript'
-          AND json_extract(payload,'$.job_id')=? AND COALESCE(json_extract(payload,'$.revision'),0)>=? LIMIT 1`)
-          .get(feedbackId, event.payload.job_id, event.payload.revision ?? 0)
-        if (confirmed) continue
+        const { state, text, job_id, revision } = event.payload
+        if (state === 'automatic' && !text.trim()) continue
+        const newer = db.prepare(`SELECT 1 FROM snip_feedback_events WHERE feedback_id=? AND kind='transcript'
+          AND json_extract(payload,'$.job_id')=? AND (? = 'automatic' OR
+            (json_extract(payload,'$.state') <> 'automatic' AND COALESCE(json_extract(payload,'$.revision'),0)>=?)) LIMIT 1`)
+          .get(feedbackId, job_id, state, revision ?? 0)
+        if (newer) continue
+        append(state === 'automatic' ? 'voice:' + job_id : event.event_id, event.kind,
+          state === 'deleted' || !text.trim() ? { ...event.payload, state: 'deleted', text: '' } : event.payload)
+        continue
       }
       if (event.kind !== 'remake') {
         append(event.event_id, event.kind, event.payload)

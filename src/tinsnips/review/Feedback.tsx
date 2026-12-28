@@ -3,7 +3,7 @@ import { TINSNIPS_API_BASE } from '../../shared/tinsnipsApi'
 import { VoiceFeedback } from './VoiceFeedback'
 import { createContext, useContext, useEffect, useReducer, useState } from 'react'
 import { feedbackCategories, type FeedbackSubject } from '../../shared/snipFeedback'
-import { feedbackTextLimit, type FeedbackQueue } from './feedbackQueue'
+import type { FeedbackQueue } from './feedbackQueue'
 import { Icon } from './icons'
 import type { CardDetail, TopicCard } from './types'
 
@@ -27,7 +27,7 @@ function Rating({ queue, subject }: { queue: FeedbackQueue; subject: FeedbackSub
   const [, refresh] = useReducer(n => n + 1, 0)
   useEffect(() => queue.watch(snapshot, refresh), [queue, snapshot])
   const [open, setOpen] = useState(false)
-  const { rating, ids, text, status, remake } = queue.view(snapshot)
+  const { rating, ids, text, status, remake, transcript } = queue.view(snapshot)
   const question = snapshot.type === 'group' ? 'Were these summaries helpful?' : 'Was this a good Snip?'
   const [recording, setRecording] = useState(false)
   const [choosing, choose] = useState(false)
@@ -49,7 +49,8 @@ function Rating({ queue, subject }: { queue: FeedbackQueue; subject: FeedbackSub
     <div className="feedback" role="group" aria-label={question}>
       <div className="feedback-row">
         <strong>{question}</strong>
-        <small role="status">{status}</small>
+        {(!open || !transcript || transcript.state === 'deleted') &&
+          <small role="status">{status || (queue.recentlySaved(snapshot) ? 'Saved' : '')}</small>}
         <button type="button" aria-label="Thumbs up" aria-pressed={rating === 'up'} onClick={() => rate('up')}>
           <Icon id="thumb" />
         </button>
@@ -71,18 +72,21 @@ function Rating({ queue, subject }: { queue: FeedbackQueue; subject: FeedbackSub
         </div>
         <label>
           <strong>Additional feedback</strong><small>Optional</small>
-          <textarea maxLength={feedbackTextLimit} rows={2} placeholder="What should we have done differently?" value={text}
+          <textarea rows={2} placeholder="What should we have done differently?" value={text}
             onChange={event => queue.add(snapshot, { kind: 'text', payload: { text: event.target.value } })}
             onBlur={queue.flush} />
+          {status === 'Feedback too large' && !queue.oversizedTranscript(snapshot) &&
+            <small role="alert">Shorten the feedback to send it.</small>}
         </label>
         <VoiceFeedback onRecording={setRecording} subject={snapshot} queue={queue} />
         <div className="voice-actions">
           {snapshot.type !== 'group' && (!remake || remake.state === 'failed') && (choosing ? <>
-            <small>Spoken feedback is still unconfirmed. Wait and confirm it before tapping Remake Snip again, or continue without it.</small>
+            <small>Spoken feedback is still pending. Wait for it or continue without it.</small>
             <button type="button" onClick={() => choose(false)}>Wait</button>
             <button type="button" onClick={request}>Use current feedback</button>
           </> : <button type="button" className="snip" onClick={() => {
-            const pending = queue.voice.jobs.some(job => job.action !== 'cancel' && JSON.stringify(job.subject) === JSON.stringify(snapshot))
+            const pending = queue.voice.jobs.some(job => job.action !== 'cancel' && job.action !== 'ack' &&
+              job.draft === undefined && job.id !== transcript?.job_id && JSON.stringify(job.subject) === JSON.stringify(snapshot))
             if (recording || pending) choose(true)
             else request()
           }}>Remake Snip</button>)}

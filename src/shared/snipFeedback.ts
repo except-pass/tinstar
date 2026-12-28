@@ -32,7 +32,7 @@ export const feedbackSubject = z.discriminatedUnion('type', [
   z.object({ type: z.literal('group'), topic: z.string(), members: z.array(version).min(1) }),
 ])
 const transcript = z.object({
-  text: z.string().trim().min(1), state: z.literal('confirmed'), job_id: z.string().min(1),
+  text: z.string(), state: z.enum(['automatic', 'confirmed', 'deleted']), job_id: z.string().min(1),
   model: z.literal(voiceModel), revision: z.number().int().nonnegative().optional(),
 })
 export const remakeState = z.object({
@@ -65,6 +65,10 @@ export type FeedbackChange = Change<FeedbackEvent>
 export type FeedbackState = z.infer<typeof feedbackState>
 export const emptyFeedback: FeedbackState = { seq: 0, rating: null, ids: [], text: '' }
 
+export function automaticTranscript(job_id: string, text: string): Extract<FeedbackEvent, { kind: 'transcript' }> {
+  return { kind: 'transcript', event_id: 'voice:' + job_id, payload: { job_id, text, state: 'automatic', model: voiceModel } }
+}
+
 export function applyFeedback(state: FeedbackState, event: FeedbackChange): FeedbackState {
   switch (event.kind) {
     case 'remake': return { ...state, remake: event.payload }
@@ -73,7 +77,8 @@ export function applyFeedback(state: FeedbackState, event: FeedbackChange): Feed
     case 'text': return { ...state, text: event.payload.text }
     case 'transcript':
       if (state.transcript?.job_id === event.payload.job_id &&
-          (state.transcript.revision ?? 0) >= (event.payload.revision ?? 0)) return state
+          (event.payload.state === 'automatic' || (state.transcript.state !== 'automatic' &&
+            (state.transcript.revision ?? 0) >= (event.payload.revision ?? 0)))) return state
       return { ...state, transcript: event.payload }
   }
 }

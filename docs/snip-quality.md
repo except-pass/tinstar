@@ -2,7 +2,7 @@
 
 Open **Snip quality** from the review queue. Expand **Remake history** to find a request after leaving or accepting a card. You can retry from the original feedback panel only if the request fails. Once the remake is ready, choose **View new version** to rate it independently or request another remake from its feedback panel.
 
-If [spoken feedback](../scripts/tinsnips-voice/README.md) is enabled and a transcript is pending, choose **Wait**, review the text, select **Confirm transcript** and tap **Remake Snip** again. **Use current feedback** sends the request without the unconfirmed draft. Later edits do not change a pending request.
+If [spoken feedback](../scripts/tinsnips-voice/README.md) is enabled and a transcript is pending, choose **Wait** and tap **Remake Snip** again once the text saves automatically. **Use current feedback** sends the request without the pending recording. Later edits do not change a pending request.
 
 ## Producing a revision
 
@@ -18,7 +18,7 @@ WHERE e.kind = 'remake' AND json_extract(e.payload, '$.state') = 'requested'
 ORDER BY e.seq;
 ```
 
-For that feedback ID, take the last event of each of the kinds `categories`, `text` and `transcript` at or before the cutoff sequence. Use only confirmed transcripts. The subject contains the displayed version, including the card, cycle, packet revision and clip identity. Use the original inputs for that revision with the approved writing instructions. Report a failure if the original inputs cannot be recovered.
+For that feedback ID, take the last event of each of the kinds `categories`, `text` and `transcript` at or before the cutoff sequence. Include automatic and confirmed transcripts. A deleted transcript contributes no text. The subject contains the displayed version, including the card, cycle, packet revision and clip identity. Use the original inputs for that revision with the approved writing instructions. Report a failure if the original inputs cannot be recovered.
 
 Send an authenticated `POST /api/tinsnips/place` with the same `card_key`, `place` set to `individual` or `bulk`, `remake_request_id` and the complete new review text in `line`. For a video, first stage the finished MP4 as `prepared-clips/<request_id>.mp4` under the config root and include `remake_clip: true`. A written result needs no file. To report failure, supply a short reader-facing `remake_failure` instead of the result. The first completion wins. For the [writer record](features/snip-corpus.md#writer-workflow), use the successful response’s `new_subject_id` as the attempt’s `version`. If reconstructing the displayed hash, use `remake:<request_id>` as `payload.resultVersion`.
 

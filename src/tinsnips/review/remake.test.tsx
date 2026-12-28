@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
-import type { FeedbackSubject } from '../../shared/snipFeedback'
+import { automaticTranscript, emptyFeedback, type FeedbackSubject } from '../../shared/snipFeedback'
 import { Feedback, FeedbackContext } from './Feedback'
 import { FeedbackQueue } from './feedbackQueue'
 
@@ -67,4 +67,20 @@ it('keeps recording through Wait and saves the final audio after continuing with
   ui.unmount()
   act(() => finish())
   expect(record).toHaveBeenCalledWith(subject, expect.any(Blob), expect.any(Number))
+})
+
+it('uses saved automatic text without waiting for the next recording poll', async () => {
+  const queue = new FeedbackQueue(false)
+  const subject = { type: 'summary', version: { card_key: 'sample', review_cycle_id: 'cycle', packet_version: null,
+    result_version: 'one', text: 'Example', clip_sha256: null } } as const
+  const transcript = automaticTranscript('recording', 'Example').payload
+  vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(() => {}))
+    .mockResolvedValueOnce(Response.json({ data: { ...emptyFeedback, seq: 1, transcript } })))
+  queue.voice.jobs = [{ id: 'recording', subject }]
+  render(<FeedbackContext.Provider value={queue}><Feedback subject={subject} /></FeedbackContext.Provider>)
+  fireEvent.click(screen.getByLabelText('Thumbs down'))
+  await screen.findByLabelText('Transcript')
+  fireEvent.click(screen.getByText('Remake Snip'))
+  expect(screen.queryByText('Wait')).toBeNull()
+  expect(queue.view(subject).remake?.state).toBe('requested')
 })
