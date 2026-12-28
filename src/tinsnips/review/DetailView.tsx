@@ -208,6 +208,21 @@ export function DetailView({
       ? null
       : [topicLine?.trim(), card.line?.trim(), firstSentence(clipSentenceSource)]
           .find((text): text is string => Boolean(text && !normEq(text, heading) && !normEq(text, captionShownText))) ?? null
+  const fallbackLine = card.fallbackLine?.trim() && !normEq(card.fallbackLine, leadSentence) && !normEq(card.fallbackLine, heading)
+    ? card.fallbackLine.trim() : null
+  const note = card.ownerNote
+  const shownResult = note?.got && (note.lookingAt || ![leadSentence, heading, captionShownText].some(text => normEq(note.got, text)))
+    ? note.got : null
+  const shownQuestion = !card.finding.reservedQuestion && note?.question && (note.lookingAt || note.question.trim() !== 'Accept this?')
+    ? note.question : null
+  const versionText = hasAnyClip ? heading : [
+    heading, leadSentence, fallbackLine, card.finding.reservedQuestion,
+    note?.askedFor && 'You asked: ' + note.askedFor,
+    shownResult && 'You got: ' + shownResult,
+    note?.lookingAt && 'You are looking at: ' + note.lookingAt,
+    note?.notPerfect && 'Doubt: ' + note.notPerfect,
+    shownQuestion,
+  ].filter(Boolean).join('\n\n')
   const formatBlocks = (activeChapter?.blocks ?? []).filter(
     (block) => block.format !== 'demonstration' || !(card.media.kind === 'video' && mediaSrc),
   )
@@ -582,8 +597,8 @@ export function DetailView({
           <div className="card-copy">
         <h2 id="title">{heading}</h2>
         {leadSentence ? <p className="lead">{prose(leadSentence)}</p> : null}
-        {card.fallbackLine?.trim() && !normEq(card.fallbackLine, leadSentence) && !normEq(card.fallbackLine, heading) ? (
-          <p className="subtitle fallback-line">{card.fallbackLine.trim()}</p>
+        {fallbackLine ? (
+          <p className="subtitle fallback-line">{fallbackLine}</p>
         ) : null}
         {!fromTopic && card.secondLookRemark?.trim() ? (
           <section className="second-look-remark">
@@ -598,10 +613,10 @@ export function DetailView({
         {card.ownerNote ? (
           <div className="owner-note">
             {card.ownerNote.askedFor ? <div><strong>You asked</strong><p>{prose(card.ownerNote.askedFor)}</p></div> : null}
-            {card.ownerNote.got && (card.ownerNote.lookingAt || (!normEq(card.ownerNote.got, leadSentence) && !normEq(card.ownerNote.got, heading) && !normEq(card.ownerNote.got, captionShownText))) ? <div><strong>You got</strong><p>{prose(card.ownerNote.got)}</p></div> : null}
+            {shownResult ? <div><strong>You got</strong><p>{prose(shownResult)}</p></div> : null}
             {card.ownerNote.lookingAt ? <div><strong>You are looking at</strong><p>{prose(card.ownerNote.lookingAt)}</p></div> : null}
             {card.ownerNote.notPerfect ? <div><strong>Doubt</strong><p>{prose(card.ownerNote.notPerfect)}</p></div> : null}
-            {!card.finding.reservedQuestion && card.ownerNote.question && (card.ownerNote.lookingAt || card.ownerNote.question.trim() !== 'Accept this?') ? <p className="owner-question">{card.ownerNote.question}</p> : null}
+            {shownQuestion ? <p className="owner-question">{shownQuestion}</p> : null}
           </div>
         ) : null}
         {actionsEnabled && !hasAnyClip && !gathering && !card.stale && onMakeSnip ? (
@@ -870,7 +885,7 @@ export function DetailView({
         </div>
         {card.snipVersion === 'unknown' && !sample
           ? <small role="status">Preparing clip feedback…</small>
-          : <Feedback subject={{ type: hasAnyClip ? 'snip' : 'summary', version: displayedVersion(card, heading) }} />}
+          : <Feedback subject={{ type: hasAnyClip ? 'snip' : 'summary', version: displayedVersion(card, versionText) }} />}
       </section>
       <footer>
         <div className="wrap">

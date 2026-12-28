@@ -3,6 +3,8 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_SCHEMA, tinsnipsCardAnswerSchema, tinsnipsQueueAnswerSchema } from '../../shared/tinsnipsApi'
 import { DetailView } from './DetailView'
+import { FeedbackContext, VersionContent } from './Feedback'
+import { FeedbackQueue } from './feedbackQueue'
 import { QueueView } from './QueueView'
 import { mapCardAnswer, mapQueueAnswer } from './mapAnswer'
 
@@ -295,7 +297,24 @@ function makePreparedChapter(overrides: Record<string, unknown> = {}) {
   }
 }
 
-function renderCardDetail(mapped: ReturnType<typeof mapCardAnswer>) {
+it('keeps the original written explanation in remake history after acceptance', () => {
+  const answer = makePlacedCardAnswer('Only checked on desktop.')
+  const queue = new FeedbackQueue(false)
+  vi.spyOn(queue, 'watch').mockImplementation(() => () => {})
+  const save = vi.spyOn(queue, 'add').mockImplementation(() => {})
+  const ui = renderCardDetail(mapCardAnswer(answer), queue)
+  fireEvent.click(screen.getByLabelText('Thumbs down'))
+  fireEvent.click(screen.getByText('Remake Snip'))
+  const [original] = save.mock.calls.find(([, change]) => change.kind === 'remake')!
+  fireEvent.click(screen.getByRole('button', { name: 'Accept card' }))
+  ui.unmount()
+
+  render(<VersionContent subject={original} />)
+  expect(screen.getByText(/Show confirmation toast/)).toHaveTextContent('Toast appears after save.')
+  expect(screen.getByText(/Only checked on desktop/)).toBeVisible()
+})
+
+function renderCardDetail(mapped: ReturnType<typeof mapCardAnswer>, queue: FeedbackQueue | null = null) {
   return render(
     <DetailView
       card={mapped.card}
@@ -315,6 +334,7 @@ function renderCardDetail(mapped: ReturnType<typeof mapCardAnswer>) {
       onLeaveForEvidence={vi.fn()}
       onRestoreUsed={vi.fn()}
     />,
+    { wrapper: ({ children }) => <FeedbackContext.Provider value={queue}>{children}</FeedbackContext.Provider> },
   )
 }
 
