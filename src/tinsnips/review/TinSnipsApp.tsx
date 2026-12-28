@@ -796,6 +796,8 @@ function Review({ client }: { client: TinSnipsClient }) {
 
     lockedUntilRef.current = Date.now() + ACCEPT_LOCK_MS
     setAcceptLocked(true)
+    // Keep Bulk's completion message visible when the last topic leaves the list.
+    setTab('bulk')
     updateAcceptedThisVisit(true)
     if (lockTimerRef.current) clearTimeout(lockTimerRef.current)
     lockTimerRef.current = setTimeout(() => setAcceptLocked(false), ACCEPT_LOCK_MS)
