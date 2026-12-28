@@ -150,7 +150,7 @@ it.each([true, false])('marks only isolated records on the queue and opened card
   expect(screen.queryAllByText('TEST RECORDS')).toHaveLength(isolated ? 1 : 0)
   fireEvent.click(indTab)
   fireEvent.click(screen.getByRole('button', { name: /Confirm sample cart footer spacing/ }))
-  await screen.findByRole('button', { name: 'Skip' })
+  await screen.findByText('more')
   const dialog = within(screen.getByRole('dialog'))
   expect(dialog.queryAllByText('TEST RECORDS')).toHaveLength(isolated ? 1 : 0)
 })
