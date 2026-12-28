@@ -196,8 +196,9 @@ with “checked on the short reading” in the queue and on the opened card.
 If even the short reading exceeds the ceiling, the card goes to follow-up
 as `too_long` with the reason “too long for the automatic check”.
 If the material grows past the ceiling after a model call, TinSnips records
-the same follow-up without restarting the review. Cards with an unresolved `too_long` follow-up from before short
-readings became available get one recheck even if unchanged.
+the same follow-up without restarting the review. Cards with an unresolved
+`too_long` follow-up from before short readings became available get one
+recheck even if unchanged.
 
 For both waiting cards and new submissions, TinSnips requires acceptance
 criteria recorded in the card's contract or listed in its description.
@@ -287,9 +288,13 @@ to `true` and list the owner's devices in `tinsnips.owner_devices` (for example,
 Use the first label of the network name returned by `tailscale whois` in
 `Node.Name`. The entire label must match, ignoring case. A device named
 `owner-phone-1` can only read even if it reports its hostname as `owner-phone`.
-The owner must still sign in. An empty or missing list, an ambiguous address
-or a failed lookup leaves the page read-only. Previous device exclusions
-are ignored, so configure the owner's devices before enabling decisions.
+The owner must still sign in. TinSnips checks the network name again before
+saving a decision. If the device is unlisted, the page names it and explains
+that it can only read. A missing, empty or malformed list allows no devices
+to decide. If the address is ambiguous or the lookup fails, the page stays
+read-only and says it could not identify the device. Previous device
+exclusions are ignored, so configure the owner's devices before enabling
+decisions.
 Only cards with a current [agent placement](#agent-placement) allow live
 decisions. TinSnips ignores the old `tinsnips.live_action_cards` setting.
 Cards whose titles start with `TEST CARD` appear in the live queue only
