@@ -252,6 +252,42 @@ it('keeps a placement visible when a board timestamp first becomes available', a
   }
 })
 
+it('publishes a rechecked topic after a removal while another card is still reading', async () => {
+  const { source, live, root } = await startLive({ keys: ['DEMO-202', 'DEMO-203', 'DEMO-204'] })
+  const keeper = new SnapshotKeeper(live, () => true, undefined, root)
+  const listed = await source.listReviewCards()
+  let revision = 'original'
+  source.listReviewCards = async () => ({
+    ...listed,
+    targets: listed.targets.map(row => row.key === 'DEMO-202' ? { ...row, lastEdited: revision } : row),
+  })
+  const first = await keeper.queue(source, { wait: true })
+  expect(first.answer.cards.find(row => row.card_key === 'DEMO-202')?.topic).toBeTruthy()
+  revision = 'edited'
+  keeper.observeListing('live', await source.listReviewCards())
+  live.removePlacement('DEMO-204')
+  await keeper.updatePlacement(source, 'DEMO-204')
+  const read = source.readPacket.bind(source)
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  source.readPacket = async target => {
+    if (target.key === 'DEMO-203') await held
+    return read(target)
+  }
+  try {
+    const merged = (await keeper.queue(source)).answer
+    expect(merged.cards.find(row => row.card_key === 'DEMO-202')).toMatchObject({ bucket: 'gathering', packet_version: null })
+    expect(merged.coverage.read).toBe(1)
+    await vi.waitFor(async () => {
+      const next = (await keeper.queue(source)).answer
+      expect(next.topics?.flatMap(group => group.cards.map(card => card.card_key))).toContain('DEMO-202')
+    })
+  } finally {
+    release()
+    await keeper.queue(source, { wait: true })
+  }
+})
+
 it.each(['next', ''])('withholds the old topic on an ordinary GET while reading listed revision %s', async revision => {
   const { source, cards, call } = await startLive()
   const listed = await source.listReviewCards()
