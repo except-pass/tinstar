@@ -1,6 +1,7 @@
 import { textHash } from './savedInput'
 import { assembleReviewPacket, type AssembleReviewPacketInput } from '../inspector/assemblePacket'
 import type { ReviewerInput } from './review'
+import { createMcpJiraReader } from '../inspector/reviewer/opener'
 import type { RawWorkCardRecord } from '../inspector/reviewer/types'
 
 import { readFile } from 'node:fs/promises'
@@ -406,13 +407,12 @@ export class RemoteTinStarSource implements CardSource {
   async reviewerInput(target: InspectorCardTarget): Promise<ReviewerInput> {
     const record = this.copies.get(target.id)
     if (record?.card.status !== 'Ready for Review') throw new Error('Review unavailable')
-    return { record, deps: { serverUrl: this.remote.address, serverToken: await this.token(),
-      jiraReader: async key => {
-        const id = this.ids.get(key)
-        if (!id) return null
-        const read = await mcpCall(this.remote.address, await this.token(), this.remote.callerName, 'get_work', { card_id: id, details: true })
-        return read as unknown as RawWorkCardRecord
-      } } }
+    const token = await this.token()
+    return { record, deps: { serverUrl: this.remote.address, serverToken: token,
+      jiraReader: createMcpJiraReader(
+        async (name, args) => mcpCall(this.remote.address, await this.token(), this.remote.callerName, name, args),
+        { resolveKnownId: key => this.ids.get(key) },
+      ) } }
   }
 
   async readPacket(target: InspectorCardTarget): Promise<ReviewPacket> {

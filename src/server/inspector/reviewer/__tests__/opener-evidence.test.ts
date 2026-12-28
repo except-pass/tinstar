@@ -8,6 +8,7 @@ import type { ReviewPacket } from '../../../../shared/reviewPacket'
 import { resolveServerUrl, runInspectorCli } from '../cli'
 import { reconstructReviewEpisodes, extractRecordedOwnerDecisions } from '../history'
 import {
+  createDefaultCommitRunsReader,
   createDefaultRunReader,
   createReadOnlyEvidenceOpener,
   detectImageFormat,
@@ -6469,5 +6470,243 @@ describe('Relayed owner records: criteria 1-6 and combination table', () => {
     expect(noRawInContradiction.open_question).not.toContain(rawAccountB)
     expect(noRawInContradiction.findings[0]?.note).not.toContain(rawAccountA)
     expect(noRawInContradiction.findings[0]?.note).not.toContain(rawAccountB)
+  })
+
+  it.each([
+    'Unknown JSON fields: attempt',
+    'unknown JSON field: attempt',
+    'Unknown JSON field: name, attempt',
+    'Unknown JSON field: attempt failed',
+  ])('propagates unrelated GitHub errors without retrying: %s', async message => {
+    const error = new Error(message)
+    const calls: (string | undefined)[] = []
+    const execCmd = async (_file: string, args: string[]) => {
+      if (args[0] === 'run') calls.push(args[1])
+      throw error
+    }
+    await expect(createDefaultCommitRunsReader(execCmd)('org/repo', 'a'.repeat(40))).rejects.toBe(error)
+    await expect(createDefaultRunReader(execCmd)('org/repo', '123')).rejects.toBe(error)
+    expect(calls).toEqual(['list', 'view'])
+  })
+
+  it('reads commit runs and run details with both an older CLI refusing attempt and a current CLI, never defaulting unknown attempt to 1', async () => {
+    const sha = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2'
+    const packet = makePacket({ card_key: 'DEMO-901' })
+    const makeOpenerOpts = (execCmd: Parameters<typeof createDefaultRunReader>[0]) => ({
+      pullReader: async () => ({
+        viewText: 'Merged PR',
+        checksText: 'pass',
+        diffText: 'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n+export const a = 1\n',
+        changedFiles: ['src/a.ts'],
+        mergeCommit: sha,
+        mergedAt: '2026-12-20T12:00:00Z',
+      }),
+      commitRunsReader: createDefaultCommitRunsReader(execCmd),
+      runReader: createDefaultRunReader(execCmd),
+    })
+
+    // 1. Simulated older CLI refusing --json attempt, with REST fallback providing true attempt (2)
+    const oldCliWithRestOpener = createReadOnlyEvidenceOpener(makeOpenerOpts(async (_file, args) => {
+      if (args[0] === 'run' && (args[1] === 'list' || args[1] === 'view')) {
+        const jsonFields = args[args.indexOf('--json') + 1] ?? ''
+        if (jsonFields.split(',').includes('attempt')) {
+          throw Object.assign(new Error('Command failed'), { stderr: 'Unknown JSON field: "attempt"' })
+        }
+        if (args[1] === 'list') {
+          return {
+            stdout: JSON.stringify([{
+              databaseId: 301,
+              workflowName: 'CI',
+              displayTitle: 'Run 301',
+              event: 'push',
+              headBranch: 'main',
+              headSha: sha,
+              status: 'completed',
+              conclusion: 'success',
+              startedAt: '2026-12-20T12:05:00Z',
+              createdAt: '2026-12-20T12:05:00Z',
+              url: 'https://github.com/demo/app/actions/runs/301',
+            }]),
+          }
+        }
+        return {
+          stdout: JSON.stringify({
+            databaseId: 301,
+            workflowName: 'CI',
+            displayTitle: 'Run 301',
+            status: 'completed',
+            conclusion: 'success',
+            headSha: sha,
+            headBranch: 'main',
+            event: 'push',
+            startedAt: '2026-12-20T12:05:00Z',
+            createdAt: '2026-12-20T12:05:00Z',
+            updatedAt: '2026-12-20T12:06:00Z',
+            url: 'https://github.com/demo/app/actions/runs/301',
+            jobs: [{ databaseId: 901, name: 'test', status: 'completed', conclusion: 'success' }],
+          }),
+        }
+      }
+      if (args[0] === 'api' && args[1]?.includes('/actions/runs?head_sha=')) {
+        return { stdout: JSON.stringify({ workflow_runs: [{ id: 301, run_attempt: 2 }] }) }
+      }
+      if (args[0] === 'api' && args[1] === '/repos/demo/app/actions/runs/301/jobs?per_page=100') {
+        return { stdout: JSON.stringify({ jobs: [{ id: 901, name: 'test', status: 'completed', conclusion: 'success', run_attempt: 2 }] }) }
+      }
+      if (args[0] === 'api' && args[1] === '/repos/demo/app/actions/runs/301/attempts/1/jobs?per_page=100') {
+        return { stdout: JSON.stringify({ jobs: [{ id: 900, name: 'test', status: 'completed', conclusion: 'failure' }] }) }
+      }
+      throw new Error(`Unexpected command: ${args.join(' ')}`)
+    }))
+
+    const oldWithRest = await oldCliWithRestOpener({
+      packet,
+      recentComments: [{ id: '1', created_at: '2026-12-20T12:10:00Z', body: 'https://github.com/demo/app/pull/10' }],
+      missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: null,
+      sourceAvailability,
+    })
+    const commitWithRest = oldWithRest?.newEvidence.find(e => e.opened_scope === 'commit_runs_readback')
+    const runWithRest = oldWithRest?.newEvidence.find(e => e.opened_scope === 'ci_run_readback') as unknown as {
+      run_attempt: number | null
+      attempt_1_jobs?: Array<{ conclusion: string | null }>
+      media: Array<{ kind: string; caption: string }>
+    }
+    expect(commitWithRest?.media[0]?.caption).toContain('attempt=2 (rerun > 1)')
+    expect(runWithRest.run_attempt).toBe(2)
+    expect(runWithRest.attempt_1_jobs?.[0]?.conclusion).toBe('failure')
+    expect(runWithRest.media.find(m => m.kind === 'run_summary')?.caption).toContain('Attempt: 2 (rerun: attempt > 1')
+
+    // 2. Simulated older CLI refusing --json attempt where REST cannot supply attempt -> attempt is unknown, never 1
+    const oldCliUnknownAttemptOpener = createReadOnlyEvidenceOpener(makeOpenerOpts(async (_file, args) => {
+      if (args[0] === 'run' && (args[1] === 'list' || args[1] === 'view')) {
+        const jsonFields = args[args.indexOf('--json') + 1] ?? ''
+        if (jsonFields.split(',').includes('attempt')) {
+          throw new Error('Unknown JSON field: attempt')
+        }
+        if (args[1] === 'list') {
+          return {
+            stdout: JSON.stringify([{
+              databaseId: 302,
+              workflowName: 'CI',
+              displayTitle: 'Run 302',
+              event: 'push',
+              headBranch: 'main',
+              headSha: sha,
+              status: 'completed',
+              conclusion: 'success',
+              startedAt: '2026-12-20T12:05:00Z',
+              createdAt: '2026-12-20T12:05:00Z',
+              url: 'https://github.com/demo/app/actions/runs/302',
+            }]),
+          }
+        }
+        return {
+          stdout: JSON.stringify({
+            databaseId: 302,
+            workflowName: 'CI',
+            displayTitle: 'Run 302',
+            status: 'completed',
+            conclusion: 'success',
+            headSha: sha,
+            headBranch: 'main',
+            event: 'push',
+            startedAt: '2026-12-20T12:05:00Z',
+            createdAt: '2026-12-20T12:05:00Z',
+            updatedAt: '2026-12-20T12:06:00Z',
+            url: 'https://github.com/demo/app/actions/runs/302',
+            jobs: [{ databaseId: 902, name: 'test', status: 'completed', conclusion: 'success' }],
+          }),
+        }
+      }
+      throw new Error('REST endpoint unavailable')
+    }))
+
+    const oldUnknown = await oldCliUnknownAttemptOpener({
+      packet,
+      recentComments: [{ id: '1', created_at: '2026-12-20T12:10:00Z', body: 'https://github.com/demo/app/pull/10' }],
+      missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: null,
+      sourceAvailability,
+    })
+    const commitUnknown = oldUnknown?.newEvidence.find(e => e.opened_scope === 'commit_runs_readback')
+    const runUnknown = oldUnknown?.newEvidence.find(e => e.opened_scope === 'ci_run_readback') as unknown as {
+      run_attempt: number | null
+      media: Array<{ kind: string; caption: string }>
+    }
+    expect(commitUnknown?.media[0]?.caption).toContain('attempt=unknown')
+    expect(commitUnknown?.media[0]?.caption).not.toContain('attempt=1')
+    expect(runUnknown.run_attempt).toBeNull()
+    expect(runUnknown.media.find(m => m.kind === 'run_summary')?.caption).toContain('Attempt: unknown')
+    expect(runUnknown.media.find(m => m.kind === 'run_summary')?.caption).not.toContain('Attempt: 1')
+
+    // 3. Simulated current CLI supporting --json attempt behaves unchanged
+    const currentCliOpener = createReadOnlyEvidenceOpener(makeOpenerOpts(async (_file, args) => {
+      if (args[0] === 'run' && args[1] === 'list') {
+        expect(args[args.indexOf('--json') + 1]).toMatch(/^attempt,/)
+        return {
+          stdout: JSON.stringify([{
+            databaseId: 303,
+            workflowName: 'CI',
+            displayTitle: 'Run 303',
+            event: 'push',
+            headBranch: 'main',
+            headSha: sha,
+            attempt: 2,
+            status: 'completed',
+            conclusion: 'success',
+            startedAt: '2026-12-20T12:05:00Z',
+            createdAt: '2026-12-20T12:05:00Z',
+            url: 'https://github.com/demo/app/actions/runs/303',
+          }]),
+        }
+      }
+      if (args[0] === 'run' && args[1] === 'view') {
+        expect(args[args.indexOf('--json') + 1]).toMatch(/^attempt,/)
+        return {
+          stdout: JSON.stringify({
+            databaseId: 303,
+            workflowName: 'CI',
+            displayTitle: 'Run 303',
+            attempt: 2,
+            status: 'completed',
+            conclusion: 'success',
+            headSha: sha,
+            headBranch: 'main',
+            event: 'push',
+            startedAt: '2026-12-20T12:05:00Z',
+            createdAt: '2026-12-20T12:05:00Z',
+            updatedAt: '2026-12-20T12:06:00Z',
+            url: 'https://github.com/demo/app/actions/runs/303',
+            jobs: [{ databaseId: 903, name: 'test', status: 'completed', conclusion: 'success' }],
+          }),
+        }
+      }
+      if (args[0] === 'api' && args[1] === '/repos/demo/app/actions/runs/303/jobs?per_page=100') {
+        return { stdout: JSON.stringify({ jobs: [{ id: 903, name: 'test', status: 'completed', conclusion: 'success', run_attempt: 2 }] }) }
+      }
+      if (args[0] === 'api' && args[1] === '/repos/demo/app/actions/runs/303/attempts/1/jobs?per_page=100') {
+        return { stdout: JSON.stringify({ jobs: [{ id: 902, name: 'test', status: 'completed', conclusion: 'failure' }] }) }
+      }
+      throw new Error(`Unexpected command: ${args.join(' ')}`)
+    }))
+
+    const current = await currentCliOpener({
+      packet,
+      recentComments: [{ id: '1', created_at: '2026-12-20T12:10:00Z', body: 'https://github.com/demo/app/pull/10' }],
+      missingCriterionIds: ['AC-01'],
+      openEvidenceRequest: null,
+      sourceAvailability,
+    })
+    const commitCurrent = current?.newEvidence.find(e => e.opened_scope === 'commit_runs_readback')
+    const runCurrent = current?.newEvidence.find(e => e.opened_scope === 'ci_run_readback') as unknown as {
+      run_attempt: number | null
+      attempt_1_jobs?: Array<{ conclusion: string | null }>
+      media: Array<{ kind: string; caption: string }>
+    }
+    expect(commitCurrent?.media[0]?.caption).toContain('attempt=2 (rerun > 1)')
+    expect(runCurrent.run_attempt).toBe(2)
+    expect(runCurrent.attempt_1_jobs?.[0]?.conclusion).toBe('failure')
+    expect(runCurrent.media.find(m => m.kind === 'run_summary')?.caption).toContain('Attempt: 2 (rerun: attempt > 1')
   })
 })
