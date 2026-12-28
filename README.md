@@ -47,7 +47,7 @@ The queue estimates the ready time in your time zone using the median duration o
 
 Use **Rate** on a Bulk summary or the thumbs on an open card. Thumbs down opens the reasons and comment box. Feedback saves automatically. Accepting a card takes a separate tap.
 
-Tap **Speak feedback**, then **Stop recording** or **Cancel**. You can record again immediately. Spoken comments save privately in the background. If a warning appears, TinSnips keeps trying. Reopen the same browser to resume unsent uploads.
+If **Speak feedback** is available, tap it to record. Tap **Stop recording** to save privately in the background or **Cancel** to discard the recording. You can record again immediately. If a save warning appears, keep the tab open while TinSnips retries. Reopening the page in the same browser resumes only uploads the browser could store.
 
 Choose **Remake Snip** beside **Dismiss** to request a new version immediately using your selected reasons and typed comment. You can accept or move on while it’s pending. A remake leaves the card and your decision unchanged. Open [Snip quality](docs/snip-quality.md) from the queue to compare versions or see rating trends.
 
