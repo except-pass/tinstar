@@ -1,3 +1,4 @@
+import { displayedVersion, Feedback } from './Feedback'
 import type { ReactNode } from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
@@ -414,7 +415,7 @@ export function DetailView({
       </nav>
       {pendingBanner}
       <section className="wrap body" onClickCapture={event => {
-        if ((event.target as Element).closest('button, summary, video')) onOpenEvidence?.()
+        if (!(event.target as Element).closest('.feedback') && (event.target as Element).closest('button, summary, video')) onOpenEvidence?.()
       }}>
         {changedMeanwhile ? (
           <p className="question">This card changed. Take a fresh look before you decide.</p>
@@ -602,35 +603,20 @@ export function DetailView({
             {!card.finding.reservedQuestion && card.ownerNote.question && (card.ownerNote.lookingAt || card.ownerNote.question.trim() !== 'Accept this?') ? <p className="owner-question">{card.ownerNote.question}</p> : null}
           </div>
         ) : null}
-        {actionsEnabled && ((!hasAnyClip && !gathering && !card.stale && onMakeSnip) || onSendBack) ? (
+        {actionsEnabled && !hasAnyClip && !gathering && !card.stale && onMakeSnip ? (
           <div className="detail-actions">
-            {!hasAnyClip && !gathering && !card.stale && onMakeSnip ? (
-              <button
-                type="button"
-                className="mint"
-                disabled={busy}
-                onClick={() => {
-                  videoRef.current?.pause()
-                  onMakeSnip()
-                }}
-              >
-                <ProtoIcon id="film" />
-                Make Snip
-              </button>
-            ) : null}
-            {onSendBack ? (
-              <button
-                type="button"
-                className="mint"
-                disabled={busy}
-                onClick={() => {
-                  videoRef.current?.pause()
-                  onSendBack()
-                }}
-              >
-                Send Back
-              </button>
-            ) : null}
+            <button
+              type="button"
+              className="mint"
+              disabled={busy}
+              onClick={() => {
+                videoRef.current?.pause()
+                onMakeSnip()
+              }}
+            >
+              <ProtoIcon id="film" />
+              Make Snip
+            </button>
           </div>
         ) : null}
         <details open={moreOpen}>
@@ -881,6 +867,7 @@ export function DetailView({
         </details>
           </div>
         </div>
+        <Feedback subject={{ type: hasAnyClip ? 'snip' : 'summary', version: displayedVersion(card, heading) }} />
       </section>
       <footer>
         <div className="wrap">
@@ -897,6 +884,19 @@ export function DetailView({
             {stagedApproval ? ' · Approval staged. Tap Accept card to confirm.' : ''}
           </div>
           {actionsNotice ? <p className="notice" role="status">{actionsNotice}</p> : <div className="rc">
+            {actionsEnabled && onSendBack ? (
+              <button
+                type="button"
+                className="btn"
+                disabled={busy}
+                onClick={() => {
+                  videoRef.current?.pause()
+                  onSendBack()
+                }}
+              >
+                Send Back
+              </button>
+            ) : null}
             {actionsEnabled ? (
               <button className="btn" type="button" onClick={skip} disabled={busy}>
                 Skip

@@ -187,6 +187,8 @@ async function startRealServer({
     calls.push({ path, method: init.method ?? 'GET', ...(parsedBody ? { body: parsedBody } : {}) })
     const pass = () => realFetch(new URL(path, base), {
       ...init,
+      // Node fetch rejects jsdom AbortSignal instances across realms.
+      signal: undefined,
       headers: { ...(init.headers as Record<string, string> | undefined), 'Tailscale-User-Login': 'demo' },
     })
     if (interceptor) return interceptor(path, init, pass)
@@ -627,4 +629,123 @@ describe('TinSnips review Accept tap persistence (real server)', () => {
       await srv.close()
     }
   }, 15_000)
+})
+
+describe('optional Snip feedback', () => {
+  const button = (name: string) => screen.getByRole('button', { name })
+  const records = (store: TinsnipsStore) => store.db.prepare('SELECT * FROM snip_feedback_events ORDER BY seq').all()
+  async function openCard(key: string) {
+    const view = render(<TinSnipsApp client={new LiveTinSnipsClient('isolated')} />)
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: new RegExp(key) }))
+    await screen.findByRole('button', { name: 'Thumbs down' })
+    return view
+  }
+
+  it('keeps revisions, dismisses without deleting, and restores a written review after reload', async () => {
+    const srv = await startRealServer()
+    try {
+      const first = await openCard('DEMO-202')
+      fireEvent.click(button('Thumbs up'))
+      await waitFor(() => expect(records(srv.store)).toMatchObject([
+        { actor: 'owner', kind: 'rating', subject_type: 'summary', payload: '{"value":"up"}' },
+      ]))
+      fireEvent.click(button('Thumbs down'))
+      expect(screen.queryByText(/Poor visuals|Poor narration/)).toBeNull()
+      fireEvent.click(button('Too much jargon'))
+      fireEvent.click(button('Too long'))
+      fireEvent.click(button('Too much jargon'))
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Show the result first.' } })
+      fireEvent.click(button('Dismiss'))
+      expect(screen.queryByRole('textbox')).toBeNull()
+      await waitFor(() => expect(records(srv.store)).toHaveLength(6))
+      first.unmount()
+      await openCard('DEMO-202')
+      await waitFor(() => expect(button('Thumbs down')).toHaveAttribute('aria-pressed', 'true'))
+      fireEvent.click(button('Thumbs down'))
+      expect(screen.getByRole('textbox')).toHaveValue('Show the result first.')
+      expect(button('Too long')).toHaveAttribute('aria-pressed', 'true')
+      expect(button('Too much jargon')).toHaveAttribute('aria-pressed', 'false')
+      fireEvent.click(button('Too long'))
+      fireEvent.click(button('Thumbs down'))
+      await waitFor(() => expect(records(srv.store).slice(-2)).toMatchObject([
+        { kind: 'categories', payload: '{"ids":[],"taxonomy":1}' },
+        { kind: 'rating', payload: '{"value":null}' },
+      ]))
+      expect(new Set(records(srv.store).map(row => row.feedback_id)).size).toBe(1)
+      expect(srv.source.writes).toEqual([])
+    } finally { await srv.close() }
+  }, 15000)
+
+  it('keeps group members separate from ticks and accepts the selection in one tap', async () => {
+    const keys = ['DEMO-241', 'DEMO-242', 'DEMO-243']
+    const srv = await startRealServer({ bulkKeys: keys, singleKeys: [] })
+    try {
+      render(<TinSnipsApp client={new LiveTinSnipsClient('isolated')} />)
+      const ticks = await screen.findAllByRole('checkbox')
+      fireEvent.click(ticks[2]!)
+      fireEvent.click(button('Thumbs up'))
+      expect(ticks[2]).toHaveAttribute('aria-checked', 'false')
+      fireEvent.click(button('Accept 2 cards'))
+      await waitFor(() => expect(srv.source.writes).toEqual(keys.slice(0, 2)))
+      const rows = records(srv.store)
+      expect(rows).toMatchObject([
+        { subject_type: 'group', card_key: null, kind: 'group_snapshot' },
+        { subject_type: 'group', card_key: null, kind: 'rating' },
+      ])
+      expect(JSON.parse(String(rows[0]!.payload))).toEqual({
+        topic: 'Checkout', members: keys.map(card_key => ({ card_key, snipVersionId: expect.stringMatching(/^[a-f0-9]{64}$/) })),
+      })
+    } finally { await srv.close() }
+  }, 15000)
+
+  it('advances while a rating is in flight and sends the departing draft only to its original card', async () => {
+    const srv = await startRealServer({ singleKeys: ['DEMO-201', 'DEMO-202'] })
+    const release = deferred<void>()
+    try {
+      srv.setInterceptor(async (path, init, pass) => {
+        if (path.endsWith('/feedback') && JSON.parse(String(init.body)).events.length) await release.promise
+        return pass()
+      })
+      await openCard('DEMO-201')
+      fireEvent.click(button('Thumbs down'))
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Compare both screens' } })
+      fireEvent.click(button('Accept card'))
+      await screen.findByRole('heading', { name: /DEMO-202/ })
+      expect(button('Thumbs down')).toHaveAttribute('aria-pressed', 'false')
+      expect(records(srv.store)).toHaveLength(0)
+      release.resolve()
+      await waitFor(() => expect(records(srv.store)).toMatchObject([
+        { card_key: 'DEMO-201', kind: 'rating' },
+        { card_key: 'DEMO-201', kind: 'text', payload: '{"text":"Compare both screens"}' },
+      ]))
+      expect(button('Thumbs down')).toHaveAttribute('aria-pressed', 'false')
+    } finally { release.resolve(); await srv.close() }
+  }, 15000)
+
+  it('replays a lost acknowledgement from local storage without a second vote', async () => {
+    const srv = await startRealServer()
+    try {
+      const first = await openCard('DEMO-202')
+      let offline = true
+      srv.setInterceptor(async (path, init, pass) => {
+        if (offline && path.endsWith('/feedback') && JSON.parse(String(init.body)).events.length) {
+          if (!records(srv.store).length) await pass()
+          throw new TypeError('Offline')
+        }
+        return pass()
+      })
+      fireEvent.click(button('Thumbs up'))
+      await screen.findByText('Error')
+      first.unmount()
+      const key = Object.keys(localStorage).find(key => key.startsWith('tinsnips.feedback.'))!
+      expect(key).toBeTruthy()
+      await openCard('DEMO-202')
+      offline = false
+      fireEvent(window, new Event('online'))
+      await waitFor(() => expect(localStorage.getItem(key)).toBeNull())
+      expect(records(srv.store)).toHaveLength(1)
+      expect(button('Thumbs up')).toHaveAttribute('aria-pressed', 'true')
+    } finally { await srv.close() }
+  }, 15000)
 })

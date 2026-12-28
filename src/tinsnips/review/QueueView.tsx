@@ -1,3 +1,4 @@
+import { displayedVersion, Feedback } from './Feedback'
 import { useEffect, useState, type ReactNode } from 'react'
 import { ProtoIcon } from './icons'
 import { acceptedVersionKey } from './pendingDecisions'
@@ -256,6 +257,9 @@ export function QueueView({
                           </div>
                         )
                       })}
+                      <Feedback subject={{
+                        type: 'group', topic: group.name, members: group.cards.map(card => displayedVersion(card, card.line)),
+                      }} />
                       <div className="base">
                         <small>{tickedCount} of {group.cards.length} selected</small>
                         <button

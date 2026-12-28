@@ -1,4 +1,5 @@
 const shapes = {
+  thumb: <path d="M7 10v11H3V10h4l5-8c2 0 3 1.5 2.5 4L14 9h5a2 2 0 0 1 2 2.5l-1.7 7.7A2.4 2.4 0 0 1 17 21H7" />,
   search: (
     <>
       <circle cx="10.5" cy="10.5" r="7.5" />

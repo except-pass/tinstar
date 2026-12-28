@@ -2,6 +2,8 @@ import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { ZodError } from 'zod'
+import { feedbackRequest } from '../../shared/snipFeedback'
+import { saveFeedback } from './feedback'
 import { ok, fail } from '../api/envelope'
 import { LIVE_ACTIONS_OFF_MESSAGE, snipReadyAt, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsPlaceAnswerSchema, tinsnipsPlaceRequestSchema, tinsnipsQueueQuerySchema, type TinsnipsHold, type TinsnipsMediaDescriptor, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
@@ -288,10 +290,14 @@ export class TinsnipsApi {
 
     let responseKey: string | undefined
     try {
+      const route = url.pathname.slice(BASE.length + 1)
+      if (req.method === 'POST' && route === 'feedback') {
+        const { scope, subject, events } = feedbackRequest.parse(JSON.parse(await readBody(req)))
+        return ok(res, saveFeedback(this.actions.scopes[scope].store.db, subject, events), { headers })
+      }
       if (await refreshSavedResults(this.actions.scopes.live.store, this.root ?? getConfigRoot())) {
         this.snapshots.live.invalidate('live')
       }
-      const route = url.pathname.slice(BASE.length + 1)
       if (req.method === 'POST' && (route === 'selection' || route === 'approve' || route === 'skip')) {
         const body = JSON.parse(await readBody(req))
         return ok(res, await this.actions.submit(route, body, owner.login, req), { headers })

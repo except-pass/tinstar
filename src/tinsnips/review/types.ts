@@ -178,6 +178,7 @@ export interface ReviewRunView {
 }
 
 export interface CardDetail {
+  clipSha256?: string | null
   id: string
   topicName?: string | null
   line?: string | null

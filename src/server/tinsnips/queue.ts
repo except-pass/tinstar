@@ -1,3 +1,4 @@
+import { clipDigest } from './clipDigest'
 import { ownerOnlyCriterion } from '../../shared/ownerReservation'
 import {
   rankReviewQueueCard, reviewFindingSchema, reviewerVerdictCurrency, evidenceItemSchema,
@@ -960,7 +961,17 @@ export async function buildCardAnswer(input: {
   if (intakeRecord && intakeRule) input.store.reconcileRemark(intakeRecord, intakeRule)
   const effectiveTopicLabel = intakeRecord?.topic ?? verdict?.topic
   const effectiveReviewLine = intakeRecord?.line ?? (verdict as { line?: string | null } | null)?.line ?? null
+  const clipPaths = prepared ? [prepared.videoPath] : storedChapters.flatMap(chapter => {
+    if (!chapter.current || !chapter.media_url || !chapter.media_id) return []
+    const path = input.clips?.clipPath(target.key, chapter.media_id)
+    return path ? [path] : []
+  })
+  const clipHash = await clipDigest([...new Set(clipPaths)]).catch(error => {
+    console.error('Clip digest unavailable for', target.key, faultLine(error))
+    return null
+  })
   const answer = tinsnipsCardAnswerSchema.parse({
+    clip_sha256: clipHash,
     schema: TINSNIPS_API_SCHEMA,
     snapshot_id: input.snapshotId,
     record_kind: input.source.kind,

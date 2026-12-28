@@ -392,6 +392,7 @@ export const tinsnipsCheckSchema = z.object({
 export type TinsnipsCheck = z.infer<typeof tinsnipsCheckSchema>
 
 export const tinsnipsCardAnswerSchema = z.object({
+  clip_sha256: z.string().nullish(),
   text_version: nonEmptyText.optional(),
   comment_marks: z.array(commentMarkSchema).optional(),
   result_version: shortLabel.optional(),
