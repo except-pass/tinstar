@@ -38,7 +38,7 @@ function evidence(group: ReportInitiative, scope: ViewScope) {
         : tasks.filter(t => recent.has(t.id)).map(t => t.id))
   }
   for (const [bucket, label] of Object.entries({
-    review: 'in the Review stage', inProgress: 'in progress', notStarted: 'yet to start', done: 'complete',
+    review: 'in the Review stage', inProgress: 'in the In Progress stage', notStarted: 'in the Not Started stage', done: 'complete',
   }) as [keyof typeof counts, string][]) {
     const count = counts[bucket]
     fact(count, '{' + bucket + '} ' + (count === 1 ? 'task is ' : 'tasks are ') + label + '.',

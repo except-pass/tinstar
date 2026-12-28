@@ -607,6 +607,10 @@ export class JiraWork extends JiraClient {
     if (!data || this.inventories.get(data) !== source.issues) throw new ReportUnavailable('Work project changed. Refresh the report.')
   }
 
+  get reportAccessDenied() {
+    return this.accessRevision > 0 && !this.observation.peek()?.data
+  }
+
   async executiveReport(refresh = false): Promise<ExecutiveReport> {
     try {
       const source = await this.reportInventory(refresh)

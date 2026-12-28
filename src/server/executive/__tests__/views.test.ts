@@ -17,7 +17,7 @@ let url: string
 const server = createServer((req, res) => {
   void handleExecutiveViews({
     authorizePulls: async () => req.headers['tailscale-user-login'] !== 'revoked',
-    jiraWork: { executiveReport: async () => source },
+    jiraWork: { reportAccessDenied: false, executiveReport: async () => source },
   }, req, res, root)
 })
 beforeEach(async () => {
@@ -234,6 +234,16 @@ it.each([
   await show(narrow, true)
   await sentence(narrow, group.update.revision)
   expect(calls()).toHaveLength(1)
+})
+
+it('describes paused and queued tasks by report stage', async () => {
+  fake()
+  const group = await show(narrow)
+  await sentence(narrow, group.update.revision)
+  expect(calls()[0].facts.map((fact: { sentence: string }) => fact.sentence)).toEqual(expect.arrayContaining([
+    '{inProgress} tasks are in the In Progress stage.',
+    '{notStarted} tasks are in the Not Started stage.',
+  ]))
 })
 
 it('restricts command inputs and saved answers to the selected depth and membership', async () => {

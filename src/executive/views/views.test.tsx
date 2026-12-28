@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, expect, it, vi } from 'vitest'
 import { executiveReportFixture as source } from '../../shared/executiveReportFixture'
 import { presets } from '../../shared/executiveViews'
+import { InitiativeCard } from '../InitiativeCard'
 import { ExecutiveRoute } from '../ExecutiveRoute'
 import { Editor } from './Editor'
 import { Summary } from './Summary'
@@ -222,4 +223,26 @@ it.each([200, 404, 503, 403])('handles a pending sentence response with status %
     expect(screen.getByText('Exit presentation')).toBeVisible()
     expect(screen.getByText(group.sentence, { selector: '.ex-hero p' })).toBeVisible()
   }
+})
+
+it('updates an open sentence and its sources together while retaining owner typing', () => {
+  const group = source.initiatives[0]!
+  const task = group.epics[0]!.tasks[1]!
+  const card = (sentence: string, supportingIds: string[]) => <InitiativeCard showSources onSentence={vi.fn()}
+    scope={presets(source)[0]!} group={{ ...group, sentence, supportingIds, update: { revision: 'same', kind: 'draft' } }}/>
+  const { rerender } = render(card(group.sentence, group.supportingIds))
+  fireEvent.click(screen.getByRole('button', { name: 'Sources and edit for Orchard' }))
+  const panel = within(screen.getByRole('dialog'))
+  const input = panel.getByRole('textbox')
+  const draft = 'One task is in the Review stage.'
+  rerender(card(draft, [task.id]))
+  expect(input).toHaveValue(draft)
+  expect(panel.getByRole('link')).toHaveTextContent(task.key)
+  expect(panel.getByText('Save update')).toBeDisabled()
+  fireEvent.change(input, { target: { value: 'Samples are ready.' } })
+  rerender(card(group.sentence, group.supportingIds))
+  expect(input).toHaveValue('Samples are ready.')
+  expect(panel.getByText(group.sentence)).toBeVisible()
+  expect(panel.getAllByRole('link')).toHaveLength(group.supportingIds.length)
+  expect(panel.getByText('Save update')).toBeEnabled()
 })

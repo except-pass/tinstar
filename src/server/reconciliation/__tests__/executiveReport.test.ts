@@ -9,6 +9,7 @@ import { reportInitiative } from '../../../shared/executiveReport'
 import { fixtureTasks } from '../../../shared/executiveReportFixture'
 import { handleReconciliationRequest, type ReconciliationSources } from '..'
 import { projectReport, registrySchema, type InventoryIssue } from '../executiveReport'
+import { handleExecutiveViews } from '../../executive/views'
 import { projectView } from '../../executive/projectView'
 import { JiraWork } from '../jiraWork'
 import type { JiraWorkConfig } from '../config'
@@ -319,4 +320,28 @@ it.each(['myself', 'attachment'])('discards observations on a 401 from %s', asyn
   expect(jira.accessRevision).toBe(1)
   await expect(jira.executiveReport()).rejects.toThrow('read failed')
   await expect(jira.executiveReport(true)).rejects.toThrow('read failed')
+})
+
+it('distinguishes Jira denial from outages on initial and follow-up sentence reads', async () => {
+  const { jira, pages, root } = await adapter()
+  vi.stubEnv('TINSTAR_EXECUTIVE_DRAFT_COMMAND', '')
+  const sources = { jiraWork: jira, authorizePulls: async () => true }
+  const server = createServer((req, res) => { void handleExecutiveViews(sources, req, res, root) })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(() => { server.closeAllConnections(); server.close() })
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/executive-views`
+  const send = (body: object) => fetch(url, { method: 'POST', body: JSON.stringify(body),
+    headers: { 'X-Tinstar-UI': '1', 'Tailscale-User-Login': 'owner' } })
+  const scope = { name: 'Samples', depth: 'task', trend: true, groups: [{ id: 'orchard', epics: 'all' }] }
+  const page = { issues: [first, child], isLast: true }
+  const request = { action: 'sentence', groupId: 'orchard', scope, revision: 'previous' }
+  pages.push(503, page)
+  expect((await send(request)).status).toBe(503)
+  const result = await send({ action: 'project', scope, present: false, refresh: true })
+  request.revision = (await result.json()).data.report.initiatives[0].update.revision
+  const read = jira.executiveReport.bind(jira)
+  vi.spyOn(jira, 'executiveReport').mockImplementationOnce(() => read()).mockImplementationOnce(() => read(true))
+  pages.push(403)
+  expect((await send(request)).status).toBe(403)
+  expect((await send(request)).status).toBe(403)
 })

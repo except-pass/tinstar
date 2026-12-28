@@ -47,7 +47,7 @@ async function readViews(path: string): Promise<SavedView[]> {
 
 interface Sources {
   authorizePulls?: (req: IncomingMessage) => Promise<boolean>
-  jiraWork?: { executiveReport(refresh: boolean): Promise<ExecutiveReport> }
+  jiraWork?: { readonly reportAccessDenied: boolean; executiveReport(refresh: boolean): Promise<ExecutiveReport> }
 }
 
 export async function handleExecutiveViews(sources: Sources, req: IncomingMessage, res: ServerResponse, root = getConfigRoot()) {
@@ -69,9 +69,12 @@ export async function handleExecutiveViews(sources: Sources, req: IncomingMessag
   catch { return fail(res, 'INVALID_PARAMS', 'Enter a name and select at least one initiative or epic.', opts) }
 
   if (!sources.jiraWork) return fail(res, 'CONFIG_UNAVAILABLE', 'Work project unavailable.', opts)
+  const reportFailure = () => input.action === 'sentence' && sources.jiraWork?.reportAccessDenied
+    ? fail(res, 'FORBIDDEN', 'Access changed.', opts)
+    : fail(res, 'BACKEND_UNAVAILABLE', 'No verified report available.', opts)
   let source: ExecutiveReport
   try { source = await sources.jiraWork.executiveReport('refresh' in input && input.refresh) }
-  catch { return fail(res, 'BACKEND_UNAVAILABLE', 'No verified report available.', opts) }
+  catch { return reportFailure() }
 
   // A fixed filename per owner and workspace keeps logins and site IDs out of paths.
   const partition = createHash('sha256').update(JSON.stringify([source.siteId, source.projectId, login])).digest('hex')
@@ -109,7 +112,7 @@ export async function handleExecutiveViews(sources: Sources, req: IncomingMessag
           if (!await sources.authorizePulls?.(req)) return fail(res, 'FORBIDDEN', 'Access changed.', opts)
           let latest: ExecutiveReport
           try { latest = await sources.jiraWork.executiveReport(false) }
-          catch { return fail(res, 'BACKEND_UNAVAILABLE', 'No verified report available.', opts) }
+          catch { return reportFailure() }
           if (!record.matches(latest)) return conflict()
         }
         await record.apply(false)
