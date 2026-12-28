@@ -754,6 +754,7 @@ export async function buildQueueAnswer(input: {
       area: facts?.area ? cardArea(facts.area) : '',
       poster_url: input.source.kind === 'live' ? poster ?? null : null,
       prepared_title: prepared?.title ?? null,
+      owner_note: !hidden && hasPlacement(verdict) && ranked.verdict_currency === 'current' ? readOwnerNote(verdict) : null,
       fallback_line: fallbackLine ?? null,
       card_url: facts?.card_url ?? null,
       review_cycle_id: packet?.review_cycle_id ?? null,

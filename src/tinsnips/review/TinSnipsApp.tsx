@@ -1234,7 +1234,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       }
       setDetail(cached)
     }
-    void fetchCard(cardId, true).then(async (answer) => {
+    void fetchCard(cardId, Boolean(cached) || !current.ownerNote).then(async (answer) => {
       if (cancelled || gen !== authGen.current) return
       const card = answer.card
       rememberCard(answer)
@@ -2159,6 +2159,14 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
             ) : (
               <p className="crumb">{current.id}</p>
             )}
+            {current.ownerNote && !cardError ? (
+              <div className="owner-note">
+                <div><strong>You asked</strong><p>{current.ownerNote.askedFor}</p></div>
+                <div><strong>You got</strong><p>{current.ownerNote.got}</p></div>
+                {current.ownerNote.lookingAt && <div><strong>You are looking at</strong><p>{current.ownerNote.lookingAt}</p></div>}
+                {current.ownerNote.notPerfect && <div><strong>Doubt</strong><p>{current.ownerNote.notPerfect}</p></div>}
+              </div>
+            ) : null}
             {cardError ? <>
               <p role="alert">{current.readReason ?? cardError}</p>
               <div className="cite">
