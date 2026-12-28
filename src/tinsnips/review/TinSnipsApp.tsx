@@ -181,11 +181,19 @@ function MessageLine({ line, dismiss }: { line: Message; dismiss: (line: Message
   )
 }
 
+const onQualityPage = () => new URLSearchParams(window.location.search).has('quality')
+
 export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
+  const [quality, setQuality] = useState(onQualityPage)
+  useEffect(() => {
+    const navigate = () => setQuality(onQualityPage())
+    window.addEventListener('popstate', navigate)
+    return () => window.removeEventListener('popstate', navigate)
+  }, [])
   const feedback = useMemo(() => new FeedbackQueue(client.sample), [client.sample])
   useEffect(() => feedback.start(), [feedback])
   return <FeedbackContext.Provider value={feedback}>{
-    new URLSearchParams(window.location.search).has('quality') ? <QualityPage sample={client.sample} /> : <Review client={client} />
+    quality ? <QualityPage sample={client.sample} /> : <Review client={client} />
   }</FeedbackContext.Provider>
 }
 

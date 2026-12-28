@@ -1,3 +1,4 @@
+import type { MouseEvent } from 'react'
 import type { ContextLink } from './types'
 
 export function isSafeHttpUrl(url: string): boolean {
@@ -59,4 +60,12 @@ export function LinkedText({ text, onLeave }: { text: string; onLeave?: () => vo
       </a>{part.slice(url.length)}
     </span>
   })
+}
+
+// Keep the feedback queue alive even when the browser cannot persist recordings.
+export function navigateReview(event: MouseEvent<HTMLAnchorElement>) {
+  if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+  event.preventDefault()
+  history.pushState(null, '', event.currentTarget.href)
+  window.dispatchEvent(new PopStateEvent('popstate'))
 }

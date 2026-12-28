@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import type { Entry as Attempt } from './corpus'
 import { datasetSelection, decodeRecord } from './dataset'
 import { createRequire } from 'node:module'
@@ -8,7 +9,7 @@ import { feedbackCategories, type FeedbackSubject } from '../../shared/snipFeedb
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
 type Kind = FeedbackSubject['type']
 type Version = {
-  id: string; type: Kind; at: string; shown: boolean
+  id: string; type: Kind; at: string; shown: boolean; displayedAt?: string
   rating?: 'up' | 'down' | null; reasons: string[]; attempt?: Attempt
 }
 
@@ -23,13 +24,22 @@ function records(root?: string): Attempt[] | null {
   } catch { return null } // The generation store can be installed independently.
 }
 
+const writingDate = z.string().datetime({ offset: true })
+
+function linkWriter(item: Version, writer?: Attempt, fallback = item.at) {
+  if (item.attempt) return
+  item.attempt = writer
+  item.at = writer && writingDate.safeParse(writer.at).success && Number.isFinite(Date.parse(writer.at)) ? writer.at : item.displayedAt ?? fallback
+}
+
 export function qualityRows(db: Database, root?: string) {
   const versions = new Map<string, Version>()
   const displays = new Map<string, Version[]>()
   for (const row of db.prepare('SELECT id,subject,created,shown FROM snip_versions').all()) {
     const id = String(row.id)
     const subject = JSON.parse(String(row.subject)) as FeedbackSubject
-    const item: Version = { id, type: subject.type, at: String(row.created), shown: !!row.shown, reasons: [] }
+    const item: Version = { id, type: subject.type, at: String(row.created),
+      shown: !!row.shown, displayedAt: row.shown ? String(row.shown) : undefined, reasons: [] }
     versions.set(id, item)
     if (subject.type !== 'group') {
       const key = JSON.stringify([subject.version.card_key, subject.version.result_version])
@@ -52,34 +62,53 @@ export function qualityRows(db: Database, root?: string) {
   const corpus = records(root)
   const writers = new Map((corpus ?? []).filter(a => a.kind === 'attempt' && a.outcome === 'success' &&
     (a.stage === 'writing' || a.stage === 'correction')).map(a => [a.id, a]))
+  function generated(id: string, source: Attempt): Version {
+    const item: Version = versions.get(id) ?? { id, type: source.assets.some(a => a.role === 'clip') ? 'snip' : 'summary',
+      shown: false, reasons: [], at: source.at }
+    versions.set(id, item)
+    return item
+  }
   const verdicts = new Set<string>()
+  const placed = new Set<string>()
+  const placements = new Map<string, Version[]>()
   for (const placement of corpus ?? []) {
     if (placement.kind !== 'event' || placement.stage !== 'placement') continue
     verdicts.add(placement.version)
-    if (!placement.parent) continue
-    const writer = writers.get(placement.parent)
-    if (!writer || writer.card !== placement.card) continue
-    for (const item of displays.get(JSON.stringify([placement.card, placement.version])) ?? []) {
-      item.attempt = writer
-      item.at = writer.at
-    }
+    if (placement.outcome !== 'placed' || !placement.version || placement.version === 'unknown') continue
+    const parent = placement.parent && writers.get(placement.parent)
+    const writer = parent && parent.card === placement.card ? parent : undefined
+    if (writer) placed.add(writer.id)
+    const key = JSON.stringify([placement.card, placement.version])
+    const items = displays.get(key) ?? [generated(key, placement)]
+    placements.set(key, items)
+    for (const item of items) linkWriter(item, writer, placement.at)
   }
   for (const attempt of writers.values()) {
+    if (placed.has(attempt.id)) continue
+    const result = attempt.payload.resultVersion
+    const items = typeof result === 'string' && placements.get(JSON.stringify([attempt.card, result]))
+    if (items) {
+      for (const item of items) linkWriter(item, attempt)
+      continue
+    }
     const id = attempt.version
     if (!id || id === 'unknown' || verdicts.has(id) || (!versions.has(id) && !/^[a-f0-9]{64}$/.test(id)) ||
         displays.has(JSON.stringify([attempt.card, id]))) continue
-    const item: Version = versions.get(id) ?? { id, type: attempt.assets.some(a => a.role === 'clip') ? 'snip' : 'summary',
-      shown: false, reasons: [], at: attempt.at }
-    if (item.attempt) continue
-    item.at = attempt.at
-    item.attempt = attempt
-    versions.set(id, item)
+    linkWriter(generated(id, attempt), attempt)
   }
   return { versions, corpus }
 }
 
 type Data = ReturnType<typeof qualityRows>
 const day = 86400000
+export function inPeriod(days: number, now: number) {
+  const since = days > 0 ? now - days * day : 0
+  return (at: string) => {
+    const time = Date.parse(at)
+    return time >= since && time <= now
+  }
+}
+
 function weekOf(at: string) {
   const date = new Date(at)
   date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7)
@@ -88,12 +117,11 @@ function weekOf(at: string) {
 
 export function quality({ versions, corpus }: Data, query: URLSearchParams, now = Date.now()) {
   const days = Number(query.get('days') ?? 30)
-  const since = days > 0 ? now - days * day : 0
+  const within = inPeriod(days, now)
   const kind = query.get('type') ?? 'snip'
   const model = query.get('model')
   const template = query.get('template')
   const matches = (a?: Attempt) => (!model || a?.payload.model === model) && (!template || a?.payload.template === template)
-  const within = (at: string) => Date.parse(at) >= since && Date.parse(at) <= now
   const all = [...versions.values()].filter(v => v.type === kind)
   const options = (field: 'model' | 'template') => [...new Set(all.map(v => v.attempt?.payload[field])
     .filter((x): x is string => typeof x === 'string' && !!x))].sort()
