@@ -50,6 +50,36 @@ it('publishes a recording once, retries failures and removes completed or cancel
   expect(existsSync(join(base, 'jobs', next))).toBe(false)
 })
 
+it('recovers an interrupted legacy upload and publishes one complete retry', async () => {
+  const { root, base, call } = await setup()
+  const id = Date.now() + '-' + crypto.randomUUID()
+  const route = 'voice/' + id
+  const dir = join(root, 'tinsnips-voice', 'jobs', id)
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(root, 'tinsnips-voice', 'installed'), '')
+  await writeFile(join(dir, crypto.randomUUID()), 'partial recording')
+  expect((await call(phone, route)).data.state).toBe('missing')
+
+  const retry = async (card: string) => {
+    const subject = JSON.stringify({ type: 'summary', version: {
+      card_key: card, review_cycle_id: 'cycle', result_version: 'one', packet_version: null,
+      text: 'Sample', clip_sha256: null,
+    } })
+    const response = await fetch(base + route, {
+      method: 'POST', body: subject + 'audio-' + card, headers: {
+        'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1', 'X-Forwarded-For': phone,
+        'X-Voice-Subject-Bytes': String(Buffer.byteLength(subject)),
+      },
+    })
+    expect((await response.json()).data.state).toBe('waiting')
+  }
+  await Promise.all([retry('alpha'), retry('beta')])
+  expect((await readdir(dir)).sort()).toEqual(['audio', 'subject.json'])
+  const subject = JSON.parse(await readFile(join(dir, 'subject.json'), 'utf8'))
+  expect(['alpha', 'beta']).toContain(subject.version.card_key)
+  expect(await readFile(join(dir, 'audio'), 'utf8')).toBe('audio-' + subject.version.card_key)
+})
+
 it('saves the complete recording on the original version after acceptance without another page request', async () => {
   const { root, base, live, queue, select, approve } = await setup()
   const jobs = join(root, 'tinsnips-voice', 'jobs')

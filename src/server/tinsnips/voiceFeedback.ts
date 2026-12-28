@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { saveFeedback } from './feedback'
 import { automaticTranscript, feedbackSubject } from '../../shared/snipFeedback'
-import { voiceBytes, type VoiceResult } from '../../shared/snipVoice'
+import { voiceBytes, voiceDay, type VoiceResult } from '../../shared/snipVoice'
 import { fail, ok } from '../api/envelope'
 
 type Stores = { live: DatabaseSync; isolated: DatabaseSync }
@@ -14,6 +14,11 @@ type Stores = { live: DatabaseSync; isolated: DatabaseSync }
 export async function collectRecordings(root: string, stores: Stores) {
   const jobs = join(root, 'tinsnips-voice', 'jobs')
   for (const id of await readdir(jobs).catch(() => [])) {
+    // Only incomplete HTTP uploads expire. Published recordings can be retried indefinitely.
+    const staging = /^\.upload-(\d{13})-[a-f0-9-]{36}$/.exec(id)
+    if (staging && Date.now() >= Number(staging[1]) + voiceDay) {
+      await rm(join(jobs, id), { recursive: true, force: true }).catch(() => {})
+    }
     if (!/^\d{13}-[a-f0-9-]{36}$/.test(id)) continue
     const dir = join(jobs, id)
     try {
@@ -60,7 +65,7 @@ async function state(dir: string): Promise<VoiceResult> {
 // Match the feedback request budget without charging metadata against audio.
 const maxSubjectBytes = 1_000_000
 
-async function upload(req: IncomingMessage, dir: string, created: number) {
+async function upload(req: IncomingMessage, dir: string) {
   const length = req.headers['x-voice-subject-bytes']
   const size = length === undefined ? 0 : Number(length)
   if (length !== undefined && (!Number.isSafeInteger(size) || size < 1)) return 400
@@ -68,7 +73,7 @@ async function upload(req: IncomingMessage, dir: string, created: number) {
 
   // Workers only pick up timestamp-prefixed names. Rename the complete pair
   // together so even simultaneous uploads cannot mix subjects and recordings.
-  const temp = join(dir, '..', '.upload-' + created + '-' + randomUUID())
+  const temp = join(dir, '..', '.upload-' + Date.now() + '-' + randomUUID())
   await mkdir(temp, { recursive: true, mode: 0o700 })
   try {
     const subject = Buffer.alloc(size)
@@ -100,13 +105,22 @@ async function upload(req: IncomingMessage, dir: string, created: number) {
       }
       await writeFile(join(temp, 'subject.json'), JSON.stringify(req.headers['x-voice-scope'] === 'isolated' ? { ...parsed, scope: 'isolated' } : parsed), { mode: 0o600 })
     }
-    if (existsSync(dir + '.closed')) return
-    try {
-      await rename(temp, dir)
-    } catch (error) {
-      // A nonempty destination belongs to the first successful upload.
-      const code = (error as NodeJS.ErrnoException).code
-      if (code !== 'ENOTEMPTY' && code !== 'EEXIST') throw error
+    for (let attempt = 0; ; attempt++) {
+      if (existsSync(dir + '.closed')) return
+      try {
+        await rename(temp, dir)
+        break
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code !== 'ENOTEMPTY' && code !== 'EEXIST') throw error
+        if ((await state(dir)).state !== 'missing') break
+        if (attempt) throw error
+        for (const entry of await readdir(dir, { withFileTypes: true })) {
+          if (entry.isFile() && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(entry.name)) {
+            await rm(join(dir, entry.name), { force: true })
+          }
+        }
+      }
     }
     if (existsSync(dir + '.closed')) await rm(dir, { recursive: true, force: true })
   } finally {
@@ -140,7 +154,7 @@ export async function voiceFeedback(root: string, route: string, req: IncomingMe
     }
     if (action === 'retry') await rm(join(dir, 'failed'), { force: true })
     else if (req.method === 'POST' && prior.state === 'missing') {
-      const status = await upload(req, dir, created)
+      const status = await upload(req, dir)
       if (status) return fail(res, 'BAD_REQUEST', status === 400 ? 'Invalid recording subject' : 'Empty or oversized upload', { headers, status })
     }
     return ok(res, await state(dir), { headers })
