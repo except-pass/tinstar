@@ -280,6 +280,9 @@ it('keeps the displayed ID through feedback, remake placement, corpus sweep and 
   saveFeedback(store.db, original, [
     { event_id: 'request', kind: 'remake', payload: { state: 'requested' } },
   ])
+  const cutoff = store.db.prepare(`SELECT json_extract(payload,'$.feedback_seq') AS seq FROM snip_feedback_events
+    WHERE event_id='request'`).get()
+  expect(cutoff).toEqual(store.db.prepare("SELECT seq FROM snip_feedback_events WHERE event_id='comment'").get())
   const result = finishRemake(store.db, tinsnipsPlaceRequestSchema.parse({
     card_key: attempt.card, place: 'individual', line: 'Red', remake_request_id: 'request',
   }), at, null)

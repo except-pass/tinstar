@@ -85,7 +85,8 @@ function saveEvents(db: DatabaseSync, subject: FeedbackSubject, events: (Feedbac
       const last = db.prepare("SELECT payload FROM snip_feedback_events WHERE feedback_id=? AND kind='remake' ORDER BY seq DESC LIMIT 1").get(feedbackId)
       if (group || (last && JSON.parse(String(last.payload)).state !== 'failed')) continue
       // Freeze the correction at the tap, even if more edits arrive in this batch.
-      const tip = db.prepare('SELECT MAX(seq) AS seq FROM snip_feedback_events WHERE feedback_id=?').get(feedbackId)
+      const tip = db.prepare(`SELECT MAX(seq) AS seq FROM snip_feedback_events
+        WHERE feedback_id=? AND kind IN ('rating','categories','text')`).get(feedbackId)
       const requestedAt = new Date().toISOString()
       append(event.event_id, 'remake', { request_id: event.event_id, feedback_seq: tip?.seq ?? 0,
         state: 'requested', expected_at: expectedSnipTime(db, requestedAt), new_subject_id: null }, requestedAt)

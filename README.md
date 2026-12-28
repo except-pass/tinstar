@@ -49,7 +49,7 @@ Use **Rate** on a Bulk summary or the thumbs on an open card. Thumbs down opens 
 
 Tap **Speak feedback**, then **Stop recording** or **Cancel**. You can record again immediately. Spoken comments save privately in the background. If a warning appears, TinSnips keeps trying. Reopen the same browser to resume unsent uploads.
 
-Choose **Remake Snip** beside **Dismiss** to request a new version immediately using the feedback already saved. You can accept or move on while it’s pending. A remake leaves the card and your decision unchanged. Open [Snip quality](docs/snip-quality.md) from the queue to compare versions or see rating trends.
+Choose **Remake Snip** beside **Dismiss** to request a new version immediately using your selected reasons and typed comment. You can accept or move on while it’s pending. A remake leaves the card and your decision unchanged. Open [Snip quality](docs/snip-quality.md) from the queue to compare versions or see rating trends.
 
 **Saving** means a decision is still pending, even after the last card. TinSnips keeps **Accept** taps in your browser, including offline. If you close the page, reopen it in the same browser on the same device. When online, TinSnips checks what reached the server and sends any missing Accepts. If asked, keep the page open until the decision saves.
 
