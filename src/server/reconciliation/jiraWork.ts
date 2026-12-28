@@ -15,7 +15,7 @@ import { jiraProjectCardIdSchema } from '../../shared/workIdentity'
 import { acquireLock } from '../infra/lock'
 import { log } from '../logger'
 import type { JiraWorkConfig } from './config'
-import { adfText, decodeProperty, JiraAttachmentPreflightError, JiraClient, JiraMappingError, jiraPropertyKey, jiraTransitionBody, JiraWriteError, jiraText, type JiraSection } from './jira'
+import { adfText, decodeProperty, isWriteRejection, JiraAttachmentPreflightError, JiraClient, JiraMappingError, jiraPropertyKey, jiraTransitionBody, JiraWriteError, jiraText, type JiraSection } from './jira'
 import { CachedObservation, retainMissing } from './observation'
 import { mergePublication } from './ownerRequestEvidence'
 import { FIRST_MATE_TASKS, readWorkerLinks, type WorkerLinks } from './workerLinks'
@@ -167,8 +167,6 @@ export class JiraStartWriteUnconfirmed extends JiraWorkUnconfirmed {
 class JiraWorkIssueUnavailable extends JiraWorkInputError {}
 class JiraCreateContradiction extends JiraWorkUnconfirmed {}
 class JiraAuditRejected extends JiraWorkUnconfirmed {}
-const isWriteRejection = (error: unknown): error is JiraWriteError =>
-  error instanceof JiraWriteError && error.method !== 'GET' && error.status >= 400 && error.status < 500 && error.status !== 408
 const decisionWriteNotApplied = (error: unknown): boolean => {
   if (isWriteRejection(error)) return true
   if (error instanceof AggregateError) return error.errors.length > 0 && error.errors.every(decisionWriteNotApplied)
@@ -315,6 +313,8 @@ export const tinsnipsOwnerGrant = Symbol('tinsnips-owner')
 /** Lets the test copy move its own listed cards, and only while their title starts with TEST CARD. */
 export const tinsnipsTestGrant = Symbol('tinsnips-test')
 
+export const jiraCreateRejected = Symbol('jiraCreateRejected')
+
 export class JiraWork extends JiraClient {
   private readonly receipts: CreationReceipts
   private readonly site: string
@@ -349,6 +349,10 @@ export class JiraWork extends JiraClient {
   constructor(private readonly config: JiraWorkConfig, private readonly root: string, fetcher?: (input: string, init?: RequestInit) => Promise<Response>, private readonly onAccessDenied?: () => void,
     private readonly hasLiveWorker?: (cardId: string) => Promise<boolean>, private readonly onIssueEvicted?: () => void) {
     super(`https://api.atlassian.com/ex/jira/${config.cloudId}`, `Bearer ${config.token}`, fetcher)
+    const { owner, decisions, blockerType, blockerTarget, blockerCondition, nextCheckInAt } = config.fields
+    this.fieldNames.set(owner, 'Owner').set(decisions, 'Decision Questions').set(blockerType, 'Blocker Type')
+      .set(blockerTarget, 'Blocker Target').set(blockerCondition, 'Blocker Condition')
+    if (nextCheckInAt) this.fieldNames.set(nextCheckInAt, 'Next check-in')
     this.site = new URL(config.url).hostname
     this.cardIdSchema = jiraProjectCardIdSchema(this.site, this.config.projectId)
     this.receipts = new CreationReceipts(root)
@@ -1640,7 +1644,7 @@ export class JiraWork extends JiraClient {
           transient(error) && transient(failure) && !signal.aborted
             ? this.readCard(cardId, signal).catch(() => undefined) : undefined)
         if (saved) {
-          const detail = error instanceof Error ? ` with ${error.message}` : ''
+          const detail = error instanceof Error ? ` with ${error instanceof JiraWriteError ? error.detail : error.message}` : ''
           const rejected = error instanceof JiraWriteError && error.status >= 400 && error.status < 500 && error.status !== 408
           incomplete(saved, `Jira failed during ${step}${detail}`, mutated || dispatched && !rejected)
           if (!rejected && (step === 'the worker property write' && !changes.every(property => matchesProperty(saved, property)) ||
@@ -1688,7 +1692,7 @@ export class JiraWork extends JiraClient {
 
   private message(error: unknown) {
     if (error instanceof JiraWorkInputError || error instanceof JiraWorkUnconfirmed) return error.message
-    if (error instanceof JiraWriteError) return `Jira returned HTTP ${error.status}`
+    if (error instanceof JiraWriteError) return error.detail
     return 'Jira request, response or retry record unavailable'
   }
 
@@ -1733,7 +1737,9 @@ export class JiraWork extends JiraClient {
       const evictionRevision = this.issueEvictionRevision
       const prior = await this.receipts.get(key)
       if (prior && prior.input !== verb) throw new JiraWorkInputError('Operation ID was used for another operation kind')
-      const outcome = prior?.jiraWork?.outcome
+      // Older receipts marked refused creates as dispatched and final.
+      const refused = verb === 'create' && prior?.jiraWork?.outcome?.outcome === 'not-saved'
+      const outcome = refused ? undefined : prior?.jiraWork?.outcome
       if (outcome?.outcome === 'saved') {
         if (!('verb' in input) || input.verb !== 'Answer Decision' || cardId !== outcome.card_id) {
           throw new JiraWorkInputError('Operation ID was used for another Decision')
@@ -1741,7 +1747,7 @@ export class JiraWork extends JiraClient {
         if (!replaySaved) throw new JiraWorkInputError('Decision replay is unavailable for this operation')
         return await replaySaved(outcome.card_id, outcome.message)
       }
-      const dispatched = prior?.jiraWork?.dispatched === true
+      const dispatched = !refused && prior?.jiraWork?.dispatched === true
       if (outcome && !(dispatched && outcome.outcome === 'partially-saved' && verb === 'transition'
         && 'verb' in input && input.verb === 'Reject Review' && actor.startsWith('tinsnips-') && outcome.card_id === cardId)) return outcome
       let waitChangeReason = prior?.jiraWork?.waitChangeReason
@@ -1837,6 +1843,10 @@ export class JiraWork extends JiraClient {
         message: invalid && writePolicy === 'block' ? this.message(error) : staged && !pending
           ? `${repairOp ? 'Backup comment may have been saved; Decision Questions was not changed.' : 'Blocker and next check-in may have been saved.'} Check Jira. ${this.message(error)}`
           : unconfirmed ? `Unconfirmed. Check Jira. ${this.message(error)}` : this.message(error),
+      }
+      if (rejected && verb === 'create') {
+        await this.receipts.putJiraWork(key, verb, false)
+        return { ...result, [jiraCreateRejected]: true }
       }
       if (rejected || error instanceof JiraCreateContradiction || auditRejected) {
         await this.receipts.putJiraWork(key, verb, true, result, staged)

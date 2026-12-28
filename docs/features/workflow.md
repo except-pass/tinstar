@@ -916,8 +916,17 @@ and leave pickup to the Jira workflow. Missing/stale execution stays unknown.
 
 The existing creation receipt file also holds submission hashes, target IDs,
 captured preconditions, step flags and uncertain batch hashes, not authoritative
-specification text or an offline task queue. A changed payload under the same
-submission/revision conflicts. A same-ID retry reads the authoritative provider
+specification text or an offline task queue. A changed payload conflicts while
+the submission/revision receipt exists.
+
+If [Jira refuses creation](jira-work.md#jira-write-refusals-and-retries), check
+`recovery.message`, correct the input and resubmit with the same caller,
+`submission_id` and `target.external_ref`. For a confirmed refusal recorded by
+an older version, use a new `submission_id` for the corrected payload and keep
+the external reference. A `not-saved` result alone does not establish refusal.
+If creation is uncertain, retry only the identical submission.
+
+Once the card is known, a same-ID retry reads the authoritative provider
 first, verifies saved chunks and continues with batches clear for dispatch. The
 latch is written before each append or history operation to prevent duplicate
 writes after a lost response or restart. An uncertain append or comment POST is never replayed.
