@@ -590,7 +590,7 @@ describe('accept and immediate advance', () => {
       return reads.length === 1 ? makeQueue([b.row], { refreshing: true }) : queue
     }
     await act(async () => client.approveCalls[0]!.resolve([receipt(a.row.id, 'accepted')]))
-    expect(reads).toEqual([false, false])
+    expect(reads).toEqual([false])
     expect(readPendingDecisions(false)[0]).toMatchObject({ state: 'saved', item: { reviewCycleId: a.detail.reviewCycleId } })
     first.unmount()
     const second = render(<TinSnipsApp client={new ControlledClient(queue, details)} />)
@@ -769,6 +769,8 @@ describe('accept and immediate advance', () => {
       fireEvent.click(row)
       await screen.findByRole('dialog', { name: c.row.title })
     }
+    expect(reads).toBe(1)
+    fireEvent(document, new Event('visibilitychange'))
     await act(async () => finish(queue))
     expect(loadReturnState()).toBeNull()
     if (scenario !== 'manual') {

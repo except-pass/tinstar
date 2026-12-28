@@ -51,7 +51,7 @@ export interface TinSnipsClient {
   readonly sample: boolean
   loadQueue(onCount?: (count: number) => void, wait?: boolean): Promise<QueueAnswer>
   /** With `fresh` the server reads the card now. Otherwise it may answer with its last copy. */
-  loadCard(cardId: string, fresh?: boolean): Promise<CardAnswer>
+  loadCard(cardId: string, fresh?: boolean, prefetch?: boolean): Promise<CardAnswer>
   skip(input: SkipInput, onProgress?: (progress: ApproveProgress) => void): Promise<CardReceipt>
   restoreSkip(cardId: string, skipId: string): Promise<void>
   makeSnip?(input: MakeSnipInput): Promise<{ state: 'preparing' | 'ready' | 'fallback'; snipReadyAt?: string; snipStep?: string }>

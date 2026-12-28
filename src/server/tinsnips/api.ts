@@ -259,8 +259,8 @@ export class TinsnipsApi {
     } finally { this.warming = false }
   }
 
-  private async serveCard(req: IncomingMessage, scope: 'live' | 'isolated', cardKey: string, snapshotId: string, fresh: boolean) {
-    const card = await this.cards[scope].answer(cardKey, snapshotId, fresh)
+  private async serveCard(req: IncomingMessage, scope: 'live' | 'isolated', cardKey: string, snapshotId: string, mode: 'prefetch' | 'open' | 'fresh') {
+    const card = await this.cards[scope].answer(cardKey, snapshotId, mode)
     // These depend on the visitor and on the settings of this moment, so they are never kept.
     const config = await loadTinsnipsConfig(this.root)
     const allowed = Boolean(this.sourceFor(scope).jiraTarget) && (scope === 'isolated'
@@ -563,7 +563,8 @@ export class TinsnipsApi {
         if (!snapshotId || !this.actions.scopes[scope].store.snapshot(snapshotId)) {
           snapshotId = (await this.snapshots[scope].queue(source)).answer.snapshot_id
         }
-        const card = await this.serveCard(req, scope, cardKey, snapshotId, url.searchParams.get('wait') === '1')
+        const mode = url.searchParams.get('prefetch') === '1' ? 'prefetch' : url.searchParams.get('wait') === '1' ? 'fresh' : 'open'
+        const card = await this.serveCard(req, scope, cardKey, snapshotId, mode)
         if (req.method === 'HEAD') {
           res.writeHead(200, { ...headers, 'Content-Type': 'application/json' })
           res.end()

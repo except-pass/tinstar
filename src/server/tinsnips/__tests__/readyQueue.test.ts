@@ -160,6 +160,8 @@ it('keeps a progressively completed topic when another card is removed', async (
     const remaining = (await keeper.queue(source)).answer
     expect(remaining.cards.map(row => row.card_key)).toEqual([packet.card_key])
     expect(remaining.topics?.[0]?.cards[0]?.card_key).toBe(packet.card_key)
+    expect(remaining.coverage).toMatchObject({ expected: 1, read: 1 })
+    expect(remaining.topics_reading).toBeUndefined()
   } finally {
     releaseFirst()
     releaseOther()

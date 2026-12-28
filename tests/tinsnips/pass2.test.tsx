@@ -208,6 +208,8 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     fireEvent.click(box2)
     expect(box2).toHaveAttribute('aria-checked', 'false')
 
+    expect(reads).toBe(1)
+    fireEvent(document, new Event('visibilitychange'))
     await act(async () => { finishRefresh(q2) })
     // Late card stays out of open topic; unticked box stays unticked; existing topic order does not jump.
     expect(screen.queryByText('Late arrival joins only after closing.')).toBeNull()

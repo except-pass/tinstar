@@ -285,6 +285,8 @@ describe('TinSnips action honesty', () => {
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     const row = await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ })
+    expect(reads).toBe(1)
+    fireEvent(document, new Event('visibilitychange'))
     await act(async () => { fireEvent.click(row) })
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Close' })) })
     let read = () => {}
@@ -508,7 +510,7 @@ describe('TinSnips action honesty', () => {
     expect(client.skipCalls[1]?.operationId).not.toBe(client.skipCalls[0]?.operationId)
   })
 
-  it('waits for the new queue after acceptance', async () => {
+  it('refreshes the displayed queue without waiting after acceptance', async () => {
     const queue = liveQueue()
     const client = new FakeClient(queue, detailsFromQueue(queue))
     const reads = vi.spyOn(client, 'loadQueue')
@@ -518,7 +520,8 @@ describe('TinSnips action honesty', () => {
     await screen.findByRole('button', { name: 'Accept card' })
     client.queue = { ...queue, cards: queue.cards.filter(card => card.id !== 'DEMO-203') }
     fireEvent.click(screen.getByRole('button', { name: 'Accept card' }))
-    await waitFor(() => expect(reads).toHaveBeenLastCalledWith(undefined, true))
+    await waitFor(() => expect(reads).toHaveBeenCalledTimes(2))
+    expect(reads).toHaveBeenLastCalledWith(undefined)
     expect(screen.queryByText('Hold sample checkout until production verification')).toBeNull()
   })
 

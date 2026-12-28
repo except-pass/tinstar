@@ -146,7 +146,7 @@ export class SnapshotKeeper {
       const target = listed?.targets.get(card.card_key)
       const prior = previous.get(card.card_key)
       // A restored placement has no prior board timestamp. Keep its checked display until a change is known.
-      const edited = hasPlacement(verdict) ? prior && target?.lastEdited !== prior.lastEdited
+      const edited = hasPlacement(verdict) ? prior?.lastEdited && target?.lastEdited !== prior.lastEdited
         : !target?.lastEdited || target.lastEdited !== prior?.lastEdited
       const revisionChanged = scope === 'live' && ((!snapshot.valid && !snapshot.inputs.has(card.card_key))
         || (listed && (!target || target.id !== card.target_id
@@ -362,16 +362,22 @@ export class SnapshotKeeper {
     const cards = current.answer.cards.filter(card => card.card_key !== key)
     if (placed) cards.push(...placed.cards)
     const listed = this.latestListed.get('live')
-    if (target) listed?.targets.set(key, target)
-    else listed?.targets.delete(key)
+    if (target && listed) {
+      const known = listed.targets.get(key)
+      const lastEdited = target.lastEdited || (known?.id === target.id && known.lastEdited)
+        || current.built?.listed.targets.find(row => row.key === key && row.id === target.id)?.lastEdited
+      listed.targets.set(key, { ...target, lastEdited })
+    } else listed?.targets.delete(key)
     if (current.built && listed) current.built.listed.targets = [...listed.targets.values()]
     const delta = cards.length - stored.answer.cards.length
     const coverage = current.answer.coverage
+    const read = cards.filter(card => card.read_status === 'found' && card.packet_version).length
+    const progress = current.answer.topics_reading && read < cards.length ? { done: read, total: cards.length } : undefined
     const updated = this.withRows({
       ...current, valid: true,
       inputs: new Map([...current.inputs, ...inputs]),
-      answer: { ...current.answer, refreshing: true, coverage: {
-        ...coverage, read: Math.max(0, coverage.read + delta),
+      answer: { ...current.answer, refreshing: true, topics_reading: progress, coverage: {
+        ...coverage, read,
         expected: coverage.expected === null ? null : Math.max(0, coverage.expected + delta),
       } },
     }, cards, topics, true)
@@ -711,14 +717,14 @@ export class CardKeeper {
     }
   }
 
-  async answer(cardKey: string, snapshotId: string, fresh = false): Promise<TinsnipsCardAnswer> {
+  async answer(cardKey: string, snapshotId: string, mode: 'prefetch' | 'open' | 'fresh'): Promise<TinsnipsCardAnswer> {
     const kept = this.memory.get(cardKey)
-    if (kept && !fresh && kept.inputs === this.inputs(cardKey)) {
-      void this.warmCard(cardKey, snapshotId)
+    if (kept && mode !== 'fresh' && kept.inputs === this.inputs(cardKey)) {
+      if (mode === 'open') void this.warmCard(cardKey, snapshotId)
       return kept.answer
     }
     try {
-      return await this.build(cardKey, snapshotId, true)
+      return await this.build(cardKey, snapshotId, mode !== 'prefetch')
     } catch (error) {
       const last = this.memory.get(cardKey)
       if (last && last.inputs === this.inputs(cardKey)) return last.answer
