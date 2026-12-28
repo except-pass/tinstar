@@ -267,7 +267,8 @@ daily clip allowance and measured and estimated token totals. The optional
 authentication and the `X-Tinstar-UI: 1` header.
 
 Use a private device. The page can show its last saved queue before the
-server answers and clears local review data if the server refuses the login.
+server answers. If the server refuses the login, TinSnips clears the cached
+queue but keeps pending and failed Accepts in the browser.
 Expand **more** to see when the card was last read. The server checks the
 review again before saving a decision and refuses decisions on superseded
 versions. For cards placed by an agent, see [Agent placement](#agent-placement).

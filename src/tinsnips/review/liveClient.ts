@@ -397,8 +397,8 @@ export class LiveTinSnipsClient implements TinSnipsClient {
   }
 
   /**
-   * Follows an operation for as long as the server works on it. A failed look, also after the phone slept,
-   * says nothing about the operation: the page looks again. Null means that the server does not know it.
+   * A failed lookup after the phone sleeps tells us nothing about the operation's outcome.
+   * See TinSnipsClient.followOperation for the offline and unknown-operation cases.
    * With `watch` the request itself is still under way, so an unknown operation may only not be there yet.
    */
   private async waitForOperation(id: string, onProgress?: (progress: ApproveProgress) => void,
