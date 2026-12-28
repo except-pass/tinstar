@@ -124,6 +124,7 @@ export interface AssembleReviewPacketInput {
   }
   attachments: AttachmentReadState
   status_history?: InspectorStatusChange[]
+  description_history?: { occurred_at: string; description: string | null }[]
   build?: ReviewBuild | null
   extra_related_cards?: RelatedCard[]
   evidence_requests?: EvidenceRequest[]
@@ -603,12 +604,27 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
   const build = resolveBuild(input)
   const cycle = resolveReviewCycle(input, fallbackTime)
   for (const mark of input.card.owner_reservations ?? []) {
-    if (cycle.submitted !== null && Date.parse(mark.set_at) < cycle.submitted) continue
-    const criterion = plan.find(item => item.criterion_id === mark.criterion_id && item.source_kind !== 'placeholder')
-    if (criterion) {
-      criterion.owner_reserved = mark.question
-      criterion.owner_reserved_at = mark.set_at
+    const setAt = Date.parse(mark.set_at)
+    if (mark.superseded || !mark.criterion_text || (cycle.submitted !== null && setAt < cycle.submitted)) continue
+    const matches = (item: PlanCriterion) => item.criterion_id === mark.criterion_id
+      && item.source_kind !== 'placeholder' && item.outcome.expect === mark.criterion_text
+    const criterion = plan.find(matches)
+    if (!criterion) continue
+    const afterMark = (date: string) => !(Date.parse(date) <= setAt)
+    const design = history?.amendments.at(-1)?.revision ?? history?.original
+    if (history?.amendments.length && !history.history_incomplete) {
+      if (history.amendments.some(({ date, revision }) => afterMark(date) && !inferPlanFromCard(input.card, {
+        verification_plan: revision.verification_plan, design_context: designHistory(revision),
+      }).some(matches))) continue
+    } else {
+      const changed = input.contract?.criterion_changed_at?.[mark.criterion_id]
+      if (changed !== undefined && afterMark(changed ?? '')) continue
     }
+    if (!input.contract?.verification_plan && !design?.acceptance_criteria.length
+      && input.description_history?.some(edit => afterMark(edit.occurred_at)
+        && !inferPlanFromCard({ ...input.card, description: edit.description }).some(matches))) continue
+    criterion.owner_reserved = mark.question
+    criterion.owner_reserved_at = mark.set_at
   }
   let submissionEvidenceId: string | undefined
 

@@ -673,6 +673,53 @@ it('carries owner reservations into local and copied plans without replacing oth
   expect(await reserve('unlisted', 'AC-01')).toMatchObject({ outcome: 'not-saved' })
 })
 
+it('never transfers or revives an owner reservation when listed criteria shift', async () => {
+  const f = await fixture()
+  const original = 'Acceptance criteria\n- Show the badge\n- Identify who enabled it'
+  const shifted = 'Acceptance criteria\n- Check the color\n- Show the badge\n- Identify who enabled it'
+  const issue = f.make('60101', 'WORK-101', config.projectId, {
+    status: { name: 'Ready for Review' }, [config.fields.owner]: { value: 'Mate A' }, description: jiraText(original),
+  })
+  f.issues.set(issue.id, issue)
+  const card_id = `jira:sample.atlassian.net:${config.projectId}:${issue.id}`
+  const jira = f.jira()
+  const reader = new InspectorReader(jira)
+  const reserve = (criterion_id: string, question: string) => jira.editAsMate({
+    kind: 'jira_edit', operation_id: `mark-${criterion_id}`, card_id, reserve_for_owner: { criterion_id, question },
+  }, 'Mate A')
+  const question = 'Did you enable the badge?'
+  expect(await reserve('AC-02', question)).toMatchObject({ outcome: 'saved', card: {
+    owner_reservations: [{ criterion_id: 'AC-02', criterion_text: 'Identify who enabled it', question }],
+  } })
+  const changelog: { field: string; from: string; to: string; created_at: string }[] = []
+  const readPlan = async () => {
+    const live = await reader.readCard(card_id)
+    const copy = packetFromCopy({ ...await jira.get(card_id, true), attachments: [], changelog,
+      implementation_contract: { outcome: 'unavailable', reason: 'No completed contract with that version', versions: [] } })
+    expect(copy.plan).toEqual(live.plan)
+    return live.plan.map(item => item.owner_reserved)
+  }
+  expect(await readPlan()).toEqual([null, question])
+  issue.fields.description = jiraText(shifted)
+  expect(await readPlan()).toEqual([null, null, null])
+  for (const [from, to] of [[original, shifted], [shifted, original]] as const) {
+    const created_at = new Date(Date.now() + 1000 + changelog.length).toISOString()
+    changelog.push({ field: 'description', from, to, created_at })
+    f.appendHistory(issue.id, [{ fieldId: 'description', fromString: from, toString: to }])
+    f.history.get(issue.id)!.at(-1)!.created = created_at
+  }
+  issue.fields.description = jiraText(original)
+  expect(await readPlan()).toEqual([null, null])
+
+  changelog.length = 0
+  f.history.delete(issue.id)
+  issue.fields.description = jiraText('Acceptance criteria\n- Show the badge')
+  const replacement = 'Did you choose the badge?'
+  expect(await reserve('AC-01', replacement)).toMatchObject({ outcome: 'saved' })
+  issue.fields.description = jiraText(original)
+  expect(await readPlan()).toEqual([replacement, null])
+})
+
 it('limits configured mate labels to attributed work edits and reports loss of access without writing', async () => {
   const f = await fixture()
   const issue = f.make('60101', 'WORK-101', config.projectId, { [config.fields.owner]: { value: 'Mate A' } })

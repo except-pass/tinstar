@@ -1489,6 +1489,7 @@ export class JiraWork extends JiraClient {
   async statusHistory(cardId: string, after: JiraHistoryCursor = { total: 0, last: null }, signal?: AbortSignal, accountId?: string, request = this.observationRequest) {
     const id = this.id(cardId)
     const changes: JiraTrackedChange[] = []
+    const descriptions: { occurred_at: string; description: string | null }[] = []
     let offset = Math.max(0, after.total - 1)
     let last = after.last
     let service = accountId
@@ -1502,6 +1503,10 @@ export class JiraWork extends JiraClient {
         last = entry.id
         for (const item of entry.items) {
           const fieldId = item.fieldId ?? item.field
+          if (fieldId === 'description') {
+            descriptions.push({ occurred_at: entry.created ?? '', description: typeof item.toString === 'string' ? item.toString : null })
+            continue
+          }
           const field = fieldId === this.config.fields.owner ? 'owner' : fieldId
           if (field !== 'status' && field !== 'assignee' && field !== 'owner') continue
           const from = field === 'assignee' ? item.from : item.fromString
@@ -1522,7 +1527,7 @@ export class JiraWork extends JiraClient {
         }
       }
       offset += result.values.length
-      if (offset >= result.total) return { cursor: { total: result.total, last }, changes }
+      if (offset >= result.total) return { cursor: { total: result.total, last }, changes, ...(descriptions.length ? { descriptions } : {}) }
     }
   }
 
@@ -2222,7 +2227,8 @@ export class JiraWork extends JiraClient {
         if (current.status !== reviewStatus) throw new JiraWorkInputError('Reserve a criterion only in Ready for Review')
         if (!attempt.dispatched) {
           const { plan } = await new InspectorReader(this, contracts).readCard(card_id)
-          if (!plan.some(item => item.criterion_id === criterion_id)) {
+          const criterion = plan.find(item => item.criterion_id === criterion_id)
+          if (!criterion) {
             throw new JiraWorkInputError('That criterion is not in the card’s review plan')
           }
           const reserved = plan.filter(item => item.owner_reserved)
@@ -2232,14 +2238,17 @@ export class JiraWork extends JiraClient {
             }
             throw new JiraWorkInputError('This card already has a point reserved for the owner')
           }
-          const value = [...(current.owner_reservations ?? []), { criterion_id, question, set_by: actor, set_at: new Date().toISOString() }]
+          const value = [
+            ...(current.owner_reservations ?? []).map(item => ({ ...item, superseded: true })),
+            { criterion_id, criterion_text: criterion.outcome.expect, question, set_by: actor, set_at: new Date().toISOString() },
+          ]
           await attempt.dispatch()
           // A comment also advances the issue's edit time so intake rereads the plan.
           await this.request(`issue/${id}`, 'PUT', { fields: {}, properties: [{ key: ownerReservationsProperty, value }],
             ...this.commentUpdate(`Owner reservation recorded via Tin Star (${actor})`) })
           current = await this.read(id)
         }
-        const saved = current.owner_reservations?.filter(item => item.criterion_id === criterion_id).at(-1)
+        const saved = current.owner_reservations?.find(item => !item.superseded && item.criterion_text && item.criterion_id === criterion_id)
         if (saved?.question !== question || saved.set_by !== actor) throw new JiraWorkUnconfirmed('Jira did not confirm the owner reservation')
         return attempt.confirm(current)
       })

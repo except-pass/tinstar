@@ -214,6 +214,7 @@ export const reserveForOwnerSchema = z.object({
   question: prose.max(12000).transform(text => text.replace(/\s+/g, ' ')),
 }).strict()
 export const ownerReservationSchema = reserveForOwnerSchema.extend({
+  criterion_text: z.string().optional(), superseded: z.literal(true).optional(),
   set_by: singleLine, set_at: z.string().datetime(),
 })
 export type OwnerReservation = z.infer<typeof ownerReservationSchema>

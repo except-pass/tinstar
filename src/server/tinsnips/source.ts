@@ -494,6 +494,9 @@ export function packetFromCopy(copy: Record<string, unknown>) {
       complete: Boolean(record.comments) && !record.more_comments, truncated_reason: record.more_comments ? 'Comment history truncated' : null },
     attachments: attachments ? { status: 'available', items: attachments.map(item => ({ ...item, access: 'available' })) }
       : { status: 'unavailable', reason: 'Attachment list unavailable' },
+    description_history: record.changelog?.filter(item => item.field === 'description').map(item => ({
+      occurred_at: item.created_at, description: item.to,
+    })),
     status_history: record.changelog?.filter(item => item.field === 'status').map(item => ({
       entry_id: item.id, from: item.from, to: item.to, occurred_at: item.created_at,
     })),

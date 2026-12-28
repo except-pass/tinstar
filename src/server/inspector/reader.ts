@@ -194,6 +194,7 @@ export class InspectorReader {
       },
       attachments: attachmentsState,
       status_history: statusHistory,
+      description_history: historyResult.descriptions,
       assembled_at: options.now?.(),
     }
     const normalized = jiraWorkReadback(input)
