@@ -24,8 +24,15 @@ across private views. Both presentation and print exclude it.
 
 **Present** freezes the displayed report until you select **Refresh**.
 Esc closes an open detail first. Press Esc again to leave the presentation.
-Use **Print** to save the selected initiative summaries as a PDF. During
-presentation, print uses the same frozen snapshot.
+
+Use **Print report** in the page header to save the selected initiative
+summaries as a PDF. During a presentation, use **Print** to save the same
+frozen snapshot. The header shows the configured logo and name (or **Tin Star**
+by default), Engineering and the snapshot date, without navigation or controls.
+The snapshot time appears below the title in Eastern time.
+
+The A4 portrait layout is designed to fit four initiative cards on one page.
+Longer views break between cards.
 
 ## Shared reporting map
 
