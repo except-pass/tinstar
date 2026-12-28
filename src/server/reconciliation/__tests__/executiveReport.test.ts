@@ -100,7 +100,7 @@ function raw(id: string, fields = {}) {
 }
 const first = raw('9000', { issuetype: { id: config.issueTypes.Epic } })
 const child = raw('9300', { parent: { id: '9000' } })
-async function adapter() {
+async function adapter(deniedPermission?: string) {
   const root = await mkdtemp(join(tmpdir(), 'report-'))
   vi.stubEnv('TINSTAR_CONFIG_HOME', root)
   onTestFinished(async () => { vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }) })
@@ -108,6 +108,10 @@ async function adapter() {
   const pages: (object | number)[] = []
   const requests: { fields: string[]; nextPageToken?: string }[] = []
   const jira = new JiraWork(config, root, async (url, init) => {
+    if (deniedPermission && url.includes('/mypermissions?')) {
+      const keys = new URL(url).searchParams.get('permissions')!.split(',')
+      return Response.json({ permissions: Object.fromEntries(keys.map(key => [key, { havePermission: key !== deniedPermission }])) })
+    }
     if (!url.endsWith('/search/jql') || init?.method !== 'POST') throw new Error('Unexpected request')
     requests.push(JSON.parse(String(init.body)))
     const page = pages.shift()
@@ -141,6 +145,25 @@ it('keeps the complete projection through failed pages and mapping errors, then 
   pages.push(403)
   await expect(jira.executiveReport(true)).rejects.toThrow()
   await expect(jira.executiveReport()).rejects.toThrow()
+})
+
+it('discards the board and dated report when a write check confirms lost browse access', async () => {
+  const { jira, pages } = await adapter('BROWSE_PROJECTS')
+  pages.push({ issues: [first, child], isLast: true }, 503)
+  expect((await jira.executiveReport()).initiatives[0]?.metrics.total).toBe(1)
+  expect(await jira.checkMateWriteAccess()).toMatchObject({ outcome: 'denied', missing: ['BROWSE_PROJECTS'] })
+  expect(jira.observation.peek()?.data).toBeNull()
+  await expect(jira.executiveReport()).rejects.toThrow('read failed')
+  await expect(jira.executiveReport(true)).rejects.toThrow('read failed')
+})
+
+it.each(['EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES'])('retains readable reports without %s', async permission => {
+  const { jira, pages } = await adapter(permission)
+  pages.push({ issues: [first, child], isLast: true }, 503)
+  const fresh = await jira.executiveReport()
+  expect(await jira.checkMateWriteAccess()).toMatchObject({ outcome: 'denied', missing: [permission] })
+  expect(await jira.executiveReport()).toEqual(fresh)
+  expect(await jira.executiveReport(true)).toEqual({ ...fresh, stale: true, warnings: [expect.any(String)] })
 })
 
 it('prunes a dated fallback when the board accepts a complete census before a failed report refresh', async () => {
