@@ -48,7 +48,8 @@ export class FeedbackQueue {
   }
 
   start() {
-    const stopVoice = typeof indexedDB !== 'undefined' ? this.voice.start(this.scope) : undefined
+    const stopVoice = 'indexedDB' in globalThis || typeof MediaRecorder !== 'undefined'
+      ? this.voice.start(this.scope) : undefined
     this.active = true
     window.addEventListener('online', this.flush)
     this.flush()

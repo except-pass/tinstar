@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
-import { emptyFeedback, type FeedbackSubject } from '../../shared/snipFeedback'
+import { saveFeedback } from '../../server/tinsnips/feedback'
+import { TinsnipsStore } from '../../server/tinsnips/store'
+import { emptyFeedback, feedbackRequest, type FeedbackSubject } from '../../shared/snipFeedback'
 import { voiceDay } from '../../shared/snipVoice'
 import { FeedbackQueue } from './feedbackQueue'
 import { VoiceFeedback, VoiceInbox } from './VoiceFeedback'
@@ -307,4 +309,92 @@ it.each(['card', 'inbox'])('rejects stale %s confirmation after another tab conf
   expect(b.view(first).transcript).toBeUndefined()
   stopA()
   stopB()
+})
+
+it.each(['card', 'inbox'])('keeps a corrected confirmation when the %s replays a stale draft after quota failure', async surface => {
+  const store = memory(() => true)
+  const id = Date.now() + '-' + crypto.randomUUID()
+  await store.put({ id, subject: first, draft: 'Original' })
+  const server = new TinsnipsStore(':memory:')
+  const author = new FeedbackQueue(false)
+  let stop: (() => void) | undefined
+  let finish: (() => void) | undefined
+  try {
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      if (!url.endsWith('/feedback')) return Response.json({ data: { enabled: true } })
+      const { subject, events } = feedbackRequest.parse(JSON.parse(String(init.body)))
+      return Response.json({ data: saveFeedback(server.db, subject, events) })
+    })
+    stop = author.voice.start('live', store)
+    const view = render(<VoiceFeedback queue={author} subject={first} />)
+    fireEvent.change(await screen.findByLabelText('Transcript draft'), { target: { value: 'Correction' } })
+    await screen.findByRole('alert')
+    fireEvent.click(screen.getByText('Confirm transcript'))
+    await waitFor(() => expect(author.view(first).seq).toBe(1))
+    expect(await store.all()).toMatchObject([{ draft: 'Original' }])
+    const reloaded = new FeedbackQueue(false)
+    finish = reloaded.voice.start('live', store)
+    view.rerender(surface === 'card' ? <VoiceFeedback queue={reloaded} subject={first} /> : <VoiceInbox queue={reloaded} />)
+    expect(await screen.findByLabelText('Transcript draft')).toHaveValue('Original')
+    fireEvent.click(screen.getByText('Confirm transcript'))
+    await waitFor(() => expect(reloaded.view(first).transcript?.text).toBe('Correction'))
+    const state = saveFeedback(server.db, first, [{ event_id: 'remake', kind: 'remake', payload: { state: 'requested' } }])
+    expect(state.transcript?.text).toBe('Correction')
+    expect(server.db.prepare("SELECT count(*) AS n FROM snip_feedback_events WHERE kind='transcript'").get()?.n).toBe(1)
+  } finally {
+    stop?.()
+    finish?.()
+    server.close()
+  }
+})
+
+it.each(['card', 'inbox'])('confirms a memory-only recording from the %s without IndexedDB', async surface => {
+  vi.stubGlobal('indexedDB', { open() { throw new DOMException('Denied', 'SecurityError') } })
+  const queue = new FeedbackQueue(false)
+  const writes: string[] = []
+  const paths: string[] = []
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    paths.push(url)
+    if (url.endsWith('/voice')) return Response.json({ data: { enabled: true } })
+    if (url.endsWith('/feedback')) {
+      writes.push(JSON.parse(String(init.body)).events[0].payload.text)
+      return Response.json({ data: emptyFeedback })
+    }
+    if (url.endsWith('/cancel')) return Response.json({ data: { state: 'expired' } })
+    return Response.json({ data: init.body ? { state: 'waiting' } : { state: 'ready', text: 'Recovered' } })
+  })
+  const stop = queue.start()
+  try {
+    await waitFor(() => expect(queue.voice.enabled).toBe(true))
+    queue.voice.record(first, new Blob(['audio']), Date.now())
+    await waitFor(() => {
+      expect(queue.voice.jobs).toHaveLength(1)
+      expect(queue.voice.jobs[0]?.audio).toBeUndefined()
+    })
+    window.dispatchEvent(new Event('online'))
+    render(surface === 'card' ? <VoiceFeedback queue={queue} subject={first} /> : <VoiceInbox queue={queue} />)
+    const field = await screen.findByLabelText('Transcript draft')
+    expect(field).toHaveValue('Recovered')
+    fireEvent.change(field, { target: { value: 'Confirmed correction' } })
+    fireEvent.click(screen.getByText('Confirm transcript'))
+    await waitFor(() => expect(writes).toEqual(['Confirmed correction']))
+    await waitFor(() => expect(queue.voice.jobs).toHaveLength(0))
+    expect(paths.some(path => path.endsWith('/ack'))).toBe(false)
+  } finally { stop() }
+})
+
+it('does not treat a persisted draft as memory-only when reads fail', async () => {
+  const store = memory()
+  await store.put({ id: Date.now() + '-' + crypto.randomUUID(), subject: first, draft: 'Stored' })
+  vi.spyOn(store, 'change').mockRejectedValue(new Error('Unreadable'))
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Offline')))
+  const queue = new FeedbackQueue(false)
+  const stop = queue.voice.start('live', store)
+  try {
+    render(<VoiceFeedback queue={queue} subject={first} />)
+    fireEvent.click(await screen.findByText('Confirm transcript'))
+    await screen.findByRole('alert')
+    expect(queue.view(first).transcript).toBeUndefined()
+    expect(screen.getByLabelText('Transcript draft')).toHaveValue('Stored')
+  } finally { stop() }
 })

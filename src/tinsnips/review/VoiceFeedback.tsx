@@ -94,7 +94,7 @@ function Draft({ queue, job }: { queue: FeedbackQueue; job: VoiceJob }) {
   async function confirm() {
     if (!draft?.trim() || !await voice.isCurrent(job)) return
     queue.add(subject, { kind: 'transcript', payload: {
-      text: draft.trim(), state: 'confirmed', job_id: job.id, model: voiceModel,
+      text: draft.trim(), state: 'confirmed', job_id: job.id, model: voiceModel, revision: job.draftRevision ?? 0,
     } }, () => {
       const current = voice.jobs.find(item => item.id === job.id)
       if (current && current.draft === draft) voice.cancel(current)
@@ -123,7 +123,9 @@ function ShortenTranscript({ queue, subject, transcript }: Props & {
   return <label>Shorten the transcript to send it
     <textarea rows={3} value={text} onChange={event => setText(event.target.value)} />
     <button type="button" disabled={!text.trim() || text.length > feedbackTextLimit}
-      onClick={() => queue.add(subject, { kind: 'transcript', payload: { ...transcript, text: text.trim() } })}>
+      onClick={() => queue.add(subject, { kind: 'transcript', payload: {
+        ...transcript, text: text.trim(), revision: (transcript.revision ?? 0) + 1,
+      } })}>
       Confirm transcript
     </button>
   </label>

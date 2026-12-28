@@ -47,6 +47,12 @@ export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events:
           .get(feedbackId, edit?.id ?? event.event_id, edit?.revision ?? 0)
         if (newer) continue
       }
+      if (event.kind === 'transcript') {
+        const confirmed = db.prepare(`SELECT 1 FROM snip_feedback_events WHERE feedback_id=? AND kind='transcript'
+          AND json_extract(payload,'$.job_id')=? AND COALESCE(json_extract(payload,'$.revision'),0)>=? LIMIT 1`)
+          .get(feedbackId, event.payload.job_id, event.payload.revision ?? 0)
+        if (confirmed) continue
+      }
       if (event.kind !== 'remake') {
         append(event.event_id, event.kind, event.payload)
         continue

@@ -9,6 +9,7 @@ export interface VoiceJob {
   subject: FeedbackSubject
   audio?: Blob
   draft?: string
+  draftRevision?: number
   failed?: boolean
   action?: 'cancel' | 'ack' | 'retry'
 }
@@ -150,6 +151,9 @@ export class VoiceQueue {
         this.unsaved.set(next, expected && { id, revision: expected.revision })
       }
       this.warn()
+      if (next && previous === next && this.jobs.includes(next) && !baseline()) {
+        return checkOnly || next.action === 'cancel' || next.action === 'retry'
+      }
     }
     return false
   }
@@ -169,7 +173,7 @@ export class VoiceQueue {
   }
 
   edit(job: VoiceJob, draft: string) {
-    void this.change(job, { ...job, draft })
+    void this.change(job, { ...job, draft, draftRevision: (job.draftRevision ?? 0) + 1 })
   }
 
   private tick = () => {

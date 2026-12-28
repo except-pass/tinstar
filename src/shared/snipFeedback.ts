@@ -31,7 +31,10 @@ export const feedbackSubject = z.discriminatedUnion('type', [
   z.object({ type: z.enum(['snip', 'summary']), version }),
   z.object({ type: z.literal('group'), topic: z.string(), members: z.array(version).min(1) }),
 ])
-const transcript = z.object({ text: z.string().trim().min(1), state: z.literal('confirmed'), job_id: z.string().min(1), model: z.literal(voiceModel) })
+const transcript = z.object({
+  text: z.string().trim().min(1), state: z.literal('confirmed'), job_id: z.string().min(1),
+  model: z.literal(voiceModel), revision: z.number().int().nonnegative().optional(),
+})
 export const remakeState = z.object({
   state: z.enum(['requested', 'ready', 'failed']),
   reason: z.string().optional(),
@@ -68,6 +71,9 @@ export function applyFeedback(state: FeedbackState, event: FeedbackChange): Feed
     case 'rating': return { ...state, rating: event.payload.value }
     case 'categories': return { ...state, ids: event.payload.ids }
     case 'text': return { ...state, text: event.payload.text }
-    case 'transcript': return { ...state, transcript: event.payload }
+    case 'transcript':
+      if (state.transcript?.job_id === event.payload.job_id &&
+          (state.transcript.revision ?? 0) >= (event.payload.revision ?? 0)) return state
+      return { ...state, transcript: event.payload }
   }
 }
