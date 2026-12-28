@@ -1,3 +1,4 @@
+import { expectedSnipTime } from './snipProgress'
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { snipVersionId } from '../../shared/snipVersion'
@@ -36,8 +37,8 @@ export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events:
     const insert = db.prepare(`INSERT INTO snip_feedback_events
       (event_id, feedback_id, at, actor, subject_type, subject_id, card_key, kind, payload, schema_version)
       VALUES (?, ?, ?, 'owner', ?, ?, ?, ?, ?, 1) ON CONFLICT(event_id) DO NOTHING`)
-    const append = (eventId: string, kind: string, payload: unknown) =>
-      insert.run(eventId, feedbackId, new Date().toISOString(), subject.type, id, card, kind, JSON.stringify(payload))
+    const append = (eventId: string, kind: string, payload: unknown, at = new Date().toISOString()) =>
+      insert.run(eventId, feedbackId, at, subject.type, id, card, kind, JSON.stringify(payload))
     if (group && events.length) append('group:' + id, 'group_snapshot', group)
     for (const event of events) {
       if (event.kind === 'text') {
@@ -61,8 +62,9 @@ export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events:
       if (group || (last && JSON.parse(String(last.payload)).state !== 'failed')) continue
       // Freeze the correction at the tap, even if more edits arrive in this batch.
       const tip = db.prepare('SELECT MAX(seq) AS seq FROM snip_feedback_events WHERE feedback_id=?').get(feedbackId)
+      const requestedAt = new Date().toISOString()
       append(event.event_id, 'remake', { request_id: event.event_id, feedback_seq: tip?.seq ?? 0,
-        state: 'requested', new_subject_id: null })
+        state: 'requested', expected_at: expectedSnipTime(db, requestedAt), new_subject_id: null }, requestedAt)
     }
 
     const state = readFeedback(db, feedbackId)
@@ -82,9 +84,9 @@ function readFeedback(db: DatabaseSync, feedbackId: string) {
   let state = emptyFeedback
   for (const row of rows) {
     if (row.kind === 'remake') {
-      const { state: status, reason, new_subject_id } = JSON.parse(String(row.payload))
+      const { state: status, reason, new_subject_id, expected_at, step } = JSON.parse(String(row.payload))
       const child = new_subject_id && db.prepare('SELECT subject FROM snip_versions WHERE id=?').get(new_subject_id)
-      state = { ...state, seq: Number(row.seq), remake: { state: status, reason,
+      state = { ...state, seq: Number(row.seq), remake: { state: status, reason, expected_at, step,
         subject: child ? JSON.parse(child.subject) : undefined } }
       continue
     }

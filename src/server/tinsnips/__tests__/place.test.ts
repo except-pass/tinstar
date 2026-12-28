@@ -583,7 +583,7 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
         })).status).toBe(200)
       }
       const request = tinsnipsSnipOkSchema.parse((await env.ownerCall('snip', body)).json).data
-      const readyAt = new Date(Date.parse(request.requested_at) + 30 * 60_000).toISOString()
+      const readyAt = new Date(Date.parse(request.requested_at) + 10 * 60_000).toISOString()
       expect(request).toMatchObject({ state: 'preparing', snip_ready_at: readyAt })
       const checkPending = async () => {
         const pending = await queue()
@@ -599,8 +599,15 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       await checkPending()
       expect(tinsnipsSnipOkSchema.parse((await env.ownerCall('snip', body)).json).data).toEqual(request)
 
+      const progress = { card_key: packet.card_key, step: 'Reading the card' }
+      expect((await env.placeCall({ ...progress, step: 'x'.repeat(61) })).status).toBe(400)
+      expect((await env.placeCall(progress)).status).toBe(200)
+      expect((await queue()).cards[0]).toMatchObject({ snip_step: progress.step, snip_ready_at: readyAt })
       const placed = await env.placeCall({ ...placement, attempt_id: 'writer-attempt', line: 'Reserve now shows percent' })
       const resultAt = tinsnipsPlaceOkSchema.parse(placed.json).data.logged_at
+      expect(env.liveStore.db.prepare('SELECT ready_at, step_at FROM snip_requests WHERE operation_id=?')
+        .get(request.operation_id)).toMatchObject({ ready_at: resultAt, step_at: expect.any(String) })
+      expect((await env.placeCall(progress)).status).toBe(409)
       if (withClip) {
         const dir = join(env.root, 'prepared-clips')
         mkdirSync(dir, { recursive: true })
@@ -1367,11 +1374,19 @@ it('finishes only the named remake after review, without touching either card or
       request('first'), request('first'), request('duplicate')])
     expect(saved.json.data.remake.state).toBe('requested')
     await feedback(b, [request('second')])
+    const progress = { card_key: result.card_key, remake_request_id: result.remake_request_id, step: 'Last check' }
+    expect((await env.placeCall({ ...progress, card_key: b.version.card_key })).status).toBe(409)
+    expect((await env.placeCall(progress)).status).toBe(200)
+    expect((await feedback(a)).json.data.remake).toMatchObject({ step: progress.step, expected_at: expect.any(String) })
+    const pending = async () => tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live')).json).data.pending_remakes
+    expect(await pending()).toContainEqual(expect.objectContaining({ request_id: 'first', snip_step: progress.step }))
     expect((await env.placeCall({ ...result, line: undefined, got: 'After' })).status).toBe(400)
     expect((await env.placeCall({ ...result, card_key: 'DEMO-2' })).status).toBe(409)
     expect((await env.placeCall(result, { token: null })).status).not.toBe(200)
     const ready = await env.placeCall(result)
     expect(ready.json.data.state).toBe('ready')
+    expect((await env.placeCall(progress)).status).toBe(409)
+    expect(await pending()).toHaveLength(1)
     expect((await env.placeCall(result)).json.data).toEqual(ready.json.data)
     expect((await feedback(b)).json.data.remake.state).toBe('requested')
     const child = (await feedback(a)).json.data.remake.subject

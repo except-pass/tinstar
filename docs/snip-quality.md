@@ -4,6 +4,9 @@ Open **Snip quality** from the review queue. Expand **Remake history** to find a
 
 If [spoken feedback](../scripts/tinsnips-voice/README.md) is enabled and a transcript is pending, choose **Wait**, review the text, select **Confirm transcript** and tap **Remake Snip** again. **Use current feedback** sends the request without the unconfirmed draft. Later edits do not change a pending request.
 
+While a Make Snip or Remake Snip request is open, send an authenticated `POST /api/tinsnips/place` with `{"card_key":"<key>","step":"Writing and filming"}`.
+For a remake, include `remake_request_id`. The step can be up to 60 characters. This updates progress only and returns a conflict if no matching request is open.
+
 ## Producing a revision
 
 An external writer handles remake requests. The existing private placement client can answer requests without moving the card through review again. Read pending work from the action database with a read-only connection.

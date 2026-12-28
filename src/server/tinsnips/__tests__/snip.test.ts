@@ -179,7 +179,10 @@ it('enforces owner auth, UI handshake, and write gate on POST /api/tinsnips/snip
     operation_id: 'op-snip-auth-1',
     state: 'preparing',
   })
-  expect(liveStore.snipRequest('DEMO-202', row.review_cycle_id!, row.result_version!)).toEqual(answer)
+  expect(answer).toEqual({
+    ...liveStore.snipRequest(row.card_key, row.review_cycle_id!, row.result_version!),
+    snip_ready_at: new Date(Date.parse(answer.requested_at) + 10 * 60_000).toISOString(),
+  })
 })
 
 it('is idempotent per result version, excludes cards from topics/batch selections, and refuses batch/topic approvals by name', { timeout: 15000 }, async () => {

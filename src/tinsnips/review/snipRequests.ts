@@ -13,6 +13,7 @@ export interface SnipRequestEntry {
   packetVersion: string
   operationId: string
   snipReadyAt?: string
+  snipStep?: string
   state: SnipState
   liveActionAllowed: boolean
   area: string
@@ -137,7 +138,7 @@ export function withSnipRequests(answer: QueueAnswer, requests: Record<string, S
     if (!req) return card
     seen.add(card.id)
     // A manual retry supersedes the previous failure while the queue refreshes.
-    const fallback = req.state === 'fallback' || (card.snipState === 'fallback' && !req.snipReadyAt)
+    const fallback = req.state === 'fallback' || (card.snipState === 'fallback' && !answer.manualSnips)
     const hasClip = !fallback && Boolean(card.hasClip || card.preparedTitle || card.snipState === 'ready' || req.state === 'ready')
     const state: SnipState = fallback ? 'fallback' : hasClip ? 'ready' : 'preparing'
     const displayTitle = req.line?.trim() || card.line?.trim() || topicLines.get(card.id) || req.title || card.title
@@ -150,6 +151,7 @@ export function withSnipRequests(answer: QueueAnswer, requests: Record<string, S
       batchEligible: false,
       snipState: state,
       snipReadyAt: card.snipReadyAt ?? req.snipReadyAt,
+      snipStep: card.snipStep ?? req.snipStep,
       hasClip,
       group: card.group === 'skipped' ? 'skipped' as const : (state === 'ready' || state === 'fallback') ? 'needs_input' as const : 'gathering' as const,
     }
@@ -186,6 +188,7 @@ export function withSnipRequests(answer: QueueAnswer, requests: Record<string, S
       ...(req.topic ? { topicName: req.topic } : {}),
       snipState: req.state,
       snipReadyAt: req.snipReadyAt,
+      snipStep: req.snipStep,
       hasClip: req.state === 'ready',
     }
     cards.push(extra)

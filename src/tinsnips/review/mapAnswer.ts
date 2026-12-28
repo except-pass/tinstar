@@ -69,6 +69,7 @@ function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
       ? false
       : (card as { has_clip?: boolean }).has_clip ?? (card.media_status === 'available' || Boolean(card.prepared_title) || (card as { snip_state?: string }).snip_state === 'ready'),
     snipReadyAt: card.snip_ready_at,
+    snipStep: card.snip_step,
     snipState: ((card as { snip_state?: 'preparing' | 'ready' | 'fallback' | null }).snip_state ?? null),
     ...(card.short_reading ? { shortReading: true } : {}),
   }
@@ -119,6 +120,9 @@ export function mapQueueAnswer(answer: TinsnipsQueueAnswer): QueueAnswer {
   }
   return {
     manualSnips: answer.manual_snips,
+    pendingRemakes: answer.pending_remakes?.map(row => ({
+      id: row.card_key, requestId: row.request_id, snipReadyAt: row.snip_ready_at, snipStep: row.snip_step,
+    })),
     snapshotId: answer.snapshot_id,
     takenAt: answer.taken_at,
     complete: answer.coverage.complete,

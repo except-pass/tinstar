@@ -1,4 +1,5 @@
 import { clipFiles } from './clipDigest'
+import { pendingRemakes, saveSnipStep, snipProgress } from './snipProgress'
 import { finishRemake, remakeHistory } from './remakes'
 import { quality, qualityRows } from './quality'
 import { restoreRecordingExpiry, voiceFeedback } from './voiceFeedback'
@@ -11,7 +12,7 @@ import { ZodError } from 'zod'
 import { feedbackRequest } from '../../shared/snipFeedback'
 import { saveFeedback } from './feedback'
 import { ok, fail } from '../api/envelope'
-import { LIVE_ACTIONS_OFF_MESSAGE, snipReadyAt, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsPlaceAnswerSchema, tinsnipsPlaceRequestSchema, tinsnipsQueueQuerySchema, type TinsnipsHold, type TinsnipsMediaDescriptor, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
+import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsStepSchema, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsPlaceAnswerSchema, tinsnipsPlaceRequestSchema, tinsnipsQueueQuerySchema, type TinsnipsHold, type TinsnipsMediaDescriptor, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders } from './identity'
 import { authorizeMcpBearer, installToken } from '../reconciliation/mcp'
@@ -431,11 +432,11 @@ export class TinsnipsApi {
           if (!search) return true
           return `${card.card_key} ${card.card_title}`.toLowerCase().includes(search)
         }).map(card => {
-          const request = store.manualSnips && card.snip_state === 'preparing' && card.review_cycle_id
+          const request = card.snip_state === 'preparing' && card.review_cycle_id
             ? store.preparingSnipInCycle(card.card_key, card.review_cycle_id) : null
           return {
             ...card,
-            ...(request ? { snip_ready_at: snipReadyAt(request.requested_at) } : {}),
+            ...(request ? snipProgress(store.db, request.operation_id) : {}),
             live_action_allowed: isolated || liveActionAllowed(config, card.card_key),
           }
         })
@@ -447,6 +448,7 @@ export class TinsnipsApi {
         const refused = query.scope === 'live' && liveOn ? await this.refuseWrite(req) : null
         return ok(res, {
           ...snapshot.answer,
+          pending_remakes: pendingRemakes(store.db),
           ...(store.manualSnips ? { manual_snips: true } : {}),
           live_actions_enabled: liveOn && !refused,
           live_actions_notice: refused ?? (liveOn ? null : isolated ? snapshot.answer.live_actions_notice : LIVE_ACTIONS_OFF_MESSAGE),
@@ -604,6 +606,16 @@ export class TinsnipsApi {
     } catch {
       return fail(res, 'BAD_REQUEST', 'The request is not valid', { headers })
     }
+    if (rawBody && typeof rawBody === 'object' && 'step' in rawBody) {
+      const progress = tinsnipsStepSchema.safeParse(rawBody)
+      if (!progress.success) return fail(res, 'BAD_REQUEST', 'Send a card key, a step of 1–60 characters and, for a remake, its request ID.', { headers })
+      const { card_key, step, remake_request_id } = progress.data
+      const step_at = new Date().toISOString()
+      if (!saveSnipStep(this.actions.scopes.live.store.db, card_key, step, step_at, remake_request_id)) {
+        return fail(res, 'CONFLICT', 'No matching open Snip request for this card.', { headers })
+      }
+      return ok(res, { card_key, step, step_at }, { headers })
+    }
     const parsed = tinsnipsPlaceRequestSchema.safeParse(rawBody)
     if (!parsed.success) {
       return fail(res, 'BAD_REQUEST', parsed.error.issues[0]?.message ?? 'The request is not valid', { headers })
@@ -726,6 +738,7 @@ export class TinsnipsApi {
     const version = resultVersion(verdict)
     const saved = store.savePlacement({
       version, attempt: data.attempt_id?.trim() ? data.attempt_id : null, request: requested ? requested.operation_id : null,
+      answeringSnip: Boolean(answeringSnip),
       versionKey: intakeVersionKey(packet),
       presentation: { facts, media },
       packet,
@@ -737,7 +750,6 @@ export class TinsnipsApi {
     if (!saved) {
       return fail(res, 'CONFLICT', 'The card changed while placing it.', { headers })
     }
-    if (requested) store.closeSnipRequest(target.key, packet.review_cycle_id)
     this.cards.live.drop([data.card_key])
     this.snapshots.live.dropList('live', [data.card_key])
     log.info('tinsnips', 'placement', {

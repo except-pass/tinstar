@@ -1,8 +1,9 @@
+import { snipProgress } from './snipProgress'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { IncomingMessage } from 'node:http'
 import {
-  LIVE_ACTIONS_OFF_MESSAGE, snipReadyAt, tinsnipsApproveRequestSchema, tinsnipsOperationAnswerSchema,
+  LIVE_ACTIONS_OFF_MESSAGE, tinsnipsApproveRequestSchema, tinsnipsOperationAnswerSchema,
   tinsnipsQueueAnswerSchema, tinsnipsSelectionAnswerSchema, tinsnipsSelectionRequestSchema,
   tinsnipsSkipRequestSchema, tinsnipsSnipAnswerSchema, tinsnipsSnipRequestSchema, type TinsnipsHold, type TinsnipsOperationAnswer, type TinsnipsScope,
   type TinsnipsSelectionAnswer, type TinsnipsSkipRequest, type TinsnipsSnipAnswer,
@@ -170,8 +171,8 @@ export class Actions {
       return inflight.promise
     }
     const answer = (row: TinsnipsSnipAnswer) => tinsnipsSnipAnswerSchema.parse(
-      scope.hasClipPlanner === false && row.state === 'preparing'
-        ? { ...row, snip_ready_at: snipReadyAt(row.requested_at) }
+      row.state === 'preparing'
+        ? { ...row, ...snipProgress(scope.store.db, row.operation_id) }
         : row,
     )
     const byOpEarly = scope.store.snipRequestByOperation(request.operation_id)

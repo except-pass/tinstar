@@ -36,6 +36,7 @@ export interface QueueCard {
   topicName?: string | null
   hasClip?: boolean
   snipReadyAt?: string
+  snipStep?: string
   snipState?: SnipState | null
   shortReading?: boolean
 }
@@ -67,6 +68,7 @@ export interface TopicGroup {
 
 export interface QueueAnswer {
   manualSnips?: boolean
+  pendingRemakes?: { id: string; requestId: string; snipReadyAt: string; snipStep?: string }[]
   snapshotId: string
   takenAt?: string
   complete?: boolean

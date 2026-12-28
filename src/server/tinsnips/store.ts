@@ -1,3 +1,4 @@
+import { expectedSnipTime } from './snipProgress'
 import { createHash } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -387,6 +388,9 @@ export class TinsnipsStore {
     const usageCols = this.db.prepare('PRAGMA table_info(ai_usage)').all() as Array<{ name: string }>
     if (!usageCols.some(c => c.name === 'prompt_chars')) this.db.exec('ALTER TABLE ai_usage ADD COLUMN prompt_chars INTEGER')
     const snipCols = (this.db.prepare(`PRAGMA table_info(snip_requests)`).all() as Array<{ name: string }>).map(c => c.name)
+    for (const column of ['ready_at', 'expected_at', 'step', 'step_at']) {
+      if (!snipCols.includes(column)) this.db.exec(`ALTER TABLE snip_requests ADD COLUMN ${column} TEXT`)
+    }
     if (!snipCols.includes('packet_version')) this.db.exec(`ALTER TABLE snip_requests ADD COLUMN packet_version TEXT;`)
     const jobCols = (this.db.prepare(`PRAGMA table_info(intake_jobs)`).all() as Array<{ name: string }>).map(c => c.name)
     if (!jobCols.includes('quota_pauses')) this.db.exec(`ALTER TABLE intake_jobs ADD COLUMN quota_pauses INTEGER NOT NULL DEFAULT 0;`)
@@ -663,13 +667,18 @@ export class TinsnipsStore {
   }
 
   savePlacement(input: Parameters<TinsnipsStore['completeIntakeResult']>[0] & {
-    version: string; attempt: string | null; request: string | null
+    version: string; attempt: string | null; request: string | null; answeringSnip: boolean
   }) {
     this.db.exec('SAVEPOINT placement')
     try {
       const saved = this.completeIntakeResult(input)
       if (saved) this.db.prepare('INSERT INTO placement_history(payload) VALUES (?)')
         .run(placementRecord(input.packet, input.presentation?.facts, input.verdict, input.version, input.attempt, input.request))
+      if (saved && input.request) {
+        if (input.answeringSnip) this.db.prepare(`UPDATE snip_requests SET state='ready', ready_at=?
+          WHERE operation_id=? AND state='preparing'`).run(input.nowIso ?? new Date().toISOString(), input.request)
+        this.closeSnipRequest(input.packet.card_key, input.packet.review_cycle_id)
+      }
       this.db.exec('RELEASE placement')
       return saved
     } catch (error) {
@@ -1085,11 +1094,15 @@ export class TinsnipsStore {
 
   /** Saves one Snip request per card result version; retrying an outdated or fallback version resets it cleanly. */
   saveSnipRequest(record: TinsnipsSnipAnswer & { packet_version?: string | null }, shown: { snip_version?: string; packet_version?: string | null } = record): TinsnipsSnipAnswer {
-    // Placement deletes pending requests and a fallback retry replaces the operation ID.
+    // A fallback retry replaces the operation ID.
     // Keep the original action even when the current version is already being made.
     this.db.exec('SAVEPOINT snip_action')
     try {
       const answer = this.updateSnipRequest(record)
+      if (answer.state === 'preparing' && answer.operation_id === record.operation_id) {
+        this.db.prepare('UPDATE snip_requests SET expected_at=? WHERE operation_id=? AND expected_at IS NULL')
+          .run(expectedSnipTime(this.db, answer.requested_at), answer.operation_id)
+      }
       this.db.prepare(`INSERT OR IGNORE INTO snip_history
         (operation_id,card_key,review_cycle_id,snip_version,packet_version,requested_at)
         VALUES (?,?,?,?,?,?)`).run(record.operation_id, record.card_key, record.review_cycle_id,
@@ -1117,6 +1130,7 @@ export class TinsnipsStore {
         || ((existing.state === 'fallback' || stalePacket) && record.state === 'preparing')) {
         this.db.prepare(`
           UPDATE snip_requests SET state = ?, fallback_line = NULL, requested_at = ?,
+            ready_at = NULL, expected_at = NULL, step = NULL, step_at = NULL,
             packet_version = COALESCE(?, packet_version), operation_id = ?
           WHERE card_key = ? AND review_cycle_id = ? AND result_version = ?
         `).run(record.state, record.requested_at, record.packet_version ?? null, record.operation_id, record.card_key, record.review_cycle_id, record.result_version)
@@ -1226,9 +1240,10 @@ export class TinsnipsStore {
 
   markSnipReady(cardKey: string, reviewCycleId: string, resultVersion: string, state: TinsnipsSnipState = 'ready') {
     this.db.prepare(`
-      UPDATE snip_requests SET state = ?, fallback_line = CASE WHEN ? = 'ready' THEN NULL ELSE fallback_line END
+      UPDATE snip_requests SET state = ?, ready_at = CASE WHEN state='preparing' AND ?='ready' THEN ? END,
+        fallback_line = CASE WHEN ? = 'ready' THEN NULL ELSE fallback_line END
       WHERE card_key = ? AND review_cycle_id = ? AND result_version = ? AND state != ?
-    `).run(state, state, cardKey, reviewCycleId, resultVersion, state)
+    `).run(state, state, new Date().toISOString(), state, cardKey, reviewCycleId, resultVersion, state)
   }
 
   markSnipFallback(cardKey: string, reviewCycleId: string, resultVersion: string, fallbackLine: string) {
