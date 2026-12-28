@@ -72,7 +72,16 @@ export function ViewControls({ report, selection, unavailable, refreshing, onSco
       setNotice('')
       setCatalog(undefined)
     } catch (error) {
-      if (!controller.signal.aborted) throw error
+      if (controller.signal.aborted) return
+      // A transport interruption leaves the last verified presentation usable, but dated.
+      // Denials and missing saved views still purge it via failure().
+      if (refresh && frozen && !(error instanceof ViewError)) {
+        const stale = { ...frozen, stale: true }
+        setFrozen(stale)
+        onScope(stale, current.scope, current, 0)
+        return
+      }
+      throw error
     } finally { if (!controller.signal.aborted) setBusy(false) }
   }
 
@@ -104,11 +113,9 @@ export function ViewControls({ report, selection, unavailable, refreshing, onSco
   async function edit() {
     setBusy(true)
     try {
-      const [items, choices] = await Promise.all([
-        request<SavedView[]>({ action: 'list' }), request<ViewCatalog>({ action: 'catalog' }),
-      ])
-      setViews(items)
-      setCatalog(choices)
+      const editor = await request<{ views: SavedView[]; catalog: ViewCatalog }>({ action: 'editor' })
+      setViews(editor.views)
+      setCatalog(editor.catalog)
     } catch (error) { failure(error) }
     finally { setBusy(false) }
   }

@@ -33,7 +33,7 @@ it('keeps changes in a draft, rejects empty names and empty sets, and can apply 
     depth: 'epic', trend: false,
   } }))
   expect(scope).toEqual(presets(source)[0])
-  click('Cancel')
+  click('Close')
   expect(cancel).toHaveBeenCalled()
 })
 
@@ -67,4 +67,32 @@ it('restores only the bookmarked scope, freezes presentation and print, then pur
   fireEvent.keyDown(window, { key: 'Escape' })
   expect(await screen.findByText(/Access to this report/)).toBeVisible()
   expect(screen.queryByText('Meadow')).toBeNull()
+})
+
+it('retains the timestamp and marks the printed presentation stale after a network failure', async () => {
+  const report = { ...source, initiatives: [source.initiatives[0]!] }
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ ok: true, data: { report } }))
+    .mockRejectedValueOnce(new Error('Offline')))
+  render(<ExecutiveRoute/>)
+  fireEvent.click(await screen.findByRole('button', { name: 'Present' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('Stale snapshot · Mar 14, 2031, 2:00 PM Eastern')
+  fireEvent(window, new Event('beforeprint'))
+  const paper = document.querySelector<HTMLElement>('.ev-paper')!
+  expect(paper).toHaveTextContent('Stale snapshot · Mar 14, 2031, 2:00 PM Eastern')
+  expect(paper).toHaveTextContent('Orchard')
+  fireEvent(window, new Event('afterprint'))
+})
+
+it('keeps a missing bookmark closed and offers explicit recovery without loading a preset', async () => {
+  history.replaceState(null, '', '/?view=executive&audience=removed')
+  const request = vi.fn().mockResolvedValue(Response.json({ ok: false, error: {
+    code: 'NOT_FOUND', message: 'Private view unavailable.',
+  } }, { status: 404 }))
+  vi.stubGlobal('fetch', request)
+  render(<ExecutiveRoute/>)
+  expect(await screen.findByText('Private view unavailable.')).toBeVisible()
+  expect(screen.getByText('Open the Executive view')).toHaveAttribute('href', '?view=executive')
+  expect(request).toHaveBeenCalledTimes(1)
+  expect(screen.queryByText('Present')).toBeNull()
 })

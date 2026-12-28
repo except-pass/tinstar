@@ -84,6 +84,9 @@ export function ExecutiveRoute() {
       <h1>Executive overview</h1>
       <p role="status">{loading ? 'Reading report…' : error}</p>
       {!loading && <button onClick={() => setLoading(true)}>Retry</button>}
+      {!loading && new URL(location.href).searchParams.has('audience') && <p>
+        <a href="?view=executive">Open the Executive view</a>
+      </p>}
     </div>
   </main>
 

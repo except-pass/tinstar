@@ -17,7 +17,13 @@ export function Panel({ title, context, close, children }: {
   }, [])
   useLayoutEffect(() => { dialog.current!.scrollTop = 0 }, [context])
   return <dialog ref={dialog} className="ex-panel" aria-labelledby={id}
-    onKeyDown={event => { if (event.key === 'Escape') event.stopPropagation() }}
+    onKeyDown={event => {
+      if (event.key !== 'Escape') return
+      // A focused search input would otherwise consume Escape before the dialog can close.
+      event.preventDefault()
+      event.stopPropagation()
+      close()
+    }}
     onCancel={event => { event.preventDefault(); close() }}
     onClick={event => {
       if (event.target !== event.currentTarget) return

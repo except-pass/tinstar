@@ -46,7 +46,7 @@ it('persists definitions, isolates owners and workspaces, and fences competing u
   expect((await open(view.id)).data.view).toEqual(view)
   expect((await open(view.id, 'other')).status).toBe(404)
   expect((await open(view.id, 'revoked')).status).toBe(403)
-  expect((await send({ action: 'list', owner: 'owner' }, 'other')).data).toEqual([])
+  expect((await send({ action: 'editor', owner: 'owner' }, 'other')).data.views).toEqual([])
   source.projectId = 'different'
   expect((await open(view.id)).status).toBe(404)
   source.projectId = fixture.projectId
@@ -59,7 +59,7 @@ it('persists definitions, isolates owners and workspaces, and fences competing u
   expect((await send({ action: 'delete', ...view })).status).toBe(409)
   expect((await send({ action: 'delete', ...updated })).status).toBe(200)
   expect((await open(view.id)).status).toBe(404)
-  expect((await send({ action: 'list' })).data).toEqual([copy])
+  expect((await send({ action: 'editor' })).data.views).toEqual([copy])
 })
 
 it('rejects duplicates, blank names, built-in changes and empty or repeated selections', async () => {
@@ -111,5 +111,25 @@ it('keeps the owner strip separate and removes deeper rows for each display dept
     expect(group.metrics.total).toBe(orchard!.epics[0]!.metrics.total)
     expect(group.epics.length).toBe(depth === 'initiative' ? 0 : 1)
     expect(group.epics.flatMap(item => item.tasks).length).toBe(depth === 'task' ? group.metrics.total : 0)
+  }
+})
+
+it('exposes only catalog fields while editing and no task identifiers below task depth', async () => {
+  const first = source.initiatives[0]!.epics[0]!
+  const task = first.tasks[0]!
+  const editor = (await send({ action: 'editor' })).data
+  expect(editor.catalog[0].epics[0].title).toBe(first.title)
+  expect(JSON.stringify(editor)).not.toContain(task.title)
+  expect(JSON.stringify(editor)).not.toContain('ungrouped')
+  for (const depth of ['initiative', 'epic']) {
+    const result = await send({ action: 'project', scope: { ...selection, depth }, present: true, refresh: false })
+    expect(result.status).toBe(200)
+    const serialized = JSON.stringify(result.data)
+    expect(serialized).not.toContain(task.id)
+    expect(serialized).not.toContain(task.title)
+    expect(serialized.includes(first.title)).toBe(depth === 'epic')
+    const group = result.data.report.initiatives[1]
+    expect(group.epicCount).toBe(1)
+    expect(group.metrics.days.map((day: { count: number }) => day.count)).toEqual(first.metrics.days.map(day => day.taskIds.length))
   }
 })

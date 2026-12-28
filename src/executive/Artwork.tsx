@@ -1,4 +1,7 @@
 const symbols: Record<string, string> = {
+  close: 'M6 6l12 12M18 6L6 18',
+  copy: 'M9 9h12v12H9z M5 15H3V3h12v2',
+  delete: 'M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7',
   calendar: 'M4 5h16v16H4z M4 10h16 M8 3v4 M16 3v4',
   print: 'M6 8V3h12v5 M6 17H3V9h18v8h-3 M6 14h12v7H6z M17 11h1',
   right: 'M9 6l6 6-6 6',

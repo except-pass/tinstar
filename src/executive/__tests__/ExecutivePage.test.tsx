@@ -68,6 +68,8 @@ it('keeps owner inventory independent of the selection and removes it for presen
   click(/Unmapped epics/)
   search('Studio')
   expect(screen.getByText('Studio (0)')).toBeVisible()
+  fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'Escape' })
+  expect(screen.queryByRole('dialog')).toBeNull()
   rerender(<ExecutivePage report={report} scope={scope} presenting />)
   expect(screen.queryByText('Ungrouped')).toBeNull()
   rerender(<ExecutivePage report={{ ...report, ungrouped: undefined }} scope={scope} />)

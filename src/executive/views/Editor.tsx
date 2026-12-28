@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { SymbolIcon } from '../Artwork'
 import { presets, type ViewCatalog, type SavedView, type ViewGroup, type ViewScope } from '../../shared/executiveViews'
 
 export interface Selection {
@@ -76,10 +77,16 @@ export function Editor({ report, current, views, cancel, apply, save, remove }: 
   }, 0)
   const empty = !scope.groups.some(group => catalog.some(row => row.id === group.id &&
     row.epics.some(epic => group.epics === 'all' || group.epics.includes(epic.id))))
+  const saveLabel = !saved ? 'Save view' : name.trim() !== saved.name && !draft.dirty ? 'Rename' : 'Update view'
   return <dialog ref={dialog} className="ev-editor" aria-labelledby="ev-title"
+    onClick={event => {
+      if (busy || event.target !== event.currentTarget) return
+      const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect()
+      if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) cancel()
+    }}
     onCancel={event => { event.preventDefault(); if (!busy) cancel() }}>
     <fieldset disabled={busy}>
-      <div className="ev-line ev-head">Presentation settings<button aria-label="Close" onClick={cancel}>×</button></div>
+      <div className="ev-line ev-head">Presentation settings<button aria-label="Close" onClick={cancel}><SymbolIcon icon="close" size={18}/></button></div>
       <h2 id="ev-title">Choose initiatives</h2>
       <div className="ev-actions">{[...presets(report), ...views].map(view =>
         <button key={view.name} aria-pressed={!draft.dirty && scope.name === view.name}
@@ -100,11 +107,13 @@ export function Editor({ report, current, views, cancel, apply, save, remove }: 
           <div className="ev-line">
             <div className="ev-order">{[-1, 1].map(dir =>
               <button key={dir} aria-label={`Move ${title} ${dir < 0 ? 'up' : 'down'}`}
-                disabled={!rows[index + dir]} onClick={() => move(index, dir)}>{dir < 0 ? '⌃' : '⌄'}</button>)}</div>
+                disabled={!rows[index + dir]} onClick={() => move(index, dir)}>
+                <SymbolIcon icon="down" size={17}/>
+              </button>)}</div>
             <label><input type="checkbox" checked={all} ref={el => { if (el) el.indeterminate = !all && selection.length > 0 }}
               onChange={event => choose(id, event.target.checked ? 'all' : [])}/>{title}</label>
             <button aria-expanded={open} onClick={() => setExpanded(open ? expanded.filter(key => key !== id) : [...expanded, id])}>
-              {epics.length} {epics.length === 1 ? 'epic' : 'epics'} {open ? '⌄' : '›'}</button>
+              {epics.length} {epics.length === 1 ? 'epic' : 'epics'} <SymbolIcon icon={open ? 'down' : 'right'} size={15}/></button>
           </div>
           {open && epics.map(epic => <label key={epic.id}>
             <input type="checkbox" checked={all || selection.includes(epic.id)} onChange={event => {
@@ -118,15 +127,18 @@ export function Editor({ report, current, views, cancel, apply, save, remove }: 
       <div className="ev-foot">
         <div className="ev-actions">
           <input aria-label="View name" placeholder="Optional view name" value={name} onChange={e => setName(e.target.value)}/>
-          <button disabled={empty} onClick={() => persist(saved)}>{saved ? 'Update view' : 'Save view'}</button>
-          {saved && <><button disabled={empty} onClick={() => persist()}>Save copy</button>
-            <button className="ev-delete" onClick={() => {
+          <button disabled={empty} onClick={() => persist(saved)}>{saveLabel}</button>
+          {saved && <>
+            <button className="ev-secondary" aria-label="Save copy" title="Save copy" disabled={empty} onClick={() => persist()}>
+              <SymbolIcon icon="copy" size={17}/><span>Save copy</span>
+            </button>
+            <button className="ev-secondary ev-delete" aria-label="Delete view" title="Delete view" onClick={() => {
               if (window.confirm(`Delete “${saved.name}”?`)) void run(async () => {
                 await remove(saved)
                 select({ scope: presets(report)[0]! })
               })
-            }}>Delete view</button></>}
-          <button onClick={cancel}>Cancel</button>
+            }}><SymbolIcon icon="delete" size={17}/><span>Delete view</span></button>
+          </>}
           <button className="ev-primary" disabled={empty} onClick={() => run(() => apply(draft))}>Apply</button>
         </div>
         {missing > 0 && <div role="status">{missing} unavailable</div>}

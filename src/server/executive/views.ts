@@ -26,7 +26,7 @@ const scope = z.object({
 })
 const version = z.object({ id: z.string().uuid(), revision: z.number().int().positive() })
 const command = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('list') }),
+  z.object({ action: z.literal('editor') }),
   z.object({ action: z.literal('catalog') }),
   z.object({ action: z.literal('preset'), name: z.enum(presetNames), present: z.boolean(), refresh: z.boolean() }),
   z.object({ action: z.literal('open'), id: key, present: z.boolean(), refresh: z.boolean() }),
@@ -77,16 +77,16 @@ export async function handleExecutiveViews(sources: Sources, req: IncomingMessag
   const path = join(directory, partition + '.json')
   const missing = () => fail(res, 'NOT_FOUND', 'Private view unavailable.', opts)
   try {
-    if (input.action === 'catalog') {
-      return ok(res, source.initiatives.map(({ id, name, executive, product, epics }) => ({
+    if (input.action === 'catalog' || input.action === 'editor') {
+      const catalog = source.initiatives.map(({ id, name, executive, product, epics }) => ({
         id, name, executive, product, epics: epics.map(({ id, key, title, mapping }) => ({ id, key, title, mapping })),
-      })), opts)
+      }))
+      return ok(res, input.action === 'editor' ? { catalog, views: await readViews(path) } : catalog, opts)
     }
     if (input.action === 'preset') {
       const selected = presets(source).find(view => view.name === input.name)!
       return ok(res, { ...projectView(source, selected, input.present), scope: selected }, opts)
     }
-    if (input.action === 'list') return ok(res, await readViews(path), opts)
     if (input.action === 'open' || input.action === 'project') {
       const view = input.action === 'open' ? (await readViews(path)).find(item => item.id === input.id) : input.scope
       if (!view) return missing()
