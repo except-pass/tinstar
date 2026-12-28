@@ -709,6 +709,44 @@ describe('accept and immediate advance', () => {
     expect(client.approveCalls[1]).toMatchObject({ purpose: 'topic', items: [{ id: row.id, textVersion: row.textVersion }] })
   })
 
+  it('does not reopen B from a refreshing list while A is open and B has left review', async () => {
+    const { a, b, details } = threeCards()
+    const queue = makeQueue([b.row, a.row])
+    const client = new ControlledClient(queue, details)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: new RegExp(b.row.title) }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
+    await act(async () => client.approveCalls[0]!.reject(new SelectionChanged()))
+    client.queue = { ...queue, refreshing: true }
+    fireEvent.click(await screen.findByRole('button', { name: 'Look again' }))
+    expect(await screen.findByText(/Could not open Sample card B/)).toBeVisible()
+    expect(screen.getByRole('dialog', { name: a.row.title })).toBeVisible()
+    expect(readPendingDecisions(false)).toHaveLength(1)
+    client.queue = makeQueue([a.row])
+    fireEvent.click(screen.getByRole('button', { name: 'Look again' }))
+    expect(await screen.findByText(/Sample card B is no longer in the review queue/)).toBeVisible()
+    expect(screen.getByRole('dialog', { name: a.row.title })).toBeVisible()
+    expect(readPendingDecisions(false)).toEqual([])
+  })
+
+  it('keeps a failed approval retryable until the queue is checked', async () => {
+    const { a, queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: new RegExp(a.row.title) }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
+    await act(async () => client.approveCalls[0]!.resolve([receipt(a.row.id, 'failed')]))
+    client.queue = { ...queue, refreshing: true }
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }))
+    await act(async () => client.followCalls[0]!.resolve([receipt(a.row.id, 'failed')]))
+    expect(client.approveCalls).toHaveLength(1)
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeEnabled()
+    client.queue = queue
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await act(async () => client.followCalls[1]!.resolve([receipt(a.row.id, 'failed')]))
+    expect(client.approveCalls).toHaveLength(2)
+  })
+
   it('retains a missing recovery target until a complete list confirms its absence', async () => {
     const { a, b, queue, details } = threeCards()
     const client = new ControlledClient(queue, details)
