@@ -10,6 +10,7 @@ import type { TinsnipsHold, TinsnipsMediaDescriptor } from '../../shared/tinsnip
 import { buildRelation, sourceBuild } from './chapters/plan'
 import { holdFromCard, holdFromText } from './hold'
 import { InspectorReader, parseContractReadback, type InspectorCardTarget, type InspectorContractReader } from '../inspector/reader'
+import { JiraWriteError } from '../reconciliation/jira'
 import type { JiraAttachmentSummary, JiraWork } from '../reconciliation/jiraWork'
 import { jiraAttachmentMaxBytes, ownerReservationSchema, tinsnipsMediaMaxBytes } from '../reconciliation/jiraWorkRules'
 import type { LoadedTinsnipsConfig } from './config'
@@ -196,10 +197,20 @@ export class JiraCardSource implements CardSource {
     if (!record.card || record.card.key !== target.key || record.card.status !== 'Ready for Review') throw new Error('Review unavailable')
     const notes = await this.jiraTarget.allNotes(target.id)
     return { record: { ...record, comments: notes.comments, more_comments: !notes.complete } as RawWorkCardRecord,
-      deps: { attachmentReader: {
-        list: id => this.jiraTarget.listAttachments(id),
-        download: async (id, attachment, limit) => (await this.jiraTarget.readAttachmentContent(id, attachment, limit)).content,
-      } } }
+      deps: {
+        jiraReader: async key => {
+          const linked = await this.jiraTarget.readCardByKey(key).catch(error => {
+            if (error instanceof JiraWriteError && error.status === 404) return null
+            throw error
+          })
+          if (!linked) return null
+          return await this.jiraTarget.get(linked.id, true) as RawWorkCardRecord
+        },
+        attachmentReader: {
+          list: id => this.jiraTarget.listAttachments(id),
+          download: async (id, attachment, limit) => (await this.jiraTarget.readAttachmentContent(id, attachment, limit)).content,
+        },
+      } }
   }
 
   async readPacket(target: InspectorCardTarget): Promise<ReviewPacket> {
