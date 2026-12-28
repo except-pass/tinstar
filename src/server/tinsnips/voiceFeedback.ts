@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
@@ -10,6 +10,17 @@ import { voiceBytes, voiceDay, type VoiceResult } from '../../shared/snipVoice'
 import { fail, ok } from '../api/envelope'
 
 type Stores = { live: DatabaseSync; isolated: DatabaseSync }
+
+function receipt(dir: string) {
+  return existsSync(dir + '.closed') && readFileSync(dir + '.closed', 'utf8')
+}
+
+async function closeJob(dir: string, result: 'saved' | 'silent' | 'expired') {
+  const temp = dir + '.' + randomUUID()
+  await writeFile(temp, result, { mode: 0o600 })
+  await rename(temp, dir + '.closed')
+  await rm(dir, { recursive: true, force: true })
+}
 
 export async function collectRecordings(root: string, stores: Stores) {
   const jobs = join(root, 'tinsnips-voice', 'jobs')
@@ -24,24 +35,22 @@ export async function collectRecordings(root: string, stores: Stores) {
     try {
       if (!existsSync(join(dir, 'ready')) || !existsSync(join(dir, 'subject.json'))) continue
       const raw = JSON.parse(await readFile(join(dir, 'subject.json'), 'utf8'))
+      if (raw.scope !== 'live' && raw.scope !== 'isolated') continue
       const subject = feedbackSubject.parse(raw)
       const text = await readFile(join(dir, 'ready'), 'utf8')
-      if (!existsSync(dir + '.closed')) {
-        if (text.trim()) {
-          const db = raw.scope === 'isolated' ? stores.isolated : stores.live
-          saveFeedback(db, subject, [automaticTranscript(id, text)])
-        }
-        // A lost upload response can cause a browser to replay the same audio.
-        await writeFile(dir + '.closed', text.trim() ? 'saved' : 'silent', { mode: 0o600, flag: 'wx' })
+      if (receipt(dir)) {
+        await rm(dir, { recursive: true, force: true })
+        continue
       }
-      await rm(dir, { recursive: true, force: true })
+      if (text.trim()) saveFeedback(raw.scope === 'live' ? stores.live : stores.isolated, subject, [automaticTranscript(id, text)])
+      await closeJob(dir, text.trim() ? 'saved' : 'silent')
     } catch { /* Keep unread results for the next pass. Never log private inputs. */ }
   }
 }
 
 export function watchRecordings(root: string, stores: Stores) {
   async function scan() {
-    if (!stores.live.isOpen) return
+    if (stores.live.isOpen === false) return
     await collectRecordings(root, stores)
     setTimeout(scan, 2000).unref()
   }
@@ -49,13 +58,14 @@ export function watchRecordings(root: string, stores: Stores) {
 }
 
 async function state(dir: string): Promise<VoiceResult> {
-  if (existsSync(dir + '.closed')) {
-    const result = await readFile(dir + '.closed', 'utf8')
-    return { state: result === 'saved' || result === 'silent' ? result : 'expired' }
-  }
+  const result = receipt(dir)
+  if (result === 'saved' || result === 'silent' || result === 'expired') return { state: result }
   if (existsSync(join(dir, 'ready'))) {
-    // Only legacy uploads need the page to supply the subject.
-    if (existsSync(join(dir, 'subject.json'))) return { state: 'waiting' }
+    const file = join(dir, 'subject.json')
+    if (existsSync(file)) {
+      const { scope } = JSON.parse(await readFile(file, 'utf8'))
+      if (scope === 'live' || scope === 'isolated') return { state: 'waiting' }
+    }
     return { state: 'ready', text: await readFile(join(dir, 'ready'), 'utf8') }
   }
   if (existsSync(join(dir, 'failed'))) return { state: 'failed' }
@@ -103,10 +113,12 @@ async function upload(req: IncomingMessage, dir: string) {
       } catch {
         return 400
       }
-      await writeFile(join(temp, 'subject.json'), JSON.stringify(req.headers['x-voice-scope'] === 'isolated' ? { ...parsed, scope: 'isolated' } : parsed), { mode: 0o600 })
+      const scope = req.headers['x-voice-scope']
+      if (scope !== undefined && scope !== 'live' && scope !== 'isolated') return 400
+      await writeFile(join(temp, 'subject.json'), JSON.stringify({ ...parsed, scope }), { mode: 0o600 })
     }
     for (let attempt = 0; ; attempt++) {
-      if (existsSync(dir + '.closed')) return
+      if (receipt(dir)) return
       try {
         await rename(temp, dir)
         break
@@ -122,7 +134,7 @@ async function upload(req: IncomingMessage, dir: string) {
         }
       }
     }
-    if (existsSync(dir + '.closed')) await rm(dir, { recursive: true, force: true })
+    if (receipt(dir)) await rm(dir, { recursive: true, force: true })
   } finally {
     await rm(temp, { recursive: true, force: true })
   }
@@ -143,8 +155,7 @@ export async function voiceFeedback(root: string, route: string, req: IncomingMe
   try {
     if (action === 'cancel' || action === 'ack') {
       // Keep a receipt without audio or text so a delayed POST cannot resurrect audio.
-      await writeFile(dir + '.closed', '', { mode: 0o600 })
-      await rm(dir, { recursive: true, force: true })
+      await closeJob(dir, 'expired')
       return ok(res, { state: 'expired' }, { headers })
     }
     const prior = await state(dir)

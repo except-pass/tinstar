@@ -2,11 +2,12 @@ import { VoiceQueue } from './voiceQueue'
 import { apiFetch } from '../../apiClient'
 import { TINSNIPS_API_BASE } from '../../shared/tinsnipsApi'
 import {
-  applyFeedback, automaticTranscript, emptyFeedback, feedbackRequest, feedbackState,
+  applyFeedback, automaticTranscript, emptyFeedback, feedbackRequest, feedbackState, feedbackSubject,
   type FeedbackChange, type FeedbackEvent, type FeedbackState, type FeedbackSubject,
 } from '../../shared/snipFeedback'
 import { newOperationId } from './operationId'
 
+export const feedbackTextLimit = 100_000
 const maxBytes = 1_000_000
 const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length
 type Pending = { subject: FeedbackSubject; event?: FeedbackEvent; at: number; storageId: string; onSaved?: () => void }
@@ -20,11 +21,7 @@ export class FeedbackQueue {
     },
     collect: (job, saved) => {
       const event = automaticTranscript(job.id, job.draft!)
-      // Edits made before the upgrade already have a draft revision.
-      if (job.draftRevision) {
-        event.payload.state = 'confirmed'
-        event.payload.revision = job.draftRevision
-      }
+      if (job.draftRevision) event.payload.revision = job.draftRevision
       this.add(job.subject, event, saved)
     },
   })
@@ -89,6 +86,27 @@ export class FeedbackQueue {
       window.clearTimeout(this.timer)
       window.removeEventListener('online', this.flush)
     }
+  }
+
+  watchInbox = () => {
+    const load = async () => {
+      try {
+        const response = await apiFetch(TINSNIPS_API_BASE + '/transcripts?scope=' + this.scope, {
+          headers: { 'X-Tinstar-UI': '1' }, cache: 'no-store',
+        })
+        if (!response.ok) return
+        for (const row of (await response.json()).data) {
+          const subject = feedbackSubject.parse(row.subject)
+          const key = JSON.stringify(subject)
+          this.voice.subjects.set(key, subject)
+          this.remember(key, feedbackState.parse(row.state))
+        }
+        this.notify()
+      } catch { /* Offline. Keep local drafts available. */ }
+    }
+    void load()
+    window.addEventListener('online', load)
+    return () => window.removeEventListener('online', load)
   }
 
   watch(subject: FeedbackSubject, notify: () => void) {
@@ -159,10 +177,13 @@ export class FeedbackQueue {
     if (!response.ok) throw new Error(response.statusText)
     const state = feedbackState.parse((await response.json()).data)
     const key = JSON.stringify(subject)
-    // A mount read can finish after a newer write.
-    if (state.seq >= (this.saved.get(key)?.seq ?? 0)) this.saved.set(key, state)
+    this.remember(key, state)
     this.failed.delete(key)
     this.notify()
+  }
+
+  private remember(key: string, state: FeedbackState) {
+    if (state.seq >= (this.saved.get(key)?.seq ?? 0)) this.saved.set(key, state)
   }
 
   private fits(subject: FeedbackSubject, events: FeedbackEvent[]) {
@@ -198,13 +219,16 @@ export class FeedbackQueue {
       (previous.event.kind === 'transcript' && previous.event.payload.job_id === change.payload.job_id))
     const draft = sameField ? previous : undefined
     const id = newOperationId()
-    const event: FeedbackEvent = change.kind === 'transcript' && change.payload.state === 'automatic'
+    const event: FeedbackEvent = change.kind === 'transcript' && change.payload.state === 'automatic' && change.payload.revision === undefined
       ? automaticTranscript(change.payload.job_id, change.payload.text) : { ...change, event_id: id }
     if (event.kind === 'text' && draft?.event?.kind === 'text') {
       const edit = draft.event.payload.edit
       event.payload = { text: event.payload.text, edit: {
         id: edit?.id ?? draft.event.event_id, revision: (edit?.revision ?? 0) + 1,
       } }
+    }
+    if (change.kind === 'text' && (change.payload.text.length > feedbackTextLimit || !this.fits(subject, [event]))) {
+      return this.tooLarge(subject)
     }
     if (rejected && draft === rejected) this.rejected.delete(key)
     if (!this.rejected.has(key)) this.oversized.delete(key)

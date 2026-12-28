@@ -91,7 +91,7 @@ it('saves the complete recording on the original version after acceptance withou
   const upload = (json: string, audio: string, length = Buffer.byteLength(json)) => fetch(base + route, {
     method: 'POST', body: json + audio, headers: {
       'Tailscale-User-Login': 'demo', 'X-Tinstar-UI': '1', 'X-Forwarded-For': phone,
-      'X-Voice-Subject-Bytes': String(length),
+      'X-Voice-Subject-Bytes': String(length), 'X-Voice-Scope': 'live',
     },
   })
   for (const invalid of ['{', '{"type":"snip"}', '{"type":"other"}']) {
@@ -108,7 +108,7 @@ it('saves the complete recording on the original version after acceptance withou
   const file = join(dir, 'subject.json')
   expect((await upload(JSON.stringify(subject), 'recording')).ok).toBe(true)
   expect((await stat(file)).mode & 0o777).toBe(0o600)
-  expect(JSON.parse(await readFile(file, 'utf8'))).toEqual(subject)
+  expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ ...subject, scope: 'live' })
   await upload(JSON.stringify({ ...subject, type: 'summary' }), 'other')
   expect(await readFile(join(dir, 'audio'), 'utf8')).toBe('recording')
   const selection = await select(phone, card.card_key)
@@ -151,7 +151,8 @@ it.each(['page first', 'server first', 'confirmed', 'deleted', 'silence'])('reco
   const dir = join(root, 'tinsnips-voice', 'jobs', id)
   await mkdir(dir, { recursive: true })
   await writeFile(join(dir, 'ready'), mode === 'silence' ? '  ' : 'Example')
-  await writeFile(join(dir, 'subject.json'), JSON.stringify(subject))
+  await writeFile(join(dir, 'subject.json'), JSON.stringify({ ...subject, scope: 'live' }))
+  await writeFile(dir + '.closed', '')
   const automatic = automaticTranscript(id, 'Example')
   if (mode === 'page first') saveFeedback(live.db, subject, [automatic])
   if (mode === 'confirmed' || mode === 'deleted') saveFeedback(live.db, subject, [{
@@ -166,4 +167,47 @@ it.each(['page first', 'server first', 'confirmed', 'deleted', 'silence'])('reco
   expect(existsSync(dir)).toBe(false)
   expect(live.db.prepare('SELECT seq FROM snip_feedback_events').all()).toHaveLength(mode === 'silence' ? 0 : 1)
   expect(state.transcript?.text).toBe(mode === 'silence' ? undefined : mode === 'deleted' ? '' : mode === 'confirmed' ? 'Edited' : 'Example')
+})
+
+it('leaves an unscoped result for the original browser and ignores empty receipts', async () => {
+  const { root, live, call } = await setup()
+  const id = Date.now() + '-' + crypto.randomUUID()
+  const dir = join(root, 'tinsnips-voice', 'jobs', id)
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(root, 'tinsnips-voice', 'installed'), '')
+  await writeFile(dir + '.closed', '')
+  const subject = { type: 'summary', version: {
+    card_key: 'demo', review_cycle_id: 'cycle', result_version: 'one', packet_version: null, text: 'Shown', clip_sha256: null,
+  } }
+  await writeFile(join(dir, 'subject.json'), JSON.stringify(subject))
+  await writeFile(join(dir, 'ready'), 'Example')
+  await collectRecordings(root, { live: live.db, isolated: live.db })
+  expect((await call(phone, 'voice/' + id)).data).toEqual({ state: 'ready', text: 'Example' })
+  expect((await call(phone, 'transcripts?scope=live')).data).toEqual([])
+})
+
+it('keeps the latest remaining job in the scoped seven-day inbox through deletion, cancellation and undo', async () => {
+  const { live, call, base } = await setup()
+  const subject = { type: 'summary', version: {
+    card_key: 'demo', review_cycle_id: 'cycle', result_version: 'one', packet_version: null, text: 'Shown', clip_sha256: null,
+  } } as const
+  const first = automaticTranscript('first', 'Original')
+  const second = automaticTranscript('second', 'Next')
+  const edit = (job_id: string, text: string, revision: number, state: 'deleted' | 'automatic' | 'confirmed') =>
+    saveFeedback(live.db, subject, [{ kind: 'transcript', event_id: crypto.randomUUID(),
+      payload: { job_id, text, revision, state, model: voiceModel } }])
+  saveFeedback(live.db, subject, [first])
+  expect(edit('first', 'Original', 1, 'automatic').transcript?.state).toBe('automatic')
+  expect(edit('first', 'Correction', 2, 'automatic').transcript?.state).toBe('confirmed')
+  expect(edit('first', 'Original', 3, 'confirmed').transcript?.state).toBe('automatic')
+  expect(edit('cancel', '', 1, 'deleted').transcript?.job_id).toBe('first')
+  expect(saveFeedback(live.db, subject, [automaticTranscript('cancel', 'Late')]).transcript?.job_id).toBe('first')
+  saveFeedback(live.db, subject, [second])
+  expect(edit('second', '', 1, 'deleted').transcript?.job_id).toBe('first')
+  const inbox = async () => (await call(phone, 'transcripts?scope=live')).data
+  expect(await inbox()).toMatchObject([{ subject, state: { transcript: { job_id: 'first', state: 'automatic' } } }])
+  expect((await call(phone, 'transcripts?scope=isolated')).data).toEqual([])
+  expect((await fetch(base + 'transcripts', { headers: { 'X-Tinstar-UI': '1' } })).ok).toBe(false)
+  live.db.prepare('UPDATE snip_feedback_events SET at=?').run(new Date(Date.now() - 8 * voiceDay).toISOString())
+  expect(await inbox()).toEqual([])
 })

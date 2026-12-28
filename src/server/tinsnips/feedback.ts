@@ -49,14 +49,19 @@ export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events:
       }
       if (event.kind === 'transcript') {
         const { state, text, job_id, revision } = event.payload
-        if (state === 'automatic' && !text.trim()) continue
-        const newer = db.prepare(`SELECT 1 FROM snip_feedback_events WHERE feedback_id=? AND kind='transcript'
-          AND json_extract(payload,'$.job_id')=? AND (? = 'automatic' OR
-            (json_extract(payload,'$.state') <> 'automatic' AND COALESCE(json_extract(payload,'$.revision'),0)>=?)) LIMIT 1`)
-          .get(feedbackId, job_id, state, revision ?? 0)
-        if (newer) continue
-        append(state === 'automatic' ? 'voice:' + job_id : event.event_id, event.kind,
-          state === 'deleted' || !text.trim() ? { ...event.payload, state: 'deleted', text: '' } : event.payload)
+        const original = state === 'automatic' && revision === undefined
+        if (original && !text.trim()) continue
+        const prior = db.prepare(`SELECT json_extract(payload,'$.state') AS state,
+          json_extract(payload,'$.revision') AS revision,
+          FIRST_VALUE(json_extract(payload,'$.text')) OVER (ORDER BY seq) AS initial,
+          FIRST_VALUE(json_extract(payload,'$.state')) OVER (ORDER BY seq) AS initial_state
+          FROM snip_feedback_events WHERE feedback_id=? AND kind='transcript'
+          AND json_extract(payload,'$.job_id')=? ORDER BY seq DESC LIMIT 1`).get(feedbackId, job_id)
+        if (prior && (original || prior.state === 'deleted' || Number(prior.revision ?? -1) >= (revision ?? 0))) continue
+        const provenance = prior?.initial_state === 'automatic' ? (prior.initial === text ? 'automatic' : 'confirmed') : state
+        append(original ? 'voice:' + job_id : event.event_id, event.kind,
+          state === 'deleted' || !text.trim() ? { ...event.payload, state: 'deleted', text: '' } :
+            { ...event.payload, state: provenance })
         continue
       }
       if (event.kind !== 'remake') {
@@ -83,7 +88,7 @@ export function saveFeedback(db: DatabaseSync, subject: FeedbackSubject, events:
 function readFeedback(db: DatabaseSync, feedbackId: string) {
   const rows = db.prepare(`SELECT seq, kind, payload FROM snip_feedback_events WHERE seq IN (
     SELECT MAX(seq) FROM snip_feedback_events WHERE feedback_id = ?
-    AND kind IN ('rating','categories','text','transcript','remake') GROUP BY kind
+    AND kind IN ('rating','categories','text','transcript','remake') GROUP BY kind, CASE WHEN kind='transcript' THEN json_extract(payload,'$.job_id') END
   ) ORDER BY seq`).all(feedbackId)
   let state = emptyFeedback
   for (const row of rows) {
@@ -95,7 +100,23 @@ function readFeedback(db: DatabaseSync, feedbackId: string) {
       continue
     }
     const event = { kind: row.kind, payload: JSON.parse(String(row.payload)) } as FeedbackChange
-    state = applyFeedback({ ...state, seq: Number(row.seq) }, event)
+    state = { ...state, seq: Number(row.seq) }
+    if (event.kind === 'transcript') {
+      if (event.payload.state !== 'deleted' || !state.transcript) state = { ...state, transcript: event.payload }
+    } else state = applyFeedback(state, event)
   }
   return state
+}
+
+export function recentTranscripts(db: DatabaseSync) {
+  const since = new Date(Date.now() - 7 * 86400000).toISOString()
+  return db.prepare(`SELECT feedback_id, subject_type, subject, MAX(seq) AS latest
+    FROM snip_feedback_events JOIN snip_versions ON subject_id=id
+    WHERE seq IN (SELECT MAX(seq) FROM snip_feedback_events WHERE kind='transcript' AND at>=?
+      GROUP BY feedback_id, json_extract(payload,'$.job_id'))
+    AND json_extract(payload,'$.state') <> 'deleted'
+    GROUP BY feedback_id ORDER BY latest DESC`).all(since).map(row => ({
+      subject: { ...JSON.parse(String(row.subject)), type: row.subject_type },
+      state: readFeedback(db, String(row.feedback_id)),
+    }))
 }

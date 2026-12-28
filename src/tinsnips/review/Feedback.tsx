@@ -3,7 +3,7 @@ import { TINSNIPS_API_BASE } from '../../shared/tinsnipsApi'
 import { VoiceFeedback } from './VoiceFeedback'
 import { createContext, useContext, useEffect, useReducer, useState } from 'react'
 import { feedbackCategories, type FeedbackSubject } from '../../shared/snipFeedback'
-import type { FeedbackQueue } from './feedbackQueue'
+import { feedbackTextLimit, type FeedbackQueue } from './feedbackQueue'
 import { Icon } from './icons'
 import type { CardDetail, TopicCard } from './types'
 
@@ -72,11 +72,9 @@ function Rating({ queue, subject }: { queue: FeedbackQueue; subject: FeedbackSub
         </div>
         <label>
           <strong>Additional feedback</strong><small>Optional</small>
-          <textarea rows={2} placeholder="What should we have done differently?" value={text}
+          <textarea maxLength={feedbackTextLimit} rows={2} placeholder="What should we have done differently?" value={text}
             onChange={event => queue.add(snapshot, { kind: 'text', payload: { text: event.target.value } })}
             onBlur={queue.flush} />
-          {status === 'Feedback too large' && !queue.oversizedTranscript(snapshot) &&
-            <small role="alert">Shorten the feedback to send it.</small>}
         </label>
         <VoiceFeedback onRecording={setRecording} subject={snapshot} queue={queue} />
         <div className="voice-actions">

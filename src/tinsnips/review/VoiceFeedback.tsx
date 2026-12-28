@@ -92,7 +92,7 @@ function Pending({ queue, job }: { queue: FeedbackQueue; job: VoiceJob }) {
   const silent = job.draft !== undefined && !job.draft.trim()
   function discard() {
     // The server may already have committed a result since our last poll.
-    if (!silent && !job.failed) queue.add(job.subject, { kind: 'transcript', payload: {
+    if (!silent) queue.add(job.subject, { kind: 'transcript', payload: {
       job_id: job.id, model: voiceModel, text: '', state: 'deleted', revision: Date.now(),
     } })
     queue.voice.cancel(job)
@@ -145,6 +145,7 @@ export function VoiceFeedback({ queue, subject, onRecording }: Props) {
 export function VoiceInbox({ queue }: { queue: FeedbackQueue }) {
   const { voice } = queue
   useSyncExternalStore(voice.subscribe, voice.snapshot)
+  useEffect(queue.watchInbox, [queue])
   const jobs = voice.jobs.filter(pending)
   const subjects = [...voice.subjects.values()].filter(subject => {
     const transcript = queue.view(subject).transcript

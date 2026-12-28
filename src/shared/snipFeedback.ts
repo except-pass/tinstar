@@ -76,9 +76,10 @@ export function applyFeedback(state: FeedbackState, event: FeedbackChange): Feed
     case 'categories': return { ...state, ids: event.payload.ids }
     case 'text': return { ...state, text: event.payload.text }
     case 'transcript':
+      if (event.payload.state === 'deleted' && state.transcript?.job_id !== event.payload.job_id) return state
       if (state.transcript?.job_id === event.payload.job_id &&
-          (event.payload.state === 'automatic' || (state.transcript.state !== 'automatic' &&
-            (state.transcript.revision ?? 0) >= (event.payload.revision ?? 0)))) return state
+          (state.transcript.state === 'deleted' || (event.payload.state === 'automatic' && event.payload.revision === undefined) ||
+            (state.transcript.revision ?? -1) >= (event.payload.revision ?? 0))) return state
       return { ...state, transcript: event.payload }
   }
 }

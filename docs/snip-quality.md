@@ -18,7 +18,7 @@ WHERE e.kind = 'remake' AND json_extract(e.payload, '$.state') = 'requested'
 ORDER BY e.seq;
 ```
 
-For that feedback ID, take the last event of each of the kinds `categories`, `text` and `transcript` at or before the cutoff sequence. Include automatic and confirmed transcripts. A deleted transcript contributes no text. The subject contains the displayed version, including the card, cycle, packet revision and clip identity. Use the original inputs for that revision with the approved writing instructions. Report a failure if the original inputs cannot be recovered.
+For that feedback ID, use only events at or before the cutoff sequence. Take the last categories and typed text. Take the last transcript event per job, discard deleted jobs and include the most recent remaining automatic or confirmed transcript. The subject contains the displayed version, including the card, cycle, packet revision and clip identity. Use the original inputs for that revision with the approved writing instructions. Report a failure if the original inputs cannot be recovered.
 
 Send an authenticated `POST /api/tinsnips/place` with the same `card_key`, `place` set to `individual` or `bulk`, `remake_request_id` and the complete new review text in `line`. For a video, first stage the finished MP4 as `prepared-clips/<request_id>.mp4` under the config root and include `remake_clip: true`. A written result needs no file. To report failure, supply a short reader-facing `remake_failure` instead of the result. The first completion wins. For the [writer record](features/snip-corpus.md#writer-workflow), use the successful response’s `new_subject_id` as the attempt’s `version`. If reconstructing the displayed hash, use `remake:<request_id>` as `payload.resultVersion`.
 

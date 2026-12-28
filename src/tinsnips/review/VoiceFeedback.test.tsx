@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
-import { saveFeedback } from '../../server/tinsnips/feedback'
+import { recentTranscripts, saveFeedback } from '../../server/tinsnips/feedback'
 import { TinsnipsStore } from '../../server/tinsnips/store'
-import { emptyFeedback, feedbackRequest, type FeedbackSubject } from '../../shared/snipFeedback'
+import { automaticTranscript, emptyFeedback, feedbackRequest, type FeedbackSubject } from '../../shared/snipFeedback'
 import { voiceDay, voiceModel } from '../../shared/snipVoice'
 import { FeedbackQueue } from './feedbackQueue'
 import { VoiceFeedback, VoiceInbox } from './VoiceFeedback'
@@ -265,4 +265,38 @@ it('replays a correction after an offline reload even when the original browser 
     expect(next.view(first).transcript).toMatchObject({ text: 'Revised', state: 'confirmed' })
     expect(server.db.prepare('SELECT seq FROM snip_feedback_events').all()).toHaveLength(2)
   } finally { finish(); server.close() }
+})
+
+it('restores a saved transcript without local jobs and keeps it during another cancellation', async () => {
+  const server = new TinsnipsStore(':memory:')
+  saveFeedback(server.db, first, [automaticTranscript('original', 'Original')])
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url.endsWith('/transcripts?scope=isolated')) return Response.json({ data: recentTranscripts(server.db) })
+    throw new Error('Offline')
+  })
+  const queue = new FeedbackQueue(true)
+  try {
+    render(<VoiceInbox queue={queue} />)
+    const field = await screen.findByLabelText('Transcript')
+    act(() => queue.add(first, { kind: 'transcript', payload: {
+      job_id: 'other', text: '', state: 'deleted', model: voiceModel, revision: 1,
+    } }))
+    await waitFor(() => expect(queue.view(first).status).toBe('Error'))
+    expect(field).toHaveValue('Original')
+  } finally { server.close() }
+})
+
+it.each([59999, 60000])('starts a %i byte upload before storage completes', size => {
+  const queue = new FeedbackQueue(true)
+  const fetch = vi.fn((_url: string, _init: RequestInit) => new Promise<Response>(() => {}))
+  vi.stubGlobal('fetch', fetch)
+  const stop = queue.voice.start('isolated', { ...memory(), change: () => new Promise<VoiceJob | undefined>(() => {}) })
+  try {
+    const bytes = size - new Blob([JSON.stringify(first)]).size
+    queue.voice.record(first, new Blob([new Uint8Array(bytes)]), Date.now())
+    const init = fetch.mock.calls.at(-1)![1]
+    expect((init.body as Blob).size).toBe(size)
+    expect(init.keepalive).toBe(size < 60000)
+    expect(new Headers(init.headers).get('X-Voice-Scope')).toBe('isolated')
+  } finally { stop() }
 })

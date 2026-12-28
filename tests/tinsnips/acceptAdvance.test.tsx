@@ -1068,7 +1068,7 @@ describe('accept and immediate advance', () => {
   })
 })
 
-it('saves spoken feedback on the original version after immediate acceptance and page close', async () => {
+it('saves spoken feedback on the original version after immediate acceptance and React unmount', async () => {
   const { liveApi } = await import('../../src/server/tinsnips/__tests__/liveApi')
   const { mkdir, writeFile, readdir } = await import('node:fs/promises')
   const { existsSync } = await import('node:fs')
@@ -1116,7 +1116,7 @@ it('saves spoken feedback on the original version after immediate acceptance and
     expect(client.approveCalls[0]?.items[0]?.id).toBe(a.row.id)
     await act(async () => client.approveCalls[0]!.resolve([receipt(a.row.id, 'accepted')]))
     page.unmount()
-    // Finish the upload already in flight, then simulate the speech worker.
+    // Node continues the upload after React unmounts. Then simulate the speech worker.
     const id = await waitFor(async () => {
       const job = (await readdir(jobs)).find(name => /^\d/.test(name))
       if (!job || !existsSync(join(jobs, job, 'audio'))) throw new Error('Waiting for upload')

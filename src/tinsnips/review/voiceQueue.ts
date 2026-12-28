@@ -63,7 +63,7 @@ async function request(path: string, job?: VoiceJob, signal = AbortSignal.timeou
   const response = await apiFetch(TINSNIPS_API_BASE + '/voice' + path, {
     method: body || job?.action ? 'POST' : 'GET', body,
     mode: 'same-origin', redirect: 'error', cache: 'no-store',
-    headers, signal,
+    headers, signal, keepalive: !!body && body.size < 60000,
   })
   if (response.status === 413) return { state: 'rejected' }
   if (!response.ok) throw new Error('Speech unavailable')
@@ -87,7 +87,7 @@ export class VoiceQueue {
 
   private unsaved = new WeakMap<VoiceJob, Pick<VoiceJob, 'id' | 'revision'> | undefined>()
   private busy = new Map<string, AbortController>()
-  private uploading = false
+  private uploading = 0
   private listeners = new Set<() => void>()
   private revision = 0
 
@@ -175,7 +175,8 @@ export class VoiceQueue {
 
   record(subject: FeedbackSubject, audio: Blob, started: number) {
     const job = { subject, id: started + '-' + crypto.randomUUID(), audio }
-    void this.change(undefined, job).then(this.tick)
+    void this.change(undefined, job)
+    void this.sync(job)
   }
 
   cancel(job: VoiceJob) {
@@ -217,7 +218,7 @@ export class VoiceQueue {
     const controller = new AbortController()
     const timer = window.setTimeout(() => controller.abort(), 60000)
     this.busy.set(job.id, controller)
-    if (job.audio) this.uploading = true
+    if (job.audio) this.uploading++
     try {
       // Do not send a superseded action from another tab.
       if (job.action && !await this.change(job, job)) return
@@ -241,7 +242,7 @@ export class VoiceQueue {
     } catch { /* Busy or offline. Retry with the same ID and body. */ }
     finally {
       window.clearTimeout(timer)
-      if (job.audio) this.uploading = false
+      if (job.audio) this.uploading--
       this.busy.delete(job.id)
       if (this.jobs.some(item => item.id === job.id && item !== job && (item.action === 'cancel' || (job.action !== 'ack' && item.action === 'ack')))) this.tick()
     }
