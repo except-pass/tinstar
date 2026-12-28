@@ -258,6 +258,9 @@ with up to 4 workflow discovery reads and 8 selected runs. It records the
 result, commit, branch, trigger and
 jobs, compares reruns with the first attempt when available, and reads up to
 4 job log excerpts. A green run supports only what it checked on that commit.
+If an older `gh` rejects the `attempt` field, Inspector retries without it
+and looks for the attempt number in GitHub API results. If the number remains
+unknown, the run cannot establish a first-attempt pass.
 
 Linked Jira card reads prioritize follow-up and moved-to cards (newest statement
 first) and native Jira links before criterion-named and other cards (up to 6
@@ -267,11 +270,16 @@ for the repair and verify it. An unread follow-up needs to be opened.
 A reported fix or unclear status needs independent proof. A tracked fault
 still blocks acceptance and does not override a separate defect or owner hold.
 
-Configure a trusted MCP executable with
-`--mcp-tool` or `TINSTAR_INSPECTOR_MCP_TOOL` to fetch missing linked cards and complete
-partial or missing contracts in the export or sibling `cards/` cache. When a contract is
-present, the reviewer receives its full text up to 40,000 characters (with a
-notice when shortened).
+TinSnips can read linked cards outside the review queue. The CLI checks the
+export and sibling `cards/` cache first. Configure a trusted MCP executable
+with `--mcp-tool` or `TINSTAR_INSPECTOR_MCP_TOOL` for CLI cache misses.
+When the card ID is unknown, both readers search history for the exact Jira
+key. Missing or refused cards remain unavailable.
+
+Linked reads use only card details and comments. The CLI also uses the MCP
+tool to complete partial or missing contracts for the cards under review.
+The reviewer receives up to 40,000 characters of each contract, with a
+notice when shortened.
 
 To read pictures and text attachments, pass `--server <url>` or set
 `TINSTAR_INSPECTOR_SERVER`. Use a trusted Tin Star server. The CLI sends
