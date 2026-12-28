@@ -170,6 +170,7 @@ export class SnapshotKeeper {
             verdict_currency: verdict ? 'stale' : 'missing',
             verdict_at: verdict?.logged_at ?? null,
             result_version: rv,
+            owner_note: null,
             snip_version: undefined,
             snip_state: null,
             has_clip: false,

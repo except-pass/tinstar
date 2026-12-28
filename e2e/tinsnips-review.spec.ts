@@ -10,6 +10,7 @@ test('opens all twelve individual reviews while a picture is pending and after i
     ...fixture.queue.cards[0]!,
     card_key: `DEMO-${i + 1}`,
     card_title: `Review sample layout ${i + 1}`,
+    owner_note: { asked_for: 'Show the sample layout.', got: 'All sample tiles fit.', question: 'Accept this?', more: 'Checked on a phone.' },
     poster_url: i === 0 ? '/api/tinsnips/media/slow-picture' : null,
   }))
   const queue = {
@@ -19,6 +20,8 @@ test('opens all twelve individual reviews while a picture is pending and after i
   }
   let release!: () => void
   const picture = new Promise<void>(resolve => { release = resolve })
+  let finishDetail!: () => void
+  const firstDetail = new Promise<void>(resolve => { finishDetail = resolve })
   const reads: number[] = []
   let waited = false
   await page.route('**/api/**', async route => {
@@ -36,6 +39,7 @@ test('opens all twelve individual reviews while a picture is pending and after i
     }
     const row = cards.find(card => path.endsWith('/card/' + card.card_key))
     if (!row) return route.fulfill({ status: 404 })
+    if (row === cards[0]) await firstDetail
     const detail = structuredClone(fixture.cards[0]!)
     detail.packet.card_key = row.card_key
     detail.packet.card_title = row.card_title
@@ -51,6 +55,11 @@ test('opens all twelve individual reviews while a picture is pending and after i
     await requested
     for (const [index, card] of cards.entries()) {
       await rows.nth(index).click()
+      if (index === 0) {
+        await expect(page.getByText('All sample tiles fit.')).toBeVisible()
+        await expect(page.getByRole('button', { name: 'Accept card' })).toHaveCount(0)
+        finishDetail()
+      }
       const dialog = page.getByRole('dialog', { name: card.card_title, exact: true })
       await expect(dialog).toBeVisible()
       await dialog.getByRole('button', { name: 'Close', exact: true }).click()
@@ -70,6 +79,7 @@ test('opens all twelve individual reviews while a picture is pending and after i
     await page.reload({ waitUntil: 'domcontentloaded' })
     await expect(page.getByText('Nothing to accept right now')).toBeVisible()
   } finally {
+    finishDetail()
     release()
     await server.close()
   }
