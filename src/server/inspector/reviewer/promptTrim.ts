@@ -73,7 +73,7 @@ export function trimCommentsForPrompt(
   let handInCutoff = -Infinity
   if (shortReading) {
     const handIn = submission?.captured_at ?? options.submittedAt ?? packet.submitted_at
-      ?? ordered.findLast(c => isReviewSubmission(c.body ?? ''))?.created_at
+      ?? [...ordered].reverse().find(c => isReviewSubmission(c.body ?? ''))?.created_at
     const at = Date.parse(handIn ?? '')
     if (Number.isFinite(at)) handInCutoff = at
     for (const comment of ordered) {
