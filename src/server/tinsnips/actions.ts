@@ -525,7 +525,7 @@ export class Actions {
     }
     const entry = await this.resolveLiveTopicEntry(scope, target, raw, hold, verdict, skip)
     if (!entry) {
-      if (this.snipBatchBlocked(scope, frozen.card_key, raw.review_cycle_id, rv)) {
+      if (this.snipBatchBlocked(scope, frozen.card_key, raw.review_cycle_id)) {
         this.logRefusal('snip_requested', frozen.card_key)
         throw new Conflict(`${frozen.card_key}: A Snip was requested for this card.`)
       }
