@@ -45,7 +45,7 @@ async function readViews(path: string): Promise<SavedView[]> {
 
 interface Sources {
   authorizePulls?: (req: IncomingMessage) => Promise<boolean>
-  jiraWork?: { readonly accessRevision?: number; executiveReport?(refresh: boolean): Promise<ExecutiveReport> }
+  jiraWork?: { executiveReport(refresh: boolean): Promise<ExecutiveReport> }
 }
 
 export async function handleExecutiveViews(sources: Sources, req: IncomingMessage, res: ServerResponse, root = getConfigRoot()) {
@@ -66,7 +66,7 @@ export async function handleExecutiveViews(sources: Sources, req: IncomingMessag
   try { input = command.parse(JSON.parse(await readBody(req))) }
   catch { return fail(res, 'INVALID_PARAMS', 'Enter a name and select at least one initiative or epic.', opts) }
 
-  if (!sources.jiraWork?.executiveReport) return fail(res, 'CONFIG_UNAVAILABLE', 'Work project unavailable.', opts)
+  if (!sources.jiraWork) return fail(res, 'CONFIG_UNAVAILABLE', 'Work project unavailable.', opts)
   let source: ExecutiveReport
   try { source = await sources.jiraWork.executiveReport('refresh' in input && input.refresh) }
   catch { return fail(res, 'BACKEND_UNAVAILABLE', 'No verified report available.', opts) }

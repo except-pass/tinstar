@@ -11,7 +11,7 @@ import './executive.css'
 
 export type Depth = 'initiative' | 'epic' | 'task'
 export interface ExecutivePageProps {
-  report: ExecutiveReport & { brand?: { name: string; logoUrl?: string } }
+  report: ExecutiveReport
   scope: { depth: Depth; trend: boolean; name?: string }
   controls?: ReactNode
   catalog?: ViewCatalog

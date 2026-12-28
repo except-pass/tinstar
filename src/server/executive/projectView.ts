@@ -5,7 +5,7 @@ function summaryMetrics(metrics: ReportMetrics) {
   return { ...metrics, days: metrics.days.map(day => ({ date: day.date, count: day.taskIds.length, taskIds: [] })) }
 }
 
-export function projectView(source: ExecutiveReport & { brand?: { name: string; logoUrl?: string } }, scope: ViewScope, presenting: boolean): ViewResult {
+export function projectView(source: ExecutiveReport, scope: ViewScope, presenting: boolean): ViewResult {
   const { siteId, projectId, registryRevision, snapshotId, observedAt, asOf, stale } = source
   let unavailable = 0
   const initiatives = scope.groups.flatMap(({ id, epics }) => {
@@ -14,7 +14,6 @@ export function projectView(source: ExecutiveReport & { brand?: { name: string; 
     unavailable += epics === 'all' ? Number(!included.length) : epics.length - included.length
     if (!group || !included.length) return []
     const result = reportInitiative(group, included, asOf)
-    result.sentence = result.sentence.replace(/ in review\.$/, ' in the Review stage.')
     if (scope.depth !== 'task') {
       return [{ ...result, supportingIds: [], metrics: summaryMetrics(result.metrics), epicCount: included.length,
         epics: scope.depth === 'initiative' ? [] : included.map(epic => ({
