@@ -18,14 +18,21 @@ const attempt: Capture = {
 }
 
 it.each([
-  ['3 Critical Drive Tests failed', '3 Critical Drive Tests failed'],
+  ['123 main street', '[omitted]'],
+  ['42 5th Avenue', '[omitted]'],
+  ['123 MAIN ST', '[omitted]'],
+  ['32 west 21st RoAd', '[omitted]'],
+  ['42 willow Drive', '[omitted]'],
+  ['42 willow LANE', '[omitted]'],
+  ['3 more on the way', '3 more on the way'],
+  ['123 main st', '123 main st'],
   ['postgresql://svc:examplePassword@127.0.0.1:5432/app', 'postgresql://127.0.0.1:5432/app'],
   ['redis://:examplePassword@localhost:6379', 'redis://localhost:6379'],
   ['Git+SSH.v2-test://user:p%40ss:word@host.example/path', 'Git+SSH.v2-test://host.example/path'],
   ['https://user:examplePassword@host.example', 'https://host.example'],
   ['https://user:password@host.example/file?X-Amz-Signature=abc123', 'https://host.example/file'],
   ['postgresql://localhost:5432/app', 'postgresql://localhost:5432/app'],
-])('cleans address credentials in %s', (address, expected) => {
+])('cleans addresses and credentials in %s', (address, expected) => {
   const entry = sanitize({ ...attempt, payload: { ...attempt.payload, facts: { description: address } } })
   expect(entry.payload.facts).toEqual({ description: expected })
   expect(entry.omissions).toEqual(address === expected ? [] : ['/payload/facts/description'])
@@ -277,6 +284,22 @@ it('omits literal private phrases and addresses before storage and excludes the 
   const text = 'May we continue? may Quibble, éMay Quibble, May Quibble2.'
   await corpus.ingest({ ...attempt, id: 'sentence', payload: { ...attempt.payload, final: text, raw: 'May Quibble' } })
   expect(records(corpus)[1]!.payload).toMatchObject({ final: text, raw: '[omitted]' })
+})
+
+it('recognizes text-only replays after removing a private name from the list', async () => {
+  const { corpus } = await setup()
+  await mkdir(corpus.base)
+  const file = join(corpus.base, 'private-words.txt')
+  const input = { ...attempt, payload: { ...attempt.payload, final: 'Vexa Quibble' } }
+  await corpus.ingest(input)
+  await writeFile(file, 'Vexa Quibble')
+  await corpus.reclean()
+  const second = { ...input, id: 'second' }
+  const saved = await corpus.ingest(second)
+  await rm(file)
+  expect(await corpus.ingest(second)).toEqual(saved)
+  await corpus.ingest(input)
+  expect(records(corpus).map(row => row.payload.final)).toEqual(['[omitted]', '[omitted]'])
 })
 
 it('recleans shared text objects once and accepts an original replay without the old bytes', async () => {

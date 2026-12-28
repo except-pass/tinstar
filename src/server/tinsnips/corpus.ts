@@ -41,12 +41,13 @@ function privateWords(root = getConfigRoot()) {
   return phrases.length ? new RegExp('(?<![\\p{L}\\p{N}])(?:' + phrases.join('|') + ')(?![\\p{L}\\p{N}])', 'gu') : null
 }
 
-const address = /\b\d+(?:\s+\p{Lu}[\p{L}\p{M}'’-]*){1,3}\s+(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Court|Ct|Way|Place|Pl|Highway|Hwy|Parkway|Pkwy)\b/gu
+const streetName = /\b\d+(?:\s+(?:\p{L}[\p{L}\p{M}'’-]*|\d+(?:[Ss][Tt]|[Nn][Dd]|[Rr][Dd]|[Tt][Hh]))){1,3}\s+/u
+const address = new RegExp(streetName.source + /(?:street|avenue|road|boulevard|highway|parkway)\b/.source, 'giu')
+const capitalizedAddress = new RegExp(streetName.source + /(?:Drive|DRIVE|Lane|LANE|Court|COURT|Way|WAY|Place|PLACE|St|ST|Ave|AVE|Rd|RD|Blvd|BLVD|Dr|DR|Ln|LN|Ct|CT|Pl|PL|Hwy|HWY|Pkwy|PKWY)\b/.source, 'gu')
 
 function clean(value: string, words: RegExp | null | false) {
   if (words === false) return redact(value)
-  const text = redact(value).replace(address, (match, offset, source) =>
-    match.endsWith(' Drive') && /^\s+Tests? failed\b/.test(source.slice(offset + match.length)) ? match : '[omitted]')
+  const text = redact(value).replace(address, '[omitted]').replace(capitalizedAddress, '[omitted]')
   return words ? text.split('[omitted]').map(part => part.replace(words, '[omitted]')).join('[omitted]') : text
 }
 
@@ -271,16 +272,14 @@ export class Corpus {
     try {
       // A replay can reference an object retired by reclean.
       // Compare the pre-privacy form so a later list change cannot break replay.
-      const original = entry.omissions.length || entry.assets.length ? sha(canonical(this.prepare(input, false))) : null
-      if (original) {
-        const prior = db.prepare('SELECT records.hash FROM records JOIN replay USING(id) WHERE id=? AND replay.hash=?')
-          .get(entry.id, original)
-        if (prior) return { id: entry.id, hash: String(prior.hash) }
-      }
+      const original = sha(canonical(this.prepare(input, false)))
+      const prior = db.prepare('SELECT records.hash FROM records JOIN replay USING(id) WHERE id=? AND replay.hash=?')
+        .get(entry.id, original)
+      if (prior) return { id: entry.id, hash: String(prior.hash) }
       for (const a of entry.assets) await copyAsset(join(this.objects, a.hash), undefined, a.hash, { words })
       db.exec('BEGIN IMMEDIATE')
       const result = this.insert(db, entry)
-      if (original && original !== result.hash) db.prepare('INSERT OR IGNORE INTO replay VALUES (?,?)').run(entry.id, original)
+      if (original !== result.hash) db.prepare('INSERT OR IGNORE INTO replay VALUES (?,?)').run(entry.id, original)
       db.exec('COMMIT')
       return result
     } finally { db.close() }

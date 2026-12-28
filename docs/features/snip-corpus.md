@@ -23,9 +23,11 @@ The installation checks strings and structured fields for credentials and person
 
 ## Private phrases and street addresses
 
-Keep an optional UTF-8 file named `tinsnips/private-words.txt` under the configuration root on each installation that captures records. Keep it private and out of version control. Put one literal name or phrase per line, for example `Vexa Quibble`. Blank lines are ignored. Matching is case-sensitive and requires no adjacent letter or digit. List the full phrase when a first name is also an ordinary word. Capitalization alone never identifies a person.
+Keep an optional UTF-8 file named `tinsnips/private-words.txt` under the configuration root on each installation that captures records. Keep it private and out of version control. Put one literal name or phrase per line, for example `Vexa Quibble`. Blank lines are ignored. Matching is case-sensitive and requires no adjacent letter or digit. List the full phrase when a first name is also an ordinary word. Names outside the list can remain in records. A person must explicitly authorize each record before export. Our tools generate record IDs and parent IDs independently of the text, so phrase and address matching skips these identifiers.
 
-The service rereads the list without a restart. A missing file disables phrase matching. If the file cannot be read, pending captures stay in the private outbox and `lastFailure` reports the error. Restore access and the next sweep retries them. Even without a list, the cleaner removes a house number followed by one to three capitalized words and a street suffix such as `Lane` or `Rd`. Matches become `[omitted]` and the record is excluded from training exports.
+The service rereads the list without a restart. A missing file disables phrase matching. If the file cannot be read, pending captures stay in the private outbox and `lastFailure` reports the error. Restore access and the next sweep retries them. Store startup, placement, Accept and Skip continue while the recording worker waits for access.
+
+Even without a list, the cleaner removes a house number followed by one to three words or ordinals in any case and a street suffix. Street, avenue, road, boulevard, highway and parkway match in any case. Way, place, court, drive, lane and all supported abbreviations must be capitalized or uppercase. Matches become `[omitted]` and the record is excluded from training exports.
 
 After installing the cleaner or extending the list, preview and then apply it to existing records and their referenced text objects on the installation that stores them.
 
