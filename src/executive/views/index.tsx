@@ -13,6 +13,7 @@ interface Props {
   report: ExecutiveReport
   selection?: Selection
   unavailable?: number
+  refreshing?: boolean
   onScope(report: ExecutiveReport, scope: ViewScope, selection: Selection, unavailable: number): void
   onPresent(presenting: boolean): void
   onUnavailable?(message: string): void
@@ -25,7 +26,7 @@ function bookmark(id?: string) {
   return url
 }
 
-export function ViewControls({ report, selection, unavailable, onScope, onPresent, onUnavailable }: Props) {
+export function ViewControls({ report, selection, unavailable, refreshing, onScope, onPresent, onUnavailable }: Props) {
   const [local, setLocal] = useState<Selection>(() => ({ scope: presets(report)[0]! }))
   const current = selection ?? local
   const [views, setViews] = useState<SavedView[]>([])
@@ -133,12 +134,12 @@ export function ViewControls({ report, selection, unavailable, onScope, onPresen
         <SymbolIcon icon="print" size={16}/></button>
       <button onClick={exit}>Exit presentation</button>
     </> : <>
-      <button disabled={busy} onClick={edit}>Choose initiatives</button>
+      <button disabled={busy || refreshing} onClick={edit}>Choose initiatives</button>
       {savedId && <button onClick={async () => {
         try { await navigator.clipboard.writeText(bookmark(savedId).href); setNotice('Private link copied.') }
         catch { setNotice('Copy the private link from the address bar.') }
       }}>Copy private link</button>}
-      <button className="ev-primary" disabled={busy || !snapshot.initiatives.length} onClick={enter}>Present</button>
+      <button className="ev-primary" disabled={busy || refreshing || !snapshot.initiatives.length} onClick={enter}>Present</button>
     </>}
     <Summary report={snapshot} scope={current.scope}/>
     {catalog && <Editor report={{ initiatives: catalog }} current={current} views={views} cancel={() => setCatalog(undefined)}

@@ -37,7 +37,6 @@ export function ExecutiveRoute() {
         const result = await loadView(active?.selection, false, !!active, controller.signal)
         if (!controller.signal.aborted) {
           setActive(page(result, active?.selection))
-          setCatalog(undefined)
           setError('')
         }
       } catch (error) {
@@ -54,7 +53,7 @@ export function ExecutiveRoute() {
   }, [loading, active])
 
   async function inventory() {
-    try { setCatalog(await request<ViewCatalog>({ action: 'catalog' })) }
+    try { setError(''); setCatalog(await request<ViewCatalog>({ action: 'catalog' })) }
     catch (error) {
       if (error instanceof ViewError) unavailable(error.message)
       else setError('Could not load the initiative catalog.')
@@ -89,11 +88,11 @@ export function ExecutiveRoute() {
   </main>
 
   const { report, selection, unavailable: missing } = active
-  return <ExecutivePage report={report} scope={selection.scope} catalog={catalog}
+  return <ExecutivePage report={error ? { ...report, warnings: [...report.warnings, error] } : report} scope={selection.scope} catalog={catalog}
     presenting={presenting} onPrint={report.initiatives.length ? () => window.print() : undefined}
-    controls={<ViewControls report={report} selection={selection} unavailable={missing} onUnavailable={unavailable}
+    controls={<ViewControls refreshing={loading} report={report} selection={selection} unavailable={missing} onUnavailable={unavailable}
       onScope={(report, _scope, selection, unavailable) => setActive({ report, selection, unavailable })}
       onPresent={setPresenting} />}
-    onOpenInventory={inventory} onRegistryChange={report.ungrouped && catalog && !loading ? write : undefined}
+    onOpenInventory={() => { setCatalog(undefined); void inventory() }} onRegistryChange={report.ungrouped && catalog && !loading ? write : undefined}
     onRefresh={loading ? undefined : () => setLoading(true)} />
 }

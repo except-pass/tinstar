@@ -29,7 +29,7 @@ body:has(.ev-editor[open]) {overflow:hidden}
 .ev-editor small {margin-left:auto}
 .ev-editor button[aria-expanded] {color:#54667a;font-size:13px;white-space:nowrap}
 .ev-order {gap:2px}
-.ev-order button {color:#41596f;padding:3px;font-size:18px}
+.ev-order button {color:#41596f;font-size:18px;display:grid;place-items:center;width:24px;height:24px;padding:0}
 .ev-editor button:disabled {opacity:.4;cursor:default}
 .ev-foot {position:sticky;bottom:0;background:white;padding:14px 0}
 .ev-foot input {width:155px;min-width:0;flex:auto}
@@ -42,7 +42,6 @@ body:has(.ev-editor[open]) {overflow:hidden}
   .ev-line,.ev-actions {gap:5px}
   .ev-actions button,.ev-editor .ev-actions button {font-size:13px;padding:8px}
 }
-.ev-order button {display:grid;place-items:center;width:24px;height:24px;padding:0}
 .ev-actions>strong {overflow-wrap:anywhere}
 .executive[data-presenting=true] .ex-wrap {width:min(1510px,96%)}
 .executive[data-presenting=true] header .ex-wrap {height:48px}
@@ -71,18 +70,20 @@ body:has(.ev-editor[open]) {overflow:hidden}
   .ev-actions {justify-content:flex-start}
 }
 .ev-paper {display:none}
+@page executive-summary {size:A4 portrait;margin:12mm}
 @media print {
   body:has(.ev-paper),html:has(.ev-paper) {height:auto!important;overflow:visible!important;margin:0;background:white}
   body:has(.ev-paper)>:not(.ev-paper) {display:none!important}
-  .executive.ev-paper {display:block;height:auto;overflow:visible;background:white;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+  .executive.ev-paper {page:executive-summary;display:block;height:auto;overflow:visible;background:white;print-color-adjust:exact;-webkit-print-color-adjust:exact}
   .ev-paper h1 {font-size:20pt;margin:0}
   .ev-paper>p {font-size:11pt;margin:6px 0 16px}
   .ev-paper .ex-card {break-inside:avoid;margin-bottom:12px;box-shadow:none}
   .ev-paper .ex-hero {display:grid;grid-template-columns:minmax(0,1fr) 215px;gap:10px 14px;padding:14px}
+  .ev-paper .ex-hero[data-chart=false] {grid-template-columns:minmax(0,1fr)}
   .ev-paper .ex-title {font-size:13pt}
   .ev-paper .ex-title svg {display:none}
   .ev-paper .ex-legend {display:flex;gap:6px}
-  .ev-paper .ex-legend button {padding:0 5px;border:0;font-size:8.5pt}
+  .ev-paper .ex-legend button {padding:0 2px;border:0;font-size:8.5pt}
   .ev-paper .ex-legend b {font-size:10pt}
   .ev-paper .ex-trend {align-self:center;border-top:none;border-left:1px solid #ffffff42;padding:0 0 0 12px}
   .ev-paper .ex-trend>div:first-child {font-size:9pt}
