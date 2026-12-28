@@ -318,7 +318,7 @@ describe('Part K2 server fixes', () => {
   it('R5: rejects topic approval when result_version, verdict_at, or review_cycle_id changed after selection', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: true, liveActions: true, owner_devices: ['demo-phone'], live_action_cards: ['DEMO-K203'] },
+      tinsnips: { intake: true, liveActions: true, owner_devices: ['demo-phone'] },
     })
     const packet = makePacket('DEMO-K203', 'Topic drift guard')
     const verdict = makeVerdict(packet)
@@ -460,7 +460,7 @@ describe('Part K2 server fixes', () => {
   it('R8 & R9 & R16: cold small queue warms up in priority order, keeps phase-2 identical to one-pass with hidden cards, and loads listMedia even when poster image exists', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: true, liveActions: true, owner_devices: ['demo-phone'], live_action_cards: ['DEMO-K210', 'DEMO-K211'] },
+      tinsnips: { intake: true, liveActions: true, owner_devices: ['demo-phone'] },
     })
     const store = new TinsnipsStore(join(dir, 'live.sqlite'))
     const packets: ReviewPacket[] = []
@@ -524,7 +524,7 @@ describe('Part K2 server fixes', () => {
     // R9: small queue (<= 5 cards) still emits early partial answer on slow reads, sorted by topic+liveAction first
     const smallDir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: true, liveActions: true, owner_devices: ['demo-phone'], live_action_cards: ['DEMO-S3'] },
+      tinsnips: { intake: true, liveActions: true, owner_devices: ['demo-phone'] },
     })
     const smallStore = new TinsnipsStore(join(smallDir, 'live.sqlite'))
     const sUnready = makePacket('DEMO-S1', 'Unready first on board')
@@ -534,7 +534,7 @@ describe('Part K2 server fixes', () => {
       [sIndiv, { card_kind: 'hard' }],
       [sTopicLive, { topic: 'Checkout' }],
     ] as const) {
-      const v = makeVerdict(pkt, extra)
+      const v = { ...makeVerdict(pkt, extra), ...(pkt === sTopicLive ? { placement: { place: 'bulk' } } : {}) }
       smallStore.completeIntakeResult({
         versionKey: intakeVersionKey(pkt),
         packet: pkt,

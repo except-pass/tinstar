@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import ffmpegStatic from 'ffmpeg-static'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../../shared/reviewPacket'
 import type { TinsnipsQueueAnswer } from '../../../shared/tinsnipsApi'
 import { loadTinsnipsConfigSync } from '../config'
@@ -300,10 +300,10 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
   })
 
   it('keeps intake off by default in config and supports stand-in command + token recording', async () => {
-    const dir = makeRoot({ tinsnips: { liveActions: true, live_action_cards: ['DEMO-301'] } })
+    const dir = makeRoot({ tinsnips: { liveActions: true } })
     expect(loadTinsnipsConfigSync(dir).intake).toBe(false)
 
-    const dirOn = makeRoot({ tinsnips: { intake: true, liveActions: true, live_action_cards: ['DEMO-301'] } })
+    const dirOn = makeRoot({ tinsnips: { intake: true, liveActions: true } })
     expect(loadTinsnipsConfigSync(dirOn).intake).toBe(true)
 
     const standInScript = join(dirOn, 'standin.mjs')
@@ -336,7 +336,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
   it('processes arrivals without released.json/topics.json, deduplicates, retries 3 times, handles mid-run edits & restarts, and gates bulk acceptance', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: true, liveActions: true, owner_devices: ['demo-phone'], live_action_cards: ['DEMO-301', 'DEMO-302', 'DEMO-303', 'DEMO-304'] },
+      tinsnips: { intake: true, liveActions: true, owner_devices: ['demo-phone'] },
     })
 
     const pkt1 = makePacket({ card_key: 'DEMO-301', review_cycle_id: 'rc-301-1', packet_version: 'pkt-301-1' })
@@ -477,6 +477,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     await apiRestarted.intake!.waitForIdle()
     expect(store2.intakeJob(crashVersionKey)?.state).toBe('completed')
 
+    vi.spyOn(store2, 'placedCardKeys').mockReturnValue([pkt1.card_key])
     // Live bulk acceptance works on intake-reviewed cards without released.json or topics.json!
     const q3 = (await invokeApi(apiRestarted, 'GET', '/api/tinsnips/queue?scope=live')).json.data as TinsnipsQueueAnswer
     const demo301 = q3.topics![0]!.cards.find(c => c.card_key === 'DEMO-301')!
@@ -805,7 +806,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     workerTest.stop()
     storeTest.close()
 
-    // Point 4b: normal live server skips hidden TEST CARD unless listed in live_action_cards
+    // Point 4b: normal live server skips hidden TEST CARD unless placed
     const dirLive = makeRoot()
     const hiddenPkt = makePacket({ card_key: 'HIDDEN-903', card_title: 'TEST CARD hidden' })
     const visiblePkt = makePacket({ card_key: 'VIS-904', card_title: 'Visible card' })
@@ -939,7 +940,6 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
         intake: true,
         liveActions: true,
         owner_devices: ['demo-phone'],
-        live_action_cards: ['DEMO-901', 'DEMO-902', 'DEMO-903', 'DEMO-904', 'DEMO-905'],
       },
     })
     const pktDecision = makePacket({ card_key: 'DEMO-901', card_title: 'Owner choice card' })
@@ -972,6 +972,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     expect(decisionRow.hold).toEqual({ kind: 'decision', text: 'Ship with banner?' })
 
     // Repair 9: prepareApproval single succeeds on hold.kind === 'decision'
+    vi.spyOn(store, 'placedCardKeys').mockReturnValue([pktDecision.card_key, pktSkip.card_key])
     const sel = await invokeApi(api, 'POST', '/api/tinsnips/selection', {
       scope: 'live',
       snapshot_id: q.snapshot_id,
@@ -1019,6 +1020,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     // Part H: Skip and Make Snip on reviewed cards cause 0 new model runs while only own state changes; foreign change triggers 1 new run
     const pktOwn = makePacket({ card_key: 'DEMO-903', card_title: 'Reviewed skipped card', review_cycle_id: 'rc-903', packet_version: 'pkt-903-1' })
     const pktSnip = makePacket({ card_key: 'DEMO-904', card_title: 'Reviewed snip card', review_cycle_id: 'rc-904', packet_version: 'pkt-904-1' })
+    vi.spyOn(store, 'placedCardKeys').mockReturnValue([pktOwn.card_key, pktSnip.card_key])
     source.replace([pktOwn, pktSnip])
     await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')
     await api.intake!.waitForIdle()
@@ -1052,6 +1054,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
     const sbRow = q.cards.find(c => c.card_key === 'DEMO-901')!
     const pktBack = makePacket({ card_key: 'DEMO-905', card_title: 'Send back card', review_cycle_id: 'rc-905', packet_version: 'pkt-905-1' })
     const vBack = makeVerdict(pktBack)
+    vi.spyOn(store, 'placedCardKeys').mockReturnValue([pktBack.card_key])
     source.replace([pktBack])
     store.saveVerdict('DEMO-905', vBack)
     const qBack = (await invokeApi(api, 'GET', '/api/tinsnips/queue?scope=live&wait=1')).json.data as TinsnipsQueueAnswer
@@ -1083,7 +1086,7 @@ describe('Pass 3 (AC-03) automatic intake, second look, bulk rule, and follow-up
   })
 
   it('repairs 13 & 14: samples multi-frame recordings with time_s, marks unsupported/unreadable files per criterion, and re-reviews changed versions after Make Snip', async () => {
-    const dir = makeRoot({ ask: { ownerLogins: ['owner@example.ts.net'] }, tinsnips: { intake: true, liveActions: true, live_action_cards: ['DEMO-390'] } })
+    const dir = makeRoot({ ask: { ownerLogins: ['owner@example.ts.net'] }, tinsnips: { intake: true, liveActions: true } })
     const ffmpeg = typeof ffmpegStatic === 'string' && ffmpegStatic.length > 0 ? ffmpegStatic : 'ffmpeg'
     const mp4Path = join(dir, 'flow.mp4')
     execFileSync(ffmpeg, [

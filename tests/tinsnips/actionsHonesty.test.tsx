@@ -399,6 +399,19 @@ describe('TinSnips action honesty', () => {
     expect(within(detail).getByText('Live actions are switched off.')).toBeInTheDocument()
   })
 
+  it.each(['queue', 'detail'])('hides decisions when the %s reports an unplaced card', async source => {
+    const queue = liveQueue()
+    for (const card of queue.cards) card.liveActionAllowed = source !== 'queue'
+    const client = new FakeClient(queue, detailsFromQueue(queue))
+    client.loadCardImpl = async id => ({ ...client.cardAnswer(id), liveActionsEnabled: source !== 'detail' })
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /Confirm sample cart footer spacing/ }))
+    const detail = await screen.findByRole('dialog', { name: 'Confirm sample cart footer spacing' })
+    expect(within(detail).queryByRole('button', { name: /^(Accept card|Skip|Send Back)$/ })).toBeNull()
+    expect(screen.queryByText('Live actions are switched off.')).toBeNull()
+  })
+
   it.each(['queue', 'card'])('shows the device refusal from the %s in place of the buttons', async source => {
     const notice = "You can look on this device, but not decide. This device is demo-computer. Decide on one of the owner's devices."
     const queue = liveQueue(source === 'queue' ? { liveActionsEnabled: false, liveActionsNotice: notice } : {})

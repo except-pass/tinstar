@@ -13,7 +13,7 @@ import { resultVersion } from '../queue'
 import { TinsnipsStore, intakeVersionKey } from '../store'
 
 const dirs: string[] = []
-function makeRoot(liveCardKeys: string[]) {
+function makeRoot() {
   const dir = mkdtempSync(join(tmpdir(), 'tinsnips-part-h2-'))
   dirs.push(dir)
   writeFileSync(join(dir, 'config.json'), JSON.stringify({
@@ -21,7 +21,6 @@ function makeRoot(liveCardKeys: string[]) {
     tinsnips: {
       intake: true,
       liveActions: true,
-      live_action_cards: liveCardKeys,
       owner_devices: ['demo-phone'],
     },
   }))
@@ -104,6 +103,7 @@ async function startServer(
 ) {
   const store = options.store ?? new TinsnipsStore(join(dir, 'live.sqlite'))
   const isoStore = options.isoStore ?? new TinsnipsStore(join(dir, 'isolated.sqlite'))
+  vi.spyOn(store, 'placedCardKeys').mockReturnValue(packets.map(packet => packet.card_key))
   const liveSource = new IsolatedSource(join(dir, 'live-src'), store, packets)
   liveSource.listMedia = async (_t, p) => [{
     media_id: 'm-log',
@@ -234,7 +234,7 @@ async function startServer(
 
 describe('Part H2 Make Snip persistence across foreign changes and recovery', () => {
   it('keeps card in Preparing during new review, carries request to new result version with 1 row & 1 clip job, and moves to Individual once ready', async () => {
-    const dir = makeRoot(['DEMO-940'])
+    const dir = makeRoot()
     const pkt = makeIntakePacket('DEMO-940', 'Card waiting for a clip')
     let nowMs = Date.parse('2026-12-27T08:00:00Z')
     let releaseReview2!: () => void
@@ -351,7 +351,7 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
   }, 20_000)
 
   it('survives a restart when foreign comment arrives after stop, then creates 1 clip for the new result', async () => {
-    const dir = makeRoot(['DEMO-941'])
+    const dir = makeRoot()
     const pkt = makeIntakePacket('DEMO-941', 'Restart persistence card')
     let nowMs = Date.parse('2026-12-27T08:00:00Z')
 
@@ -415,7 +415,7 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
 
   it('recovers already-stuck Make Snip requests at the next start and at the next look', async () => {
     // 1) Next start recovery with IntakeWorker
-    const dir1 = makeRoot(['DEMO-942'])
+    const dir1 = makeRoot()
     const store1 = new TinsnipsStore(join(dir1, 'live.sqlite'))
     const pktStart = makeIntakePacket('DEMO-942', 'Stuck request next start')
     pktStart.comment_marks = [{ id: 'c-942', at: '2026-12-27T02:00:00Z', hash: 'h-942' }]
@@ -510,7 +510,7 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
     store1.close()
 
     // 2) Next look recovery via GET /queue
-    const dir2 = makeRoot(['DEMO-943'])
+    const dir2 = makeRoot()
     const store2 = new TinsnipsStore(join(dir2, 'live.sqlite'))
     const isoStore2 = new TinsnipsStore(join(dir2, 'iso.sqlite'))
     const pktLook = makeIntakePacket('DEMO-943', 'Stuck request next look')
@@ -583,7 +583,7 @@ describe('Part H2 Make Snip persistence across foreign changes and recovery', ()
   }, 20_000)
 
   it('hides card with 0 clips when new review is not confirmed, and leaves already-ready requests as written review with Make Snip', async () => {
-    const dir = makeRoot(['DEMO-944', 'DEMO-945'])
+    const dir = makeRoot()
     const pktHide = makeIntakePacket('DEMO-944', 'Turns unconfirmed after Make Snip')
     const pktReady = makeIntakePacket('DEMO-945', 'Already ready before comment')
     let hideSecondLook = false

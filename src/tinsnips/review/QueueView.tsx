@@ -259,14 +259,16 @@ export function QueueView({
                                 </button>}
                               </div>
                             </div>
-                            <button
-                              type="button"
-                              className="snip"
-                              onClick={() => onMakeSnip(card, group.name)}
-                            >
-                              <ProtoIcon id="film" />
-                              Make Snip
-                            </button>
+                            {answer.sample || (answer.liveActionsEnabled && card.liveActionAllowed) ? (
+                              <button
+                                type="button"
+                                className="snip"
+                                onClick={() => onMakeSnip(card, group.name)}
+                              >
+                                <ProtoIcon id="film" />
+                                Make Snip
+                              </button>
+                            ) : null}
                             {ratingOpen && <Feedback subject={{ type: 'summary', version: displayedVersion(card, card.line) }} />}
                           </div>
                         )

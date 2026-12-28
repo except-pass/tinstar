@@ -72,6 +72,7 @@ function seedIntakeTopics(
         unmet_criterion_ids: [],
         intent: line,
       },
+      placement: { place: 'bulk' },
       short_reason: 'Verified.',
       topic: twoTopics && index >= 2 ? 'Export' : 'Checkout',
       line,
@@ -292,7 +293,7 @@ it('writes nothing when this device may not decide', async () => {
   const computer = '192.0.2.20'
   const { cards, call, queue, live } = await liveApi({
     whois: async address => ({ Node: { Name: address === computer ? 'demo-computer.sample.example.' : 'demo-phone.sample.example.' } }),
-    tinsnips: { liveActions: true, live_action_cards: ['DEMO-241'], owner_devices: ['demo-phone'] },
+    tinsnips: { liveActions: true, owner_devices: ['demo-phone'] },
   })
   const [packet] = topicPackets()
   cards.replace([packet!])
@@ -446,7 +447,7 @@ it('accepts 11 cards one after the other while a second acceptance waits its tur
 
 it('sends a finished live card back with a reason, and shows a skipped one again', async () => {
   const phone = '192.0.2.10'
-  const { cards, call, queue, notes, live } = await liveApi({ whois: phoneOnly, tinsnips: { owner_devices: ['demo-phone'], live_action_cards: ['DEMO-241', 'DEMO-242'] } })
+  const { cards, call, queue, notes, live } = await liveApi({ whois: phoneOnly, tinsnips: { owner_devices: ['demo-phone'] } })
   const packets = topicPackets().slice(0, 2)
   cards.replace(packets)
   seedIntakeTopics(live, packets)

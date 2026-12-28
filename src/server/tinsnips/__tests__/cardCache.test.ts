@@ -13,7 +13,7 @@ import { SnapshotKeeper } from '../snapshot'
 import { JiraCardSource, RemoteTinStarSource, type CardSource } from '../source'
 import { TinsnipsStore } from '../store'
 import type { Whois } from '../writeGate'
-import { seedAutomaticResult } from './liveApi'
+import { seedAutomaticResult, seedPlacedResult } from './liveApi'
 
 const roots: string[] = []
 const servers: Server[] = []
@@ -47,7 +47,7 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
 })
 
-async function startLive(options: { delayMs?: number; whois?: Whois; liveActions?: boolean; keys?: string[]; released?: boolean; liveActionCards?: string[] } = {}) {
+async function startLive(options: { delayMs?: number; whois?: Whois; liveActions?: boolean; keys?: string[]; released?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'tinsnips-card-cache-'))
   roots.push(root)
   process.env.TINSTAR_CONFIG_HOME = root
@@ -59,7 +59,6 @@ async function startLive(options: { delayMs?: number; whois?: Whois; liveActions
     tinsnips: {
       liveActions: options.liveActions ?? true,
       intake: true,
-      live_action_cards: options.liveActionCards ?? keys,
       owner_devices: ['demo-phone'],
     },
   }))
@@ -67,7 +66,7 @@ async function startLive(options: { delayMs?: number; whois?: Whois; liveActions
   const isolated = new TinsnipsStore(join(root, 'isolated.sqlite'))
   stores.push(live, isolated)
   if (options.released !== false) {
-    for (const row of rows) seedAutomaticResult(live, row.packet, row.verdict!)
+    for (const row of rows) seedPlacedResult(live, row.packet, row.verdict!)
   }
   const cards = new IsolatedSource(join(root, 'live'), live, packets)
   const source: CardSource & { reads: number; delayMs: number; order: string[] } = {
@@ -143,7 +142,7 @@ it('waits for a fresh read after an intake result or clip file changes, but not 
 
   tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live&wait=1'))
   const note = row.verdict!.owner_note as { asked_for?: string; got?: string; not_perfect?: string | null; question?: string; more?: string } | undefined
-  seedAutomaticResult(live, row.packet, { ...row.verdict!, owner_note: {
+  seedPlacedResult(live, row.packet, { ...row.verdict!, owner_note: {
     asked_for: 'Keep the later sample request visible.',
     got: note?.got ?? 'The sample export stayed the same.',
     not_perfect: note?.not_perfect ?? null,
@@ -218,7 +217,7 @@ it('keeps the open card but withholds eligibility when the board and packet cann
   source.listReviewCards = async () => ({ ...await cards.listReviewCards(), complete: false, reason: 'Sample gap' })
   source.readPacket = async target => {
     const updated = { ...await cards.readPacket(target), card_title: 'A later sample title' }
-    seedAutomaticResult(live, updated, row.verdict!)
+    seedPlacedResult(live, updated, row.verdict!)
     return updated
   }
   expect(tinsnipsQueueOkSchema.parse(await call('queue?scope=live&wait=1')).data.cards[0]?.card_title).toBe('A later sample title')
@@ -315,7 +314,7 @@ it('does not keep a read that was running during a decision', async () => {
   source.readPacket = target => cards.readPacket(target)
   const gone = await call('card/DEMO-202?scope=live', undefined, phone)
   expect(gone).toMatchObject({ ok: false })
-  expect(live.latestVerdict('DEMO-202')).toBeTruthy()
+  expect(live.placedCardKeys()).not.toContain('DEMO-202')
 })
 
 it('never reads more than two cards at once, and an opening passes waiting warm reads', async () => {
@@ -348,7 +347,11 @@ it('never reads more than two cards at once, and an opening passes waiting warm 
 })
 
 it('warms cards with live actions before the rest', async () => {
-  const { api, source } = await startLive({ keys: ['DEMO-202', 'DEMO-203', 'DEMO-204'], liveActionCards: ['DEMO-204'] })
+  const { api, source, live } = await startLive({ keys: ['DEMO-202', 'DEMO-203', 'DEMO-204'] })
+  for (const key of ['DEMO-202', 'DEMO-203']) {
+    const row = fixture.cards.find(item => item.packet.card_key === key)!
+    seedAutomaticResult(live, row.packet, row.verdict!)
+  }
   source.order = []
   await api.warmLive()
   await viWait(() => source.order.length >= 2)
@@ -388,7 +391,7 @@ it('hides actions when they are switched off after the card was kept', async () 
   expect(tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live', undefined, phone)).data.live_actions_enabled).toBe(true)
   await writeFile(join(root, 'config.json'), JSON.stringify({
     ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
-    tinsnips: { liveActions: false, live_action_cards: ['DEMO-202'], owner_devices: ['demo-phone'] },
+    tinsnips: { liveActions: false, owner_devices: ['demo-phone'] },
   }))
   expect(tinsnipsCardOkSchema.parse(await call('card/DEMO-202?scope=live', undefined, phone)).data.live_actions_enabled).toBe(false)
 })
@@ -436,7 +439,7 @@ it('lets a selection proceed after live actions are switched on', async () => {
   const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=live&wait=1', undefined, phone)).data
   await writeFile(join(root, 'config.json'), JSON.stringify({
     ask: { ownerLogins: ['demo'], bridgeToken: 'x'.repeat(32) },
-    tinsnips: { liveActions: true, intake: true, live_action_cards: ['DEMO-202'], owner_devices: ['demo-phone'] },
+    tinsnips: { liveActions: true, intake: true, owner_devices: ['demo-phone'] },
   }))
   const shown = tinsnipsQueueOkSchema.parse(await call('queue?scope=live', undefined, phone)).data
   expect(shown.cards.find(card => card.card_key === 'DEMO-202')?.live_action_allowed).toBe(true)
@@ -636,7 +639,7 @@ it('reads a card ahead again when only its packet version changed', async () => 
   source.readPacket = async target => {
     source.reads++
     const updated = { ...await cards.readPacket(target), packet_version: 'version-later' }
-    seedAutomaticResult(live, updated, { ...row.verdict!, packet_version: 'version-later' })
+    seedPlacedResult(live, updated, { ...row.verdict!, packet_version: 'version-later' })
     return updated
   }
   await call('queue?scope=live&wait=1')

@@ -1,4 +1,4 @@
-import { seedAutomaticResult } from './liveApi'
+import { seedAutomaticResult, seedPlacedResult } from './liveApi'
 import { resultVersion } from '../queue'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
@@ -312,7 +312,6 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
         intake: true,
         liveActions: true,
         owner_devices: ['demo-phone'],
-        live_action_cards: ['DEMO-401', 'DEMO-402', 'DEMO-403', 'DEMO-404', 'DEMO-405'],
       },
     })
 
@@ -559,6 +558,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
 
     // Request four more clips, including one without proof.
     for (const [idx, card] of [p1, p3NoProof, p2, p5].entries()) {
+      seedPlacedResult(store, card, store.latestVerdict(card.card_key)!)
       const sRes = await invokeApi(api, 'POST', '/api/tinsnips/snip', {
         operation_id: `op-snip-${idx + 1}`,
         scope: 'live',
@@ -944,14 +944,14 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     // Point 15a: With intake off the review team makes the clip.
     const dirNoPlan = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: false, liveActions: true, owner_devices: ['demo-phone'], live_action_cards: ['DEMO-440'] },
+      tinsnips: { intake: false, liveActions: true, owner_devices: ['demo-phone'] },
     })
     const p440 = makePacket({ card_key: 'DEMO-440', review_cycle_id: 'rc-440-1', packet_version: 'pkt-440-1' })
     const v440 = makeVerdict(p440)
     const srcNoPlan = new MemoryCardSource('live', [p440], null)
     srcNoPlan.jiraTarget = fakeTargetWork()
     const storeNoPlan = new TinsnipsStore(join(dirNoPlan, 'live.sqlite'))
-    storeNoPlan.saveVerdict('DEMO-440', v440)
+    seedPlacedResult(storeNoPlan, p440, v440)
     const apiNoPlan = new TinsnipsApi(srcNoPlan, new MemoryCardSource('isolated', []), storeNoPlan, dirNoPlan, new TinsnipsStore(join(dirNoPlan, 'iso.sqlite')), undefined, {
       whois: async () => ({ Node: { ComputedName: 'demo-phone', Name: 'demo-phone.sample.example.' } }),
     })
@@ -970,7 +970,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     // R19: intake: false WITH planner config/invoker starts NO worker (checks and clips use one setting `intake`)
     const dirWithPlan = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: false, liveActions: true, owner_devices: ['demo-phone'], live_action_cards: ['DEMO-441'] },
+      tinsnips: { intake: false, liveActions: true, owner_devices: ['demo-phone'] },
     })
     const { pngBytes } = makeSampleMedia(dirWithPlan)
     const p441 = makePacket({ evidence: [shot], card_key: 'DEMO-441', review_cycle_id: 'rc-441-1', packet_version: 'pkt-441-1' })
@@ -995,6 +995,7 @@ describe('Pass 4 (AC-04, AC-05) alternating jobs, verified clip planner, visual/
     expect(apiWithPlan.intake).toBeNull()
     const q441 = await invokeApi(apiWithPlan, 'GET', '/api/tinsnips/queue?scope=live&wait=1')
     expect((q441.json.data as TinsnipsQueueAnswer).cards).toEqual([])
+    seedPlacedResult(store441, p441, v441)
     const snip441 = await invokeApi(apiWithPlan, 'POST', '/api/tinsnips/snip', {
       scope: 'live',
       operation_id: 'op-snip-441',

@@ -17,12 +17,10 @@ function placeholderRow(
   source: CardSource,
   store: TinsnipsStore,
   liveActions: boolean,
-  liveActionCards: string[] | null,
+  placed: ReadonlySet<string>,
 ): TinsnipsQueueCard {
   const saved = store.latestVerdict(target.key, target.id, source.kind === 'live')
-  const allowed = source.kind === 'isolated' || (liveActionCards == null
-    ? liveActions
-    : liveActions && liveActionCards.includes(target.key))
+  const allowed = source.kind === 'isolated' || (liveActions && placed.has(target.key))
   return {
     card_key: target.key,
     card_title: target.title,
@@ -71,7 +69,7 @@ interface ListInput {
   readyRows?: Map<string, { row: TinsnipsQueueCard; topicEntry?: TopicEntry }>
   keptMeta?: Map<string, { topicEntry?: TopicEntry; hidden: boolean }>
   liveActions: boolean
-  liveActionCards: string[] | null
+  placed: ReadonlySet<string>
 }
 
 export class SnapshotKeeper {
@@ -108,6 +106,7 @@ export class SnapshotKeeper {
     const activeDeciding = fastLast ? (this.decidingKeys?.(scope) ?? new Set<string>()) : new Set<string>()
     const savedDecided = fastLast ? this.store.decidedCardKeys(answer.cards, answer.taken_at) : new Set<string>()
     const readyMap = fastLast ? this.readyRows.get(scope) : undefined
+    const placed = scope === 'live' && fastLast ? new Set(this.store.placedCardKeys()) : null
     let replaced = false
     const replacedTopics = new Map<string, TopicEntry>()
     let changed = false
@@ -120,6 +119,10 @@ export class SnapshotKeeper {
       if (!displayed.has(key)) rows.push(row)
     })
     for (const baseCard of rows) {
+      if (placed && hiddenTestCard(baseCard.card_title, baseCard.card_key, placed)) {
+        changed = true
+        continue
+      }
       if (fastLast && (activeDeciding.has(baseCard.card_key) || savedDecided.has(baseCard.card_key))) {
         changed = true
         continue
@@ -436,11 +439,11 @@ export class SnapshotKeeper {
     const startedAt = new Date(startedMs).toISOString()
     const liveActions = await this.liveActions()
     const config = await loadTinsnipsConfig(this.root ?? getConfigRoot())
-    const liveActionCards = source.kind === 'isolated' ? null : config.liveActionCards
+    const placed = new Set(source.kind === 'live' ? this.store.placedCardKeys() : [])
     const intakeEnabled = source.kind === 'live' ? (this.isIntakeEnabled?.() ?? config.intake) : false
     if (source.kind === 'live' && !intakeEnabled) {
       const answer = await buildQueueAnswer({
-        source, store: this.store, liveActions, liveActionCards, root: this.root ?? getConfigRoot(), intakeEnabled: false,
+        source, store: this.store, liveActions, placed, root: this.root ?? getConfigRoot(), intakeEnabled: false,
         onListed, now: () => startedAt,
       })
       return { valid: true, answer, packets: new Map(), copies: new Map(), inputs: new Map() }
@@ -462,9 +465,7 @@ export class SnapshotKeeper {
       if (!isIntake || isFollowUp) return 2
       if (previous && !previous.inputs.has(target.key)) return -1
       const hasTopic = Boolean((saved as { topic?: string | null }).topic)
-      const allowed = source.kind === 'isolated' || (liveActionCards == null
-        ? liveActions
-        : liveActions && liveActionCards.includes(target.key))
+      const allowed = source.kind === 'isolated' || (liveActions && placed.has(target.key))
       return hasTopic && allowed ? 0 : 1
     }
     const prioritizedTargets = targets.sort((a, b) => targetTier(a) - targetTier(b))
@@ -473,7 +474,7 @@ export class SnapshotKeeper {
     const carried = listed.complete ? [] : (previous?.answer.cards ?? [])
       .filter(row => !listed.targets.some(item => item.key === row.card_key))
       .map(row => ({ id: String(row.target_id), key: row.card_key, title: row.card_title }))
-    const inputBase: ListInput = { listed, carried, readyRows: currentRead ? this.readyRows.get(source.kind) : undefined, rows: new Map(), liveActions, liveActionCards }
+    const inputBase: ListInput = { listed, carried, readyRows: currentRead ? this.readyRows.get(source.kind) : undefined, rows: new Map(), liveActions, placed }
     const readableTargets = listed.targets.filter(target => {
       if (source.kind !== 'live') return true
       return Boolean(this.store.latestVerdict(target.key, target.id, true))
@@ -504,13 +505,12 @@ export class SnapshotKeeper {
       const emitTimerEarly = () => {
         const fastRows = new Map(listed.targets.map(target => [
           target.key,
-          builtPartial.get(target.key) ?? placeholderRow(target, source, this.store, liveActions, liveActionCards),
+          builtPartial.get(target.key) ?? placeholderRow(target, source, this.store, liveActions, placed),
         ]))
         const fastCards = listed.targets
           .map(target => fastRows.get(target.key)!)
-          .filter(card => !earlyHidden.has(card.card_key) && (source.kind !== 'live' || !hiddenTestCard(card.card_title, card.card_key, liveActionCards)))
+          .filter(card => !earlyHidden.has(card.card_key) && (source.kind !== 'live' || !hiddenTestCard(card.card_title, card.card_key, placed)))
         const single = fastCards.filter(card => !card.topic)
-        const earlyLiveAllowed = source.kind === 'isolated' ? liveActions : liveActions && Boolean(liveActionCards?.length)
         const dropped = listed.targets.length - fastCards.length
         const expected = listed.expected === null ? null : Math.max(0, listed.expected - dropped)
         const earlyAnswer = tinsnipsQueueAnswerSchema.parse({
@@ -527,8 +527,8 @@ export class SnapshotKeeper {
             gathering: single.filter(card => card.bucket === 'gathering').length,
           },
           topics: topicAnswer(earlyTopicEntries, fastCards),
-          live_actions_enabled: earlyLiveAllowed,
-          live_actions_notice: earlyLiveAllowed ? null : LIVE_ACTIONS_OFF_MESSAGE,
+          live_actions_enabled: liveActions,
+          live_actions_notice: liveActions ? null : LIVE_ACTIONS_OFF_MESSAGE,
           cards: fastCards,
         })
         onEarly({ valid: true, answer: earlyAnswer, packets: new Map(), copies: new Map(), inputs: new Map(), built: { ...inputBase, rows: new Map(builtPartial) } })
@@ -599,7 +599,7 @@ export class SnapshotKeeper {
       deferTarget: from.deferTarget,
       priorityTarget: from.priorityTarget,
       onTargetRow: (target, row, topicEntry, hidden) => {
-        if (!hidden && (source.kind !== 'live' || !hiddenTestCard(row.card_title, row.card_key, input.liveActionCards))) {
+        if (!hidden && (source.kind !== 'live' || !hiddenTestCard(row.card_title, row.card_key, input.placed))) {
           input.readyRows?.set(target.key, { row, topicEntry })
         }
         from.onTargetRow?.(target, row, topicEntry, hidden)

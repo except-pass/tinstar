@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import ffmpegStatic from 'ffmpeg-static'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../../shared/reviewPacket'
 import type { TinsnipsQueueAnswer } from '../../../shared/tinsnipsApi'
 import type { JiraWork } from '../../reconciliation/jiraWork'
@@ -233,7 +233,7 @@ describe('Last pass Part A: good cards reach Bulk and proof is shared cleanly', 
   it('Point 1: overrides prior reported FAIL when both looks pass/confirm, accepts tap, and keeps independent/un-cleared/newer fails blocked', async () => {
     const dir = makeRoot({
       ask: { ownerLogins: ['owner@example.ts.net'] },
-      tinsnips: { intake: true, liveActions: true, owner_devices: ['demo-phone'], live_action_cards: ['DEMO-701'] },
+      tinsnips: { intake: true, liveActions: true, owner_devices: ['demo-phone'] },
     })
 
     const pkt = makePacket()
@@ -249,6 +249,7 @@ describe('Last pass Part A: good cards reach Bulk and proof is shared cleanly', 
     source.jiraTarget = fakeJira()
     source.readFacts = async t => ({ area: 'Door counter', card_url: `https://example.invalid/browse/${t.key}`, parent: null, has_blocker: false })
     const store = new TinsnipsStore(join(dir, 't.sqlite'))
+    vi.spyOn(store, 'placedCardKeys').mockReturnValue([pkt.card_key])
     const vk = intakeVersionKey(pkt)
     store.enqueueIntakeJob({
       version_key: vk,

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../../shared/reviewPacket'
 import type { TinsnipsCardAnswer, TinsnipsQueueAnswer } from '../../../shared/tinsnipsApi'
 import type { JiraWork } from '../../reconciliation/jiraWork'
@@ -358,7 +358,6 @@ describe('Second look side remarks stay in Individual and never hide or enter Bu
         intake: true,
         liveActions: true,
         owner_devices: ['demo-phone'],
-        live_action_cards: ['DEMO-850', 'DEMO-851'],
       },
     })
 
@@ -374,6 +373,7 @@ describe('Second look side remarks stay in Individual and never hide or enter Bu
     })
 
     const store = new TinsnipsStore(join(dir, 't.sqlite'))
+    vi.spyOn(store, 'placedCardKeys').mockReturnValue([pktRemark.card_key])
     const isoStore = new TinsnipsStore(join(dir, 'iso.sqlite'))
     stores.push(store, isoStore)
     const api = new TinsnipsApi(source, new MemoryCardSource('isolated', []), store, dir, isoStore, undefined, {

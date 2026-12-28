@@ -3,7 +3,7 @@ import { FeedbackContext } from './Feedback'
 import { FeedbackQueue } from './feedbackQueue'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
-import { LIVE_ACTIONS_OFF_MESSAGE, snipReadyAt } from '../../shared/tinsnipsApi'
+import { snipReadyAt } from '../../shared/tinsnipsApi'
 import { SelectionChanged, UnknownOutcome, type ApproveIntent, type ApproveProgress, type TinSnipsClient } from './client'
 import { DetailView, type PlaybackSnapshot } from './DetailView'
 import { Icon } from './icons'
@@ -258,7 +258,8 @@ function Review({ client }: { client: TinSnipsClient }) {
   const lockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [flow, setFlow] = useState<QueueCard[]>([])
   const [pos, setPos] = useState(0)
-  const [loaded, setLoaded] = useState<CardDetail | null>(null)
+  const [opened, setOpened] = useState<CardAnswer | null>(null)
+  const loaded = opened?.card ?? null
   const [skipOpen, setSkipOpen] = useState(false)
   const [messages, setMessages] = useState<Message[]>([])
   const addMessage = useCallback((text: string, persistent = false) => {
@@ -271,10 +272,11 @@ function Review({ client }: { client: TinSnipsClient }) {
   const [changedMeanwhile, setChangedMeanwhile] = useState(false)
   const shownDetail = useRef<CardDetail | null>(null)
   /** Says whether another revision of the same card was on the page until now. */
-  const setDetail = (card: CardDetail | null) => {
+  const setDetail = (answer: CardAnswer | null) => {
+    const card = answer?.card ?? null
     const shown = shownDetail.current
     shownDetail.current = card
-    setLoaded(card)
+    setOpened(answer)
     const replaced = Boolean(card && shown?.id === card.id && revision(shown) !== revision(card))
     if (replaced) setStagedApproval(false)
     return replaced
@@ -422,14 +424,13 @@ function Review({ client }: { client: TinSnipsClient }) {
   const rereadNotice = !fromTopic || currentTopicCard ? null
     : queue?.topicUnread?.some(card => card.id === current?.id) ? 'This card could not be read just now. The page tries again.'
     : 'This card is being read again.'
-  const cardActions = (card: QueueCard | CardDetail | null) => {
+  const cardActions = (card: QueueCard | null) => {
     if (!liveQueue || (card && hiddenIds.has(card.id))) return false
     if (card && restoringCardIds.current.has(card.id)) return false
     if (liveQueue.sample) return true
-    if (!liveQueue.liveActionsEnabled) return false
-    if (!card) return false
-    const queued = liveQueue.cards.find(item => item.id === card.id)
-    return queued?.liveActionAllowed !== false
+    if (!card || !liveQueue.liveActionsEnabled || opened?.card.id !== card.id || !opened.liveActionsEnabled) return false
+    const queued = queue?.cards.find(item => item.id === card.id)
+    return (queued ?? topicCard(queue, card.id))?.liveActionAllowed === true
   }
   const detailNotice = detail && detail.id === current?.id ? detail.liveActionsNotice : null
   const actionsEnabled = !detailNotice && !current?.skipId && current?.group !== 'skipped' && (!fromTopic || Boolean(currentTopicCard)) && cardActions(current)
@@ -448,7 +449,7 @@ function Review({ client }: { client: TinSnipsClient }) {
   const returning = useRef<ReturnType<typeof loadReturnState>>(null)
   const reopenAt = useRef<ReturnType<typeof loadReturnState>>(null)
   const onRestoreUsed = useCallback(() => setRestore(null), [])
-  const detailCache = useRef(new Map<string, CardDetail>())
+  const detailCache = useRef(new Map<string, CardAnswer>())
   const cardLoads = useRef(new Map<string, Promise<CardAnswer>>())
   const prefetched = useRef(new Set<string>())
 
@@ -467,7 +468,7 @@ function Review({ client }: { client: TinSnipsClient }) {
   }
   const cachedDetail = (row: QueueCard) => {
     const cached = detailCache.current.get(row.id)
-    return cached && !versionsDiffer(row, cached) ? cached : null
+    return cached && !versionsDiffer(row, cached.card) ? cached : null
   }
   const forgetCard = (cardId: string) => {
     detailCache.current.delete(cardId)
@@ -733,8 +734,8 @@ function Review({ client }: { client: TinSnipsClient }) {
     markHandled(fresh.map(entry => entry.cardId))
   }
 
-  const rememberCard = (card: CardDetail) => {
-    detailCache.current.set(card.id, card)
+  const rememberCard = (answer: CardAnswer) => {
+    detailCache.current.set(answer.card.id, answer)
   }
 
   const reloadCard = async (cardId: string) => {
@@ -742,8 +743,8 @@ function Review({ client }: { client: TinSnipsClient }) {
     const answer = await fetchCard(cardId, true)
     const card = answer.card
     if (gen !== authGen.current) return { card, replaced: false }
-    rememberCard(card)
-    const replaced = reviewRef.current.card?.id === cardId && setDetail(card)
+    rememberCard(answer)
+    const replaced = reviewRef.current.card?.id === cardId && setDetail(answer)
     return { card, replaced }
   }
 
@@ -984,13 +985,13 @@ function Review({ client }: { client: TinSnipsClient }) {
       if (gen !== authGen.current) return
       const version = card.id + selectionVersion(card)
       const cached = detailCache.current.get(card.id)
-      if (prefetched.current.has(version) && cached && !versionsDiffer(card, cached)) return
+      if (prefetched.current.has(version) && cached && !versionsDiffer(card, cached.card)) return
       prefetched.current.add(version)
       if (card.poster) new Image().src = card.poster
       try {
         const answer = await fetchCard(card.id)
         if (gen !== authGen.current) return
-        if (!versionsDiffer(card, answer.card)) rememberCard(answer.card)
+        if (!versionsDiffer(card, answer.card)) rememberCard(answer)
       } catch (err: unknown) {
         if (gen !== authGen.current) return
         if (isAuthError(err)) {
@@ -1155,8 +1156,8 @@ function Review({ client }: { client: TinSnipsClient }) {
         const answer = await fetchCard(detail.id, waitingForClip)
         if (cancelled) return
         const card = answer.card
-        rememberCard(card)
-        if (setDetail(card)) setChangedMeanwhile(true)
+        rememberCard(answer)
+        if (setDetail(answer)) setChangedMeanwhile(true)
         if (card.reviewRun.state !== 'running' && !(waitingForClip && card.snipVersion === 'unknown')) {
           if (!waitingForClip) await refreshQueue()
           return
@@ -1191,8 +1192,8 @@ function Review({ client }: { client: TinSnipsClient }) {
           clearReturnState()
           if (saved.revision === revision(card)) setRestore(saved)
         }
-        rememberCard(card)
-        const replaced = setDetail(card)
+        rememberCard(answer)
+        const replaced = setDetail(answer)
         const queued = queue?.cards.find((item) => item.id === current.id) ?? current
         const savedDiffers = saved?.cardId === current.id && saved.revision !== revision(card)
         if (replaced || savedDiffers || versionsDiffer(queued, card)) setChangedMeanwhile(true)
@@ -1232,7 +1233,7 @@ function Review({ client }: { client: TinSnipsClient }) {
     const cached = cachedDetail(current)
     if (cached) {
       const saved = returning.current
-      if (saved?.cardId === cardId && saved.revision === revision(cached)) {
+      if (saved?.cardId === cardId && saved.revision === revision(cached.card)) {
         setRestore(saved)
         returning.current = null
       }
@@ -1241,14 +1242,15 @@ function Review({ client }: { client: TinSnipsClient }) {
     void fetchCard(cardId, true).then(async (answer) => {
       if (cancelled || gen !== authGen.current) return
       const card = answer.card
-      rememberCard(card)
+      rememberCard(answer)
       const saved = returning.current
       returning.current = null
-      let changed = Boolean(cached && revision(cached) !== revision(card))
+      let changed = Boolean(cached && revision(cached.card) !== revision(card))
       if (saved?.cardId === cardId) {
         if (saved.revision === revision(card)) setRestore(saved)
         else changed = true
       }
+      const replaced = setDetail(answer)
       const queued = reviewRef.current.card
       if (queued && versionsDiffer(queued, card)) {
         setChangedMeanwhile(true)
@@ -1257,12 +1259,11 @@ function Review({ client }: { client: TinSnipsClient }) {
           const again = await reloadBoth(cardId)
           if (cancelled || gen !== authGen.current) return
           const restoreChanged = Boolean(saved?.cardId === cardId && saved.revision !== revision(again.card))
-          const cachedChanged = Boolean(cached && revision(cached) !== revision(again.card))
+          const cachedChanged = Boolean(cached && revision(cached.card) !== revision(again.card))
           setChangedMeanwhile(restoreChanged || cachedChanged || again.differ)
           return
         }
       }
-      const replaced = setDetail(card)
       setChangedMeanwhile(changed || replaced || versionsDiffer(queued, card))
     }).catch((err: unknown) => {
       if (cancelled || gen !== authGen.current) return
@@ -2173,8 +2174,8 @@ function Review({ client }: { client: TinSnipsClient }) {
                 Skip
               </button>
             ) : (
-              <button type="button" className="btn" disabled={!cardError} onClick={() => advance(false)}>
-                {cardError && pos + 1 < flow.length ? 'Continue' : !cardError ? 'Skip' : 'Back to queue'}
+              <button type="button" className="btn" onClick={() => advance(false)}>
+                {pos + 1 < flow.length ? 'Continue' : 'Back to queue'}
               </button>
             )}
           </div></footer>
@@ -2190,7 +2191,7 @@ function Review({ client }: { client: TinSnipsClient }) {
           topic={current?.topic ?? queue?.topics.find(g => g.cards.some(c => c.id === current?.id))?.name ?? taken[current?.id ?? '']?.topic ?? snipRequests[current?.id ?? '']?.topic ?? current?.topicName ?? detail.topicName ?? null}
           topicLine={current?.line ?? null}
           actionsEnabled={actionsEnabled}
-          actionsNotice={skipBusy ? 'Saving…' : current && restoringCardIds.current.has(current.id) ? 'One moment' : rereadNotice ?? detailNotice ?? (liveQueue.liveActionsNotice === LIVE_ACTIONS_OFF_MESSAGE ? null : liveQueue.liveActionsNotice)}
+          actionsNotice={skipBusy ? 'Saving…' : current && restoringCardIds.current.has(current.id) ? 'One moment' : rereadNotice ?? detailNotice ?? (liveQueue.sample || liveQueue.liveActionsEnabled ? null : liveQueue.liveActionsNotice)}
           changedMeanwhile={changedMeanwhile && !hiddenIds.has(detail.id)}
           stagedApproval={stagedApproval}
           restore={restore}
@@ -2253,7 +2254,7 @@ function Review({ client }: { client: TinSnipsClient }) {
           onRestoreUsed={onRestoreUsed}
         />
       ) : null}
-      {skipOpen && detailReady && detail ? (
+      {skipOpen && actionsEnabled && detailReady && detail ? (
         <SkipSheet
           key={`skip-${detail.id}`}
           busy={modalBusy}

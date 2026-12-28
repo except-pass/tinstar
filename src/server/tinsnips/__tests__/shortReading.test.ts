@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../../shared/reviewPacket'
 import type { TinsnipsCardAnswer, TinsnipsQueueAnswer } from '../../../shared/tinsnipsApi'
 import { createReadOnlyEvidenceOpener } from '../../inspector/reviewer/opener'
@@ -469,7 +469,6 @@ describe('short reading for cards over the ceiling', () => {
         intake: true,
         liveActions: true,
         owner_devices: ['demo-phone'],
-        live_action_cards: ['DEMO-980', 'DEMO-981'],
         review_size_ceiling: 10_000,
       },
     })
@@ -628,6 +627,7 @@ describe('short reading for cards over the ceiling', () => {
     expect(c981.status).toBe(200)
     expect((c981.json.data as TinsnipsCardAnswer).short_reading).toBeUndefined()
 
+    vi.spyOn(store, 'placedCardKeys').mockReturnValue([shortCardPkt.card_key])
     // Batch selection refuses DEMO-980 while single selection + approve succeeds
     const batchSel = await invokeApi(api, 'POST', '/api/tinsnips/selection', {
       operation_id: 'op-batch-980',

@@ -17,7 +17,7 @@ import { TinsnipsStore, intakeVersionKey } from '../store'
 import { log } from '../../logger'
 
 const dirs: string[] = []
-function makeRoot(liveCardKeys: string[] = ['DEMO-920', 'DEMO-921']) {
+function makeRoot() {
   const dir = mkdtempSync(join(tmpdir(), 'tinsnips-part-h-'))
   dirs.push(dir)
   writeFileSync(join(dir, 'config.json'), JSON.stringify({
@@ -25,7 +25,6 @@ function makeRoot(liveCardKeys: string[] = ['DEMO-920', 'DEMO-921']) {
     tinsnips: {
       intake: true,
       liveActions: true,
-      live_action_cards: liveCardKeys,
       owner_devices: ['demo-phone'],
     },
   }))
@@ -103,6 +102,7 @@ async function setupIntakeHarness(
 ) {
   const store = new TinsnipsStore(join(dir, 'live.sqlite'))
   const isoStore = new TinsnipsStore(join(dir, 'isolated.sqlite'))
+  vi.spyOn(store, 'placedCardKeys').mockReturnValue(packets.map(packet => packet.card_key))
   const liveSource = new IsolatedSource(join(dir, 'live-src'), store, packets)
   liveSource.listMedia = async () => [{
     media_id: 'm-log',
@@ -219,7 +219,7 @@ async function setupIntakeHarness(
 
 describe('Part H foreign changes after Make Snip or Skip and plain clip fallback lines', () => {
   it('starts one new review after foreign comment on Make Snip or Skip (0 jobs without change), leaves written Individual / Skipped card usable, and saves single Accept once', async () => {
-    const dir = makeRoot(['DEMO-920', 'DEMO-921'])
+    const dir = makeRoot()
     const pktSnip = makeIntakePacket('DEMO-920', 'Checkout card for Snip')
     const pktSkip = makeIntakePacket('DEMO-921', 'Checkout card for Skip')
     const ctx = await setupIntakeHarness(dir, [pktSnip, pktSkip])
@@ -334,7 +334,7 @@ describe('Part H foreign changes after Make Snip or Skip and plain clip fallback
   }, 20_000)
 
   it('recovers a seen version stuck without a job or verdict on the next look', async () => {
-    const dir = makeRoot(['DEMO-922'])
+    const dir = makeRoot()
     const pkt = makeIntakePacket('DEMO-922', 'Stuck card recovery')
     pkt.comment_marks = [{ id: 'foreign-stuck', at: '2026-12-27T02:00:00Z', hash: 'stuck-h1' }]
     const ctx = await setupIntakeHarness(dir, [pkt])
@@ -361,7 +361,7 @@ describe('Part H foreign changes after Make Snip or Skip and plain clip fallback
   })
 
   it('uses plain fallback lines while keeping the exact failure reason in job.error and logs', async () => {
-    const dir = makeRoot(['DEMO-923'])
+    const dir = makeRoot()
     const pkt = makeIntakePacket('DEMO-923', 'Fallback copy check')
     pkt.findings[0]!.evidence_ids = ['ev-quote']
     pkt.evidence = [{

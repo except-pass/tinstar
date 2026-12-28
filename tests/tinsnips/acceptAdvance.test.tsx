@@ -1027,7 +1027,7 @@ describe('accept and immediate advance', () => {
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     fireEvent.click(screen.getByRole('button', { name: new RegExp(a.row.title) }))
     fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Skip' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
     expect(await screen.findByRole('dialog', { name: c.row.title })).toBeVisible()
     expect(client.approveCalls).toHaveLength(1)
   })
