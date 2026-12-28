@@ -1067,3 +1067,69 @@ describe('accept and immediate advance', () => {
     }
   })
 })
+
+it('saves spoken feedback on the original version after immediate acceptance and page close', async () => {
+  const { liveApi } = await import('../../src/server/tinsnips/__tests__/liveApi')
+  const { mkdir, writeFile, readdir } = await import('node:fs/promises')
+  const { existsSync } = await import('node:fs')
+  const { join } = await import('node:path')
+  const { Blob } = await import('node:buffer')
+  const { root, base, live } = await liveApi({
+    whois: async () => ({ Node: { ComputedName: 'sample', Name: 'sample' } }),
+    tinsnips: { no_write_hosts: ['excluded'] },
+  })
+  const jobs = join(root, 'tinsnips-voice', 'jobs')
+  await mkdir(jobs, { recursive: true })
+  await writeFile(join(jobs, '..', 'installed'), '')
+  const { a, b, details } = threeCards()
+  a.detail.snipVersion = 'original'
+  const client = new ControlledClient(makeQueue([a.row, b.row]), details)
+  const send = globalThis.fetch
+  vi.stubGlobal('Blob', Blob)
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
+    const headers = new Headers(init.headers)
+    headers.set('Tailscale-User-Login', 'demo')
+    headers.set('X-Forwarded-For', '192.0.2.1')
+    // Bridge jsdom requests to the fixture server without passing a DOM AbortSignal to Node.
+    return send(base + path.split('/api/tinsnips/')[1], { method: init.method, body: init.body, headers })
+  })
+  vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [] }) } })
+  vi.stubGlobal('MediaRecorder', class {
+    static isTypeSupported() { return true }
+    ondataavailable!: (event: { data: InstanceType<typeof Blob> }) => void
+    onstop!: () => void
+    start() {}
+    stop() {
+      this.ondataavailable({ data: new Blob(['sample']) })
+      this.onstop()
+    }
+  })
+  const page = render(<TinSnipsApp client={client} />)
+  try {
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Sample card A/ }))
+    const dialog = within(await screen.findByRole('dialog', { name: a.row.title }))
+    fireEvent.click(await dialog.findByLabelText('Thumbs down'))
+    fireEvent.click(await dialog.findByText('Speak feedback'))
+    fireEvent.click(await dialog.findByText('Stop recording'))
+    fireEvent.click(dialog.getByRole('button', { name: 'Accept card' }))
+    expect(client.approveCalls[0]?.items[0]?.id).toBe(a.row.id)
+    await act(async () => client.approveCalls[0]!.resolve([receipt(a.row.id, 'accepted')]))
+    page.unmount()
+    // Finish the upload already in flight, then simulate the speech worker.
+    const id = await waitFor(async () => {
+      const job = (await readdir(jobs)).find(name => /^\d/.test(name))
+      if (!job || !existsSync(join(jobs, job, 'audio'))) throw new Error('Waiting for upload')
+      return job
+    })
+    await writeFile(join(jobs, id, 'ready'), 'Example')
+    await vi.waitFor(() => expect(existsSync(join(jobs, id))).toBe(false), { timeout: 5000 })
+    const rows = live.db.prepare("SELECT card_key, subject_id, payload FROM snip_feedback_events WHERE kind='transcript'").all()
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ card_key: a.row.id, subject_id: 'original' })
+    expect(JSON.parse(String(rows[0]?.payload))).toMatchObject({ job_id: id, state: 'automatic', text: 'Example' })
+  } finally {
+    page.unmount()
+    vi.unstubAllGlobals()
+  }
+}, 15000)
