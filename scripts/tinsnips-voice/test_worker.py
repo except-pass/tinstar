@@ -49,3 +49,21 @@ class WorkerTest(unittest.TestCase):
                 self.assertTrue(audio.exists())
                 self.assertTrue((job / "ready").exists())
                 self.assertTrue(failed.exists())
+
+    def test_oldest_attempt_first_including_untried_jobs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            jobs = Path(folder)
+            first, second, fresh = [jobs / f"1700000000000-{i}" for i in range(3)]
+            for job in (first, second, fresh):
+                job.mkdir()
+                (job / "audio").touch()
+            for job, stamp in ((first, 200), (second, 100)):
+                (job / "failed").touch()
+                os.utime(job / "failed", (stamp, stamp))
+            with patch.object(worker, "JOBS", jobs), patch.object(worker.time, "sleep", side_effect=StopIteration), \
+                    patch.object(worker.subprocess, "Popen") as start:
+                start.return_value.returncode = 12
+                for expected in (fresh, second):
+                    with self.assertRaises(StopIteration):
+                        worker.serve()
+                    self.assertEqual(start.call_args.args[0][-1], str(expected))

@@ -1,5 +1,6 @@
 import { QualityPage } from './QualityPage'
 import { FeedbackContext } from './Feedback'
+import { VoiceWarning } from './VoiceFeedback'
 import { FeedbackQueue } from './feedbackQueue'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
@@ -192,11 +193,12 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const feedback = useMemo(() => new FeedbackQueue(client.sample), [client.sample])
   useEffect(() => feedback.start(), [feedback])
   return <FeedbackContext.Provider value={feedback}>{
-    quality ? <QualityPage sample={client.sample} /> : <Review client={client} />
+    quality ? <QualityPage sample={client.sample} /> : <Review client={client} feedback={feedback} />
   }</FeedbackContext.Provider>
 }
 
-function Review({ client }: { client: TinSnipsClient }) {
+function Review({ client, feedback }: { client: TinSnipsClient; feedback: FeedbackQueue }) {
+  const warning = <VoiceWarning queue={feedback} />
   const [queue, setQueue] = useState<QueueAnswer | null>(() => readCachedQueue(client.sample))
   const [taken, setTaken] = useState<TakenOut>(() => readTakenOut(client.sample))
   const takenRef = useRef(taken)
@@ -1938,6 +1940,7 @@ function Review({ client }: { client: TinSnipsClient }) {
     return (
       <main>
         {client.sample && <TestRecordsBand />}
+        {warning}
         <article className="empty">
           {queueError}
           <br />
@@ -1971,6 +1974,7 @@ function Review({ client }: { client: TinSnipsClient }) {
     return (
       <main>
         {client.sample && <TestRecordsBand />}
+        {warning}
         <div className="queue-loading" role="status">
           {readingCount === null ? 'Reading the review queue' : `Reading ${readingCount} ${readingCount === 1 ? 'card' : 'cards'}`}
           <progress aria-label="Reading the review queue" />
@@ -2007,11 +2011,14 @@ function Review({ client }: { client: TinSnipsClient }) {
     />
   ) : null
 
-  const messageList = messages.length && !skipOpen ? (
-    <div className={finished ? 'empty' : 'toast'}>
-      {messages.map(line => <MessageLine key={line.id} line={line} dismiss={dismiss} />)}
-    </div>
-  ) : null
+  const messageList = <>
+    {warning}
+    {messages.length && !skipOpen ? (
+      <div className={finished ? 'empty' : 'toast'}>
+        {messages.map(line => <MessageLine key={line.id} line={line} dismiss={dismiss} />)}
+      </div>
+    ) : null}
+  </>
 
   const singlePending = pending.filter(entry => !entry.runId)
   const detailPendingBanner = (savingDecisions(singlePending).length > 0 || failedDecisions(singlePending).length > 0) ? (

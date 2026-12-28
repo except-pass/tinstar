@@ -67,13 +67,22 @@ export class VoiceQueue {
   enabled = false
   private serverFailed = false
   private jobs = new Map<string, VoiceJob>()
+  private deleted = new Set<string>()
   private busy = new Set<string>()
   private store?: ReturnType<typeof voiceStore>
   private scope = 'live'
 
   get hasJobs() { return this.jobs.size > 0 }
 
+  discard(id: string) {
+    this.deleted.add(id)
+  }
+
   restore(storageKey: string, subject: FeedbackSubject, id: string, draft: string) {
+    if (this.deleted.has(id)) {
+      try { localStorage.removeItem(storageKey) } catch {}
+      return
+    }
     this.jobs.set(storageKey, { id, subject, draft, storageKey })
   }
 
@@ -112,7 +121,7 @@ export class VoiceQueue {
       if (!active) return
       for (const job of jobs) {
         // Older pages also stored entries for jobs already handed to the server.
-        if (!job.audio && !job.draft?.trim()) void store.remove(job.id).catch(() => {})
+        if (!job.audio && (this.deleted.has(job.id) || !job.draft?.trim())) void store.remove(job.id).catch(() => {})
         else if (!this.jobs.has(job.id)) this.jobs.set(job.id, job)
       }
       this.notify()
@@ -130,9 +139,19 @@ export class VoiceQueue {
   record(subject: FeedbackSubject, audio: Blob, started: number) {
     const job = { subject, id: started + '-' + crypto.randomUUID(), audio }
     this.jobs.set(job.id, job)
-    void this.store?.put(job).catch(() => {})
+    void this.persist(job)
     // Start immediately so small uploads can outlive the page.
     void this.upload(job)
+  }
+
+  private async persist(job: VoiceJob) {
+    try {
+      if (!this.store) throw new Error('Storage unavailable')
+      await this.store.put(job)
+    } catch {
+      job.failed = true
+      this.notify()
+    }
   }
 
   private retry() {
@@ -156,7 +175,7 @@ export class VoiceQueue {
       this.jobs.set(key, job)
       if (!job.failed) {
         job.failed = true
-        if (!job.storageKey) void this.store?.put(job).catch(() => {})
+        if (!job.storageKey) void this.persist(job)
       }
     } finally {
       this.busy.delete(key)

@@ -45,6 +45,7 @@ export class FeedbackQueue {
   constructor(sample: boolean) {
     this.scope = sample ? 'isolated' : 'live'
     this.prefix = 'tinsnips.feedback.' + this.scope + '.'
+    const drafts: { key: string; subject: FeedbackSubject; id: string; text: string }[] = []
     try {
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i)
@@ -56,7 +57,8 @@ export class FeedbackQueue {
             const { subject, events: [event] } = parsed.data
             if (event?.kind === 'transcript') {
               const { job_id, text, state } = event.payload
-              if (state !== 'deleted' && text?.trim()) this.voice.restore(key, subject, job_id, text)
+              if (state === 'deleted') this.voice.discard(job_id)
+              else if (text?.trim()) drafts.push({ key, subject, id: job_id, text })
               continue
             }
             this.pending.push({ subject, event, at: record.at, storageId: key.slice(this.prefix.length) })
@@ -64,6 +66,7 @@ export class FeedbackQueue {
         } catch { /* A corrupt entry must not strand other cards. */ }
       }
     } catch { /* The browser may disallow storage. Still try the network. */ }
+    for (const { key, subject, id, text } of drafts) this.voice.restore(key, subject, id, text)
     this.pending.sort((a, b) => a.at - b.at)
   }
 

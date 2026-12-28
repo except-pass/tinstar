@@ -566,8 +566,8 @@ function sweepActions(db: InstanceType<typeof DatabaseSync>, store: Pick<Tinsnip
       if (source === 'placement_history') {
         insert(JSON.parse(String(row.payload)))
       } else if (source === 'snip_feedback_events') {
+        if (row.kind === 'transcript') continue
         const data = JSON.parse(String(row.payload))
-        if (row.kind === 'transcript' && data.state === 'confirmed' && !data.text.trim()) continue
         insert({ schema: 1, kind: 'event', stage: String(row.kind), id: 'feedback:' + row.event_id,
           card: String(row.card_key ?? 'group:' + row.subject_id), version: String(row.subject_id), at: String(row.at),
           outcome: data.state ?? data.value ?? 'recorded', payload: { data, seq: row.seq, subject: row.subject_type,

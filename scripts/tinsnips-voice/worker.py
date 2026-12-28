@@ -79,7 +79,8 @@ def serve():
     startup = time.time()
     child = current = None
     while True:
-        for job in sorted(JOBS.iterdir()):
+        candidate = None
+        for job in JOBS.iterdir():
             # A server crash can leave an unpublished upload behind.
             if job.name.startswith(".upload-"):
                 stamp = job.name.removeprefix(".upload-")[:13]
@@ -92,18 +93,22 @@ def serve():
                 continue
             if child is None and (job / "audio").exists() and not (job / "ready").exists():
                 # The collector may already have removed ready during cleanup.
-                if job.with_suffix(".closed").exists():
+                receipt = job.with_suffix(".closed")
+                if receipt.exists() and receipt.read_bytes() == b"saved":
                     continue
                 try:
                     failed = (job / "failed").stat().st_mtime
                     if failed >= startup and time.time() - failed < 600:
                         continue
                 except FileNotFoundError:
-                    pass
-                current = job
-                child = subprocess.Popen([sys.executable, __file__, str(job)],
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                started = time.monotonic()
+                    failed = 0
+                if candidate is None or (failed, job) < candidate:
+                    candidate = (failed, job)
+        if candidate is not None:
+            current = candidate[1]
+            child = subprocess.Popen([sys.executable, __file__, str(current)],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            started = time.monotonic()
         if child:
             timed_out = time.monotonic() - started > 900
             if not (current / "audio").exists() or timed_out:

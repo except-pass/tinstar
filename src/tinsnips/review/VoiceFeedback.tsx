@@ -78,10 +78,9 @@ export function VoiceFeedback({ queue, subject, onRecording }: Props) {
   }
 
   if (state === 'idle' && (!queue.voice.enabled || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined')) {
-    return <VoiceWarning queue={queue} />
+    return null
   }
   return <div className="voice-actions">
-    <VoiceWarning queue={queue} />
     {error && <small role="status">{error}</small>}
     {state === 'idle' ? <button type="button" onClick={start}><Icon id="microphone" />Speak feedback</button> : <>
       <small role="status">{state === 'asking' ? 'Requesting microphone…' : '🔴 Recording'}</small>
@@ -94,5 +93,5 @@ export function VoiceFeedback({ queue, subject, onRecording }: Props) {
 export function VoiceWarning({ queue }: { queue: FeedbackQueue }) {
   const { voice } = queue
   useSyncExternalStore(voice.subscribe, voice.snapshot)
-  return voice.failed ? <small role="alert">A spoken comment is not saved yet. It is kept and tried again.</small> : null
+  return voice.failed ? <small role="alert">A spoken comment is not saved yet. Keep this tab open while it retries.</small> : null
 }

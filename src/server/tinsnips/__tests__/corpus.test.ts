@@ -298,7 +298,7 @@ it('keeps the displayed ID through feedback, remake placement, corpus sweep and 
   await corpus.sweep(store)
   const events = records(corpus).filter(r => r.kind === 'event')
   expect(events.filter(r => r.version === version.snip_version).map(r => r.stage))
-    .toEqual(['rating', 'categories', 'text', 'transcript', 'remake', 'remake'])
+    .toEqual(['rating', 'categories', 'text', 'remake', 'remake'])
   expect(events.find(r => r.stage === 'group_snapshot')?.payload.data)
     .toMatchObject({ members: [{ snipVersionId: version.snip_version }] })
   await corpus.ingest({ ...attempt, id: 'another-original', payload: { ...attempt.payload, final: 'Blue' } })

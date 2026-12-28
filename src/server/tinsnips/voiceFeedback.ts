@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
@@ -12,12 +12,12 @@ import { fail, ok } from '../api/envelope'
 type Stores = { live: DatabaseSync; isolated: DatabaseSync }
 
 function receipt(dir: string) {
-  return existsSync(dir + '.closed') && readFileSync(dir + '.closed', 'utf8')
+  return existsSync(dir + '.closed') && readFileSync(dir + '.closed', 'utf8') === 'saved'
 }
 
-async function closeJob(dir: string, result: 'saved' | 'silent') {
+async function closeJob(dir: string) {
   const temp = dir + '.' + randomUUID()
-  await writeFile(temp, result, { mode: 0o600 })
+  await writeFile(temp, 'saved', { mode: 0o600 })
   await rename(temp, dir + '.closed')
   await rm(dir, { recursive: true, force: true })
 }
@@ -39,16 +39,12 @@ export async function collectRecordings(root: string, stores: Stores) {
       }
       if (!existsSync(join(dir, 'ready'))) continue
       const text = await readFile(join(dir, 'ready'), 'utf8')
-      if (!text.trim()) {
-        await closeJob(dir, 'silent')
-        continue
-      }
       const raw = JSON.parse(await readFile(join(dir, 'subject.json'), 'utf8'))
       if (raw.scope !== 'live' && raw.scope !== 'isolated') throw new Error('Missing recording scope')
       const subject = feedbackSubject.parse(raw)
       if (receipt(dir)) continue
-      saveRecording(raw.scope === 'live' ? stores.live : stores.isolated, subject, id, text)
-      await closeJob(dir, 'saved')
+      saveRecording(raw.scope === 'live' ? stores.live : stores.isolated, subject, id, text.trim() ? text : '')
+      await closeJob(dir)
     } catch {
       // Keep both files for the next pass. Never log private inputs.
       if (!existsSync(join(dir, 'failed'))) await writeFile(join(dir, 'failed'), '', { mode: 0o600 }).catch(() => {})
@@ -72,8 +68,14 @@ function published(dir: string) {
 async function failedJobs(base: string) {
   const jobs = join(base, 'jobs')
   const entries = await readdir(jobs, { withFileTypes: true }).catch(() => [])
-  return entries.filter(entry => entry.isDirectory() && /^\d{13}-/.test(entry.name) &&
-    existsSync(join(jobs, entry.name, 'failed'))).length
+  const cutoff = Date.now() - 5 * 60_000
+  return entries.filter(entry => {
+    if (!entry.isDirectory() || !/^\d{13}-[a-f0-9-]{36}$/.test(entry.name)) return false
+    const dir = join(jobs, entry.name)
+    if (existsSync(join(dir, 'failed'))) return true
+    const audio = statSync(join(dir, 'audio'), { throwIfNoEntry: false })
+    return audio && audio.mtimeMs < cutoff
+  }).length
 }
 
 // Match the feedback request budget without charging metadata against audio.
@@ -155,7 +157,7 @@ export async function voiceFeedback(root: string, route: string, req: IncomingMe
       const status = await upload(req, dir)
       if (status) return fail(res, 'BAD_REQUEST', status === 400 ? 'Invalid recording subject' : 'Empty or oversized upload', { headers, status })
     }
-    return ok(res, { state: receipt(dir) || 'waiting' }, { headers })
+    return ok(res, { state: receipt(dir) ? 'saved' : 'waiting' }, { headers })
   } catch {
     return fail(res, 'BACKEND_UNAVAILABLE', 'Recording unavailable', { headers })
   }

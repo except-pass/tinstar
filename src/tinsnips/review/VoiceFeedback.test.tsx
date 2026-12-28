@@ -64,7 +64,7 @@ it('records on tap, survives offline reload and automatically saves feedback for
     return Response.json({ data: { state: 'waiting' } })
   })
   const stop = queue.voice.start('live', store)
-  const ui = render(<VoiceFeedback queue={queue} subject={first} />)
+  const ui = render(<><VoiceWarning queue={queue} /><VoiceFeedback queue={queue} subject={first} /></>)
   const speak = await screen.findByText('Speak feedback')
   expect(getUserMedia).not.toHaveBeenCalled()
   fireEvent.click(speak)
@@ -82,7 +82,7 @@ it('records on tap, survives offline reload and automatically saves feedback for
   offline = false
   const next = new FeedbackQueue(false)
   const finish = next.voice.start('live', store)
-  render(<VoiceFeedback queue={next} subject={second} />)
+  render(<><VoiceWarning queue={next} /><VoiceFeedback queue={next} subject={second} /></>)
   try {
     await waitFor(() => expect(uploads).toHaveLength(3))
     act(() => window.dispatchEvent(new Event('online')))
@@ -101,7 +101,7 @@ it('shows only a server failure warning after reopening with no local jobs', asy
   const stop = queue.voice.start('live', memory())
   try {
     render(<VoiceWarning queue={queue} />)
-    expect(await screen.findByRole('alert')).toHaveTextContent('A spoken comment is not saved yet. It is kept and tried again.')
+    expect(await screen.findByRole('alert')).toHaveTextContent('A spoken comment is not saved yet. Keep this tab open while it retries.')
     expect(screen.queryByRole('button')).toBeNull()
     failed = 0
     act(() => window.dispatchEvent(new Event('online')))
@@ -160,5 +160,39 @@ it.each(['voice', 'feedback'])('recovers the old %s queue only after a successfu
     await waitFor(async () => expect(await pending()).toBe(0))
     expect(screen.queryByRole('alert')).toBeNull()
     expect(saved).toBe(1)
+  } finally { stop() }
+})
+
+it('warns about failed storage while upload is still pending', async () => {
+  vi.stubGlobal('fetch', () => new Promise(() => {}))
+  const queue = new FeedbackQueue(false)
+  const stop = queue.voice.start('live', { ...memory(), put: async () => { throw new Error('Full') } })
+  try {
+    render(<VoiceWarning queue={queue} />)
+    expect(screen.queryByRole('alert')).toBeNull()
+    act(() => queue.voice.record(first, new Blob(['sample']), Date.now()))
+    await screen.findByRole('alert')
+  } finally { stop() }
+})
+
+it('honors a legacy deletion across both browser stores', async () => {
+  const store = memory()
+  await store.put({ id: 'job', subject: first, draft: 'Sample' })
+  for (const state of ['confirmed', 'deleted', 'automatic']) {
+    localStorage.setItem('tinsnips.feedback.live.' + state, JSON.stringify({
+      scope: 'live', subject: first, events: [
+        { kind: 'transcript', payload: { state, job_id: 'job', text: 'Sample' } },
+      ],
+    }))
+  }
+  const fetch = vi.fn(async () => Response.json({ data: { enabled: true } }))
+  vi.stubGlobal('fetch', fetch)
+  const queue = new FeedbackQueue(false)
+  const stop = queue.voice.start('live', store)
+  try {
+    await waitFor(async () => expect(await store.all()).toHaveLength(0))
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(queue.voice.hasJobs).toBe(false)
+    expect(new FeedbackQueue(false).voice.hasJobs).toBe(false)
   } finally { stop() }
 })

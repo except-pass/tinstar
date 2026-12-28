@@ -343,8 +343,9 @@ export class TinsnipsApi {
       if (req.method === 'POST' && route === 'feedback') {
         const { scope, subject, events } = legacyFeedbackRequest.parse(JSON.parse(await readBody(req)))
         const changes = events.filter(event => event.kind !== 'transcript')
-        const recordings = events.filter(event => event.kind === 'transcript')
-          .map(event => event.payload).filter(payload => payload.state !== 'deleted' && payload.text?.trim())
+        const transcripts = events.filter(event => event.kind === 'transcript').map(event => event.payload)
+        const deleted = new Set(transcripts.filter(item => item.state === 'deleted').map(item => item.job_id))
+        const recordings = transcripts.filter(item => !deleted.has(item.job_id) && item.text?.trim())
         const refused = await this.actions.scopes[scope].refuseWrite(req)
         if (refused && (changes.length || recordings.length)) return fail(res, 'FORBIDDEN', refused, { headers })
         const db = this.actions.scopes[scope].store.db

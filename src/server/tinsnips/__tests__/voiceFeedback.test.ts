@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, stat, utimes, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { collectRecordings } from '../voiceFeedback'
@@ -125,6 +125,10 @@ it('imports a confirmed legacy comment once and keeps the first complete text', 
     scope: 'live', subject, events: [{ kind: 'transcript', event_id: crypto.randomUUID(), payload: { job_id: 'legacy', state, text } }],
   })
   const rows = () => live.db.prepare("SELECT event_id, payload FROM snip_feedback_events WHERE kind='transcript'").all()
+  const deleted = ['automatic', 'confirmed', 'deleted'].map(state => ({
+    kind: 'transcript', event_id: crypto.randomUUID(), payload: { job_id: 'removed', state, text: 'Sample' },
+  }))
+  expect((await call(phone, 'feedback', { scope: 'live', subject, events: deleted })).ok).toBe(true)
   expect((await send('Sample', 'deleted')).ok).toBe(true)
   expect(rows().length).toBe(0)
   for (const text of ['Sample', 'Sample', 'Changed']) {
@@ -151,34 +155,40 @@ async function recording(separate = false) {
   return { id, dir, live, collect, failed, root }
 }
 
+it('warns only after an unmarked recording has waited five minutes', async () => {
+  const { dir, failed } = await recording()
+  expect(await failed()).toBe(0)
+  const past = new Date(Date.now() - 301_000)
+  await utimes(join(dir, 'audio'), past, past)
+  expect(await failed()).toBe(1)
+})
+
 it.each(['transcription', 'write', 'readback', 'silence'])('retries without the page after %s', async mode => {
   const { dir, live, collect, failed } = await recording()
   const ready = join(dir, 'ready')
-  const text = mode === 'silence' ? '  ' : 'x'.repeat(100001)
+  const text = mode === 'silence' ? '' : 'x'.repeat(100001)
   if (mode === 'transcription') await writeFile(join(dir, 'failed'), '')
   else await writeFile(ready, text)
   if (mode === 'write') live.db.exec(`CREATE TRIGGER stop BEFORE INSERT ON snip_feedback_events
     BEGIN SELECT RAISE(ABORT, 'forced'); END`)
-  if (mode === 'readback') live.db.exec(`CREATE TRIGGER truncate_text AFTER INSERT ON snip_feedback_events
+  if (mode === 'readback' || mode === 'silence') live.db.exec(`CREATE TRIGGER truncate_text AFTER INSERT ON snip_feedback_events
     BEGIN UPDATE snip_feedback_events SET payload=json_set(payload,'$.text','x') WHERE seq=NEW.seq; END`)
   await collect()
-  if (mode !== 'silence') {
-    expect(await failed()).toBe(1)
-    expect(existsSync(join(dir, 'audio'))).toBe(true)
-    expect(existsSync(dir + '.closed')).toBe(false)
-    if (mode === 'transcription') await writeFile(ready, text)
-    else expect((await readFile(ready, 'utf8')) === text).toBe(true)
-    if (mode === 'write') live.db.exec('DROP TRIGGER stop')
-    if (mode === 'readback') {
-      live.db.exec('DROP TRIGGER truncate_text')
-      live.db.prepare("UPDATE snip_feedback_events SET payload=json_set(payload,'$.text',?)").run(text)
-    }
-    await collect()
+  expect(await failed()).toBe(1)
+  expect(existsSync(join(dir, 'audio'))).toBe(true)
+  expect(existsSync(dir + '.closed')).toBe(false)
+  if (mode === 'transcription') await writeFile(ready, text)
+  else expect((await readFile(ready, 'utf8')) === text).toBe(true)
+  if (mode === 'write') live.db.exec('DROP TRIGGER stop')
+  if (mode === 'readback' || mode === 'silence') {
+    live.db.exec('DROP TRIGGER truncate_text')
+    live.db.prepare("UPDATE snip_feedback_events SET payload=json_set(payload,'$.text',?)").run(text)
   }
+  await collect()
   expect(existsSync(dir)).toBe(false)
   expect(await failed()).toBe(0)
   expect(live.db.prepare("SELECT seq FROM snip_feedback_events WHERE kind='transcript'").all())
-    .toHaveLength(mode === 'silence' ? 0 : 1)
+    .toHaveLength(1)
 })
 
 it('reopens a file after the writer exits between commit and receipt', async () => {
