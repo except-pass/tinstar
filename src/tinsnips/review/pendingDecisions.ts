@@ -161,18 +161,19 @@ export function completeList(answer: QueueAnswer, fresh: boolean) {
     !answer.topicUnread?.length && !answer.topics.some(group => group.reading)
 }
 
+function matchesSavedVersion(entry: PendingDecision, answer: QueueAnswer) {
+  const row = answer.cards.find(card => card.id === entry.cardId)
+  const card = topicCard(answer, entry.cardId) ?? row ?? answer.takenOut?.find(card => card.id === entry.cardId)
+  if (!card) return false
+  if (!card.packetVersion) return true
+  const reviewCycleId = card.reviewCycleId ?? row?.reviewCycleId ?? entry.item.reviewCycleId
+  return selectionVersion({ ...card, reviewCycleId }) === selectionVersion(entry.item)
+    && (entry.action === 'skip' ? row?.group !== 'skipped' : card.destination === entry.destination)
+}
+
 export function reconcileSaved(list: PendingDecision[], answer: QueueAnswer, fresh: boolean) {
   if (!completeList(answer, fresh)) return list
-  return list.filter(entry => {
-    if (entry.state !== 'saved') return true
-    const row = answer.cards.find(card => card.id === entry.cardId)
-    const card = topicCard(answer, entry.cardId) ?? row
-    if (!card) return false
-    if (!card.packetVersion) return true
-    if (entry.action === 'skip') return row?.group !== 'skipped'
-    const reviewCycleId = card.reviewCycleId ?? row?.reviewCycleId ?? entry.item.reviewCycleId
-    return selectionVersion({ ...card, reviewCycleId }) === selectionVersion(entry.item) && card.destination === entry.destination
-  })
+  return list.filter(entry => entry.state !== 'saved' || matchesSavedVersion(entry, answer))
 }
 
 export function hiddenDecisionIds(list: PendingDecision[], skipping: string[], extra: ReadonlySet<string> = new Set()) {
@@ -203,7 +204,8 @@ export function savingSummary(saving: PendingDecision[], persisted: boolean): st
 export function withPending(answer: QueueAnswer, hiddenIds: ReadonlySet<string>, pending: PendingDecision[] = []): QueueAnswer {
   const skippedOps = new Map(
     pending
-      .filter(entry => entry.action === 'skip' && (entry.state === 'saving' || entry.state === 'saved') && !hiddenIds.has(entry.cardId))
+      .filter(entry => entry.action === 'skip' && !hiddenIds.has(entry.cardId)
+        && (entry.state === 'saving' || (entry.state === 'saved' && matchesSavedVersion(entry, answer))))
       .map(entry => [entry.cardId, entry.intent.approveOperationId]),
   )
   if (!hiddenIds.size && !skippedOps.size) return answer

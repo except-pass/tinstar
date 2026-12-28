@@ -528,6 +528,25 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
     }
   })
 
+  it('preserves a board listing shortfall when filtering to placed cards', async () => {
+    const env = await setupPlaceEnv([makeInventedPacket(), makeInventedPacket({ card_key: 'DEMO-902' })])
+    try {
+      expect((await env.placeCall({
+        card_key: 'DEMO-901', read_at: '2026-12-27T10:10:00Z', place: 'bulk',
+        topic: 'Battery', line: 'Reserve shown', destination: 'Done',
+      })).status).toBe(200)
+      const listed = await env.liveCards.listReviewCards()
+      vi.spyOn(env.liveCards, 'listReviewCards').mockResolvedValue({
+        ...listed, targets: listed.targets.filter(target => target.key !== 'DEMO-901'),
+        complete: true, reason: 'Board page repeated a card',
+      })
+      const queue = tinsnipsQueueOkSchema.parse((await env.ownerCall('queue?scope=live&wait=1')).json).data
+      expect(queue.coverage).toEqual({ complete: false, expected: 1, read: 0, reason: 'Board page repeated a card' })
+    } finally {
+      await env.close()
+    }
+  })
+
   it('lets a fresh Bulk placement supersede an earlier skip and Snip through owner acceptance', async () => {
     const packet = makeInventedPacket()
     const env = await setupPlaceEnv([packet])

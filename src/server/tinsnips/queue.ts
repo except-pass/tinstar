@@ -424,7 +424,8 @@ export async function buildQueueAnswer(input: {
   if (placedKeys) {
     const placedSet = new Set(placedKeys)
     const targets = listed.targets.filter(target => placedSet.has(target.key))
-    listed = { ...listed, targets, expected: targets.length }
+    const excluded = listed.targets.length - targets.length
+    listed = { ...listed, targets, expected: listed.expected === null ? null : Math.max(0, listed.expected - excluded) }
   }
   input.onListed?.(listed.targets.length)
   const carriedTargets = placedKeys
