@@ -5,6 +5,7 @@ import { FeedbackContext } from './Feedback'
 import { displayedVersion, Feedback } from './Feedback'
 import { Fragment, useContext, useEffect, useState, type ReactNode } from 'react'
 import { ProtoIcon } from './icons'
+import { ignoreKeyRepeat } from './tapGuard'
 import { acceptedVersionKey } from './pendingDecisions'
 import { bulkGroups, cardDisplayTitle, emptyQueue, individualCards, initialQueueTab, preparingCards, readingTopics, topicVisual } from './queue'
 import type { QueueAnswer, QueueCard, TopicCard, TopicGroup } from './types'
@@ -284,6 +285,7 @@ export function QueueView({
                           type="button"
                           className="primary"
                           disabled={!canAccept}
+                          onKeyDown={ignoreKeyRepeat}
                           onClick={event => onAcceptTopic(group, event)}
                         >
                           Accept {tickedCount} {tickedCount === 1 ? 'card' : 'cards'}

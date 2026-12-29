@@ -184,6 +184,96 @@ describe('tap guard and connection recovery', () => {
     expect(screen.getByRole('dialog', { name: 'Sample card 5' })).toBeVisible()
   })
 
+  it('uses event.timeStamp so two taps 150 ms apart handled 600 ms later accept only one card', async () => {
+    vi.useFakeTimers()
+    const cards = Array.from({ length: 3 }, (_, i) => makeCard(`DEMO-61${i + 1}`, `Busy card ${i + 1}`))
+    const client = new StubClient(
+      makeQueue(cards.map(c => c.row)),
+      Object.fromEntries(cards.map(c => [c.row.id, c.detail])),
+    )
+    render(<TinSnipsApp client={client} />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(20) })
+
+    fireEvent.click(screen.getByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Busy card 1/ }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(20) })
+
+    const clickWithEventTime = (el: HTMLElement, ts: number) => {
+      const ev = new MouseEvent('click', { bubbles: true, cancelable: true, clientX: 300, clientY: 790, detail: 1 })
+      Object.defineProperty(ev, 'timeStamp', { value: ts })
+      fireEvent(el, ev)
+    }
+
+    clickWithEventTime(screen.getByRole('button', { name: 'Accept card' }), 1000)
+    expect(client.approveCalls).toHaveLength(1)
+    expect(screen.getByRole('dialog', { name: 'Busy card 2' })).toBeVisible()
+
+    // Page stalls 600 ms before the second click handler runs, but its event.timeStamp is 1150 (150 ms after tap 1).
+    await act(async () => { await vi.advanceTimersByTimeAsync(600) })
+    clickWithEventTime(screen.getByRole('button', { name: 'Accept card' }), 1150)
+    expect(client.approveCalls).toHaveLength(1)
+    expect(screen.getByRole('dialog', { name: 'Busy card 2' })).toBeVisible()
+  })
+
+  it('ignores repeated key presses while separate key presses count at once on Accept single, Accept topic, and Skip', async () => {
+    vi.useFakeTimers()
+    const c1 = makeCard('DEMO-621', 'Key card 1')
+    const c2 = makeCard('DEMO-622', 'Key card 2')
+    const t1 = makeCard('DEMO-623', 'Topic key 1')
+    const t2 = makeCard('DEMO-624', 'Topic key 2')
+    const queue = makeQueue([c1.row, c2.row], {
+      topics: [
+        { name: 'Checkout', cards: [{ ...t1.row, line: 'Topic key line 1', destination: 'Done' }] },
+        { name: 'Export', cards: [{ ...t2.row, line: 'Topic key line 2', destination: 'Done' }] },
+      ],
+    })
+    const client = new StubClient(queue, {
+      'DEMO-621': c1.detail, 'DEMO-622': c2.detail, 'DEMO-623': t1.detail, 'DEMO-624': t2.detail,
+    })
+    const skipSpy = vi.spyOn(client, 'skip')
+    render(<TinSnipsApp client={client} />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(20) })
+
+    // Topic Accept ignores repeated Enter, then separate Enter counts at once.
+    const topicAccept = screen.getByRole('button', { name: 'Accept 1 card' })
+    const repeatDown = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true })
+    expect(topicAccept.dispatchEvent(repeatDown)).toBe(false)
+    fireEvent.click(topicAccept, { clientX: 0, clientY: 0, detail: 0 })
+    expect(client.approveCalls).toHaveLength(0)
+
+    fireEvent.keyUp(window, { key: 'Enter' })
+    fireEvent.keyDown(topicAccept, { key: 'Enter', repeat: false })
+    fireEvent.click(topicAccept, { clientX: 0, clientY: 0, detail: 0 })
+    expect(client.approveCalls).toHaveLength(1)
+    expect(screen.getByText('Topic key line 2')).toBeVisible()
+
+    // Single Accept and Skip ignore repeated Enter, then separate Enter counts at once.
+    fireEvent.click(screen.getByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Key card 1/ }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(20) })
+
+    const acceptBtn = screen.getByRole('button', { name: 'Accept card' })
+    expect(acceptBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true }))).toBe(false)
+    fireEvent.click(acceptBtn, { clientX: 0, clientY: 0, detail: 0 })
+    expect(client.approveCalls).toHaveLength(1)
+
+    fireEvent.keyUp(window, { key: 'Enter' })
+    fireEvent.keyDown(acceptBtn, { key: 'Enter', repeat: false })
+    fireEvent.click(acceptBtn, { clientX: 0, clientY: 0, detail: 0 })
+    expect(client.approveCalls).toHaveLength(2)
+    expect(screen.getByRole('dialog', { name: 'Key card 2' })).toBeVisible()
+
+    const skipBtn = screen.getByRole('button', { name: 'Skip' })
+    expect(skipBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true }))).toBe(false)
+    fireEvent.click(skipBtn, { clientX: 0, clientY: 0, detail: 0 })
+    expect(skipSpy).toHaveBeenCalledTimes(0)
+
+    fireEvent.keyUp(window, { key: 'Enter' })
+    fireEvent.keyDown(skipBtn, { key: 'Enter', repeat: false })
+    fireEvent.click(skipBtn, { clientX: 0, clientY: 0, detail: 0 })
+    expect(skipSpy).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps topic Accept enabled at once, accepts deliberate taps, and drops double taps', async () => {
     vi.useFakeTimers()
     const c1 = makeCard('DEMO-701', 'Topic card 1')

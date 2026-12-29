@@ -57,7 +57,7 @@ import { TestRecordsBand } from './TestRecordsBand'
 import { SkipSheet } from './SkipSheet'
 import type { CardAnswer, CardDetail, CardReceipt, QueueAnswer, QueueCard, TopicGroup } from './types'
 import { clearTakenOut, readTakenOut, stillTakenOut, takenOutDetail, takenOutRecord, topicCard, withTakenOut, writeTakenOut, type TakenOut } from './takenOut'
-import { useTapGuard, type TapLikeEvent } from './tapGuard'
+import { ignoreKeyRepeat, useTapGuard, type TapLikeEvent } from './tapGuard'
 import './tinsnips.css'
 
 const RETRY_MS = 30_000
@@ -2197,7 +2197,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           <footer><div className="wrap">
             {current.destination && <div className="transit">Accepting moves this card to <b>{current.destination}</b></div>}
             {!cardError && actionsEnabled && !modalBusy && current.packetVersion ? (
-              <button type="button" className="btn" onClick={runSkipLoading}>
+              <button type="button" className="btn" onKeyDown={ignoreKeyRepeat} onClick={runSkipLoading}>
                 Skip
               </button>
             ) : (

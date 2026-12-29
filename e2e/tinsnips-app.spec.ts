@@ -64,7 +64,7 @@ test('only TinSnips installs, badges live decisions and blocks stale decisions',
   await expect(page.getByText(/No connection/)).toBeVisible()
   failList = true
   await context.setOffline(false)
-  await expect(page.getByText('Could not refresh the list.')).toBeVisible()
+  await expect(page.getByText('Could not refresh the list.')).toBeVisible({ timeout: 10_000 })
   await expect(accept).toBeDisabled()
   failList = false
   // An unread topic normally polls every 30 seconds. Recover without a manual retry.

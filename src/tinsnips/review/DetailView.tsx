@@ -9,6 +9,7 @@ import { FindingText } from './FindingText'
 import { FormatStage } from './FormatStage'
 import { readSwipe, swipeAllowed } from './gestures'
 import { Icon, ProtoIcon } from './icons'
+import { ignoreKeyRepeat } from './tapGuard'
 import { ContextAnchor, LinkedText, isSafeHttpUrl, sameOriginMediaUrl, sourceStateLabel } from './links'
 import type { CardDetail, ChapterView } from './types'
 import type { ReadingPlace } from './returnState'
@@ -918,12 +919,12 @@ export function DetailView({
               </button>
             ) : null}
             {actionsEnabled ? (
-              <button className="btn" type="button" onClick={skip} disabled={busy}>
+              <button className="btn" type="button" onClick={skip} onKeyDown={ignoreKeyRepeat} disabled={busy}>
                 Skip
               </button>
             ) : null}
             {canApprove || (actionsEnabled && !card.hold && Boolean(card.destination) && busy) ? (
-              <button className="btn green" type="button" onClick={onApprove} disabled={!canApprove}>
+              <button className="btn green" type="button" onClick={onApprove} onKeyDown={ignoreKeyRepeat} disabled={!canApprove}>
                 Accept card
               </button>
             ) : null}

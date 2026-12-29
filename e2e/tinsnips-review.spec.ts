@@ -306,16 +306,21 @@ test('real touch taps accept immediately across single and topic review while do
       await expect(page.getByRole('button', { name: 'Accept card' })).toBeEnabled()
       await page.waitForTimeout(370)
     }
-    // Keyboard press on Accept card works at once.
+    // Keyboard press on Accept card works at once, and holding Enter accepts only one card.
     const btnNow = page.getByRole('button', { name: 'Accept card' })
     await btnNow.focus()
-    await page.keyboard.press('Enter')
+    await page.keyboard.down('Enter')
     await expect(page.getByRole('dialog', { name: 'Single item 5' })).toBeVisible()
-    // Immediate deliberate tap at a different spot (< 50ms after appearing) accepts at once.
-    const btn5 = page.getByRole('button', { name: 'Accept card' })
-    const box5 = (await btn5.boundingBox())!
-    await page.touchscreen.tap(box5.x + 18, box5.y + box5.height / 2)
+    // Keep Enter held while focusing the next Accept card button past the key-repeat delay.
+    await page.getByRole('button', { name: 'Accept card' }).focus()
+    await page.waitForTimeout(750)
+    await expect(page.getByRole('dialog', { name: 'Single item 5' })).toBeVisible()
+    await page.keyboard.up('Enter')
+    // A separate Enter press after releasing works at once.
+    await page.getByRole('button', { name: 'Accept card' }).focus()
+    await page.keyboard.press('Enter')
     await expect(page.getByRole('dialog', { name: 'Single item 6' })).toBeVisible()
+    // Immediate deliberate tap at a different spot (< 50ms after appearing) accepts at once.
     const box6 = (await page.getByRole('button', { name: 'Accept card' }).boundingBox())!
     await page.touchscreen.tap(box6.x + box6.width - 18, box6.y + box6.height / 2)
     await expect(page.getByRole('dialog', { name: 'Single item 7' })).toBeVisible()
