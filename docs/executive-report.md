@@ -99,7 +99,7 @@ Read one JSON object from stdin with these fields.
 
 - `initiative` is the initiative name.
 - `values` contains numeric `done`, `review`, `inProgress` and `notStarted`
-  counts for the whole selection. When the weekly chart is on and history is
+  counts across the selected epics in this initiative. When the weekly chart is on and history is
   complete, it also contains `doneThisWeek` and `doneLastWeek`.
 - `items` contains all visible sources sorted by ID. At task depth each has `id`,
   `title` and `stage` (Done, Review, In Progress or Not Started). Tasks finished
@@ -110,8 +110,9 @@ Read one JSON object from stdin with these fields.
 Write a single JSON object to stdout. For example, given a finished inventory
 and labels in review, the command could return
 `{"sentence":"Inventory is complete and labels are in review.","ids":["inventory","labels"]}`.
-Cite at least one supplied ID and use each ID at most once. A completion
-claim requires a Done source. Keep the sentence on one line, ending in
+Cite at least one supplied ID and use each ID at most once. For a completion
+claim, cite a Done task or, at epic depth, an epic with at least one task
+and all tasks Done. Keep the sentence on one line, ending in
 `.`, `?` or `!`, with at most 30 words and 300 characters.
 
 Use placeholders such as `{review}` for numbers. The server fills them from
