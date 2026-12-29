@@ -520,7 +520,15 @@ test('only verified, ordinary activity qualifies for a hold', () => {
   equal(classify('Recorded via Tin Star (Fern)', 'other'), 'unknown')
   equal(classify('Update\nRecorded via Tin Star (Oak)\nMore'), 'unknown')
   equal(classify('Update\nRecorded via Tin Star (Lead One)'), 'priority')
-  equal(classify('Ready for LEAF\nRecorded via Tin Star (Oak)'), 'request')
+  const comment = text => classify(text + '\nRecorded via Tin Star (Oak)')
+  for (const prose of ['Ready for Leaf', 'Fern, check', 'PLEASE review', 'Ready?', '“Ready?”', '(Ready?)', 'Go?\nNow']) {
+    equal(comment(prose), 'request', prose)
+  }
+  for (const prose of ['Ready for LEAF', 'Fernwood', 'pleased', 'a?b', 'https://example.invalid/Fern?please',
+    'www.example.invalid/Leaf', 'Updated?no', 'Leaflet', 'pleaseLater']) {
+    equal(comment(prose), 'held', prose)
+  }
+  equal(classify('Attached Fern.pdf via Tin Star (Oak) [Jira attachment 2]\nDetails'), 'held')
   equal(classify('Attached file via Tin Star (Oak) [Jira attachment 1]\nDetails'), 'held')
   equal(classify('Answer Decision (sample) via Tin Star (Oak)\nDetails'), 'decision')
   equal(classify('Review', 'writer', 'dependency.changed'), 'held')

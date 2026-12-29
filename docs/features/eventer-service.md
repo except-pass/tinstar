@@ -180,12 +180,15 @@ Check `events(action="sources")` for upstream connection failures (`eventer:brok
 
 ## Hourly card notices
 
-Set `reconciliation.eventer.cardNotices` to the same shape as the
-[publisher's private setting](../../event-publisher/README.md#hourly-card-notices).
-Set `journalPath` to the local publisher journal. Eventer looks up the
-matching event read-only because shared facts omit private attribution.
-Missing evidence means immediate delivery. Restart the backend as for other
-Eventer settings. The feature defaults to off.
+Configure the [publisher's Jira fact relay](../../event-publisher/README.md#hourly-card-notices)
+and set `reconciliation.eventer.cardNotices` in the backend settings. For example,
+use `{"routes":["fern","oak"],"until":"2030-01-01T12:00:00Z"}`. Restart the
+backend as for other Eventer settings. The feature defaults to off.
+
+Only repeating inbox watches use the optional `card_notice` on a Jira fact.
+Missing or invalid decisions and one-time watches always deliver immediately.
+Eventer removes this metadata before recording history or sending updates.
+It needs no publisher journal access for this feature.
 
 Eventer sends one note per inbox at the UTC hour, splitting long notes.
 Pending lines survive restart and flush when the setting expires or is

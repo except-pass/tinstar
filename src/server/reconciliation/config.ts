@@ -142,10 +142,7 @@ const observerSource = z.object({
 
 const eventerSchema = z.object({
   cardNotices: z.object({
-    recipients: z.record(z.array(z.string().min(1)).min(1)),
-    alwaysAtOnce: z.array(z.string().min(1)),
-    signingAccountId: z.string().min(1),
-    atOncePhrases: z.array(z.string().min(1)).optional(),
+    routes: z.array(z.string().regex(mateToken)),
     until: z.string().datetime({ offset: true }),
   }).optional(),
   publish: z.object({

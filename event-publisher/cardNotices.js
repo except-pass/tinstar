@@ -1,4 +1,4 @@
-// Private to the two inbox writers. Never put attribution or comment text on the fact stream.
+// Only send decisions and display lines to listeners. Keep the evidence in the publisher.
 function strings(values) {
   return Array.isArray(values) && values.every(value => typeof value === 'string' && value.trim())
 }
@@ -16,10 +16,21 @@ function signedCaller(text) {
   const footer = /^Recorded via Tin Star \(([^()]+)\)$/.exec(lines.at(-1))
   const header = /^(?!>)[^\n]+ via Tin Star \(([^()]+)\)(?: \[Jira attachment \d+\])?$/.exec(lines[0])
   if (footer && header && footer[1] !== header[1]) return
-  return footer?.[1] ?? header?.[1]
+  const caller = footer?.[1] ?? header?.[1]
+  if (!caller) return
+  return { caller, prose: lines.slice(header ? 1 : 0, footer ? -1 : undefined).join('\n') }
 }
 
 export const decisionDestinations = new Set(['Queued', 'In Progress', 'Ready for Review', 'Waiting for Prod Release', 'Verify in Prod'])
+
+function asksForSomething(prose, names) {
+  const text = prose.replace(/\b(?:[a-z]+:\/\/|www\.)[^\s<>"']+/gi, ' ')
+  if (/[\p{L}\p{N}_]\?(?=$|[\s"'“”‘’()[\]{}])/u.test(text) || /(?<![\p{L}\p{N}_])please(?![\p{L}\p{N}_])/iu.test(text)) return true
+  return names.some(name => {
+    const literal = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp(`(?<![\\p{L}\\p{N}_])${literal}(?![\\p{L}\\p{N}_])`, 'u').test(text)
+  })
+}
 
 export function classifyNotice(settings, route, event, now) {
   const names = recipientNames(settings, route, now)
@@ -29,11 +40,14 @@ export function classifyNotice(settings, route, event, now) {
   const { before, after } = event?.change ?? {}
   const comment = type === 'ticket.comment.created'
   let caller = event?.jiraCaller
+  let prose
   if (comment) {
     if (!settings.signingAccountId || ref?.comment_author_id !== settings.signingAccountId ||
         ref.comment_visibility_restricted || typeof after !== 'string' ||
         event.observation?.projection_omissions?.length || after.endsWith('…')) return { rule: 'unknown' }
-    caller = signedCaller(after)
+    const signature = signedCaller(after)
+    caller = signature?.caller
+    prose = signature?.prose
   }
   if (!caller || typeof caller !== 'string') return { rule: 'unknown' }
   if (settings.alwaysAtOnce.some(pattern => pattern.endsWith('*')
@@ -50,7 +64,7 @@ export function classifyNotice(settings, route, event, now) {
   if (comment) {
     if (/^Answer Decision\b/.test(after.trimStart())) return { rule: 'decision' }
     const text = after.toLowerCase()
-    if (['?', 'please', ...names].some(word => text.includes(word.toLowerCase()))) return { rule: 'request' }
+    if (asksForSomething(prose, names)) return { rule: 'request' }
     if (settings.atOncePhrases?.some(word => text.includes(word.toLowerCase()))) return { rule: 'phrase' }
   } else if (!dependency && !/^ticket\.(status|summary|description|decisions|blockerType|blockerTarget|blockerCondition)\.changed$/.test(type)) {
     return { rule: 'other' }
@@ -67,6 +81,18 @@ export function classifyNotice(settings, route, event, now) {
   // A single oversized change still has its original immediate delivery path.
   if (line.length + url.length > 3940) return { rule: 'oversize' }
   return { rule: 'held', notice: { card, line, url } }
+}
+
+export function factCardNotice(settings, event, now) {
+  if (event.source.provider !== 'jira' || !event.event_type.startsWith('ticket.') || !(Date.parse(settings?.until) > now)) return
+  const rules = Object.create(null)
+  let notice
+  for (const route of Object.keys(settings.recipients ?? {})) {
+    const result = classifyNotice(settings, route, event, now)
+    if (result.rule === 'self' || result.rule === 'held') rules[route] = result.rule
+    if (result.notice) notice = result.notice
+  }
+  if (Object.keys(rules).length) return { rules, ...(notice ? { notice } : {}) }
 }
 
 export const noticeSchema = `
@@ -86,12 +112,12 @@ export function holdNotice(db, id, destination, route, notice, now) {
 // The caller owns the transaction. Freeze membership and the exact payload before any I/O.
 // The first member's unique id stays the request id across retries and restarts.
 /** @param {Set<string>} [eligible] */
-export function prepareNotices(db, destination, settings, now, eligible) {
+export function prepareNotices(db, destination, enabled, now, eligible) {
   const rows = db.prepare('SELECT * FROM card_notices WHERE destination=? AND batch IS NULL ORDER BY rowid').all(destination)
   const groups = new Map()
   for (const row of rows) {
     if (eligible && !eligible.has(row.id)) continue
-    if (row.due > now && recipientNames(settings, row.route, now)) continue
+    if (row.due > now && enabled(row.route)) continue
     if (!groups.has(row.route)) groups.set(row.route, [])
     groups.get(row.route).push({ id: row.id, ...JSON.parse(row.notice) })
   }

@@ -396,8 +396,7 @@ async function journalOwnerRoute(config, token, issue, body, deliveryId, observe
   const items = body.changelog?.items
   const settings = config.ownerRouting.cardNotices
   const now = Date.now()
-  const routable = entry => (ownerRoutedTypes.has(entry.event_type) ||
-    (entry.event_type === 'ticket.created' && Date.parse(settings?.until) > now)) && !restrictedComment(entry)
+  const routable = entry => ownerRoutedTypes.has(entry.event_type) && !restrictedComment(entry)
   const hasRoutable = events.some(routable)
   const hasComment = events.some(entry => entry.event_type === 'ticket.comment.created' && !restrictedComment(entry))
   const ownerChange = changelogItem(items, config.fields.owner)
@@ -423,12 +422,12 @@ async function journalOwnerRoute(config, token, issue, body, deliveryId, observe
   if (body.changelog && (checkStatus || (bundled && events.length))) {
     caller = await statusCaller(config, token, issue.id, body.changelog, reads)
   }
-  const selfStatus = !bundled && checkStatus && caller === ownerValue
+  const selfStatus = checkStatus && caller === ownerValue
   let unrouted = 0
   const routedEvents = events.map(entry => {
-    if (!routable(entry) || (entry.event_type === 'ticket.created' && !bundled)) return entry
+    if (!routable(entry)) return entry
     const selfComment = isSelfAuthoredComment(entry, ownerValue, body.comment?.body)
-    if (!bundled && selfComment && config.suppressSelfComments) return entry
+    if (selfComment && config.suppressSelfComments) return entry
     if (selfStatus && entry.event_type === 'ticket.status.changed') return entry
     if (entryUnrouted) unrouted += 1
     let next = entry

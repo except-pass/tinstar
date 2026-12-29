@@ -603,7 +603,9 @@ async function main() {
     ? await readManualStateConfigFile(values.config ?? process.env.EVENTS_CONFIG, { requireOperator: publishState })
     : null
   const relayConfig = relay ? await readRelayConfig(values.config) : null
-  if (relayConfig?.kind === 'jira-owner') relayConfig.cardNotices = loadOwnerRouting()?.cardNotices
+  if (relayConfig?.kind === 'jira-owner' || [...(relayConfig?.eventTypes ?? [])].some(type => type.startsWith('ticket.'))) {
+    relayConfig.cardNotices = loadOwnerRouting()?.cardNotices
+  }
   const seed = process.env.EVENTS_NATS_NKEY_SEED?.trim()
   const webhookToken = process.env.EVENTS_WEBHOOK_TOKEN?.trim()
   delete process.env.EVENTS_NATS_NKEY_SEED

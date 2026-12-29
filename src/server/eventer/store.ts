@@ -1,5 +1,5 @@
-import { classifyNotice, holdNotice, noticeSchema, prepareNotices, recipientNames } from '../../../event-publisher/cardNotices.js'
-import { Journal } from '../../../event-publisher/journal.js'
+import { holdNotice, noticeSchema, prepareNotices } from '../../../event-publisher/cardNotices.js'
+import type { IncomingFact } from './normalize'
 import type { EventerConfig } from '../reconciliation/config'
 import { workflowInterval } from '../../../event-publisher/workflowRuns.js'
 import { workflowScanTopic } from '../../../event-publisher/ownerRouting.js'
@@ -27,7 +27,6 @@ import {
   type EventerDeliveryAttempt,
   type EventerDelta,
   type EventerEvaluationStatus,
-  type EventerFact,
   type EventerFamily,
   type EventerFreshness,
   type EventerHistoryEntry,
@@ -57,7 +56,7 @@ import { parseWaitCondition, type WaitCondition } from '../reconciliation/waitPr
 import type { Observer, PublisherType, PublishMutation } from './publish'
 import type { BoardSourceSync } from './boardCards'
 import { checkListenerCondition, matchesValue } from './predicates'
-import { absenceCoverageFailure, buildPartialState, computeNextDueAtMs, evaluateWatch, isValidIanaTimezone, stateTopics } from './evaluator'
+import { absenceCoverageFailure, buildPartialState, computeNextDueAtMs, evaluateWatch, isRecurring, isValidIanaTimezone, stateTopics } from './evaluator'
 import {
   createInitialProgress,
   type CardWaitBlocker,
@@ -85,7 +84,6 @@ export class EventerStateTransitionError extends Error {}
 
 export interface EventerStoreOptions {
   cardNotices?: EventerConfig['cardNotices']
-  journalPath?: string
   readOnly?: boolean
   dbPath?: string
   configRoot?: string
@@ -1241,42 +1239,39 @@ export class EventerStore {
     return rows.map(r => JSON.parse(r.gap_json) as EventerCoverageGap)
   }
 
-  private reserveNotice(delivery: EventerDelivery, target: ResolvedTargetBinding, now: number) {
-    const { journalPath, cardNotices } = this.options
+  private noticeRoutes(now: number) {
+    const settings = this.options.cardNotices
+    return settings && Date.parse(settings.until) > now ? settings.routes : []
+  }
+
+  private reserveNotice(delivery: EventerDelivery, target: ResolvedTargetBinding, policy: NonNullable<IncomingFact['card_notice']>, now: number) {
     const recipient = target.recipient
     const route = recipient.kind === 'mate' ? recipient.mate
       : recipient.kind === 'worker' ? recipient.home.split('/').filter(Boolean).pop()
       : recipient.kind === 'bot' && !target.webhookUrl && recipient.route.startsWith('inbox.mate.')
         ? recipient.route.slice('inbox.mate.'.length) : undefined
-    if (!route || !journalPath || !delivery.match_event_id || !recipientNames(cardNotices, route, now)) return
-    // The broker intentionally strips comment bodies and authors. Only trust the local journal.
-    let event
-    try {
-      const journal = new Journal(journalPath, { readOnly: true, busyTimeoutMs: 0 })
-      try { event = journal.inspect(delivery.match_event_id) } finally { journal.close() }
-    } catch {
-      return // Missing attribution must never delay a wake.
-    }
-    if (event?.source?.provider !== 'jira') return
-    const { rule, notice } = classifyNotice(cardNotices, route, event, now)
+    if (!route || !this.noticeRoutes(now).includes(route)) return
+    const { rules, notice } = policy
+    const rule = rules[route]
     if (rule === 'self') {
       delivery.status = 'obsolete'
       delivery.parked_reason = 'Own card activity'
     }
-    if (notice) holdNotice(this.db, delivery.delivery_id, 'listener', route, notice, now)
+    if (rule === 'held' && notice) holdNotice(this.db, delivery.delivery_id, 'listener', route, notice, now)
   }
 
   noticeFor(id: string, now: number) {
     const row = this.db.prepare('SELECT batch, body, route, due FROM card_notices WHERE id=?').get(id)
     if (!row) return
     if (row.batch) return row.body ? { body: String(row.body) } : { ready: false }
-    return { ready: Number(row.due) <= now || !recipientNames(this.options.cardNotices, row.route, now) }
+    return { ready: Number(row.due) <= now || !this.noticeRoutes(now).includes(String(row.route)) }
   }
 
   prepareNoticeDeliveries(ids: Set<string>, now: number): string[] {
     if (!ids.size) return []
     return this.inTx(() => {
-      prepareNotices(this.db, 'listener', this.options.cardNotices, now, ids)
+      const active = this.noticeRoutes(now)
+      prepareNotices(this.db, 'listener', (route: string) => active.includes(route), now, ids)
       return (this.db.prepare('SELECT id FROM card_notices WHERE body IS NOT NULL').all() as { id: string }[])
         .map(row => row.id).filter(id => ids.has(id))
     })
@@ -1288,6 +1283,7 @@ export class EventerStore {
     target: { recipient: EventerRecipientTarget; webhookTokenFile?: string },
     nowIso: string,
     nowMs: number,
+    cardNotice?: IncomingFact['card_notice'],
   ): EventerDelivery | null {
     const inserted = this.db.prepare(`
       INSERT INTO eventer_reservations (listener_id, listener_revision, reservation_key, cause, match_event_id, delivery_id, reserved_at)
@@ -1334,8 +1330,9 @@ export class EventerStore {
       reservation.cause === 'timeout' ||
       listener.condition.type === 'date_time' ||
       listener.condition.type === 'missing_expected_event'
-    if (!includeReasonInMessage && listener.action.kind !== 'resolve_wait' && listener.action.kind !== 'webhook') {
-      this.reserveNotice(delivery, target, nowMs)
+    if (cardNotice && isRecurring(listener.lifetime) && !includeReasonInMessage &&
+        listener.action.kind !== 'resolve_wait' && listener.action.kind !== 'webhook') {
+      this.reserveNotice(delivery, target, cardNotice, nowMs)
     }
     const baseMessage = listener.action.message
       ? (includeReasonInMessage ? `${listener.action.message} (${reservation.reason})` : listener.action.message)
@@ -2504,7 +2501,7 @@ export class EventerStore {
   }
 
   ingestFact(
-    event: EventerFact,
+    { card_notice, ...event }: IncomingFact,
     nowMs = this.now(),
     targetResolver?: (targetId: string) => { recipient: EventerRecipientTarget; webhookTokenFile?: string } | undefined,
   ): { duplicate: boolean; entry: EventerHistoryEntry | null; deliveries: EventerDelivery[] } {
@@ -2572,7 +2569,7 @@ export class EventerStore {
         let createdDelivery: EventerDelivery | null = null
         if (decision.reservation) {
           const target = targetResolver?.(updatedListener.action.target_id) ?? this.resolveTargetForListener(updatedListener)
-          createdDelivery = this.insertDeliveryForReservation(updatedListener, decision.reservation, target, nowIso, nowMs)
+          createdDelivery = this.insertDeliveryForReservation(updatedListener, decision.reservation, target, nowIso, nowMs, card_notice)
           if (createdDelivery) {
             deliveries.push(createdDelivery)
             extraChanges.push({ kind: 'delivery_updated', delivery: createdDelivery })
@@ -3212,8 +3209,7 @@ export class EventerStore {
   }
 
   getDueDeliveries(nowMs = this.now()): StoredDeliveryRecord[] {
-    const settings = this.options.cardNotices
-    const active = Object.keys(settings?.recipients ?? {}).filter(route => recipientNames(settings, route, nowMs))
+    const active = this.noticeRoutes(nowMs)
     const rows = this.db.prepare(`
       SELECT d.* FROM eventer_deliveries d LEFT JOIN card_notices n ON n.id = d.delivery_id
       WHERE d.status IN ('pending', 'retrying')

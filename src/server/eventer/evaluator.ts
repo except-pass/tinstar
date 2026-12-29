@@ -231,7 +231,7 @@ export function computeNextDueAtMs(
   return Math.min(...candidates)
 }
 
-function isRecurring(lifetime: EventerLifetime): boolean {
+export function isRecurring(lifetime: EventerLifetime): boolean {
   return lifetime.kind === 'until_date' || lifetime.kind === 'until_cancelled'
 }
 
