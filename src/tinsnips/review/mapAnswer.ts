@@ -35,6 +35,18 @@ function approvalDestination(value: string | null) {
   return value === 'Done' || value === 'Waiting for Prod Release' ? value : null
 }
 
+function mapOwnerNote(value: unknown) {
+  const note = readOwnerNote(value)
+  return note ? {
+    askedFor: note.asked_for,
+    got: note.got,
+    lookingAt: note.looking_at ?? null,
+    notPerfect: note.not_perfect ?? null,
+    question: note.question,
+    more: note.more,
+  } : null
+}
+
 function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
   return {
     id: card.card_key,
@@ -43,6 +55,7 @@ function mapQueueCard(card: TinsnipsQueueCard): QueueCard {
     area: card.area,
     title: card.card_title,
     preparedTitle: card.prepared_title ?? null,
+    ownerNote: card.verdict_currency === 'current' ? mapOwnerNote(card.owner_note) : null,
     fallbackLine: (card as { fallback_line?: string | null }).fallback_line ?? null,
     group: card.bucket,
     evidenceRequested: card.skip_path === 'more_evidence',
@@ -135,6 +148,7 @@ export function mapQueueAnswer(answer: TinsnipsQueueAnswer): QueueAnswer {
     topicsReading: answer.topics_reading,
     topicUnread: (answer.topic_unread ?? []).map(card => ({ id: card.card_key, title: card.title })),
     counts: {
+      waiting: answer.counts.waiting,
       needs: answer.counts.needs_input,
       recommended: answer.counts.recommended,
       gathering: answer.counts.gathering,
@@ -342,17 +356,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     })),
     problem: context?.problem === question || context?.problem === packet.recommendation.remaining_question ? 'Not recorded' : recorded(context?.problem, 'Not recorded'),
     askedFor: recorded(context?.original_design_intent, 'Not recorded'),
-    ownerNote: (() => {
-      const note = answer.verdict_currency === 'current' ? readOwnerNote(answer.owner_note ?? verdict) : null
-      return note ? {
-        askedFor: note.asked_for,
-        got: note.got,
-        lookingAt: note.looking_at ?? null,
-        notPerfect: note.not_perfect ?? null,
-        question: note.question,
-        more: note.more,
-      } : null
-    })(),
+    ownerNote: answer.verdict_currency === 'current' ? mapOwnerNote(answer.owner_note ?? verdict) : null,
     recordings: answer.media.filter(item => item.current && item.access === 'available' && item.mime_type.startsWith('video/'))
       .map(item => ({ src: item.media_url, label: item.filename })),
     pictures: answer.media.filter(item => item.current && item.access === 'available' && item.mime_type.startsWith('image/'))

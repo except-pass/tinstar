@@ -243,6 +243,7 @@ describe('Pass 4 playback autoplay, sound memory, and AC-05 flow', () => {
       pendingRemakes: [{ id: 'DEMO-920', requestId: 'request', snipStep: 'Last check' }],
     }, {})
     render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: /^Bulk\s*0$/ }))
     expect(await screen.findByText(/Making 2 Snips: DEMO-919 · Ready about .* DEMO-920 · Last check\.$/)).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: /^Preparing\s*2$/ }))
     expect(screen.getByText(/^DEMO-919 · Ready about/)).toBeVisible()
@@ -255,6 +256,7 @@ describe('Pass 4 playback autoplay, sound memory, and AC-05 flow', () => {
       ...SAMPLE_QUEUE, sample: false, cards: [], topics: [], pendingRemakes: [remake],
     }, {})
     render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: /^Bulk\s*0$/ }))
     expect(await screen.findByText(/Making 1 Snip: Waiting to start. Ready about/)).toBeVisible()
     client.queue = { ...client.queue, pendingRemakes: [{ ...remake, snipStep: 'Last check' }] }
     fireEvent(document, new Event('visibilitychange'))

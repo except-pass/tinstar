@@ -280,10 +280,13 @@ describe('TinSnips action honesty', () => {
     const client = new FakeClient(queue, detailsFromQueue(queue))
     const later = { ...queue, refreshing: false, cards: queue.cards.map(card => card.id === 'DEMO-202' ? { ...card, packetVersion: 'pkt-later' } : card) }
     let list = (_next: QueueAnswer) => {}
-    client.loadQueue = (async (_count?: unknown, fresh?: boolean) => fresh ? new Promise<QueueAnswer>(resolve => { list = resolve }) : queue) as typeof client.loadQueue
+    let reads = 0
+    client.loadQueue = async () => ++reads === 1 ? queue : new Promise<QueueAnswer>(resolve => { list = resolve })
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     const row = await screen.findByRole('button', { name: /Keep sample export jobs idempotent/ })
+    expect(reads).toBe(1)
+    fireEvent(document, new Event('visibilitychange'))
     await act(async () => { fireEvent.click(row) })
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Close' })) })
     let read = () => {}
@@ -507,7 +510,7 @@ describe('TinSnips action honesty', () => {
     expect(client.skipCalls[1]?.operationId).not.toBe(client.skipCalls[0]?.operationId)
   })
 
-  it('waits for the new queue after acceptance', async () => {
+  it('refreshes the displayed queue without waiting after acceptance', async () => {
     const queue = liveQueue()
     const client = new FakeClient(queue, detailsFromQueue(queue))
     const reads = vi.spyOn(client, 'loadQueue')
@@ -517,7 +520,8 @@ describe('TinSnips action honesty', () => {
     await screen.findByRole('button', { name: 'Accept card' })
     client.queue = { ...queue, cards: queue.cards.filter(card => card.id !== 'DEMO-203') }
     fireEvent.click(screen.getByRole('button', { name: 'Accept card' }))
-    await waitFor(() => expect(reads).toHaveBeenLastCalledWith(undefined, true))
+    await waitFor(() => expect(reads).toHaveBeenCalledTimes(2))
+    expect(reads).toHaveBeenLastCalledWith(undefined)
     expect(screen.queryByText('Hold sample checkout until production verification')).toBeNull()
   })
 
@@ -659,7 +663,7 @@ it('keeps skipped cards last in Individual and restores the displayed skip on op
   await waitFor(() => expect(restore).toHaveBeenCalledWith(card.id, 'later-202'))
 })
 
-it('locks the next topic Accept button against a double tap', async () => {
+it('keeps the next topic Accept button usable while dropping a double tap at the same spot', async () => {
   sessionStorage.clear()
   localStorage.clear()
   const cards = SAMPLE_QUEUE.cards.map(card =>
@@ -670,13 +674,14 @@ it('locks the next topic Accept button against a double tap', async () => {
   const queue = liveQueue({ cards })
   const client = new FakeClient(queue, detailsFromQueue(queue))
   render(<TinSnipsApp client={client} />)
-  fireEvent.click(await screen.findByRole('button', { name: 'Accept 1 card' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Accept 1 card' }), { clientX: 280, clientY: 420, detail: 1 })
   const nextAccept = screen.getByRole('button', { name: 'Accept 1 card' })
-  expect(nextAccept).toBeDisabled()
+  expect(nextAccept).toBeEnabled()
+  fireEvent.click(nextAccept, { clientX: 280, clientY: 420, detail: 1 })
   expect(client.approveCalls).toHaveLength(1)
 })
 
-it('does not accept the next card with an impatient second tap', async () => {
+it('does not accept the next card with an impatient second tap at the same spot', async () => {
   sessionStorage.clear()
   const queue = liveQueue()
   const client = new FakeClient(queue, detailsFromQueue(queue))
@@ -685,14 +690,14 @@ it('does not accept the next card with an impatient second tap', async () => {
   fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
   fireEvent.click(await screen.findByRole('button', { name: new RegExp(queue.cards.find(card => card.id === 'DEMO-202')!.title) }))
   await screen.findByRole('dialog', { name: 'Keep sample export jobs idempotent' })
-  fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }), { clientX: 300, clientY: 790, detail: 1 })
   await screen.findByRole('dialog', { name: 'Hold sample checkout until production verification' })
   const next = await screen.findByRole('button', { name: 'Accept card' })
-  fireEvent.click(next)
+  fireEvent.click(next, { clientX: 300, clientY: 790, detail: 1 })
   await new Promise(resolve => setTimeout(resolve, 20))
   expect(client.approveCalls).toHaveLength(1)
   afterDoubleTap()
-  fireEvent.click(screen.getByRole('button', { name: 'Accept card' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Accept card' }), { clientX: 300, clientY: 790, detail: 1 })
   await waitFor(() => expect(client.approveCalls).toHaveLength(2))
   sessionStorage.clear()
 })

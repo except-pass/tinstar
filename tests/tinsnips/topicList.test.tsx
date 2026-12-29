@@ -153,25 +153,28 @@ describe('TinSnips inline topic lists', () => {
     expect(screen.getByRole('button', { name: 'Accept 1 card' })).toBeEnabled()
   })
 
-  it('shows reading notice while finished cards are still being read', async () => {
+  it.each([false, true])('opens Individual and polls slowly while Bulk is empty (empty topic %s)', async emptyTopic => {
     const client = new SampleTinSnipsClient()
     const queue = await client.loadQueue()
     withTopics(client, queue)
-    let release!: () => void
-    const held = new Promise<void>(resolve => { release = resolve })
-    let calls = 0
-    client.loadQueue = async () => {
-      calls += 1
-      if (calls === 1) return { ...queue, topics: [], topicsReading: { done: 12, total: 45 } }
-      await held
-      return queue
+    const topics = emptyTopic ? [{ name: 'Checkout', cards: [], reading: { left: 1, total: 1 } }] : []
+    const load = vi.fn().mockResolvedValueOnce({
+      ...queue, topics, topicsReading: { done: 12, total: 45 }, refreshing: emptyTopic || undefined,
+    }).mockResolvedValue(queue)
+    client.loadQueue = load
+    vi.useFakeTimers()
+    try {
+      await act(async () => { render(<TinSnipsApp client={client} />) })
+      expect(screen.getByRole('button', { name: /^Individual/ })).toHaveClass('on')
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+      expect(load).toHaveBeenCalledTimes(1)
+      fireEvent.click(screen.getByRole('button', { name: /^Bulk/ }))
+      expect(screen.queryByText('Reading the review queue')).toBeNull()
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+      expect(screen.getByText('Checkout')).toBeVisible()
+    } finally {
+      vi.useRealTimers()
     }
-    render(<TinSnipsApp client={client} />)
-    expect(screen.queryByText(/Reading finished cards/)).toBeNull()
-    expect(screen.queryByRole('button', { name: /Accept/ })).toBeNull()
-    release()
-    expect(await screen.findByText('Checkout')).toBeInTheDocument()
-    expect(screen.queryByText(/Reading finished cards/)).toBeNull()
   })
 
   function heldAcceptance(client: SampleTinSnipsClient, queue: QueueAnswer) {

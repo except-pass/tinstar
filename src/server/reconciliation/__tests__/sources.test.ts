@@ -330,17 +330,102 @@ describe('fleet collection', () => {
     expect(scene.executions.map(row => row.identity.task_id)).toEqual(['worker', 'catalog', 'cmsh', 'kdf'])
   })
 
-  it('stays partial when a normal task row lacks a spawn generation', async () => {
+  it('stays complete with partialReason null when a task lacks spawn_gen and keeps fresh observedAt for sibling workers', async () => {
     vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date(timestamp))
     const dir = await temp(); const file = join(dir, 'task-gap.json')
     const task = snapshot().tasks[0]!
     await writeFile(file, JSON.stringify({ ...snapshot(), tasks: [
-      { ...task, id: 'hulk', spawn_gen: null },
+      { ...task, id: 'confirmed-worker', spawn_gen: 'attempt-1' },
+      { ...task, id: 'starting-worker', spawn_gen: null },
       { ...task, id: 'catalog', kind: 'secondmate', spawn_gen: null },
     ] }))
-    const result = await fleetObservation({ home: '/farm/hulk', snapshotFile: file }).get()
-    expect(result).toMatchObject({ status: 'partial', coverage: 'partial' })
-    expect(result.data?.tasks.map(row => row.identity.task_id)).toEqual(['hulk', 'catalog'])
+    const cache = fleetObservation({ home: '/farm/hulk', snapshotFile: file })
+    const initial = await cache.get()
+    expect(initial).toMatchObject({ status: 'fresh', coverage: 'complete', error: null, partialReason: null, observedAt: timestamp })
+    expect(initial.data?.tasks.map(row => row.identity.task_id)).toEqual(['confirmed-worker', 'starting-worker', 'catalog'])
+
+    const later = new Date(Date.parse(timestamp) + 6 * 60_000).toISOString()
+    vi.setSystemTime(new Date(later))
+    await writeFile(file, JSON.stringify({ ...snapshot(), generated: later, tasks: [
+      { ...task, id: 'confirmed-worker', spawn_gen: 'attempt-1' },
+      { ...task, id: 'starting-worker', spawn_gen: null },
+    ] }))
+    const refreshed = await cache.get(true)
+    expect(refreshed).toMatchObject({ status: 'fresh', coverage: 'complete', error: null, partialReason: null, observedAt: later })
+  })
+
+  it('names every incomplete list condition in partialReason (capped at 3 names, 80 chars each) and retains merge metadata', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date(timestamp))
+    const dir = await temp(); const file = join(dir, 'partial-reasons.json')
+    const baseTask = snapshot().tasks[0]!
+    const long = (prefix: string) => `${prefix}-${'x'.repeat(100)}`
+    const cases: Array<[Record<string, unknown>, string[]]> = [
+      [{ backlog: null }, ['backlog absent']],
+      [{ backlog: { present: false, records: [] } }, ['backlog absent']],
+      [{ main_inventory: { valid: false, reason: 'metadata store corrupted', orphan_in_flight: [long('o1'), 'o2', 'o3', 'o4'] } },
+        ['inventory invalid: metadata store corrupted', long('o1').slice(0, 80), 'o2', 'o3']],
+      [{ backlog: { present: true, records: [{ state: 'in_flight', title: long('b1') }, { title: 'b2' }, { title: 'b3' }, { title: 'b4' }] } },
+        ['backlog row without id', long('b1').slice(0, 80), 'b2', 'b3']],
+      [{ backlog: { present: true, records: [long('d1'), long('d1'), 'd2', 'd2', 'd3', 'd3', 'd4', 'd4'].map(id => ({ id, state: 'in_flight' })) } },
+        ['two backlog rows with the same id', long('d1').slice(0, 80), 'd2', 'd3']],
+      [{ tasks: [{ ...baseTask, id: null, backlog: { title: long('t1') } }, { ...baseTask, id: '', backlog: { title: 't2' } }, { ...baseTask, id: null, backlog: { title: 't3' } }, { ...baseTask, id: null, backlog: { title: 't4' } }] },
+        ['task without id', long('t1').slice(0, 80), 't2', 't3']],
+      [{ tasks: [long('k1'), long('k1'), 'k2', 'k2', 'k3', 'k3', 'k4', 'k4'].map((id, i) => ({ ...baseTask, id, spawn_gen: `g-${i}` })) },
+        ['two tasks with the same id', long('k1').slice(0, 80), 'k2', 'k3']],
+    ]
+    for (const [override, expectedParts] of cases) {
+      await writeFile(file, JSON.stringify({ ...snapshot(), ...override }))
+      const obs = await fleetObservation({ home: '/farm/hulk', snapshotFile: file }).get()
+      expect(obs).toMatchObject({ status: 'partial', coverage: 'partial', error: null })
+      for (const part of expectedParts) expect(obs.partialReason).toContain(part)
+      expect(obs.partialReason).not.toContain('o4')
+      expect(obs.partialReason).not.toContain('b4')
+      expect(obs.partialReason).not.toContain('d4')
+      expect(obs.partialReason).not.toContain('t4')
+      expect(obs.partialReason).not.toContain('k4')
+    }
+
+    await writeFile(file, JSON.stringify({ ...snapshot(),
+      main_inventory: { valid: false, orphan_in_flight: ['orphan'] },
+      backlog: { present: true, records: [{ title: 'missing' }, { id: 'dup' }, { id: 'dup' }] },
+      tasks: [{ ...baseTask, id: null, backlog: { title: 'fourth' } }, baseTask, baseTask],
+    }))
+    expect((await fleetObservation({ home: '/farm/hulk', snapshotFile: file }).get()).partialReason).toBe(
+      'inventory invalid (orphan); backlog row without id: missing; two backlog rows with the same id: dup; task without id; two tasks with the same id')
+
+    for (const [override, partialReason] of [
+      [{ backlog: { present: true, records: [{ id: ' ' }, { id: ' ' }] } }, 'two backlog rows with the same id'],
+      [{ tasks: [' ', ' '].map(id => ({ ...baseTask, id })) }, 'two tasks with the same id'],
+      [{ tasks: [{ ...baseTask, id: null, backlog: {}, title: null, branch: 'branch', spawn_gen: 'attempt' }] }, 'task without id'],
+      [{ tasks: [{ ...baseTask, id: null, backlog: { title: ' ' }, title: 'raw title' }] }, 'task without id: raw title'],
+    ] as const) {
+      await writeFile(file, JSON.stringify({ ...snapshot(), ...override }))
+      expect(await fleetObservation({ home: '/farm/hulk', snapshotFile: file }).get())
+        .toMatchObject({ status: 'partial', coverage: 'partial', partialReason })
+    }
+
+    // Complete -> truly incomplete preserves retainMissing, previous observedAt/expiresAt, status 'stale', error null, and sets partialReason.
+    await writeFile(file, JSON.stringify({ ...snapshot(), tasks: [
+      { ...baseTask, id: 'kept-worker', spawn_gen: 'attempt-1' },
+      { ...baseTask, id: 'missing-worker', spawn_gen: 'attempt-2' },
+    ], backlog: { present: true, records: [{ id: 'kept-worker', state: 'in_flight' }, { id: 'missing-worker', state: 'in_flight' }] } }))
+    const cache = fleetObservation({ home: '/farm/hulk', snapshotFile: file })
+    const completeObs = await cache.get()
+    expect(completeObs).toMatchObject({ status: 'fresh', coverage: 'complete', error: null, partialReason: null, observedAt: timestamp })
+
+    const nextTime = new Date(Date.parse(timestamp) + 25_000).toISOString()
+    vi.setSystemTime(new Date(nextTime))
+    await writeFile(file, JSON.stringify({ ...snapshot(), generated: nextTime,
+      tasks: [{ ...baseTask, id: 'kept-worker', spawn_gen: 'attempt-1' }],
+      backlog: { present: true, records: [{ id: 'dup', state: 'in_flight' }, { id: 'dup', state: 'in_flight' }] },
+    }))
+    const mergedObs = await cache.get()
+    expect(mergedObs).toMatchObject({
+      status: 'stale', coverage: 'partial', error: null,
+      observedAt: completeObs.observedAt, expiresAt: completeObs.expiresAt,
+      partialReason: 'two backlog rows with the same id: dup',
+    })
+    expect(mergedObs.data?.tasks.map(t => t.identity.task_id)).toEqual(['kept-worker', 'missing-worker'])
   })
 
   it('stays partial when spawned task rows repeat an id', async () => {
@@ -814,6 +899,18 @@ it('collects fm-obsf as a configured remote snapshot and exposes it in worker co
   expect(config.warnings).toEqual([])
   const sources = new ReconciliationSources(config, undefined, undefined, dir)
   const report = await sources.workerLinkReport()
-  expect(report.coverage.homes).toEqual([expect.objectContaining({ fm_home: home, status: 'fresh', coverage: 'complete' })])
+  expect(report.coverage.homes).toEqual([expect.objectContaining({ fm_home: home, status: 'fresh', coverage: 'complete', partialReason: null })])
   expect(report.homes).toEqual([expect.objectContaining({ fm_home: home })])
+  const search = await sources.searchWork({})
+  expect(search.coverage.homes).toEqual([expect.objectContaining({ observation: expect.objectContaining({ status: 'fresh', coverage: 'complete', error: null, partialReason: null }) })])
+
+  await writeFile(file, JSON.stringify({ ...snapshot(home), generated: new Date().toISOString(), backlog: { present: true, records: [{ id: 'dup', state: 'in_flight' }, { id: 'dup', state: 'in_flight' }] } }))
+  const partialSearch = await sources.searchWork({ refresh: true })
+  expect(partialSearch.coverage.homes[0]?.observation).toMatchObject({
+    status: 'stale', coverage: 'partial', error: null, partialReason: 'two backlog rows with the same id: dup',
+  })
+  const partialReport = await sources.workerLinkReport()
+  expect(partialReport.coverage.homes[0]).toMatchObject({
+    fm_home: home, status: 'stale', coverage: 'partial', error: null, partialReason: 'two backlog rows with the same id: dup',
+  })
 })

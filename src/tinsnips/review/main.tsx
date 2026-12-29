@@ -12,3 +12,8 @@ createRoot(document.getElementById('root')!).render(
     <TinSnipsApp client={client} />
   </StrictMode>,
 )
+
+if ('serviceWorker' in navigator) {
+  void navigator.serviceWorker.register('/tinsnips-sw.js', { scope: '/tinsnips', updateViaCache: 'none' })
+    .catch(() => { /* Review still works when browser storage is disabled. */ })
+}

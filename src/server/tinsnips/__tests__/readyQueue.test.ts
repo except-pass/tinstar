@@ -2,13 +2,14 @@ import { createServer, type Server } from 'node:http'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 } from '../../../shared/tinsnipsApi.fixture'
 import { tinsnipsQueueOkSchema } from '../../../shared/tinsnipsApi'
 import { seedOriginAllowlist } from '../../api/originAllowlist'
 import { TinsnipsApi } from '../api'
 import { MemoryCardSource } from '../source'
 import { TinsnipsStore } from '../store'
+import { sourceReads } from '../sourceReads'
 import { SnapshotKeeper } from '../snapshot'
 import { seedAutomaticResult } from './liveApi'
 
@@ -104,6 +105,11 @@ it('gives the last saved queue at once after a restart and refreshes behind it',
   const fresh = await restarted.queue(source, { wait: true })
   expect(fresh.answer.snapshot_id).not.toBe(saved.answer.snapshot_id)
   expect(reads).toBe(1)
+  source.readPacket = read
+  const completed = await restarted.queue(source)
+  expect(completed.answer.snapshot_id).toBe(fresh.answer.snapshot_id)
+  expect(completed.answer.refreshing).toBe(false)
+  await restarted.queue(source, { wait: true })
 })
 
 it.each([false, true])('rechecks the intake result on cached reads, restart %s', async restart => {
@@ -121,4 +127,73 @@ it.each([false, true])('rechecks the intake result on cached reads, restart %s',
   seedAutomaticResult(store, packet, { ...verdict!, logged_at: '2026-12-23T00:00:00Z', card_kind: 'visual' })
   expect((await (restart ? keeper() : first).queue(source)).answer.counts.gathering).toBe(1)
   expect((await (restart ? keeper() : first).queue(source, { wait: true })).answer.counts.needs_input).toBe(1)
+})
+
+it('keeps a progressively completed topic when another card is removed', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tinsnips-partial-'))
+  roots.push(root)
+  await writeFile(join(root, 'config.json'), JSON.stringify({ tinsnips: { intake: true } }))
+  const { packet, verdict } = TINSNIPS_API_FIXTURE_V1.cards[1]!
+  const other = { ...packet, card_key: 'DEMO-980', review_cycle_id: 'rc-980', packet_version: 'pkt-980' }
+  const store = new TinsnipsStore(':memory:')
+  stores.push(store)
+  seedAutomaticResult(store, packet, verdict!)
+  seedAutomaticResult(store, other, { ...verdict!, review_cycle_id: other.review_cycle_id, packet_version: other.packet_version })
+  const keeper = new SnapshotKeeper(store, () => false, undefined, root)
+  const source = new MemoryCardSource('live', [packet, other])
+  const read = source.readPacket.bind(source)
+  let releaseFirst!: () => void
+  let releaseOther!: () => void
+  const firstHeld = new Promise<void>(resolve => { releaseFirst = resolve })
+  const otherHeld = new Promise<void>(resolve => { releaseOther = resolve })
+  source.readPacket = async target => {
+    await (target.key === packet.card_key ? firstHeld : otherHeld)
+    return read(target)
+  }
+  try {
+    expect((await keeper.queue(source)).answer.counts.gathering).toBe(2)
+    releaseFirst()
+    await vi.waitFor(async () => {
+      expect((await keeper.queue(source)).answer.topics?.[0]?.cards[0]?.card_key).toBe(packet.card_key)
+    })
+    source.replace([packet])
+    await keeper.updatePlacement(source, other.card_key)
+    const remaining = (await keeper.queue(source)).answer
+    expect(remaining.cards.map(row => row.card_key)).toEqual([packet.card_key])
+    expect(remaining.topics?.[0]?.cards[0]?.card_key).toBe(packet.card_key)
+    expect(remaining.coverage).toMatchObject({ expected: 1, read: 1 })
+    expect(remaining.topics_reading).toBeUndefined()
+  } finally {
+    releaseFirst()
+    releaseOther()
+    await keeper.queue(source, { wait: true })
+  }
+})
+
+it('marks a wait as refreshing while A opens and lists again after B leaves review', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tinsnips-opening-'))
+  roots.push(root)
+  await writeFile(join(root, 'config.json'), JSON.stringify({ tinsnips: { intake: true } }))
+  const { packet: a, verdict } = TINSNIPS_API_FIXTURE_V1.cards[1]!
+  const b = { ...a, card_key: 'DEMO-981', review_cycle_id: 'rc-981', packet_version: 'pkt-981' }
+  const store = new TinsnipsStore(':memory:')
+  stores.push(store)
+  for (const packet of [a, b]) {
+    seedAutomaticResult(store, packet, { ...verdict!, review_cycle_id: packet.review_cycle_id, packet_version: packet.packet_version })
+  }
+  const source = new MemoryCardSource('live', [a, b])
+  const keeper = new SnapshotKeeper(store, () => false, undefined, root)
+  const wait = async () => (await keeper.queue(source, { wait: true })).answer
+  expect((await wait()).cards.map(row => row.card_key)).toContain(b.card_key)
+  const list = vi.spyOn(source, 'listReviewCards')
+  await sourceReads(source).run(a.card_key, async () => {
+    source.replace([a])
+    const cached = await wait()
+    expect(cached.refreshing).toBe(true)
+    expect(cached.cards.map(row => row.card_key)).toContain(b.card_key)
+    await vi.waitFor(() => expect(list).toHaveBeenCalled())
+  }, 'open')
+  const checked = await wait()
+  expect(checked.refreshing).toBeFalsy()
+  expect(checked.cards.map(row => row.card_key)).toEqual([a.card_key])
 })

@@ -282,9 +282,9 @@ describe('Bulk review queue (Part A points 3-6)', () => {
     expect(screen.getByRole('button', { name: /Preparing 1/ })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Accept 1 card' })).toBeEnabled()
 
-    // Tap Accept 1 card once -> topic closes, saving goes in background, unticked moves to Individual, next topic opens, page scrolls to top, button locked 650ms.
+    // Tap Accept 1 card once -> topic closes, saving goes in background, unticked moves to Individual, next topic opens immediately, page scrolls to top.
     vi.useFakeTimers()
-    fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }), { clientX: 280, clientY: 420, detail: 1 })
     expect(client.approveCalls).toHaveLength(1)
     expect(client.approveCalls[0]!.items.map(i => i.id)).toEqual(['DEMO-101'])
     expect(scrollTo).toHaveBeenCalledWith(0, 0)
@@ -293,14 +293,14 @@ describe('Bulk review queue (Part A points 3-6)', () => {
     expect(screen.getByRole('button', { name: /Bulk 2/ })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Individual 1/ })).toBeInTheDocument()
 
-    // Double tap within 650ms does NOT fire Guardian firmware's Accept button.
-    const lockedAccept = screen.getByRole('button', { name: 'Accept 2 cards' })
-    expect(lockedAccept).toBeDisabled()
-    fireEvent.click(lockedAccept)
+    // Next topic's Accept button stays enabled, while a double tap at the same spot within 350ms does NOT fire it.
+    const nextAccept = screen.getByRole('button', { name: 'Accept 2 cards' })
+    expect(nextAccept).toBeEnabled()
+    fireEvent.click(nextAccept, { clientX: 280, clientY: 420, detail: 1 })
     expect(client.approveCalls).toHaveLength(1)
 
-    // After 650ms, Accept unlocks.
-    await act(async () => { await vi.advanceTimersByTimeAsync(650) })
+    // After the double-tap window, Accept still works normally.
+    await act(async () => { await vi.advanceTimersByTimeAsync(400) })
     expect(screen.getByRole('button', { name: 'Accept 2 cards' })).toBeEnabled()
 
     // Late arrival joins Fleet portal without joining the already-accepted selection.
@@ -371,6 +371,13 @@ describe('Bulk review queue (Part A points 3-6)', () => {
     scrollTo.mockRestore()
   })
 
+  it('opens Preparing when only a Snip in progress is available', async () => {
+    const row: QueueCard = { ...SAMPLE_QUEUE.cards[0]!, group: 'gathering', snipState: 'preparing', topic: null }
+    const client = new BulkTestClient({ ...SAMPLE_QUEUE, sample: false, cards: [row], topics: [] }, {})
+    render(<TinSnipsApp client={client} />)
+    expect(await screen.findByText(row.id + ' · Preparing…')).toBeVisible()
+  })
+
   it('shows Make Snip in the written single view and all three empty states', async () => {
     const written = makeDetail('DEMO-201', 'Written card', false)
     const row: QueueCard = {
@@ -396,6 +403,8 @@ describe('Bulk review queue (Part A points 3-6)', () => {
     const client = new BulkTestClient(queue, { 'DEMO-201': written })
     const { unmount } = render(<TinSnipsApp client={client} />)
 
+    expect(await screen.findByText('DEMO-201 · Written review')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /^Bulk/ }))
     // Empty Bulk state offers Review individual cards without saying Bulk review complete before accepting.
     expect(await screen.findByText('Nothing to accept right now')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Review individual cards' }))

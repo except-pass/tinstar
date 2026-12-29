@@ -1,8 +1,9 @@
-import { deepEqual, equal, match, rejects } from 'node:assert/strict'
+import { deepEqual, equal, match, ok, rejects } from 'node:assert/strict'
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { classifyNotice } from '../cardNotices.js'
 import { publishPage, readRelayConfig } from '../jetstream.js'
 import { Journal, RelayCheckpointError } from '../journal.js'
 import { recordStatePoll } from '../state.js'
@@ -417,4 +418,119 @@ test('upgrading a pre-accounting journal sets accounting_from_seq and counts pos
   equal(acc[0].from_position, 2)
   equal(acc[0].forwarded, 1)
   equal(journal.totalEventCount(afterStatus.sequence, afterStatus.accounting_from_seq), 1)
+})
+
+test('owner relay sends urgent notices now and retries a frozen hourly note after restart', async t => {
+  const path = join(await tempDirectory(t), 'journal.sqlite')
+  let journal = new Journal(path)
+  t.after(() => journal.close())
+  journal.registerSources([{ ...source, home_path: null }])
+  const settings = { recipients: { fern: ['Fern'], oak: ['Oak'] }, signingAccountId: 'writer',
+    alwaysAtOnce: ['Lead*'], atOncePhrases: ['merge approved'], until: '2030-01-01T12:20:00Z' }
+  const relay = { kind: 'jira-owner', name: 'owner.fern', mate: 'fern', stream: 'INBOX', cardNotices: settings }
+  const sent = []
+  const js = { publish: async (_, data, options) => sent.push({ ...JSON.parse(data), id: options.msgID }) }
+  let now = Date.parse('2030-01-01T11:30:00Z')
+  const run = () => publishPage(journal, relay, js, journal.registerRelay(relay), signal, () => now)
+  const add = (id, type, caller, change) => record(journal, id, 'ticket.' + type, {
+    source: { ...source, site: 'https://example.invalid' }, jiraOwnerRoute: 'fern', jiraCaller: caller,
+    evidence: { source_reference: { issue_key: 'DEMO-1', comment_author_id: 'writer' } },
+    change: change ?? { before: 'Open', after: 'Active' },
+  })
+  const comment = (id, text) => add(id, 'comment.created', undefined, { after: text })
+  comment('lead', 'Update\nRecorded via Tin Star (Lead A)')
+  comment('unsigned', 'No signature')
+  comment('self', 'Update\nRecorded via Tin Star (Fern)')
+  comment('ask', 'Please check\nRecorded via Tin Star (Oak)')
+  comment('urgent', 'Merge Approved\nRecorded via Tin Star (Oak)')
+  add('actor', 'actor.waiting', 'Oak')
+  add('owner', 'owner.changed', 'Oak', { before: 'Oak', after: 'Fern' })
+  add('answer', 'status.changed', 'Oak', { before: 'Decision', after: 'Queued' })
+  add('ordinary', 'status.changed', 'Oak')
+  comment('note', 'Updated via Tin Star (Oak)\nPrivate detail')
+  await run()
+  equal(sent.length, 7)
+  equal(sent[6].event_type, 'ticket.decision.answered')
+  journal.close()
+  journal = new Journal(path)
+  now = Date.parse('2030-01-01T12:00:00Z')
+  const publish = js.publish
+  js.publish = async (...args) => { await publish(...args); throw new Error('lost ack') }
+  await rejects(run(), /publish failed/)
+  journal.close()
+  journal = new Journal(path)
+  js.publish = publish
+  await run()
+  await run()
+  equal(sent.length, 9)
+  deepEqual(sent[7], sent[8])
+  match(sent[8].body, /^2 card notices of the last hour\nDEMO-1 · Open → Active · Oak .*\nDEMO-1 · comment · Oak /)
+  equal(sent[8].body.split('/browse/').length, 2)
+  equal(sent[8].body.includes('Private detail'), false)
+  add('expiring', 'status.changed', 'Oak')
+  await run()
+  equal(sent.length, 9)
+  now = Date.parse(settings.until)
+  await run()
+  match(sent[9].body, /^1 card notices/)
+  add('expired', 'status.changed', 'Oak')
+  await run()
+  equal(sent[10].event_type, 'ticket.status.changed')
+  delete relay.cardNotices
+  add('off', 'status.changed', 'Fern')
+  await run()
+  equal(sent[11].event_type, 'ticket.status.changed')
+})
+
+test('disabling bundles releases every pending row, splitting long notes without truncation', async t => {
+  const journal = new Journal(join(await tempDirectory(t), 'journal.sqlite'))
+  t.after(() => journal.close())
+  journal.registerSources([{ ...source, home_path: null }])
+  const relay = { kind: 'jira-owner', name: 'owner.fern', mate: 'fern', stream: 'INBOX',
+    cardNotices: { recipients: { fern: ['Fern'], oak: ['Oak'] }, alwaysAtOnce: [], signingAccountId: 'writer',
+      until: '2030-01-01T12:20:00Z' } }
+  const sent = []
+  const run = () => publishPage(journal, relay, { publish: async (_, data) => sent.push(JSON.parse(data).body) },
+    journal.registerRelay(relay), signal, () => Date.parse('2030-01-01T11:30:00Z'))
+  for (let i = 0; i < 85; i++) {
+    record(journal, 'status-' + i, 'ticket.status.changed', {
+      source: { ...source, site: 'https://example.invalid' }, jiraOwnerRoute: 'fern', jiraCaller: 'Oak',
+      change: { before: 'Open', after: 'Stage ' + i },
+    })
+  }
+  await run()
+  equal(sent.length, 0)
+  delete relay.cardNotices
+  await run()
+  ok(sent.length > 1)
+  ok(sent.every(note => note.length <= 4000))
+  const lines = sent.flatMap(note => note.split('\n').slice(1))
+  equal(lines.length, 85)
+  equal(new Set(lines).size, 85)
+})
+
+test('only verified, ordinary activity qualifies for a hold', () => {
+  const settings = { recipients: { fern: ['Fern', 'Leaf'], oak: ['Oak'] }, alwaysAtOnce: ['Lead*'],
+    signingAccountId: 'writer', until: '2030-01-01T12:00:00Z' }
+  const classify = (after, author = 'writer', type = 'comment.created') => classifyNotice(settings, 'fern', {
+    source: { site: 'https://example.invalid' }, observed_at: observedAt, event_type: 'ticket.' + type,
+    evidence: { source_reference: { issue_key: 'DEMO-1', dependency_issue_key: 'DEMO-2', comment_author_id: author } },
+    jiraCaller: 'Oak', change: { before: 'Open', after },
+  }, Date.parse(observedAt)).rule
+  equal(classify('Recorded via Tin Star (Fern)', 'other'), 'unknown')
+  equal(classify('Update\nRecorded via Tin Star (Oak)\nMore'), 'unknown')
+  equal(classify('Update\nRecorded via Tin Star (Lead One)'), 'priority')
+  const comment = text => classify(text + '\nRecorded via Tin Star (Oak)')
+  for (const prose of ['Ready for Leaf', 'Fern, check', 'PLEASE review', 'Ready?', '“Ready?”', '(Ready?)', 'Go?\nNow']) {
+    equal(comment(prose), 'request', prose)
+  }
+  for (const prose of ['Ready for LEAF', 'Fernwood', 'pleased', 'a?b', 'https://example.invalid/Fern?please',
+    'www.example.invalid/Leaf', 'Updated?no', 'Leaflet', 'pleaseLater']) {
+    equal(comment(prose), 'held', prose)
+  }
+  equal(classify('Attached Fern.pdf via Tin Star (Oak) [Jira attachment 2]\nDetails'), 'held')
+  equal(classify('Attached file via Tin Star (Oak) [Jira attachment 1]\nDetails'), 'held')
+  equal(classify('Answer Decision (sample) via Tin Star (Oak)\nDetails'), 'decision')
+  equal(classify('Review', 'writer', 'dependency.changed'), 'held')
+  equal(classify('Done', 'writer', 'dependency.changed'), 'unblocked')
 })

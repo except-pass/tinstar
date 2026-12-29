@@ -177,3 +177,21 @@ If the service connects with `TINSTAR_EVENTER_NKEY_SEED` or falls back to `TINST
   - Publish to `inbox.mate.>`
 
 Check `events(action="sources")` for upstream connection failures (`eventer:broker` becomes `unavailable`). For inbox failures, inspect the affected delivery with `subscriptions(action="inspect", listener_id=...)`.
+
+## Hourly card notices
+
+Configure the [publisher's Jira fact relay](../../event-publisher/README.md#hourly-card-notices)
+and set `reconciliation.eventer.cardNotices` in the backend settings. For example,
+use `{"routes":["fern","oak"],"until":"2030-01-01T12:00:00Z"}`. Restart the
+backend as for other Eventer settings. The feature defaults to off.
+
+Only repeating inbox watches use the optional `card_notice` on a Jira fact.
+Missing or invalid decisions and one-time watches always deliver immediately.
+Eventer removes this metadata before recording history or sending updates.
+It needs no publisher journal access for this feature.
+
+Eventer sends one note per inbox at the UTC hour, splitting long notes.
+Pending lines survive restart and flush when the setting expires or is
+removed. Each matched delivery retains its own history and shares the
+inbox receipt. Webhooks, reminders, timeouts and wait resolution use their
+usual delivery paths.

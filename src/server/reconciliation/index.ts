@@ -320,7 +320,7 @@ export class ReconciliationSources {
       intentions: this.workReader.declarations(includeNative),
       fleet: this.fleet.map(({ source, observation }) => ({ source: { ...source, machineBasis: source.machine ? 'configured' : 'unknown' },
         observation: observation.peek() ?? { status: 'unknown', coverage: 'unknown', data: null, observedAt: null,
-          attemptedAt: new Date().toISOString(), expiresAt: null, error: 'Fleet source refresh pending' } })) }
+          attemptedAt: new Date().toISOString(), expiresAt: null, error: 'Fleet source refresh pending', partialReason: null } })) }
   }
 
   private decisionRevisionReads = new Map<string, symbol>()

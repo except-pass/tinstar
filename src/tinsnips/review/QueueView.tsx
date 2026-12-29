@@ -5,8 +5,9 @@ import { FeedbackContext } from './Feedback'
 import { displayedVersion, Feedback } from './Feedback'
 import { Fragment, useContext, useEffect, useState, type ReactNode } from 'react'
 import { ProtoIcon } from './icons'
+import { ignoreKeyRepeat } from './tapGuard'
 import { acceptedVersionKey } from './pendingDecisions'
-import { bulkGroups, cardDisplayTitle, individualCards, preparingCards, topicVisual } from './queue'
+import { bulkGroups, cardDisplayTitle, emptyQueue, individualCards, initialQueueTab, preparingCards, readingTopics, topicVisual } from './queue'
 import type { QueueAnswer, QueueCard, TopicCard, TopicGroup } from './types'
 
 export type QueueTab = 'bulk' | 'single' | 'prep'
@@ -20,7 +21,7 @@ export interface FailedSaveNotice {
 
 interface QueueViewProps {
   answer: QueueAnswer
-  tab: QueueTab
+  tab: QueueTab | null
   onTab: (tab: QueueTab) => void
   acceptedCount: number
   sessionTotalCount?: number
@@ -35,7 +36,7 @@ interface QueueViewProps {
   topicTicks: Record<string, Record<string, boolean>>
   onToggleTick: (topicName: string, cardId: string) => void
   onAcceptTopic: (group: TopicGroup) => void
-  acceptLocked: boolean
+  decisionsPaused?: boolean
   onMakeSnip: (card: TopicCard, topicName: string) => void
   onRetrySnip?: (card: QueueCard) => void
   onOpenCard: (card: QueueCard) => void
@@ -48,7 +49,7 @@ interface QueueViewProps {
 
 export function QueueView({
   answer,
-  tab,
+  tab: chosenTab,
   onTab,
   acceptedCount,
   sessionTotalCount = 0,
@@ -63,7 +64,7 @@ export function QueueView({
   topicTicks,
   onToggleTick,
   onAcceptTopic,
-  acceptLocked,
+  decisionsPaused = false,
   onMakeSnip,
   onRetrySnip,
   onOpenCard,
@@ -84,6 +85,7 @@ export function QueueView({
       snipStep: answer.manualSnips ? card.snipStep ?? waitingStep : undefined })),
     ...(answer.pendingRemakes ?? []).map(row => ({ ...row, snipStep: row.snipStep ?? waitingStep, key: 'remake:' + row.requestId, title: 'Remake Snip' })),
   ]
+  const tab = chosenTab ?? initialQueueTab(answer) ?? 'bulk'
   const details = progress.filter(row => row.snipStep || row.snipReadyAt)
   const savingSet = savingCardIds ?? new Set<string>()
   const acceptedIdSet = acceptedCardIds ?? new Set<string>()
@@ -132,7 +134,7 @@ export function QueueView({
   const emptyMessage = tab === 'prep'
     ? 'No Snips in progress'
     : tab === 'bulk'
-      ? (answer.refreshing || answer.topicsReading ? 'Reading the review queue'
+      ? (emptyQueue(answer) && readingTopics(answer) ? 'Reading the review queue'
         : acceptedThisVisit ? 'Bulk review complete' : 'Nothing to accept right now')
       : 'No individual reviews waiting'
   const emptyTarget: QueueTab = tab !== 'single' && individualList.length > 0 ? 'single' : 'bulk'
@@ -154,13 +156,13 @@ export function QueueView({
         {acceptedCount} of {totalCount} accepted · {savingCount} saving
       </p>
       <nav aria-label="Review queue">
-        <button type="button" className={tab === 'bulk' ? 'on' : undefined} onClick={() => onTab('bulk')}>
+        <button type="button" onKeyDown={ignoreKeyRepeat} className={tab === 'bulk' ? 'on' : undefined} onClick={() => onTab('bulk')}>
           Bulk <span className="count">{bulkCount}</span>
         </button>
-        <button type="button" className={tab === 'single' ? 'on' : undefined} onClick={() => onTab('single')}>
+        <button type="button" onKeyDown={ignoreKeyRepeat} className={tab === 'single' ? 'on' : undefined} onClick={() => onTab('single')}>
           Individual <span className="count">{individualList.length}</span>
         </button>
-        <button type="button" className={tab === 'prep' ? 'on' : undefined} onClick={() => onTab('prep')}>
+        <button type="button" onKeyDown={ignoreKeyRepeat} className={tab === 'prep' ? 'on' : undefined} onClick={() => onTab('prep')}>
           Preparing <span className="count">{progress.length}</span>
         </button>
       </nav>
@@ -169,13 +171,13 @@ export function QueueView({
         {failedCards.map(item => (
           <div className="flex notice warn" key={item.id}>
             <span className="grow">{item.text ?? `${item.cardId} didn’t save`}</span>
-            {item.onRetry ? <button type="button" onClick={item.onRetry}>Retry</button> : null}
+            {item.onRetry ? <button type="button" onKeyDown={ignoreKeyRepeat} disabled={decisionsPaused} onClick={item.onRetry}>Retry</button> : null}
           </div>
         ))}
         {queueError ? (
           <div className="flex notice warn">
             <span className="grow">{queueError}</span>
-            {onRetryQueue ? <button type="button" onClick={onRetryQueue}>Retry</button> : null}
+            {onRetryQueue ? <button type="button" onKeyDown={ignoreKeyRepeat} onClick={onRetryQueue}>Retry</button> : null}
           </div>
         ) : null}
         {liveOff ? (
@@ -194,7 +196,7 @@ export function QueueView({
                 </Fragment>
               ))}</> : '…'}
             </span>
-            <button type="button" onClick={() => onTab('prep')}>View</button>
+            <button type="button" onKeyDown={ignoreKeyRepeat} onClick={() => onTab('prep')}>View</button>
           </div>
         ) : null}
       </div>
@@ -212,7 +214,7 @@ export function QueueView({
               const tickedCount = group.cards.filter(card => ticks[card.id] !== false).length
               const canAccept = Boolean(
                 tickedCount > 0 &&
-                !acceptLocked &&
+                !decisionsPaused &&
                 (answer.sample || (answer.liveActionsEnabled && group.cards.every(card => ticks[card.id] === false || card.liveActionAllowed))),
               )
               return (
@@ -220,6 +222,7 @@ export function QueueView({
                   <button
                     type="button"
                     className="top"
+                    onKeyDown={ignoreKeyRepeat}
                     aria-expanded={isOpen}
                     onClick={event => {
                       if (event.detail) event.currentTarget.blur()
@@ -263,6 +266,8 @@ export function QueueView({
                               <button
                                 type="button"
                                 className="snip"
+                                disabled={decisionsPaused}
+                                onKeyDown={ignoreKeyRepeat}
                                 onClick={() => onMakeSnip(card, group.name)}
                               >
                                 <ProtoIcon id="film" />
@@ -282,6 +287,7 @@ export function QueueView({
                           type="button"
                           className="primary"
                           disabled={!canAccept}
+                          onKeyDown={ignoreKeyRepeat}
                           onClick={() => onAcceptTopic(group)}
                         >
                           Accept {tickedCount} {tickedCount === 1 ? 'card' : 'cards'}
@@ -304,7 +310,7 @@ export function QueueView({
             const fallbackRetryBar = Boolean(card.snipState === 'fallback' && card.fallbackLine && onRetrySnip)
             return (
               <article key={card.id}>
-                <button type="button" className="top" disabled={busy} onClick={() => onOpenCard(card)}>
+                <button type="button" onKeyDown={ignoreKeyRepeat} className="top" disabled={busy || (decisionsPaused && card.group === 'skipped')} onClick={() => onOpenCard(card)}>
                   <span className="tile" style={{ color: 'var(--m)' }}>
                     <ProtoIcon id={hasClip ? 'play' : 'check'} />
                   </span>
@@ -331,7 +337,7 @@ export function QueueView({
                 {fallbackRetryBar ? (
                   <div className="base retry-bar">
                     <small>{card.fallbackLine}</small>
-                    <button type="button" className="retry" onClick={() => onRetrySnip!(card)}>
+                    <button type="button" onKeyDown={ignoreKeyRepeat} className="retry" disabled={decisionsPaused} onClick={() => onRetrySnip!(card)}>
                       Retry
                     </button>
                   </div>
@@ -361,7 +367,7 @@ export function QueueView({
             {showEmptyAction ? (
               <>
                 <br />
-                <button type="button" className="mint" onClick={() => onTab(emptyTarget)}>
+                <button type="button" onKeyDown={ignoreKeyRepeat} className="mint" onClick={() => onTab(emptyTarget)}>
                   {emptyActionLabel}
                 </button>
               </>

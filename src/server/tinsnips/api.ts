@@ -1,3 +1,4 @@
+import { waitingIds } from '../../shared/tinsnipsWaiting'
 import { clipFiles } from './clipDigest'
 import { pendingRemakes, saveSnipStep, snipProgress } from './snipProgress'
 import { finishRemake, remakeHistory } from './remakes'
@@ -259,8 +260,8 @@ export class TinsnipsApi {
     } finally { this.warming = false }
   }
 
-  private async serveCard(req: IncomingMessage, scope: 'live' | 'isolated', cardKey: string, snapshotId: string, fresh: boolean) {
-    const card = await this.cards[scope].answer(cardKey, snapshotId, fresh)
+  private async serveCard(req: IncomingMessage, scope: 'live' | 'isolated', cardKey: string, snapshotId: string, mode: 'prefetch' | 'open' | 'fresh') {
+    const card = await this.cards[scope].answer(cardKey, snapshotId, mode)
     // These depend on the visitor and on the settings of this moment, so they are never kept.
     const config = await loadTinsnipsConfig(this.root)
     const allowed = Boolean(this.sourceFor(scope).jiraTarget) && (scope === 'isolated'
@@ -455,6 +456,14 @@ export class TinsnipsApi {
           return true
         }
         const refused = query.scope === 'live' && liveOn ? await this.refuseWrite(req) : null
+        const topics = snapshot.answer.topics?.map(group => ({ ...group, cards: group.cards.map(card =>
+          ({ ...card, live_action_allowed: allowed(card.card_key) })) }))
+        const waiting = liveOn && !refused ? waitingIds(
+          cards.map(card => ({ id: card.card_key, group: card.bucket, snipState: card.snip_state, liveActionAllowed: card.live_action_allowed })),
+          (topics ?? []).map(group => ({
+            cards: group.cards.map(card => ({ id: card.card_key, liveActionAllowed: card.live_action_allowed })),
+          })),
+        ).size : 0
         return ok(res, {
           ...snapshot.answer,
           pending_remakes: pendingRemakes(store.db),
@@ -463,12 +472,12 @@ export class TinsnipsApi {
           live_actions_notice: refused ?? (liveOn ? null : isolated ? snapshot.answer.live_actions_notice : LIVE_ACTIONS_OFF_MESSAGE),
           cards,
           counts: {
+            waiting,
             recommended: cards.filter(card => !card.topic && card.bucket === 'recommended').length,
             gathering: cards.filter(card => !card.topic && card.bucket === 'gathering').length,
             needs_input: cards.filter(card => !card.topic && card.bucket === 'needs_input').length,
           },
-          topics: snapshot.answer.topics?.map(group => ({ ...group, cards: group.cards.map(card =>
-            ({ ...card, live_action_allowed: allowed(card.card_key) })) })),
+          topics,
           age_ms: snapshot.answer.age_ms ?? Math.max(0, Date.now() - Date.parse(snapshot.answer.taken_at)),
         }, { headers })
       }
@@ -570,7 +579,8 @@ export class TinsnipsApi {
         if (!snapshotId || !this.actions.scopes[scope].store.snapshot(snapshotId)) {
           snapshotId = (await this.snapshots[scope].queue(source)).answer.snapshot_id
         }
-        const card = await this.serveCard(req, scope, cardKey, snapshotId, url.searchParams.get('wait') === '1')
+        const mode = url.searchParams.get('prefetch') === '1' ? 'prefetch' : url.searchParams.get('wait') === '1' ? 'fresh' : 'open'
+        const card = await this.serveCard(req, scope, cardKey, snapshotId, mode)
         if (req.method === 'HEAD') {
           res.writeHead(200, { ...headers, 'Content-Type': 'application/json' })
           res.end()
@@ -655,7 +665,7 @@ export class TinsnipsApi {
     if (data.place === 'off') {
       this.actions.scopes.live.store.removePlacement(data.card_key)
       this.cards.live.drop([data.card_key])
-      this.snapshots.live.dropList('live', [data.card_key])
+      await this.snapshots.live.updatePlacement(this.liveSource, data.card_key)
       log.info('tinsnips', 'placement', { card_key: data.card_key, place: 'off', caller, logged_at: loggedAt })
       return ok(res, tinsnipsPlaceAnswerSchema.parse({ card_key: data.card_key, place: 'off', logged_at: loggedAt }), { headers })
     }
@@ -759,7 +769,9 @@ export class TinsnipsApi {
       return fail(res, 'CONFLICT', 'The card changed while placing it.', { headers })
     }
     this.cards.live.drop([data.card_key])
-    this.snapshots.live.dropList('live', [data.card_key])
+    await this.snapshots.live.updatePlacement(this.liveSource, data.card_key, target)
+    const snapshotId = this.snapshots.live.latestId('live')
+    if (snapshotId) void this.cards.live.warmCard(data.card_key, snapshotId)
     log.info('tinsnips', 'placement', {
       card_key: data.card_key,
       place: data.place,

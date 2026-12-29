@@ -11,6 +11,7 @@ export interface QueueCard {
   title: string
   line?: string
   preparedTitle: string | null
+  ownerNote?: CardDetail['ownerNote']
   fallbackLine?: string | null
   group: QueueGroup
   cardUrl: string | null
@@ -81,6 +82,7 @@ export interface QueueAnswer {
   topicsReading?: { done: number; total: number }
   topicUnread?: { id: string; title: string }[]
   counts: {
+    waiting?: number
     needs: number
     recommended: number
     gathering: number

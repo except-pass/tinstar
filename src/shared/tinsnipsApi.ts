@@ -91,6 +91,7 @@ export const tinsnipsQueueCardSchema = z.object({
   area: z.string().trim().max(256),
   poster_url: nullableText.optional(),
   prepared_title: nullableText.optional(),
+  owner_note: z.unknown().optional(),
   fallback_line: nullableText.optional(),
   card_url: nullableText,
   review_cycle_id: shortLabel.nullable(),
@@ -152,6 +153,7 @@ export const tinsnipsQueueCardSchema = z.object({
 export type TinsnipsQueueCard = z.infer<typeof tinsnipsQueueCardSchema>
 
 export const tinsnipsQueueCountsSchema = z.object({
+  waiting: nonNegInt.optional(),
   needs_input: nonNegInt,
   recommended: nonNegInt,
   gathering: nonNegInt,

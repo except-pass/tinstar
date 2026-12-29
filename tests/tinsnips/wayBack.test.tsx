@@ -167,6 +167,7 @@ it('closes an open card when the new list says that it was skipped', async () =>
   render(<TinSnipsApp client={client} />)
   await screen.findByRole('dialog', { name: title })
   release()
+  fireEvent(document, new Event('visibilitychange'))
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   fireEvent.click(screen.getByRole('button', { name: /^Individual/ }))
   expect(await screen.findByRole('button', { name: new RegExp(title) })).toBeInTheDocument()

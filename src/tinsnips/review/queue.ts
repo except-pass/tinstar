@@ -1,6 +1,23 @@
 import type { ProtoIconId } from './icons'
 import type { QueueAnswer, QueueCard, TopicCard, TopicGroup } from './types'
 
+export function readingTopics(answer: QueueAnswer) {
+  return Boolean(answer.topicsReading && answer.topicsReading.done < answer.topicsReading.total)
+    || answer.topics.some(group => group.reading && group.reading.left > 0)
+}
+
+export function emptyQueue(answer: QueueAnswer) {
+  return !answer.pendingRemakes?.length && !preparingCards(answer).length
+    && !bulkGroups(answer).length && !individualCards(answer).length
+}
+
+export function initialQueueTab(answer: QueueAnswer) {
+  if (bulkGroups(answer).length) return 'bulk'
+  if (individualCards(answer).length) return 'single'
+  if (readingTopics(answer)) return null
+  return preparingCards(answer).length || answer.pendingRemakes?.length ? 'prep' : null
+}
+
 export function needsInput(cards: QueueCard[]): QueueCard[] {
   return cards.filter((card) => card.group === 'needs_input')
 }

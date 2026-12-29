@@ -13,6 +13,7 @@ import { afterDoubleTap } from './taps'
 
 afterEach(() => {
   vi.useRealTimers()
+  vi.unstubAllGlobals()
   sessionStorage.clear()
   localStorage.clear()
 })
@@ -170,6 +171,95 @@ function threeCards() {
     details: { [a.row.id]: a.detail, [b.row.id]: b.detail, [c.row.id]: c.detail },
   }
 }
+
+describe('review connection and badge', () => {
+  const notice = 'No connection. Decisions are paused.'
+
+  it('shows the offline notice while loading and after a failed initial read', async () => {
+    vi.stubGlobal('navigator', { onLine: false })
+    const { queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    let fail!: () => void
+    client.loadQueueImpl = () => new Promise((_, reject) => { fail = () => reject(new Error('Read failed')) })
+    render(<TinSnipsApp client={client} />)
+    expect(screen.getByText(notice)).toBeVisible()
+    await act(async () => fail())
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeEnabled()
+    expect(screen.getByText(notice)).toBeVisible()
+  })
+
+  it('shows the connection loss inside the loading card', async () => {
+    const network = { onLine: true }
+    vi.stubGlobal('navigator', network)
+    const { a, queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    client.loadCardImpl = () => new Promise(() => {})
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: new RegExp(a.row.title) }))
+    const dialog = within(await screen.findByRole('dialog', { name: 'Loading card' }))
+    network.onLine = false
+    fireEvent(window, new Event('offline'))
+    expect(dialog.getByText(notice)).toBeVisible()
+    expect(dialog.queryByRole('button', { name: 'Skip' })).toBeNull()
+  })
+
+  it('keeps a failed decision paused on the finished screen until reconnect confirms the list', async () => {
+    const network = { onLine: true }
+    vi.stubGlobal('navigator', network)
+    const { a, details } = threeCards()
+    const client = new ControlledClient(makeQueue([a.row]), details)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: new RegExp(a.row.title) }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
+    await act(async () => client.approveCalls[0]!.resolve([receipt(a.row.id, 'failed')]))
+    const retry = await screen.findByRole('button', { name: 'Try again' })
+    expect(screen.getByRole('button', { name: 'Back to queue' })).toBeVisible()
+    network.onLine = false
+    fireEvent(window, new Event('offline'))
+    expect(screen.getByText(notice)).toBeVisible()
+    expect(retry).toBeDisabled()
+    fireEvent.click(retry)
+    let confirm!: () => void
+    client.loadQueueImpl = () => new Promise(resolve => { confirm = () => resolve(client.queue) })
+    network.onLine = true
+    fireEvent(window, new Event('online'))
+    expect(retry).toBeDisabled()
+    expect(client.followCalls).toHaveLength(0)
+    expect(client.approveCalls).toHaveLength(1)
+    await act(async () => confirm())
+    expect(retry).toBeEnabled()
+  })
+
+  it.each([false, true])('clears only a live badge on initial refusal (sample %s)', async sample => {
+    const clearAppBadge = vi.fn()
+    vi.stubGlobal('navigator', { onLine: true, clearAppBadge })
+    const { queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    Object.defineProperty(client, 'sample', { value: sample })
+    client.loadQueueImpl = async () => { throw Object.assign(new Error('Access refused'), { status: 401 }) }
+    render(<TinSnipsApp client={client} />)
+    await screen.findByText('Access refused')
+    expect(clearAppBadge).toHaveBeenCalledTimes(sample ? 0 : 1)
+  })
+
+  it.each([401, 403])('leaves an absent total alone and clears the owner badge on %i', async status => {
+    const setAppBadge = vi.fn()
+    const clearAppBadge = vi.fn()
+    vi.stubGlobal('navigator', { onLine: true, setAppBadge, clearAppBadge })
+    const { queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    render(<TinSnipsApp client={client} />)
+    await screen.findByRole('button', { name: /^Individual/ })
+    expect(setAppBadge).not.toHaveBeenCalled()
+    expect(clearAppBadge).not.toHaveBeenCalled()
+    client.queue = { ...queue, counts: { ...queue.counts, waiting: 2 } }
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(setAppBadge).toHaveBeenCalledWith(2)
+    client.loadQueueImpl = async () => { throw Object.assign(new Error('Access refused'), { status, code: 'OWNER_AUTH_REQUIRED' }) }
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(clearAppBadge).toHaveBeenCalledOnce()
+  })
+})
 
 describe('accept and immediate advance', () => {
   it('advances synchronously to a card loaded while the first card was open', async () => {
@@ -363,18 +453,18 @@ describe('accept and immediate advance', () => {
     fireEvent.click(screen.getByRole('button', { name: /Sample card A/ }))
     await screen.findByRole('dialog', { name: 'Sample card A' })
     const approveA = screen.getByRole('button', { name: 'Accept card' })
-    // Rapid double tap: second tap lands immediately on B's Accept card button.
-    fireEvent.click(approveA)
+    // Rapid double tap at the same place: second tap lands immediately on B's Accept card button.
+    fireEvent.click(approveA, { clientX: 300, clientY: 790, detail: 1 })
     const approveB = screen.getByRole('button', { name: 'Accept card' })
     expect(screen.getByRole('dialog', { name: 'Sample card B' })).toBeInTheDocument()
-    fireEvent.click(approveB)
+    fireEvent.click(approveB, { clientX: 300, clientY: 790, detail: 1 })
     expect(client.approveCalls).toHaveLength(1)
     expect(client.approveCalls[0]!.items[0]!.id).toBe('DEMO-301')
     expect(screen.getByRole('dialog', { name: 'Sample card B' })).toBeInTheDocument()
 
     // After the tap guard window, tapping B's Accept card works normally.
     afterDoubleTap()
-    fireEvent.click(screen.getByRole('button', { name: 'Accept card' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Accept card' }), { clientX: 300, clientY: 790, detail: 1 })
     expect(client.approveCalls).toHaveLength(2)
     expect(client.approveCalls[1]!.items[0]!.id).toBe('DEMO-302')
   })
@@ -577,7 +667,7 @@ describe('accept and immediate advance', () => {
     expect(client.approveCalls).toHaveLength(2)
   })
 
-  it('keeps saved revisions through a refreshing wait response and reload until the review cycle changes', async () => {
+  it('keeps saved revisions through a refreshing display response and reload until the review cycle changes', async () => {
     const { a, b, queue, details } = threeCards()
     const client = new ControlledClient(queue, details)
     const first = render(<TinSnipsApp client={client} />)
@@ -590,7 +680,7 @@ describe('accept and immediate advance', () => {
       return reads.length === 1 ? makeQueue([b.row], { refreshing: true }) : queue
     }
     await act(async () => client.approveCalls[0]!.resolve([receipt(a.row.id, 'accepted')]))
-    expect(reads).toEqual([true, true])
+    expect(reads).toEqual([false])
     expect(readPendingDecisions(false)[0]).toMatchObject({ state: 'saved', item: { reviewCycleId: a.detail.reviewCycleId } })
     first.unmount()
     const second = render(<TinSnipsApp client={new ControlledClient(queue, details)} />)
@@ -709,6 +799,44 @@ describe('accept and immediate advance', () => {
     expect(client.approveCalls[1]).toMatchObject({ purpose: 'topic', items: [{ id: row.id, textVersion: row.textVersion }] })
   })
 
+  it('does not reopen B from a refreshing list while A is open and B has left review', async () => {
+    const { a, b, details } = threeCards()
+    const queue = makeQueue([b.row, a.row])
+    const client = new ControlledClient(queue, details)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: new RegExp(b.row.title) }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
+    await act(async () => client.approveCalls[0]!.reject(new SelectionChanged()))
+    client.queue = { ...queue, refreshing: true }
+    fireEvent.click(await screen.findByRole('button', { name: 'Look again' }))
+    expect(await screen.findByText(/Could not open Sample card B/)).toBeVisible()
+    expect(screen.getByRole('dialog', { name: a.row.title })).toBeVisible()
+    expect(readPendingDecisions(false)).toHaveLength(1)
+    client.queue = makeQueue([a.row])
+    fireEvent.click(screen.getByRole('button', { name: 'Look again' }))
+    expect(await screen.findByText(/Sample card B is no longer in the review queue/)).toBeVisible()
+    expect(screen.getByRole('dialog', { name: a.row.title })).toBeVisible()
+    expect(readPendingDecisions(false)).toEqual([])
+  })
+
+  it('keeps a failed approval retryable until the queue is checked', async () => {
+    const { a, queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: new RegExp(a.row.title) }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
+    await act(async () => client.approveCalls[0]!.resolve([receipt(a.row.id, 'failed')]))
+    client.queue = { ...queue, refreshing: true }
+    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }))
+    await act(async () => client.followCalls[0]!.resolve([receipt(a.row.id, 'failed')]))
+    expect(client.approveCalls).toHaveLength(1)
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeEnabled()
+    client.queue = queue
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await act(async () => client.followCalls[1]!.resolve([receipt(a.row.id, 'failed')]))
+    expect(client.approveCalls).toHaveLength(2)
+  })
+
   it('retains a missing recovery target until a complete list confirms its absence', async () => {
     const { a, b, queue, details } = threeCards()
     const client = new ControlledClient(queue, details)
@@ -753,7 +881,12 @@ describe('accept and immediate advance', () => {
     const partial = makeQueue([scenario === 'current' ? b.row : a.row, c.row], { refreshing: true })
     const client = new ControlledClient(partial, details)
     let finish!: (answer: QueueAnswer) => void
-    client.loadQueueImpl = async (_, wait) => wait ? new Promise<QueueAnswer>(resolve => { finish = resolve }) : partial
+    let reads = 0
+    client.loadQueueImpl = async (_, wait) => {
+      expect(wait).toBeFalsy()
+      if (++reads === 1) return partial
+      return new Promise<QueueAnswer>(resolve => { finish = resolve })
+    }
     render(<TinSnipsApp client={client} />)
     fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
     const row = await screen.findByRole('button', { name: new RegExp(c.row.title) })
@@ -764,6 +897,8 @@ describe('accept and immediate advance', () => {
       fireEvent.click(row)
       await screen.findByRole('dialog', { name: c.row.title })
     }
+    expect(reads).toBe(1)
+    fireEvent(document, new Event('visibilitychange'))
     await act(async () => finish(queue))
     expect(loadReturnState()).toBeNull()
     if (scenario !== 'manual') {
@@ -1031,7 +1166,7 @@ describe('accept and immediate advance', () => {
     expect(client.approveCalls).toHaveLength(1)
   })
 
-  it('preloads three successive details serially and allows leaving a slow card', async () => {
+  it('preloads three successive details independently and allows leaving a slow card', async () => {
     const cards = Array.from({ length: 5 }, (_, i) => makeCard(`DEMO-${501 + i}`, `Sample ${i + 1}`))
     const client = new ControlledClient(makeQueue(cards.map(c => c.row)), Object.fromEntries(cards.map(c => [c.row.id, c.detail])))
     const read = client.loadCardImpl
@@ -1050,8 +1185,8 @@ describe('accept and immediate advance', () => {
       fireEvent.click(screen.getByRole('button', { name: /^Individual/ }))
       fireEvent.click(screen.getByRole('button', { name: /Sample 1/ }))
       await act(async () => { await vi.advanceTimersByTimeAsync(999) })
-      expect(reads).toEqual(['DEMO-502'])
-      await act(async () => { await vi.advanceTimersByTimeAsync(2001) })
+      expect(reads).toEqual(['DEMO-502', 'DEMO-503', 'DEMO-504'])
+      await act(async () => { await vi.advanceTimersByTimeAsync(1) })
       expect(reads).toEqual(['DEMO-502', 'DEMO-503', 'DEMO-504'])
       for (const title of ['Sample 2', 'Sample 3', 'Sample 4']) {
         fireEvent.click(screen.getByRole('button', { name: 'Accept card' }))

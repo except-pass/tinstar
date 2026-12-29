@@ -41,7 +41,8 @@ export async function startPilot(page: string, port: number, results?: string, r
         return
       }
       const file = decideStaticServe(url.pathname, page, existsSync)
-      if (file.kind !== 'file' || !(url.pathname === '/tinsnips.html' || url.pathname.startsWith('/assets/'))) {
+      if (file.kind !== 'file' || !(url.pathname === '/tinsnips.html' || url.pathname.startsWith('/assets/')
+        || /^\/tinsnips(\.webmanifest|-sw\.js|-(192|512|maskable)\.png)$/.test(url.pathname))) {
         res.writeHead(404).end()
         return
       }
