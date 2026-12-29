@@ -62,11 +62,15 @@ To show a brand on the report, add a top-level `brand` object with `name` and
 `logoUrl` to the private registry. Registry edits preserve these settings.
 Reports omit `brand` when the registry leaves it out.
 
-If a refresh fails, the server may return
-retained issues grouped by the current registry with `stale: true`. A missing
-or invalid registry makes the report unavailable. Keep `observedAt` and warnings visible.
-Each complete project read removes missing issues and children of missing
-epics from the dated fallback. Discard data on loss of access.
+The server retains the latest complete, verified project read in memory.
+After a restart, a full board read can supply this snapshot before anyone
+opens Executive. If a card changes afterward or a refresh fails or is
+incomplete, the server can return the snapshot grouped by the current
+registry with `stale: true`. Keep the original `observedAt` and warnings visible.
+
+The server removes issues known to have left the project and children of
+missing epics from the snapshot. Discard data on loss of access. Without
+a verified snapshot or a valid registry, the report is unavailable.
 
 Coverage counts tasks in Done or Review. Completion history compares the
 seven Eastern calendar days ending on `asOf` with the preceding seven.

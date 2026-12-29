@@ -54,6 +54,21 @@ export interface ReportInventory {
   issues: InventoryIssue[]
 }
 
+export function inventoryProblem(issues: InventoryIssue[]): string | undefined {
+  const epics = new Set<string>()
+  for (const row of issues) {
+    if (row.kind === 'Epic') epics.add(row.id)
+    if (row.status !== 'Canceled' && !Object.hasOwn(reportBuckets, row.status)) {
+      return `Unknown status on ${row.key}: ${row.status}.`
+    }
+  }
+  for (const row of issues) {
+    if (row.kind === 'Task' && row.status !== 'Canceled' && row.parentId !== null && !epics.has(row.parentId)) {
+      return `Parent unavailable for ${row.key}.`
+    }
+  }
+}
+
 function identity({ id, key, title, url }: ReportIssue) {
   return { id, key, title, url }
 }
@@ -68,15 +83,14 @@ export function projectReport(source: ReportInventory, registry: ReportRegistry)
   const asOf = easternDate(observedAt)
   const issues = [...new Map(source.issues.map(row => [row.id, row])).values()]
     .sort((a, b) => issueOrder.compare(a.id, b.id))
+  const problem = inventoryProblem(issues)
+  if (problem) throw new ReportUnavailable(problem)
   const children = new Map<string, ReportTask[]>()
   const ungrouped: Ungrouped = { noEpic: [], epics: [], openCount: 0 }
   const warnings: string[] = []
   const groups = new Map(registry.initiatives.map(group => [group.id, [] as ReportEpic[]]))
   for (const row of issues) {
     if (row.kind === 'Epic') children.set(row.id, [])
-    if (row.status !== 'Canceled' && !Object.hasOwn(reportBuckets, row.status)) {
-      throw new ReportUnavailable(`Unknown status on ${row.key}: ${row.status}.`)
-    }
   }
   for (const row of issues) {
     if (row.kind !== 'Task' || row.status === 'Canceled') continue
@@ -88,9 +102,7 @@ export function projectReport(source: ReportInventory, registry: ReportRegistry)
       if (status !== 'Done') ungrouped.noEpic.push(task)
       continue
     }
-    const tasks = children.get(parentId)
-    if (!tasks) throw new ReportUnavailable(`Parent unavailable for ${row.key}.`)
-    tasks.push(task)
+    children.get(parentId)!.push(task)
   }
   for (const epic of issues) {
     if (epic.kind !== 'Epic') continue
