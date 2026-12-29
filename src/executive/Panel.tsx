@@ -1,6 +1,5 @@
 import { useId, useLayoutEffect, useRef, type ReactNode } from 'react'
-import type { ReportIssue, ReportTask } from '../shared/executiveReport'
-import { labels } from './Progress'
+import { labels, type ReportIssue, type ReportTask } from '../shared/executiveReport'
 
 export function Panel({ title, context, close, children }: {
   title: string

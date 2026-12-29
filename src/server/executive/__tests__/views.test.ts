@@ -153,7 +153,8 @@ function fake(change = '') {
 const fs = require('node:fs')
 const input = JSON.parse(fs.readFileSync(0, 'utf8'))
 fs.appendFileSync(__dirname + '/calls', JSON.stringify(input) + '\\n')
-const answer = input.facts.find(f => f.sentence.includes('{review}'))
+const source = input.items.find(item => item.stage === 'Review' || item.counts?.review)
+const answer = { sentence: 'Sample inspection continues with {review} tasks in review.', ids: [source.id] }
 ${change}
 console.log(JSON.stringify(answer))
 `, { mode: 0o700 })
@@ -173,8 +174,8 @@ it('drafts once per revision across opening, applying and refreshing, and isolat
   const [first] = await Promise.all([show(whole), show(whole)])
   expect(first.sentence).toBe(initial.sentence)
   const draft = (await sentence(whole, first.update.revision)).data
-  expect(draft.sentence).toBe('6 tasks are in the Review stage.')
-  expect(draft.supportingIds).toHaveLength(6)
+  expect(draft.sentence).toBe('Sample inspection continues with 6 tasks in review.')
+  expect(draft.supportingIds).toEqual([orchard!.epics[0]!.tasks[1]!.id])
   expect((await show(whole)).sentence).toBe(draft.sentence)
   expect((await show(whole, true)).sentence).toBe(draft.sentence)
   expect(calls()).toHaveLength(1)
@@ -190,7 +191,7 @@ it('drafts once per revision across opening, applying and refreshing, and isolat
   vi.stubEnv('TINSTAR_EXECUTIVE_DRAFT_COMMAND', join(root, 'writer'))
   const partial = await show(narrow)
   expect(partial.update.kind).toBe('computed')
-  expect((await sentence(narrow, partial.update.revision)).data.sentence).toBe('3 tasks are in the Review stage.')
+  expect((await sentence(narrow, partial.update.revision)).data.sentence).toBe('Sample inspection continues with 3 tasks in review.')
   expect(calls()).toHaveLength(2)
   source.initiatives[0]!.epics[0]!.tasks[1]!.title = 'Revised specimen'
   expect((await sentence(whole, first.update.revision, edit)).status).toBe(409)
@@ -217,33 +218,90 @@ it('cites only contributing epics and expires edits on same-bucket and same-week
 })
 
 it.each([
-  "answer.sentence = 'Coverage is 92%.'",
-  "answer.sentence = 'Twenty tasks are done.'",
-  "answer.sentence = 'Release was approved.'",
-  "answer.sentence = 'Certification is complete.'",
-  "answer.sentence = 'Ready next Friday.'",
-  "answer.sentence = '{review} tasks are in review.'",
-  "answer.sentence = answer.sentence.slice(0, -1) + ', and ' + input.facts[0].sentence.replace('The', 'the'); answer.ids.push(...input.facts[0].ids)",
-  "answer.ids.push('hidden')",
-  'answer.ids.pop()',
-  "answer.sentence += ' More to come.'",
-])('retains the computed sentence for unsupported output %s', async change => {
+  'Samples are ready', 'Ready. More to come.', 'Ready\nfor inspection.', ' '.repeat(4) + '.',
+  'word '.repeat(30) + 'more.', 'x'.repeat(300) + '.', '{unknown} samples.', '{constructor} samples.',
+  'Review {review.', 'Review 9 samples.', 'Coverage rose %.', 'One sample.', 'Twelve samples.',
+  'Twenty tasks are done.', 'Twenty samples remain.', 'Zero samples.', 'Thirteen samples.', 'Forty samples.',
+  'A million samples.', 'A billion samples.', 'A couple remain.', 'A quarter remain.', 'A third remain.',
+  'Every sample remains.', 'Ⅳ samples.', '½ remain.', 'Review {done}{review} samples.',
+  'Review é{review} samples.', 'Review {review}β samples.', 'Ready in May.',
+  'A dozen samples.', 'A hundred samples.', 'A thousand samples.', 'Half remain.', 'Most remain.',
+  'All of them remain.', 'A majority remain.', 'Ready in March.', 'Ready Friday.', 'Ready today.',
+  'Ready tomorrow.', 'Ready yesterday.', 'Ready next week.', 'Samples were released.',
+  'Samples shipped.', 'Samples were approved.', 'Inspection is live.', 'Samples now live.',
+  'Samples certified.', 'Samples went live.', 'Samples went\u00a0live.', 'Samples are live.',
+  'Samples finished.', 'Samples completed.', 'Samples done.', 'Samples complete.',
+].map(text => 'answer.sentence = ' + JSON.stringify(text)).concat([
+  "answer.ids.push('hidden')", 'answer.ids = []', 'answer.ids.push(answer.ids[0])',
+  "console.log('invalid json')",
+]))('retains the computed sentence for unsupported output %s', async change => {
   fake(change)
   const group = await show(narrow, true)
   expect((await sentence(narrow, group.update.revision)).data.sentence).toBe(group.sentence)
-  await show(narrow, true)
-  await sentence(narrow, group.update.revision)
+  expect((await show(narrow, true)).update.pending).toBeUndefined()
   expect(calls()).toHaveLength(1)
 })
 
-it('describes paused and queued tasks by report stage', async () => {
-  fake()
+it('sends every visible task in ID order even with many recent finishes', async () => {
+  const tasks = source.initiatives[0]!.epics[0]!.tasks
+  const finished = tasks[0]!
+  for (let i = 0; i < 60; i++) tasks.push({ ...finished, id: 'extra-' + i })
+  tasks[1]!.title = 'Release checklist'
+  fake("answer.sentence = 'The release checklist is in review.'")
   const group = await show(narrow)
-  await sentence(narrow, group.update.revision)
-  expect(calls()[0].facts.map((fact: { sentence: string }) => fact.sentence)).toEqual(expect.arrayContaining([
-    '{inProgress} tasks are in the In Progress stage.',
-    '{notStarted} tasks are in the Not Started stage.',
-  ]))
+  expect((await sentence(narrow, group.update.revision)).data.sentence).toBe('The release checklist is in review.')
+  const { items } = calls()[0]
+  expect(items.map((item: { id: string }) => item.id)).toEqual(tasks.map(task => task.id).sort((a, b) => a.localeCompare(b)))
+  expect(items[0]).toEqual({ id: finished.id, title: finished.title, stage: 'Done', finishedThisWeek: true })
+})
+
+it('allows lowercase may and approval and certification nouns', async () => {
+  fake("answer.sentence = 'Approval and certification may follow review.'")
+  const group = await show(narrow)
+  expect((await sentence(narrow, group.update.revision)).data.sentence).toBe('Approval and certification may follow review.')
+})
+
+it('serializes commands across scopes', async () => {
+  fake(`fs.writeFileSync(__dirname + '/busy', '', { flag: 'wx' })
+setTimeout(() => fs.unlinkSync(__dirname + '/busy'), 150)`)
+  const groups = await Promise.all([show(narrow), show(whole)])
+  const results = await Promise.all([sentence(narrow, groups[0].update.revision), sentence(whole, groups[1].update.revision)])
+  expect(results.map(result => result.data.update.kind)).toEqual(['draft', 'draft'])
+  expect(calls()).toHaveLength(2)
+})
+
+it.each([true, false])('retries a crash only once after half an hour (recovery %s)', async recover => {
+  const now = vi.spyOn(Date, 'now')
+  try {
+    fake('process.exit(1)')
+    const group = await show(narrow)
+    expect((await sentence(narrow, group.update.revision)).data.update.kind).toBe('computed')
+    const start = Date.now()
+    now.mockReturnValue(start + 29 * 60_000)
+    expect((await show(narrow)).update.pending).toBeUndefined()
+    if (recover) fake()
+    now.mockReturnValue(start + 31 * 60_000)
+    expect((await show(narrow)).update.pending).toBe(true)
+    expect((await sentence(narrow, group.update.revision)).data.update.kind).toBe(recover ? 'draft' : 'computed')
+    now.mockReturnValue(start + 62 * 60_000)
+    expect((await show(narrow)).update.pending).toBeUndefined()
+    expect(calls()).toHaveLength(2)
+  } finally { now.mockRestore() }
+})
+
+it('keeps computed text on command timeout', async () => {
+  fake('setTimeout(() => {}, 70_000)')
+  const group = await show(narrow)
+  expect((await sentence(narrow, group.update.revision)).data.sentence).toBe(group.sentence)
+  expect((await show(narrow)).update.pending).toBeUndefined()
+}, 75_000)
+
+it('never drafts at initiative depth', async () => {
+  fake()
+  const group = await show({ ...whole, depth: 'initiative' })
+  expect(group.update.pending).toBeUndefined()
+  expect(group.sentence).toBe(orchard!.sentence)
+  expect(readdirSync(root)).toEqual(['writer'])
 })
 
 it('restricts command inputs and saved answers to the selected depth and membership', async () => {
@@ -252,14 +310,19 @@ it('restricts command inputs and saved answers to the selected depth and members
   const task = source.initiatives[0]!.epics[0]!.tasks[0]!
   task.title = 'Personal leave'
   fake()
-  for (const depth of ['task', 'epic', 'initiative'] as const) for (const trend of [true, false]) {
+  for (const depth of ['task', 'epic'] as const) for (const trend of [true, false]) {
     const scope = { ...narrow, depth, trend }
     const group = await show(scope, true)
     const result = await sentence(scope, group.update.revision)
     const input = calls().at(-1)
-    expect(Object.keys(input).sort()).toEqual(['facts', 'values'])
+    expect(Object.keys(input).sort()).toEqual(['initiative', 'items', 'values'])
     const evidence = JSON.stringify(input)
-    expect(evidence).not.toContain(task.title)
+    expect(input.initiative).toBe(orchard!.name)
+    expect(evidence.includes(task.title)).toBe(depth === 'task')
+    const epic = orchard!.epics[0]!
+    if (depth === 'epic') expect(input.items).toEqual([{ id: epic.id, title: epic.title, counts: epic.metrics.counts }])
+    expect(evidence).not.toContain(task.key)
+    expect(evidence).not.toContain(task.url)
     expect(evidence).not.toContain(task.owner)
     expect(evidence.includes(task.id)).toBe(depth === 'task')
     expect(result.data.update.kind).toBe('draft')

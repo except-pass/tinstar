@@ -1,9 +1,6 @@
 import { dayCount } from '../shared/executiveViews'
-import type { ReportBucket, ReportMetrics } from '../shared/executiveReport'
+import { labels, type ReportBucket, type ReportMetrics } from '../shared/executiveReport'
 
-export const labels: Record<ReportBucket, string> = {
-  done: 'Done', review: 'Review', inProgress: 'In Progress', notStarted: 'Not Started',
-}
 export const buckets = Object.keys(labels) as ReportBucket[]
 
 export function count(n: number, noun: string) {

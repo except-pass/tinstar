@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
-import type { ExecutiveReport, ReportInitiative } from '../../shared/executiveReport'
+import { labels, type ExecutiveReport, type ReportInitiative } from '../../shared/executiveReport'
 import type { ViewScope } from '../../shared/executiveViews'
 import { acquireLock } from '../infra/lock'
 import { projectView } from './projectView'
@@ -12,40 +12,22 @@ const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(valu
 const response = z.object({ sentence: z.string(), ids: z.array(z.string()).nonempty() }).strict()
 const pending = new Map<string, Promise<void>>()
 
+let queue = Promise.resolve()
+const retryDue = (stored: unknown) => typeof stored === 'object' && stored !== null &&
+  'retryAt' in stored && typeof stored.retryAt === 'number' && stored.retryAt <= Date.now()
+
 function evidence(group: ReportInitiative, scope: ViewScope) {
-  const { counts, latest, previous, historyIncomplete } = group.metrics
-  const tasks = group.epics.flatMap(epic => epic.tasks)
-  const recent = new Set(group.metrics.days.slice(7).flatMap(day => day.taskIds))
-  const facts: { sentence: string; ids: string[] }[] = []
-  function fact(count: number, sentence: string, matches: string[]) {
-    if (!count) return
-    // Shallow reports cite only visible rollups. Never send child identities to fill a gap.
-    const ids = scope.depth === 'initiative' ? [group.id] : matches
-    if (ids.length) facts.push({ sentence, ids: ids.sort() })
-  }
+  const { counts, latest, previous, historyIncomplete, days } = group.metrics
   const values = { ...counts, ...(scope.trend && !historyIncomplete && { doneThisWeek: latest, doneLastWeek: previous }) }
-  if (scope.trend && !historyIncomplete) {
-    const prior = new Set(group.metrics.days.slice(0, 7).flatMap(day => day.taskIds))
-    if (latest || previous) {
-      const comparison = latest === previous ? 'unchanged from' : latest > previous ? 'up from' : 'down from'
-      fact(latest + previous, 'The team completed {doneThisWeek} task' + (latest === 1 ? '' : 's') +
-        ' in the past week, ' + comparison + ' {doneLastWeek} the week before.',
-      scope.depth === 'epic' ? group.epics.filter(e => e.metrics.latest || e.metrics.previous).map(e => e.id)
-        : tasks.filter(t => recent.has(t.id) || prior.has(t.id)).map(t => t.id))
-    }
-    fact(latest, 'The team completed {doneThisWeek} task' + (latest === 1 ? '' : 's') + ' in the past week.',
-      scope.depth === 'epic' ? group.epics.filter(e => e.metrics.latest).map(e => e.id)
-        : tasks.filter(t => recent.has(t.id)).map(t => t.id))
-  }
-  for (const [bucket, label] of Object.entries({
-    review: 'in the Review stage', inProgress: 'in the In Progress stage', notStarted: 'in the Not Started stage', done: 'complete',
-  }) as [keyof typeof counts, string][]) {
-    const count = counts[bucket]
-    fact(count, '{' + bucket + '} ' + (count === 1 ? 'task is ' : 'tasks are ') + label + '.',
-      scope.depth === 'epic' ? group.epics.filter(e => e.metrics.counts[bucket]).map(e => e.id)
-        : tasks.filter(t => t.bucket === bucket).map(t => t.id))
-  }
-  return { facts, values }
+  const recent = new Set(days.slice(7).flatMap(day => day.taskIds))
+  // Epics span stages. Keep their visible rollups instead of exposing child tasks.
+  const items = scope.depth === 'epic'
+    ? group.epics.map(({ id, title, metrics }) => ({ id, title, counts: metrics.counts }))
+    : group.epics.flatMap(epic => epic.tasks.map(({ id, title, bucket }) => ({
+      id, title, stage: labels[bucket], ...(recent.has(id) && { finishedThisWeek: true }),
+    })))
+  items.sort((a, b) => a.id.localeCompare(b.id))
+  return { initiative: group.name, values, items }
 }
 
 type Evidence = ReturnType<typeof evidence>
@@ -54,22 +36,34 @@ function validateDraft(value: unknown, input: Evidence) {
   const parsed = response.safeParse(value)
   if (!parsed.success) return
   const { sentence, ids } = parsed.data
-  const fact = input.facts.find(item => item.sentence === sentence)
-  if (!fact || sentence.split(/\s+/).length > 30) return
-  const support = new Set(fact.ids)
-  if (ids.length !== support.size || !ids.every(id => support.delete(id))) return
-  return { sentence: sentence.replace(/\{(\w+)\}/g, (_, key: keyof Evidence['values']) => String(input.values[key])), ids }
+  const cited = input.items.filter(item => ids.includes(item.id))
+  if (cited.length !== ids.length || new Set(ids).size !== ids.length) return
+  if (sentence.length > 300 || sentence.trim().split(/\s+/).length > 30 ||
+      !/^[^.!?\r\n\u2028\u2029]+[.!?]$/u.test(sentence) || !sentence.slice(0, -1).trim()) return
+  // Only the server supplies numbers. Check the prose separately from known placeholders.
+  const placeholder = /(?<![\p{L}}])\{(\w+)\}(?![\p{L}{])/gu
+  const prose = sentence.replace(placeholder, (token, key) => Object.hasOwn(input.values, key) ? ' ' : token)
+  if (/[{}%\p{N}]/u.test(prose) ||
+      /\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|dozen|couple|half|quarter|third|most|majority|all\s+of|every)\b/i.test(prose) ||
+      /\b(January|February|March|April|May|June|July|August|September|October|November|December)\b/.test(prose) ||
+      /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow|yesterday|next\s+week)\b/i.test(prose) ||
+      /\b(released|shipped|approved|certified|(?:went|is|are|now)\s+live)\b/i.test(prose)) return
+  if (/\b(finished|completed?|done)\b/i.test(prose) &&
+      !cited.some(item => 'stage' in item ? item.stage === labels.done :
+        item.counts.done > 0 && !item.counts.review && !item.counts.inProgress && !item.counts.notStarted)) return
+  return { sentence: sentence.replace(placeholder, (_, key: keyof Evidence['values']) => String(input.values[key])), ids }
 }
 
 function generate(command: string, input: Evidence) {
-  return new Promise<unknown>(resolve => {
+  return new Promise<unknown>((resolve, reject) => {
     const child = execFile(command, [], {
-      cwd: '/', env: {}, timeout: 8000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
+      cwd: '/', env: {}, timeout: 60_000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
     }, (error, stdout) => {
-      if (error) return resolve(undefined)
+      if (error) return reject(error)
       try { resolve(JSON.parse(stdout)) } catch { resolve(undefined) }
     })
-    child.stdin?.on('error', () => resolve(undefined))
+    // Wait for the process to exit even if it closes stdin early.
+    child.stdin?.on('error', () => child.kill('SIGKILL'))
     child.stdin?.end(JSON.stringify(input))
   })
 }
@@ -133,7 +127,8 @@ export function sentenceFor(directory: string, partition: string, source: Execut
     }
     if (present) group.supportingIds = []
     else group.update = { revision, kind: edit ? 'owner' : draft ? 'draft' : 'computed' }
-    return !!command && !source.stale && !edit && !draft && input.facts.length > 0 && (stored === undefined || pending.has(path))
+    return !!command && !source.stale && !edit && !draft && input.items.length > 0 &&
+      (stored === undefined || retryDue(stored) || pending.has(path))
   }
 
   function matches(latest: ExecutiveReport) {
@@ -146,13 +141,28 @@ export function sentenceFor(directory: string, partition: string, source: Execut
     if (!command || pending.has(path)) return
     const run = async () => {
       await mkdir(directory, { recursive: true, mode: 0o700 })
-      // Exclusive creation remembers even failed attempts across restarts and racing refreshes.
-      await writeFile(path + '.draft', 'null', { flag: 'wx', mode: 0o600 })
-      const answer = await generate(command, input)
+      if (!matches(await current())) return
+      // Claim each attempt once, including across restarts and racing opens.
+      const file = path + '.draft'
+      const release = await acquireLock(file)
+      let retry: boolean
+      try {
+        const stored = await read(file)
+        retry = retryDue(stored)
+        if (stored !== undefined && !retry) return
+        await save(file, null)
+      } finally { await release() }
+      let answer: unknown
+      try { answer = await generate(command, input) }
+      catch {
+        if (!retry) await save(file, { retryAt: Date.now() + 30 * 60_000 })
+        return
+      }
       if (!validateDraft(answer, input)) return
-      if (matches(await current())) await save(path + '.draft', answer)
+      if (matches(await current())) await save(file, answer)
     }
-    pending.set(path, run().catch(() => {}).finally(() => pending.delete(path)))
+    queue = queue.then(run).catch(() => {}).finally(() => { pending.delete(path) })
+    pending.set(path, queue)
   }
 
   return { revision, apply, draft, matches, wait: () => pending.get(path),

@@ -1,7 +1,7 @@
 import { useState } from 'react'
-import type { ReportBucket, ReportEpic, ReportInitiative, ReportMetrics } from '../shared/executiveReport'
+import { labels, type ReportBucket, type ReportEpic, type ReportInitiative, type ReportMetrics } from '../shared/executiveReport'
 import { Badge, IssueLink, issueMatches, Panel, taskMatches } from './Panel'
-import { buckets, count, displayDate, labels, Legend, Stack } from './Progress'
+import { buckets, count, displayDate, Legend, Stack } from './Progress'
 
 function Rollup({ name, metrics }: { name: string; metrics: ReportMetrics }) {
   return <div className="ex-roll">
