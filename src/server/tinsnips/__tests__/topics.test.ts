@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
 import { tinsnipsCardOkSchema, tinsnipsOperationOkSchema, tinsnipsQueueOkSchema, tinsnipsSelectionOkSchema } from '../../../shared/tinsnipsApi'
+import { acquireLock } from '../../infra/lock'
 import { TinsnipsApi } from '../api'
 import { IsolatedSource } from '../isolated'
 import { MemoryCardSource } from '../source'
@@ -407,33 +408,30 @@ it('accepts 11 cards one after the other while a second acceptance waits its tur
     }
     return pkt
   })
-  const { call, queue, source } = await isolatedTopics(packets)
+  const { call, queue, source, root } = await isolatedTopics(packets)
   const names = packets.map(packet => packet.card_key)
   const first = names.slice(0, 11)
   const second = names.slice(11)
   source.failures.add('DEMO-246')
-  // The board gives up on a second move at once here. The real one does so after five seconds.
-  let moving = 0
-  const move = source.jiraTarget.transition.bind(source.jiraTarget)
-  source.jiraTarget.transition = (async (...input: Parameters<typeof move>) => {
-    if (moving) throw new Error('The write lock is taken')
-    moving += 1
-    try {
-      await new Promise(resolve => setTimeout(resolve, 20))
-      return await move(...input)
-    } finally { moving -= 1 }
-  }) as typeof move
   const answer = await queue()
   const select = async (cards: string[], id: string) =>
     tinsnipsSelectionOkSchema.parse(await call('selection', selectionBody(answer, cards, id))).data.selection_id
   const request = { operation_id: 'apr-many', selection_id: await select(first, 'sel-many'), confirmed: true }
   const other = { operation_id: 'apr-other', selection_id: await select(second, 'sel-other'), confirmed: true }
+  const release = await acquireLock(join(root, 'tinsnips', 'isolated', 'jira-work-writes.lock'))
+  const moves = vi.spyOn(source.jiraTarget, 'transition')
   const running = call('approve', request)
-  while (!source.writes.length) await new Promise(resolve => setTimeout(resolve, 5))
-  const seen = tinsnipsOperationOkSchema.parse(await call('operation/apr-many')).data
-  expect(seen.items.filter(item => item.result === 'accepted').length).toBeLessThan(10)
-  expect(seen.working).toBe(true)
-  const [many, few] = (await Promise.all([running, call('approve', other)])).map(value => tinsnipsOperationOkSchema.parse(value).data)
+  const waiting = call('approve', other)
+  try {
+    await vi.waitFor(() => expect(moves).toHaveBeenCalledTimes(2))
+    const seen = tinsnipsOperationOkSchema.parse(await call('operation/apr-many')).data
+    expect(seen.working).toBe(true)
+    expect(seen.items.every(item => item.result === 'uncertain')).toBe(true)
+    expect(source.writes).toEqual([])
+  } finally {
+    await release()
+  }
+  const [many, few] = (await Promise.all([running, waiting])).map(value => tinsnipsOperationOkSchema.parse(value).data)
   expect(many!.items.map(item => item.card_key)).toEqual(first)
   expect(tinsnipsOperationOkSchema.parse(await call('operation/apr-many')).data.working).toBeUndefined()
   expect(many!.items.map(item => item.result)).toEqual(first.map(key => key === 'DEMO-246' ? 'failed' : 'accepted'))

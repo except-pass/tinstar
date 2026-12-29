@@ -242,7 +242,8 @@ describe('TinSnips inline topic lists', () => {
     const receipt = (id: string, result: CardReceipt['result']): CardReceipt => ({ id, title: id, destination: 'Done', result, reason: null, receipt: null })
     await act(async () => { end([receipt('DEMO-241', 'accepted'), receipt('DEMO-242', 'failed')]) })
     expect(screen.getByText('1 of 9 accepted · 0 saving')).toBeInTheDocument()
-    expect(screen.getByText('DEMO-242')).toBeInTheDocument()
+    expect(screen.getByText('DEMO-242', { selector: '.pending-fail .card-key' })).toBeVisible()
+    expect(within(screen.getByText('Checkout').closest('article')!).getByText('DEMO-242')).toBeVisible()
     expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument()
   })
 
