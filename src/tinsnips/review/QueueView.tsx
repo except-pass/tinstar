@@ -34,12 +34,11 @@ interface QueueViewProps {
   onToggleTopic: (name: string) => void
   topicTicks: Record<string, Record<string, boolean>>
   onToggleTick: (topicName: string, cardId: string) => void
-  onAcceptTopic: (group: TopicGroup) => void
-  acceptLocked: boolean
+  onAcceptTopic: (group: TopicGroup, event?: React.MouseEvent) => void
   decisionsPaused?: boolean
   onMakeSnip: (card: TopicCard, topicName: string) => void
   onRetrySnip?: (card: QueueCard) => void
-  onOpenCard: (card: QueueCard) => void
+  onOpenCard: (card: QueueCard, event?: React.MouseEvent) => void
   queueError?: string | null
   onRetryQueue?: () => void
   restoring?: string[]
@@ -64,7 +63,6 @@ export function QueueView({
   topicTicks,
   onToggleTick,
   onAcceptTopic,
-  acceptLocked,
   decisionsPaused = false,
   onMakeSnip,
   onRetrySnip,
@@ -215,7 +213,7 @@ export function QueueView({
               const tickedCount = group.cards.filter(card => ticks[card.id] !== false).length
               const canAccept = Boolean(
                 tickedCount > 0 &&
-                !decisionsPaused && !acceptLocked &&
+                !decisionsPaused &&
                 (answer.sample || (answer.liveActionsEnabled && group.cards.every(card => ticks[card.id] === false || card.liveActionAllowed))),
               )
               return (
@@ -286,7 +284,7 @@ export function QueueView({
                           type="button"
                           className="primary"
                           disabled={!canAccept}
-                          onClick={() => onAcceptTopic(group)}
+                          onClick={event => onAcceptTopic(group, event)}
                         >
                           Accept {tickedCount} {tickedCount === 1 ? 'card' : 'cards'}
                         </button>
@@ -308,7 +306,7 @@ export function QueueView({
             const fallbackRetryBar = Boolean(card.snipState === 'fallback' && card.fallbackLine && onRetrySnip)
             return (
               <article key={card.id}>
-                <button type="button" className="top" disabled={busy || (decisionsPaused && card.group === 'skipped')} onClick={() => onOpenCard(card)}>
+                <button type="button" className="top" disabled={busy || (decisionsPaused && card.group === 'skipped')} onClick={event => onOpenCard(card, event)}>
                   <span className="tile" style={{ color: 'var(--m)' }}>
                     <ProtoIcon id={hasClip ? 'play' : 'check'} />
                   </span>

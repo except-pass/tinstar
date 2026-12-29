@@ -151,3 +151,176 @@ test('lists the other twelve placements while the first card never answers', asy
     await server.close()
   }
 })
+
+test('real touch taps accept immediately across single and topic review while double taps at 60, 150 and 300 ms accept once', async ({ page }) => {
+  const server = await createServer({ server: { host: '127.0.0.1', port: 0, hmr: false } })
+  const approved: string[] = []
+  const singles = Array.from({ length: 8 }, (_, i) => ({
+    ...fixture.queue.cards[0]!,
+    card_key: `DEMO-S${i + 1}`,
+    card_title: `Single item ${i + 1}`,
+    review_cycle_id: `rc-s-${i + 1}`,
+    packet_version: `pkt-s-${i + 1}`,
+    live_action_allowed: true,
+    owner_note: { asked_for: 'Check layout.', got: `Single item ${i + 1} fits.`, question: 'Accept this?', more: 'Phone view.' },
+  }))
+  const topics = Array.from({ length: 4 }, (_, i) => ({
+    name: `Topic ${i + 1}`,
+    cards: [{
+      ...fixture.queue.cards[0]!,
+      card_key: `DEMO-T${i + 1}`,
+      card_title: `Topic card ${i + 1}`,
+      title: `Topic card ${i + 1}`,
+      line: `Topic line ${i + 1}`,
+      destination: 'Done',
+      live_action_allowed: true,
+      review_cycle_id: `rc-t-${i + 1}`,
+      packet_version: `pkt-t-${i + 1}`,
+    }],
+  }))
+  const queue = {
+    ...fixture.queue,
+    scope: 'isolated',
+    live_actions_enabled: true,
+    live_actions_notice: null,
+    counts: { needs_input: singles.length, recommended: topics.length, gathering: 0 },
+    cards: singles,
+    topics,
+  }
+  const selections = new Map<string, string[]>()
+  await page.route('**/api/**', async route => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/queue')) return route.fulfill({ json: { ok: true, data: queue } })
+    if (url.pathname.endsWith('/feedback')) return route.fulfill({ json: { ok: true, data: { entries: [] } } })
+    if (url.pathname.includes('/card/')) {
+      const key = decodeURIComponent(url.pathname.split('/card/')[1]!)
+      const detail = structuredClone(fixture.cards[0]!)
+      detail.packet.card_key = key
+      const row = singles.find(c => c.card_key === key)
+      detail.packet.card_title = row?.card_title ?? key
+      detail.packet.review_cycle_id = row?.review_cycle_id ?? `rc-${key}`
+      detail.packet.packet_version = row?.packet_version ?? `pkt-${key}`
+      detail.live_actions_enabled = true
+      detail.destination = 'Done'
+      return route.fulfill({ json: { ok: true, data: detail } })
+    }
+    if (url.pathname.endsWith('/selection')) {
+      const body = JSON.parse(route.request().postData() ?? '{}') as { operation_id: string; items: Array<{ card_key: string; packet_version: string; verdict_at?: string | null; question?: string | null; result_version?: string; text_version?: string }> }
+      const selId = `sel-${body.operation_id}`
+      selections.set(selId, body.items.map(i => i.card_key))
+      return route.fulfill({
+        json: {
+          ok: true,
+          data: {
+            selection_id: selId,
+            scope: 'isolated',
+            snapshot_id: queue.snapshot_id,
+            filter: null,
+            recorded_at: '2026-12-29T00:00:00Z',
+            items: body.items.map(i => {
+              const single = singles.find(s => s.card_key === i.card_key)
+              const topic = topics.flatMap(t => t.cards).find(t => t.card_key === i.card_key)
+              return {
+                ...i,
+                review_cycle_id: single?.review_cycle_id ?? topic?.review_cycle_id ?? `rc-${i.card_key}`,
+                contract_version: null,
+                build_revision: 'rev-1',
+                verb: 'Accept Final',
+                destination: 'Done',
+              }
+            }),
+            destinations: body.items.map(i => ({ card_key: i.card_key, verb: 'Accept Final', destination: 'Done' })),
+            refused: [],
+          },
+        },
+      })
+    }
+    if (url.pathname.includes('/operation/')) return route.fulfill({ status: 404 })
+    if (url.pathname.endsWith('/approve')) {
+      const body = JSON.parse(route.request().postData() ?? '{}') as { operation_id: string; selection_id: string }
+      const keys = selections.get(body.selection_id) ?? []
+      approved.push(...keys)
+      return route.fulfill({
+        json: {
+          ok: true,
+          data: {
+            operation_id: body.operation_id,
+            kind: 'approve',
+            selection_id: body.selection_id,
+            approved_by: 'demo',
+            recommended_by: 'Inspector',
+            recorded_at: '2026-12-29T00:00:00Z',
+            reconciled: true,
+            live_write: false,
+            approval: null,
+            skip: null,
+            review: null,
+            items: keys.map(k => ({
+              card_key: k, card_title: k, question: null, approval_text: null,
+              result: 'accepted', reason: null, receipt: 'done', destination: 'Done', read_back_at: '2026-12-29T00:00:00Z',
+            })),
+          },
+        },
+      })
+    }
+    return route.fulfill({ json: { ok: true } })
+  })
+  try {
+    await server.listen()
+    await page.goto(server.resolvedUrls!.local[0] + 'tinsnips.html?scope=isolated')
+    // Topic review: immediate deliberate tap at another place works at once; double tap at 150ms accepts only 1 topic.
+    const acceptTopic = page.getByRole('button', { name: 'Accept 1 card' })
+    await expect(acceptTopic).toBeEnabled()
+    const tBox = (await acceptTopic.boundingBox())!
+    await page.touchscreen.tap(tBox.x + 20, tBox.y + tBox.height / 2)
+    await expect(page.getByText('Topic line 2')).toBeVisible()
+    await expect(acceptTopic).toBeEnabled()
+    await page.waitForTimeout(150)
+    await page.touchscreen.tap(tBox.x + 20, tBox.y + tBox.height / 2)
+    await expect(page.getByText('Topic line 2')).toBeVisible()
+    // Deliberate tap at another spot on the button counts at once without waiting 650ms.
+    const tBox2 = (await acceptTopic.boundingBox())!
+    await page.touchscreen.tap(tBox2.x + tBox2.width - 20, tBox2.y + tBox2.height / 2)
+    await expect(page.getByText('Topic line 3')).toBeVisible()
+
+    // Single review: double taps at 60, 150, 300 ms accept only one card; different-spot tap and keyboard work at once.
+    await page.getByRole('button', { name: /^Individual/ }).tap()
+    await page.getByRole('button', { name: /Single item 1/ }).tap()
+    await expect(page.getByRole('dialog', { name: 'Single item 1' })).toBeVisible()
+    for (const [idx, gap] of [60, 150, 300].entries()) {
+      const expectedBefore = `Single item ${idx + 1}`
+      const expectedAfter = `Single item ${idx + 2}`
+      await expect(page.getByRole('dialog', { name: expectedBefore })).toBeVisible()
+      const btn = page.getByRole('button', { name: 'Accept card' })
+      await expect(btn).toBeEnabled()
+      const box = (await btn.boundingBox())!
+      const tapX = box.x + (idx % 2 === 0 ? 18 : box.width - 18)
+      const tapY = box.y + box.height / 2
+      const firstTapAt = Date.now()
+      await page.touchscreen.tap(tapX, tapY)
+      const remaining = gap - (Date.now() - firstTapAt)
+      if (remaining > 0) await page.waitForTimeout(remaining)
+      await page.touchscreen.tap(tapX, tapY)
+      // Must still be on expectedAfter after the double-tap guard dropped the second tap.
+      await expect(page.getByRole('dialog', { name: expectedAfter })).toBeVisible()
+      await expect(page.getByRole('button', { name: 'Accept card' })).toBeEnabled()
+      await page.waitForTimeout(370)
+    }
+    // Keyboard press on Accept card works at once.
+    const btnNow = page.getByRole('button', { name: 'Accept card' })
+    await btnNow.focus()
+    await page.keyboard.press('Enter')
+    await expect(page.getByRole('dialog', { name: 'Single item 5' })).toBeVisible()
+    // Immediate deliberate tap at a different spot (< 50ms after appearing) accepts at once.
+    const btn5 = page.getByRole('button', { name: 'Accept card' })
+    const box5 = (await btn5.boundingBox())!
+    await page.touchscreen.tap(box5.x + 18, box5.y + box5.height / 2)
+    await expect(page.getByRole('dialog', { name: 'Single item 6' })).toBeVisible()
+    const box6 = (await page.getByRole('button', { name: 'Accept card' }).boundingBox())!
+    await page.touchscreen.tap(box6.x + box6.width - 18, box6.y + box6.height / 2)
+    await expect(page.getByRole('dialog', { name: 'Single item 7' })).toBeVisible()
+    await expect.poll(() => approved.length).toBe(8)
+  } finally {
+    await server.close()
+  }
+})

@@ -280,9 +280,9 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     fireEvent.click(screen.getByRole('checkbox', { name: 'First topic item.' }))
     fireEvent.click(screen.getByRole('checkbox', { name: 'Second topic item.' }))
     const acceptBtn = screen.getByRole('button', { name: 'Accept 2 cards' })
-    fireEvent.click(acceptBtn)
-    // Immediate double-tap on the next topic button inside 650ms does not fire a second batch.
-    fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
+    fireEvent.click(acceptBtn, { clientX: 280, clientY: 420, detail: 1 })
+    // Immediate double-tap at the same spot does not fire a second batch.
+    fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }), { clientX: 280, clientY: 420, detail: 1 })
     expect(client.approveCalls).toHaveLength(1)
   })
 

@@ -1,6 +1,6 @@
 import { displayedVersion, Feedback } from './Feedback'
 import { cardDisplayTitle } from '../../shared/snipText'
-import type { ReactNode } from 'react'
+import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { LIVE_ACTIONS_OFF_MESSAGE } from '../../shared/tinsnipsApi'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
@@ -40,9 +40,9 @@ interface DetailViewProps {
   actionError: string | null
   receiptMessage: ReactNode
   onClose: () => void
-  onSkip: () => void
+  onSkip: (event?: ReactMouseEvent<HTMLButtonElement>) => void
   onSendBack?: () => void
-  onApprove: () => void
+  onApprove: (event?: ReactMouseEvent<HTMLButtonElement>) => void
   onStageApproval: () => void
   onOpenEvidence?: () => void
   onLeaveForEvidence: (snapshot: PlaybackSnapshot) => void
@@ -356,10 +356,10 @@ export function DetailView({
     jump(Math.max(0, target), activeChapter.id, file, !paused, false)
   }
 
-  const skip = () => {
+  const skip = (event?: ReactMouseEvent<HTMLButtonElement>) => {
     if (!actionsEnabled || busy) return
     videoRef.current?.pause()
-    onSkip()
+    onSkip(event)
   }
 
   const prose = (text: string) => <LinkedText text={text} onLeave={leaveForEvidence} />
