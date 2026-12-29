@@ -56,7 +56,7 @@ interface CachedSnapshot {
   answer: TinsnipsQueueAnswer
   packets: Map<string, ReviewPacket>
   copies: Map<string, QueueCopy>
-  /** The local inputs that each row was built from. */
+  /** Empty strings mark restored rows for display only. Real inputs are JSON arrays. */
   inputs: Map<string, string>
   /** What the answer was built from. A list restored after a restart has none. */
   targets?: CardListResult['targets']
@@ -81,10 +81,19 @@ export class SnapshotKeeper {
     private readonly isIntakeEnabled?: () => boolean,
   ) {}
 
+  private matchesListing(scope: TinsnipsScope, key: string, id: unknown, lastEdited: unknown) {
+    const target = this.latestListed.get(scope)?.targets.get(key)
+    return !!target && target.id === id && target.lastEdited === lastEdited
+  }
+
   observeListing(scope: TinsnipsScope, listed: CardListResult) {
     const targets = listed.targets.map(target => ({ ...target }))
-    this.latestListed.set(scope, { targets: new Map(targets.map(t => [t.key, t])), complete: listed.complete })
-    this.readyRows.delete(scope)
+    const byKey = new Map(targets.map(t => [t.key, t]))
+    this.latestListed.set(scope, { targets: byKey, complete: listed.complete })
+    const ready = this.readyRows.get(scope)
+    ready?.forEach(({ row }, key) => {
+      if (!this.matchesListing(scope, key, row.target_id, row.source_last_edited)) ready.delete(key)
+    })
     return targets
   }
 
@@ -135,9 +144,10 @@ export class SnapshotKeeper {
 
       const target = listed?.targets.get(card.card_key)
       const prior = previous.get(card.card_key)
-      // A restored placement has no prior board timestamp. Keep its checked display until a change is known.
-      const edited = hasPlacement(verdict) ? prior?.lastEdited && target?.lastEdited !== prior.lastEdited
-        : !target?.lastEdited || target.lastEdited !== prior?.lastEdited
+      // Older saved placements have no board timestamp. Keep them until a change is known.
+      const lastEdited = prior ? prior.lastEdited : card.source_last_edited
+      const edited = hasPlacement(verdict) ? lastEdited && target?.lastEdited !== lastEdited
+        : !target?.lastEdited || target.lastEdited !== lastEdited
       const revisionChanged = scope === 'live' && ((!snapshot.valid && !snapshot.inputs.has(card.card_key))
         || (listed && (!target || target.id !== card.target_id
           || (target !== prior && edited))))
@@ -392,7 +402,7 @@ export class SnapshotKeeper {
       for (const [id, copy] of snapshot.copies) if (keys.includes(copy.packet.card_key)) snapshot.copies.delete(id)
     }
     this.store.invalidateSnapshots(scope)
-    this.readyRows.delete(scope)
+    for (const key of keys) this.readyRows.get(scope)?.delete(key)
     this.inflight.delete(scope)
     this.early.delete(scope)
   }
@@ -422,7 +432,7 @@ export class SnapshotKeeper {
     const parsed = tinsnipsQueueAnswerSchema.safeParse(saved.payload)
     if (!parsed.success) return null
     const restored = { valid: true, answer: { ...parsed.data, refreshing: true }, packets: new Map<string, ReviewPacket>(), copies: new Map<string, QueueCopy>(),
-      inputs: new Map<string, string>() }
+      inputs: new Map(parsed.data.cards.map(card => [card.card_key, ''])) }
     this.memory.set(scope, restored)
     return restored
   }
@@ -468,6 +478,7 @@ export class SnapshotKeeper {
     }, emitEarly, () => this.inflight.get(scope) === pending).then(snapshot => {
       if (this.inflight.get(scope) === pending) {
         this.memory.set(scope, snapshot)
+        this.readyRows.delete(scope)
         this.store.invalidateSnapshots(scope)
         this.store.saveSnapshot(snapshot.answer.snapshot_id, scope, snapshot.answer)
       }
@@ -505,11 +516,11 @@ export class SnapshotKeeper {
     }
     const board = await listCards(source)
     const rawListed = placedOnly ? placedList(board, placed) : board
-    const currentRead = active() && priorListing === this.latestListed.get(source.kind)
-    const targets = currentRead ? this.observeListing(source.kind, rawListed) : [...rawListed.targets]
-    const readyRows = new Map<string, { row: TinsnipsQueueCard; topicEntry?: TopicEntry }>()
-    if (currentRead) this.readyRows.set(source.kind, readyRows)
-    if (currentRead && source.kind === 'live') {
+    const publishListing = active() && priorListing === this.latestListed.get(source.kind)
+    const targets = publishListing ? this.observeListing(source.kind, rawListed) : rawListed.targets.map(target => ({ ...target }))
+    const readyRows = (active() && this.readyRows.get(source.kind)) || new Map<string, { row: TinsnipsQueueCard; topicEntry?: TopicEntry }>()
+    if (active()) this.readyRows.set(source.kind, readyRows)
+    if (publishListing && source.kind === 'live') {
       this.onTargetsListed?.(rawListed.targets, undefined, rawListed.complete)
     }
     const previous = this.memory.get(source.kind)
@@ -562,7 +573,7 @@ export class SnapshotKeeper {
         live_actions_notice: liveActions ? null : LIVE_ACTIONS_OFF_MESSAGE,
         cards: fastCards,
       })
-      onEarly({ valid: true, answer, packets: new Map(), copies: new Map(), inputs: new Map(), targets })
+      onEarly({ valid: true, answer, packets: new Map(), copies: new Map(), inputs: new Map(inputs), targets })
     }
     const timer = previous ? undefined : setTimeout(emitPartial, COLD_PARTIAL_WAIT_MS)
     try {
@@ -571,7 +582,9 @@ export class SnapshotKeeper {
         previous: previous?.copies, previousAnswer: previous?.answer, previousInputs: previous?.inputs,
         root: this.root ?? getConfigRoot(), intakeEnabled,
         onTargetRow: (target, row, topicEntry, hidden) => {
+          if (!active() || !this.matchesListing(source.kind, target.key, target.id, target.lastEdited)) return
           if (hidden || (source.kind === 'live' && hiddenTestCard(row.card_title, row.card_key, placed))) {
+            readyRows.delete(target.key)
             hiddenKeys.add(target.key)
           } else {
             readyRows.set(target.key, { row, topicEntry })
@@ -579,8 +592,13 @@ export class SnapshotKeeper {
         },
         now: () => startedAt,
       })
-      if (source.kind === 'live' && readyRows === this.readyRows.get(source.kind)) {
-        this.onTargetsListed?.(listed.targets, packets, listed.complete)
+      const latest = this.latestListed.get(source.kind)
+      if (source.kind === 'live' && active() && latest) {
+        for (const target of listed.targets) {
+          if (!this.matchesListing(source.kind, target.key, target.id, target.lastEdited)) packets.delete(target.key)
+        }
+        for (const target of carried) packets.delete(target.key)
+        this.onTargetsListed?.([...latest.targets.values()], packets, latest.complete)
       }
       return { valid: true, answer, packets, copies, inputs, targets }
     } finally {

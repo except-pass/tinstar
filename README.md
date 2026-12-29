@@ -53,6 +53,8 @@ Cards appear as they become ready. The first usable list, even a saved copy, ope
 
 In both **Bulk** and **Individual**, you can accept the next card or topic as soon as it’s ready. TinSnips ignores the second tap of a double tap in the same spot so you don’t accidentally accept the next item.
 
+After a server restart, TinSnips shows the saved queue while it refreshes the list. Deciding one card leaves the other ready cards in place with their reviews. If the board reports a newer edit, TinSnips reads that card again before showing it as ready.
+
 The queue estimates the ready time in your time zone using the median duration of the last five successful requests (or fewer if available), counting new Snips and remakes together. Until there’s a measurement, it shows no time. If the estimate passes, you’ll see **Taking longer than usual**. For manual requests and remakes, **Waiting to start** gives way to the latest step the writer reports. Automatic clips show no step.
 
 Use **Rate** on a Bulk summary or the thumbs on an open card. Thumbs down opens the reasons and comment box. Feedback saves automatically. Accepting a card takes a separate tap.
