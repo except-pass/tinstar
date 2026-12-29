@@ -193,7 +193,6 @@ describe('TinSnips detail screen', () => {
         topicTicks={{}}
         onToggleTick={vi.fn()}
         onAcceptTopic={vi.fn()}
-        acceptLocked={false}
         onMakeSnip={vi.fn()}
         onOpenCard={vi.fn()}
       />,

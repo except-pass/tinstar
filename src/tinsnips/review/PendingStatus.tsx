@@ -1,3 +1,4 @@
+import { ignoreKeyRepeat } from './tapGuard'
 import { failedDecisions, savingDecisions, savingSummary, type PendingDecision } from './pendingDecisions'
 
 interface PendingStatusProps {
@@ -58,6 +59,7 @@ export function PendingStatus({
               className="btn"
               type="button"
               disabled={!retry}
+              onKeyDown={ignoreKeyRepeat}
               onClick={() => retry?.(entry)}
             >
               {lookAgain ? 'Look again' : 'Try again'}

@@ -453,18 +453,18 @@ describe('accept and immediate advance', () => {
     fireEvent.click(screen.getByRole('button', { name: /Sample card A/ }))
     await screen.findByRole('dialog', { name: 'Sample card A' })
     const approveA = screen.getByRole('button', { name: 'Accept card' })
-    // Rapid double tap: second tap lands immediately on B's Accept card button.
-    fireEvent.click(approveA)
+    // Rapid double tap at the same place: second tap lands immediately on B's Accept card button.
+    fireEvent.click(approveA, { clientX: 300, clientY: 790, detail: 1 })
     const approveB = screen.getByRole('button', { name: 'Accept card' })
     expect(screen.getByRole('dialog', { name: 'Sample card B' })).toBeInTheDocument()
-    fireEvent.click(approveB)
+    fireEvent.click(approveB, { clientX: 300, clientY: 790, detail: 1 })
     expect(client.approveCalls).toHaveLength(1)
     expect(client.approveCalls[0]!.items[0]!.id).toBe('DEMO-301')
     expect(screen.getByRole('dialog', { name: 'Sample card B' })).toBeInTheDocument()
 
     // After the tap guard window, tapping B's Accept card works normally.
     afterDoubleTap()
-    fireEvent.click(screen.getByRole('button', { name: 'Accept card' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Accept card' }), { clientX: 300, clientY: 790, detail: 1 })
     expect(client.approveCalls).toHaveLength(2)
     expect(client.approveCalls[1]!.items[0]!.id).toBe('DEMO-302')
   })

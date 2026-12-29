@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 import { createServer } from 'vite'
+import { emptyFeedback } from '../src/shared/snipFeedback'
 import { SnapshotKeeper } from '../src/server/tinsnips/snapshot'
 import { MemoryCardSource } from '../src/server/tinsnips/source'
 import { intakeVersionKey, TinsnipsStore } from '../src/server/tinsnips/store'
@@ -148,6 +149,243 @@ test('lists the other twelve placements while the first card never answers', asy
     release()
     await keeper.queue(source, { wait: true })
     store.close()
+    await server.close()
+  }
+})
+
+test('phone taps advance single and topic review during slow approvals and Send Back double taps never accept', async ({ page }) => {
+  const server = await createServer({ server: { host: '127.0.0.1', port: 0, hmr: false } })
+  const approved: string[] = []
+  const sentBack: string[] = []
+  const singles = Array.from({ length: 12 }, (_, i) => ({
+    ...fixture.queue.cards[0]!,
+    card_key: `DEMO-S${i + 1}`,
+    card_title: `Single item ${i + 1}`,
+    review_cycle_id: `rc-s-${i + 1}`,
+    packet_version: `pkt-s-${i + 1}`,
+    live_action_allowed: true,
+    owner_note: { asked_for: 'Check layout.', got: `Single item ${i + 1} fits.`, question: 'Accept this?', more: 'Phone view.' },
+  }))
+  const topics = Array.from({ length: 12 }, (_, i) => ({
+    name: `Topic ${i + 1}`,
+    cards: [{
+      ...fixture.queue.cards[0]!,
+      card_key: `DEMO-T${i + 1}`,
+      card_title: `Topic card ${i + 1}`,
+      title: `Topic card ${i + 1}`,
+      line: `Topic line ${i + 1}`,
+      destination: 'Done',
+      live_action_allowed: true,
+      review_cycle_id: `rc-t-${i + 1}`,
+      packet_version: `pkt-t-${i + 1}`,
+    }],
+  }))
+  const queue = {
+    ...fixture.queue,
+    scope: 'isolated',
+    live_actions_enabled: true,
+    live_actions_notice: null,
+    counts: { needs_input: singles.length, recommended: topics.length, gathering: 0 },
+    cards: singles,
+    topics,
+  }
+  const selections = new Map<string, string[]>()
+  await page.route('**/api/**', async route => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/queue')) return route.fulfill({ json: { ok: true, data: queue } })
+    if (url.pathname.endsWith('/feedback')) return route.fulfill({ json: { ok: true, data: emptyFeedback } })
+    if (url.pathname.includes('/card/')) {
+      const key = decodeURIComponent(url.pathname.split('/card/')[1]!)
+      const detail = structuredClone(fixture.cards[0]!)
+      detail.packet.card_key = key
+      const row = singles.find(c => c.card_key === key)
+      detail.packet.card_title = row?.card_title ?? key
+      detail.packet.review_cycle_id = row?.review_cycle_id ?? `rc-${key}`
+      detail.packet.packet_version = row?.packet_version ?? `pkt-${key}`
+      if (detail.verdict) {
+        detail.verdict.review_cycle_id = detail.packet.review_cycle_id
+        detail.verdict.packet_version = detail.packet.packet_version
+      }
+      detail.owner_note = row?.owner_note
+      detail.live_actions_enabled = true
+      detail.destination = 'Done'
+      return route.fulfill({ json: { ok: true, data: detail } })
+    }
+    if (url.pathname.endsWith('/selection')) {
+      const body = JSON.parse(route.request().postData() ?? '{}') as { operation_id: string; items: Array<{ card_key: string; packet_version: string; verdict_at?: string | null; question?: string | null; result_version?: string; text_version?: string }> }
+      const selId = `sel-${body.operation_id}`
+      selections.set(selId, body.items.map(i => i.card_key))
+      return route.fulfill({
+        json: {
+          ok: true,
+          data: {
+            selection_id: selId,
+            scope: 'isolated',
+            snapshot_id: queue.snapshot_id,
+            filter: null,
+            recorded_at: '2026-12-29T00:00:00Z',
+            items: body.items.map(i => {
+              const single = singles.find(s => s.card_key === i.card_key)
+              const topic = topics.flatMap(t => t.cards).find(t => t.card_key === i.card_key)
+              return {
+                ...i,
+                review_cycle_id: single?.review_cycle_id ?? topic?.review_cycle_id ?? `rc-${i.card_key}`,
+                contract_version: null,
+                build_revision: 'rev-1',
+                verb: 'Accept Final',
+                destination: 'Done',
+              }
+            }),
+            destinations: body.items.map(i => ({ card_key: i.card_key, verb: 'Accept Final', destination: 'Done' })),
+            refused: [],
+          },
+        },
+      })
+    }
+    if (url.pathname.includes('/operation/')) return route.fulfill({ status: 404 })
+    const skip = url.pathname.endsWith('/skip')
+    if (skip || url.pathname.endsWith('/approve')) {
+      const body = route.request().postDataJSON()
+      const keys: string[] = skip ? [body.card_key] : selections.get(body.selection_id) ?? []
+      if (skip) {
+        if (body.path === 'request_changes') sentBack.push(...keys)
+      } else {
+        await new Promise(resolve => setTimeout(resolve, 5000))
+        approved.push(...keys)
+      }
+      return route.fulfill({
+        json: {
+          ok: true,
+          data: {
+            operation_id: body.operation_id,
+            kind: skip ? 'skip' : 'approve',
+            selection_id: body.selection_id ?? null,
+            approved_by: 'demo',
+            recommended_by: 'Inspector',
+            recorded_at: '2026-12-29T00:00:00Z',
+            reconciled: true,
+            live_write: false,
+            approval: null,
+            skip: null,
+            review: null,
+            items: keys.map(k => ({
+              card_key: k, card_title: k, question: null, approval_text: null,
+              result: skip ? 'skipped' : 'accepted', reason: null, receipt: 'done', destination: 'Done', read_back_at: '2026-12-29T00:00:00Z',
+            })),
+          },
+        },
+      })
+    }
+    return route.fulfill({ json: { ok: true } })
+  })
+  try {
+    await server.listen()
+    await page.goto(server.resolvedUrls!.local[0] + 'tinsnips.html?scope=isolated')
+    const topicButton = page.getByRole('button', { name: 'Accept 1 card' })
+    await expect(topicButton).toBeEnabled()
+    const topicHeader = (index: number) => page.getByRole('button', { name: new RegExp(`^Topic ${index} `) })
+    await topicHeader(12).press('Enter')
+    await page.getByRole('button', { name: 'Rate summary DEMO-T12' }).press('Enter')
+    const rating = page.getByRole('group', { name: 'Was this a good Snip?' })
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
+    const collapsed = (await topicButton.boundingBox())!
+    await rating.getByRole('button', { name: 'Thumbs down' }).press('Enter')
+    const dismiss = rating.getByRole('button', { name: 'Dismiss' })
+    const point = await dismiss.evaluate((button, y) => {
+      const rect = button.getBoundingClientRect()
+      window.scrollBy(0, rect.top + rect.height / 2 - y)
+      return { x: rect.left + rect.width / 2, y }
+    }, collapsed.y + collapsed.height / 2)
+    expect(await dismiss.evaluate((button, p) => button.contains(document.elementFromPoint(p.x, p.y)), point)).toBe(true)
+    await page.touchscreen.tap(point.x, point.y)
+    await page.touchscreen.tap(point.x, point.y)
+    await expect(dismiss).toBeHidden()
+    expect(await topicButton.evaluate((button, p) => button.contains(document.elementFromPoint(p.x, p.y)), point)).toBe(true)
+    await expect(topicHeader(12)).toHaveAttribute('aria-expanded', 'true')
+    expect(selections.size).toBe(0)
+    await topicHeader(1).press('Enter')
+    await page.evaluate(() => window.scrollTo(0, 0))
+    const header = (await topicHeader(1).boundingBox())!
+    const topicBox = (await topicButton.boundingBox())!
+    const topicPoint = { x: topicBox.x + topicBox.width / 2, y: header.y + header.height / 2 }
+    for (let i = 1; i <= 3; i++) {
+      if (i > 1) await page.waitForTimeout(400)
+      await topicButton.evaluate((button, y) => {
+        const rect = button.getBoundingClientRect()
+        window.scrollBy(0, rect.top + rect.height / 2 - y)
+      }, topicPoint.y)
+      await page.touchscreen.tap(topicPoint.x, topicPoint.y)
+      if (i === 1) await page.touchscreen.tap(topicPoint.x, topicPoint.y)
+      await expect(topicHeader(i + 1)).toHaveAttribute('aria-expanded', 'true')
+      expect(await topicHeader(i + 1).evaluate((button, point) =>
+        button.contains(document.elementFromPoint(point.x, point.y)), topicPoint)).toBe(true)
+      await expect(page.getByText(`Topic line ${i + 1}`)).toBeVisible()
+      await expect(topicButton).toBeEnabled()
+    }
+    const topicIds = ['DEMO-T1', 'DEMO-T2', 'DEMO-T3']
+    await expect.poll(() => [...approved].sort(), { timeout: 15_000 }).toEqual(topicIds)
+
+    await page.getByRole('button', { name: /^Individual/ }).tap()
+    const lastRow = page.getByRole('button', { name: /Single item 12/ })
+    await lastRow.press('Enter')
+    const accept = page.getByRole('button', { name: 'Accept card' })
+    await expect(accept).toBeEnabled()
+    const box = (await accept.boundingBox())!
+    const rowPoint = { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+    await page.getByRole('button', { name: 'Close', exact: true }).press('Enter')
+    await lastRow.evaluate((row, y) => {
+      const rect = row.getBoundingClientRect()
+      window.scrollBy(0, rect.top + rect.height / 2 - y)
+    }, rowPoint.y)
+    expect(await lastRow.evaluate((row, point) =>
+      window.scrollY > 0 && row.contains(document.elementFromPoint(point.x, point.y)), rowPoint)).toBe(true)
+    await page.touchscreen.tap(rowPoint.x, rowPoint.y)
+    await page.touchscreen.tap(rowPoint.x, rowPoint.y)
+    await expect(page.getByRole('dialog', { name: 'Single item 12' })).toBeVisible()
+    expect(await accept.evaluate((button, point) =>
+      button.contains(document.elementFromPoint(point.x, point.y)), rowPoint)).toBe(true)
+    expect([...selections.values()].flat().sort()).toEqual(topicIds)
+    await page.getByRole('button', { name: 'Close', exact: true }).press('Enter')
+    await page.getByRole('button', { name: /Single item 1\b/ }).tap()
+    await expect(accept).toBeEnabled()
+    for (let i = 1; i <= 3; i++) {
+      if (i > 1) await page.waitForTimeout(400)
+      await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)
+      const next = page.getByRole('dialog', { name: `Single item ${i + 1}` })
+      await expect(next).toBeVisible()
+      await expect(next.getByText(`Single item ${i + 1} fits.`)).toBeVisible()
+      await expect(accept).toBeEnabled()
+    }
+    const expected = ['DEMO-S1', 'DEMO-S2', 'DEMO-S3', ...topicIds]
+    await expect.poll(() => [...approved].sort(), { timeout: 15_000 }).toEqual(expected)
+
+    await page.getByRole('button', { name: 'Send Back' }).tap()
+    await page.getByLabel('Review note').fill('Please check the layout.')
+    const confirm = page.getByRole('dialog', { name: 'What should the team change?' }).getByRole('button', { name: 'Send Back' })
+    const sendBox = (await confirm.boundingBox())!
+    const x = Math.min(sendBox.x + sendBox.width, box.x + box.width) - 10
+    const y = Math.min(sendBox.y + sendBox.height, box.y + box.height) - 10
+    expect(x).toBeGreaterThan(Math.max(sendBox.x, box.x))
+    expect(y).toBeGreaterThan(Math.max(sendBox.y, box.y))
+    await page.touchscreen.tap(x, y)
+    await page.touchscreen.tap(x, y)
+    await expect(page.getByRole('dialog', { name: 'Single item 5' })).toBeVisible()
+    await expect(accept).toBeEnabled()
+    expect(await accept.evaluate((button, point) => button.contains(document.elementFromPoint(point.x, point.y)), { x, y })).toBe(true)
+    await expect.poll(() => sentBack).toEqual(['DEMO-S4'])
+
+    await accept.focus()
+    await page.keyboard.down('Enter')
+    await expect(page.getByRole('dialog', { name: 'Single item 6' })).toBeVisible()
+    await accept.focus()
+    await page.keyboard.down('Enter')
+    await page.keyboard.up('Enter')
+    await expect(page.getByRole('dialog', { name: 'Single item 6' })).toBeVisible()
+    await accept.press('Enter')
+    await expect(page.getByRole('dialog', { name: 'Single item 7' })).toBeVisible()
+    await expect.poll(() => [...approved].sort(), { timeout: 15_000 })
+      .toEqual(['DEMO-S1', 'DEMO-S2', 'DEMO-S3', 'DEMO-S5', 'DEMO-S6', ...topicIds])
+  } finally {
     await server.close()
   }
 })
