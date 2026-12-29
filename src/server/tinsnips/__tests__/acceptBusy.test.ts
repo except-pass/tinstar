@@ -1,5 +1,7 @@
+import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { LIVE_ACTIONS_OFF_MESSAGE } from '../../../shared/tinsnipsApi'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
 import * as locks from '../../infra/lock'
 import { CreationReceipts } from '../../reconciliation/workflowReceipts'
@@ -51,6 +53,30 @@ it.each(['jira-work-writes.lock', 'workflow-create-receipts.lock'])(
     }
   }, 15_000,
 )
+
+it.each(['accept', 'return'])('does not dispatch %s if permission is withdrawn during the dispatch receipt wait', async action => {
+  const { root, dir, cards, accept, skip } = await ready()
+  const path = join(dir, 'workflow-create-receipts.lock')
+  const acquire = vi.spyOn(locks, 'acquireOrderedLock')
+  const put = CreationReceipts.prototype.putJiraWork
+  let release!: locks.ReleaseFn
+  vi.spyOn(CreationReceipts.prototype, 'putJiraWork').mockImplementationOnce(async function (this: CreationReceipts, ...args) {
+    await put.apply(this, args)
+    release = await locks.acquireLock(path)
+  })
+  const pending = action === 'accept' ? accept() : skip(phone, key)
+  await vi.waitFor(() => expect(acquire.mock.calls.filter(([file]) => file === path)).toHaveLength(2))
+  const configPath = join(root, 'config.json')
+  const config = JSON.parse(await readFile(configPath, 'utf8'))
+  config.tinsnips.liveActions = false
+  await writeFile(configPath, JSON.stringify(config))
+  await release()
+  expect((await pending).data.items[0].reason).toBe(LIVE_ACTIONS_OFF_MESSAGE)
+  expect(cards.writes).toEqual([])
+  expect(cards.status(key)).toBe('Ready for Review')
+  const receipts = await new CreationReceipts(dir).entries('')
+  expect(receipts.map(([, value]) => value.jiraWork)).toEqual([{ dispatched: false }])
+})
 
 it('dispatches once when checks consume the remaining wait and the receipt lock is free', async () => {
   const { cards, accept } = await ready()
