@@ -221,11 +221,15 @@ it.each([
   'Samples are ready', 'Ready. More to come.', 'Ready\nfor inspection.', ' '.repeat(4) + '.',
   'word '.repeat(30) + 'more.', 'x'.repeat(300) + '.', '{unknown} samples.', '{constructor} samples.',
   'Review {review.', 'Review 9 samples.', 'Coverage rose %.', 'One sample.', 'Twelve samples.',
+  'Twenty tasks are done.', 'Twenty samples remain.', 'Zero samples.', 'Thirteen samples.', 'Forty samples.',
+  'A million samples.', 'A billion samples.', 'A couple remain.', 'A quarter remain.', 'A third remain.',
+  'Every sample remains.', 'Ⅳ samples.', '½ remain.', 'Review {done}{review} samples.',
+  'Review é{review} samples.', 'Review {review}β samples.', 'Ready in May.',
   'A dozen samples.', 'A hundred samples.', 'A thousand samples.', 'Half remain.', 'Most remain.',
   'All of them remain.', 'A majority remain.', 'Ready in March.', 'Ready Friday.', 'Ready today.',
   'Ready tomorrow.', 'Ready yesterday.', 'Ready next week.', 'Samples were released.',
-  'Release pending.', 'Samples were approved.', 'Approval pending.', 'Certification pending.',
-  'Samples certified.', 'Going live.', 'Samples went live.', 'Samples are live.',
+  'Samples shipped.', 'Samples were approved.', 'Inspection is live.', 'Samples now live.',
+  'Samples certified.', 'Samples went live.', 'Samples are live.',
   'Samples finished.', 'Samples completed.', 'Samples done.', 'Samples complete.',
 ].map(text => 'answer.sentence = ' + JSON.stringify(text)).concat([
   "answer.ids.push('hidden')", 'answer.ids = []', 'answer.ids.push(answer.ids[0])',
@@ -238,19 +242,23 @@ it.each([
   expect(calls()).toHaveLength(1)
 })
 
-it('prioritizes recent finishes and open stages within the source limit', async () => {
+it('sends every visible task in ID order even with many recent finishes', async () => {
   const tasks = source.initiatives[0]!.epics[0]!.tasks
-  const queued = tasks.find(task => task.status === 'Queued')!
-  for (let i = 0; i < 60; i++) tasks.push({ ...queued, id: 'extra-' + i })
-  fake("answer.sentence = 'Sample inspection finished.'; answer.ids = [input.items[0].id]")
+  const finished = tasks[0]!
+  for (let i = 0; i < 60; i++) tasks.push({ ...finished, id: 'extra-' + i })
+  tasks[1]!.title = 'Release checklist'
+  fake("answer.sentence = 'The release checklist is in review.'")
   const group = await show(narrow)
-  expect((await sentence(narrow, group.update.revision)).data.update.kind).toBe('draft')
+  expect((await sentence(narrow, group.update.revision)).data.sentence).toBe('The release checklist is in review.')
   const { items } = calls()[0]
-  expect(items).toHaveLength(60)
-  expect(items[0]).toEqual({ id: tasks[0]!.id, title: tasks[0]!.title, stage: 'Done', finishedThisWeek: true })
-  expect(items.map((item: { stage: string }) => item.stage)).toEqual([
-    ...Array(4).fill('Done'), ...Array(3).fill('Review'), ...Array(3).fill('In Progress'), ...Array(50).fill('Not Started'),
-  ])
+  expect(items.map((item: { id: string }) => item.id)).toEqual(tasks.map(task => task.id).sort((a, b) => a.localeCompare(b)))
+  expect(items[0]).toEqual({ id: finished.id, title: finished.title, stage: 'Done', finishedThisWeek: true })
+})
+
+it('allows lowercase may and approval and certification nouns', async () => {
+  fake("answer.sentence = 'Approval and certification may follow review.'")
+  const group = await show(narrow)
+  expect((await sentence(narrow, group.update.revision)).data.sentence).toBe('Approval and certification may follow review.')
 })
 
 it('serializes commands across scopes', async () => {

@@ -14,7 +14,6 @@ const pending = new Map<string, Promise<void>>()
 
 let queue = Promise.resolve()
 const stages = { review: 'Review', inProgress: 'In Progress', notStarted: 'Not Started', done: 'Done' }
-const priority = Object.keys(stages) as (keyof typeof stages)[]
 const retryDue = (stored: unknown) => typeof stored === 'object' && stored !== null &&
   'retryAt' in stored && typeof stored.retryAt === 'number' && stored.retryAt <= Date.now()
 
@@ -23,17 +22,12 @@ function evidence(group: ReportInitiative, scope: ViewScope) {
   const values = { ...counts, ...(scope.trend && !historyIncomplete && { doneThisWeek: latest, doneLastWeek: previous }) }
   const recent = new Set(days.slice(7).flatMap(day => day.taskIds))
   // Epics span stages. Keep their visible rollups instead of exposing child tasks.
-  const ranked = scope.depth === 'epic'
-    ? group.epics.map(({ id, title, metrics }) => ({
-      rank: metrics.latest ? -1 : metrics.total ? priority.findIndex(key => metrics.counts[key]) : priority.length,
-      item: { id, title, counts: metrics.counts },
-    }))
+  const items = scope.depth === 'epic'
+    ? group.epics.map(({ id, title, metrics }) => ({ id, title, counts: metrics.counts }))
     : group.epics.flatMap(epic => epic.tasks.map(({ id, title, bucket }) => ({
-      rank: recent.has(id) ? -1 : priority.indexOf(bucket),
-      item: { id, title, stage: stages[bucket], ...(recent.has(id) && { finishedThisWeek: true }) },
+      id, title, stage: stages[bucket], ...(recent.has(id) && { finishedThisWeek: true }),
     })))
-  const items = ranked.sort((a, b) => a.rank - b.rank || a.item.id.localeCompare(b.item.id))
-    .slice(0, 60).map(row => row.item)
+  items.sort((a, b) => a.id.localeCompare(b.id))
   return { initiative: group.name, values, items }
 }
 
@@ -48,16 +42,17 @@ function validateDraft(value: unknown, input: Evidence) {
   if (sentence.length > 300 || sentence.trim().split(/\s+/).length > 30 ||
       !/^[^.!?\r\n\u2028\u2029]+[.!?]$/u.test(sentence) || !sentence.slice(0, -1).trim()) return
   // Only the server supplies numbers. Check the prose separately from known placeholders.
-  const prose = sentence.replace(/\{(\w+)\}/g, (token, key) => Object.hasOwn(input.values, key) ? ' ' : token)
-  if (/[{}%\p{Nd}]/u.test(prose) ||
-      /\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|dozen|hundred|thousand|half|most|all\s+of|majority)\b/i.test(prose) ||
-      /\b(january|february|march|april|may|june|july|august|september|october|november|december)\b/i.test(prose) ||
+  const placeholder = /(?<![\p{L}}])\{(\w+)\}(?![\p{L}{])/gu
+  const prose = sentence.replace(placeholder, (token, key) => Object.hasOwn(input.values, key) ? ' ' : token)
+  if (/[{}%\p{N}]/u.test(prose) ||
+      /\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|dozen|couple|half|quarter|third|most|majority|all\s+of|every)\b/i.test(prose) ||
+      /\b(January|February|March|April|May|June|July|August|September|October|November|December)\b/.test(prose) ||
       /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow|yesterday|next\s+week)\b/i.test(prose) ||
-      /\b(releas(?:e[ds]?|ing)|approv(?:al[s]?|e[ds]?|ing)|certif(?:ication[s]?|y|ies|ied|ying)|(?:go|goes|going|went|gone)[ -]+live|(?:is|are|now)\s+live)\b/i.test(prose)) return
+      /\b(released|shipped|approved|certified|went[ -]+live|(?:is|are|now)\s+live)\b/i.test(prose)) return
   if (/\b(finished|completed?|done)\b/i.test(prose) &&
       !cited.some(item => 'stage' in item ? item.stage === 'Done' :
         item.counts.done > 0 && !item.counts.review && !item.counts.inProgress && !item.counts.notStarted)) return
-  return { sentence: sentence.replace(/\{(\w+)\}/g, (_, key: keyof Evidence['values']) => String(input.values[key])), ids }
+  return { sentence: sentence.replace(placeholder, (_, key: keyof Evidence['values']) => String(input.values[key])), ids }
 }
 
 function generate(command: string, input: Evidence) {

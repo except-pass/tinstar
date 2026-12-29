@@ -101,12 +101,11 @@ Read one JSON object from stdin with these fields.
 - `values` contains numeric `done`, `review`, `inProgress` and `notStarted`
   counts for the whole selection. When the weekly chart is on and history is
   complete, it also contains `doneThisWeek` and `doneLastWeek`.
-- `items` contains up to 60 visible sources. At task depth each has `id`,
+- `items` contains all visible sources sorted by ID. At task depth each has `id`,
   `title` and `stage` (Done, Review, In Progress or Not Started). Tasks finished
   in the past week also have `finishedThisWeek: true`. At epic depth each
-  item has `id`, `title` and `counts` with the four stage totals. Recent
-  finishes come first, followed by Review, In Progress, Not Started and
-  other Done work. No owner, issue key, link or comment is included.
+  item has `id`, `title` and `counts` with the four stage totals.
+  No owner, issue key, link or comment is included.
 
 Write a single JSON object to stdout. For example, given a finished inventory
 and labels in review, the command could return
@@ -116,8 +115,16 @@ claim requires a Done source. Keep the sentence on one line, ending in
 `.`, `?` or `!`, with at most 30 words and 300 characters.
 
 Use placeholders such as `{review}` for numbers. The server fills them from
-`values`. Omit digits, percentages, number words, month and weekday names,
-relative dates and claims of release, approval, certification or going live.
+`values`. A placeholder cannot touch a letter or another placeholder.
+Omit Unicode number characters, percentages, number words and quantities
+such as “a couple”, “most”, “all of” and “every”. Avoid dates, capitalized
+month names, weekdays and relative days. The verb “may” is allowed.
+The server refuses “released”, “shipped”, “approved”, “certified”, “went live”,
+“is live”, “are live” and “now live”. The nouns “release”, “approval” and
+“certification” are allowed.
+
+Code cannot prove the meaning of a sentence; the sources are named and visible in the menu.
+
 Errors, timeouts and refused answers leave the computed sentence in place.
 Opening, applying or refreshing an unchanged view reuses the result. A crash
 or timeout allows one retry on the next opening after 30 minutes. A refused
