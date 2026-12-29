@@ -264,8 +264,10 @@ the same repository and path must agree on the branch, including omission.
 Each tick starts with one Jira wait census, checks each distinct named
 attempt once, and dispatches it by the verified repository and workflow
 path. The exact reads renew freshness for old completions named by active
-waits. Each tick reads the first page and follows new runs until it finds a known run
-or reaches the end. An hourly sweep advances up to two pages per tick through
+waits. Each tick reads the first page. Once the publisher has cached that
+page, it follows new runs until it sees a run from the previous first page
+or reaches the end. Both workflow list readers send cached page ETags when
+available. An hourly sweep advances up to two pages per tick through
 the first page where every run was created more than 31 days before the last
 completed sweep’s watermark. Without a watermark it reads to the end. This
 catches runs that finish after leaving the first page. Each tick also checks up to eight
