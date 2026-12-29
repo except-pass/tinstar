@@ -515,6 +515,32 @@ test('unchanged pages cost no calls and a cold observer reuses journaled complet
   equal(f.latest(), 2)
 })
 
+test('restart finds the newest success on page two even when all runs are old', async t => {
+  const f = await runLists(t, 201)
+  for (const run of f.runs) run.created_at = run.updated_at = '2025-12-01T00:00:00Z'
+  await f.poll()
+  Object.assign(f.runs[100], { run_attempt: 2, updated_at: '2025-12-15T00:00:00Z' })
+  f.restart()
+  equal(await f.poll(), true)
+  deepEqual(f.requests, ['runs1', 'runs3', 'branch1', 'branch2', 'branch3'])
+  equal(f.latest(), 101)
+  await f.poll(60)
+  deepEqual(f.requests, ['runs1', 'branch1', 'branch2', 'branch3'])
+})
+
+test('a page-two completion during a 40-day outage is published once', async t => {
+  const f = await runLists(t, 101)
+  const pending = f.runs[100]
+  Object.assign(pending, { status: 'in_progress', conclusion: null })
+  await f.poll()
+  Object.assign(pending, { status: 'completed', conclusion: 'success', updated_at: '2026-02-11T12:00:00Z' })
+  f.restart()
+  equal(await f.poll(40 * 24 * 60), true)
+  deepEqual(f.completions(), [prefix + '.1.1'])
+  await f.poll(60)
+  deepEqual(f.completions(), [prefix + '.1.1'])
+})
+
 test('one merge across 20 workflows with five pages each over 60 rounds', async t => {
   const f = await runLists(t, 401, 20)
   for (let tick = 0; tick < 3; tick++) equal(await f.poll(), true)
@@ -523,6 +549,7 @@ test('one merge across 20 workflows with five pages each over 60 rounds', async 
   for (let tick = 0; tick < 60; tick++) {
     equal(await f.poll(), true)
     counted += f.counted.length
+    equal(f.requests.filter(key => key === 'branch2').length, tick === 57 ? 20 : 0)
     if (tick === 0) equal(f.latest(), 402)
   }
   t.diagnostic(`60 rounds after one merge counted ${counted} calls`)
@@ -549,7 +576,7 @@ for (const interruption of [503, 429, 'abort']) {
     const f = await runLists(t, 401)
     for (const run of f.runs.slice(300)) run.created_at = '2026-01-01T00:00:00Z'
     await f.poll()
-    deepEqual(f.requests.slice(2), ['branch1', 'branch2', 'branch3', 'branch4'])
+    deepEqual(f.requests.slice(2), ['branch1', 'branch2', 'branch3', 'branch4', 'branch5'])
     Object.assign(f.runs[200], { run_attempt: 2, updated_at: '2026-02-10T12:01:30Z' })
     await f.poll()
     equal(f.latest(), 401)
@@ -563,7 +590,7 @@ for (const interruption of [503, 429, 'abort']) {
     equal(f.latest(), 401)
     f.stop = f.fail = null
     equal(await f.poll(interruption === 429 ? 5 : 1), true)
-    deepEqual(f.requests.slice(-4), ['branch1', 'branch2', 'branch3', 'branch4'])
+    deepEqual(f.requests.slice(-5), ['branch1', 'branch2', 'branch3', 'branch4', 'branch5'])
     equal(f.latest(), 201)
     await f.poll()
     equal(f.latest(), 201)

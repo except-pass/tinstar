@@ -266,8 +266,9 @@ attempt once, and dispatches it by the verified repository and workflow
 path. The exact reads renew freshness for old completions named by active
 waits. Each tick reads the first page and follows new runs until it finds a known run
 or reaches the end. An hourly sweep advances up to two pages per tick through
-the first page entirely older than 31 days by creation time. It catches runs
-that finish after leaving the first page. Each tick also checks up to eight
+the first page where every run was created more than 31 days before the last
+completed sweep’s watermark. Without a watermark it reads to the end. This
+catches runs that finish after leaving the first page. Each tick also checks up to eight
 queued historical attempts per configured workflow. The journal persists the next
 page, the last completed scan watermark, and the outstanding attempt ranges
 across restarts. A new sweep starts at page one and can traverse retained
@@ -284,10 +285,10 @@ recovery cannot hide an earlier failure. Scan frames carry the source ID
 
 With `latestOnBranch`, a separate scan reads the first page of successful
 runs on that branch and continues until it finds a known run or reaches the end.
-At startup and hourly it checks for reruns through the first page entirely
-older than 31 days by creation time. Each poll reaffirms the completed success with the latest
-update time, including reruns of older runs. The branch topic first appears
-once the publisher observes a success.
+At startup and every hour it reads all pages. It detects a successful rerun
+of a run no longer on the first page within an hour and all other successful
+updates within a minute. The branch topic first appears once the publisher
+observes a success.
 Failed, cancelled, skipped and timed-out runs never advance the revision.
 The repository, path and branch tokens in the [subject table](#state-publishers)
 are lowercase hexadecimal SHA-256 digests of the lowercase

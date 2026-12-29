@@ -135,10 +135,7 @@ function parseLatestBranchRun(body, repository, path, branch) {
     const candidate = { ...ref, conclusion: run.conclusion, headSha: run.head_sha }
     if (!latest || compareRuns(candidate, latest) > 0) latest = candidate
   }
-  return {
-    latest, total: body.total_count, ids: body.workflow_runs.map(run => run.id),
-    newestCreated: Math.max(...body.workflow_runs.map(run => Date.parse(run.created_at))),
-  }
+  return { latest, total: body.total_count, ids: body.workflow_runs.map(run => run.id) }
 }
 
 async function observeLatestOnBranch({ workflow, deployment, reader, journal, startedAt, now, signal }) {
@@ -157,10 +154,10 @@ async function observeLatestOnBranch({ workflow, deployment, reader, journal, st
       const response = await reader.sample(`${route}&page=${page}`, deployment.cache[page - 1],
         body => parseLatestBranchRun(body, repository, path, latestOnBranch), signal)
       deployment.cache[page - 1] = response
-      const { latest: candidate, ids, total, newestCreated } = response.value
+      const { latest: candidate, ids, total } = response.value
       if (page === 1) firstIds = new Set(ids)
       if (candidate && (!latest || compareRuns(candidate, latest) > 0)) latest = candidate
-      if (ids.length < pageSize || page * pageSize >= total || (full && newestCreated < start - rerunWindow)) {
+      if (ids.length < pageSize || page * pageSize >= total) {
         deployment.cache.length = page
         break
       }
@@ -220,7 +217,7 @@ async function observeLatestOnBranch({ workflow, deployment, reader, journal, st
   if (accepted && !signal?.aborted) {
     deployment.firstIds = firstIds
     deployment.latest = latest
-    if (full) deployment.nextFull = start + hour - (deployment.nextFull ? 0 : deployment.offset)
+    if (full) deployment.nextFull = start + hour
   }
   return accepted
 }
@@ -233,7 +230,6 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
       source: workflowDeploymentSource(workflow),
       topic: workflowDeploymentTopic(workflow),
       cache: [],
-      offset: (configured.size % 60) * 60_000,
     } : null
     configured.set(source.source_id, { ...workflow, source, deployment, pages: [] })
   }
@@ -349,7 +345,7 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
         if (remaining && page === next) {
           remaining--
           next++
-          if (runs.length < pageSize || runs.every(run => run.created < Date.parse(scanStarted) - rerunWindow)) {
+          if (runs.length < pageSize || (watermark && runs.every(run => run.created < Date.parse(watermark) - rerunWindow))) {
             pages.length = Math.min(page, cachedPages)
             caughtUp = true
             remaining = 0
