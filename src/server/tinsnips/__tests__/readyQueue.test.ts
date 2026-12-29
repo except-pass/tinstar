@@ -247,6 +247,7 @@ it.each(['immediate', 'refresh', 'second restart', 'source edit', 'partial', 're
           expect(await secondRow()).toMatchObject({ bucket: 'gathering', packet_version: null })
           expect(reading.mock.calls.some(([target]) => target.key === packets[7]!.card_key)).toBe(true)
         })
+        current.observeListing('live', await source.listReviewCards())
         releaseSecond()
         await vi.waitFor(async () => expect(await secondRow()).toMatchObject({ eligible: true, packet_version: packets[1]!.packet_version }))
       }
