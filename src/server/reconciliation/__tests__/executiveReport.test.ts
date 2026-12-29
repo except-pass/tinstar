@@ -105,7 +105,11 @@ function raw(id: string, fields = {}) {
 }
 const first = raw('9000', { issuetype: { id: config.issueTypes.Epic } })
 const child = raw('9300', { parent: { id: '9000' } })
-async function adapter({ permissionFailure, brand }: { permissionFailure?: string | number; brand?: typeof registry.brand } = {}) {
+async function adapter({ permissionFailure, brand, moved = false }: {
+  moved?: boolean
+  permissionFailure?: string | number
+  brand?: typeof registry.brand
+} = {}) {
   const root = await mkdtemp(join(tmpdir(), 'report-'))
   vi.stubEnv('TINSTAR_CONFIG_HOME', root)
   onTestFinished(async () => { vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }) })
@@ -114,7 +118,9 @@ async function adapter({ permissionFailure, brand }: { permissionFailure?: strin
   const requests: { fields: string[]; nextPageToken?: string }[] = []
   const jira = new JiraWork(config, root, async (url, init) => {
     if (url.endsWith('/myself') || url.includes('/attachment/content/')) return new Response(null, { status: 401 })
-    if (url.endsWith('/issue/9000?fields=project,attachment')) return Response.json(raw('9000', { attachment: [{ id: '321' }] }))
+    if (url.endsWith('/issue/9000?fields=project,attachment')) {
+      return Response.json(moved ? raw(first.id, { project: { id: '99001' } }) : raw(first.id, { attachment: [{ id: '321' }] }))
+    }
     if (permissionFailure && url.includes('/mypermissions?')) {
       if (typeof permissionFailure === 'number') return new Response(null, { status: permissionFailure })
       const keys = new URL(url).searchParams.get('permissions')!.split(',')
@@ -122,7 +128,7 @@ async function adapter({ permissionFailure, brand }: { permissionFailure?: strin
     }
     if (!url.endsWith('/search/jql') || init?.method !== 'POST') throw new Error('Unexpected request')
     requests.push(JSON.parse(String(init.body)))
-    const page = pages.shift()
+    const page = await pages.shift()
     return Response.json(page ?? {}, { status: typeof page === 'number' ? page : 200 })
   })
   return { jira, pages, requests, root }
@@ -179,17 +185,31 @@ it.each(['EDIT_ISSUES', 'ADD_COMMENTS', 'TRANSITION_ISSUES', 503])('retains read
   expect(await jira.executiveReport(true)).toEqual({ ...fresh, stale: true, warnings: [expect.any(String)] })
 })
 
-it('prunes a dated fallback when the board accepts a complete census before a failed report refresh', async () => {
+it('replaces a dated fallback when the board accepts a complete census before a failed report refresh', async () => {
   const { jira, pages } = await adapter()
   const loose = raw('9301')
-  pages.push({ issues: [first, child, loose], isLast: true }, { issues: [loose], isLast: true }, 503)
+  pages.push({ issues: [first, child, loose], isLast: true }, { issues: [loose, raw('9302')], isLast: true }, 503)
   const fresh = await jira.executiveReport()
   expect(fresh.initiatives[0]?.metrics.total).toBe(1)
-  expect(await jira.observation.get(true)).toMatchObject({ status: 'fresh', coverage: 'complete' })
+  const latest = await jira.observation.get(true)
+  expect(latest).toMatchObject({ status: 'fresh', coverage: 'complete' })
   const stale = await jira.executiveReport(true)
-  expect(stale).toMatchObject({ stale: true, observedAt: fresh.observedAt,
+  expect(stale).toMatchObject({ stale: true, observedAt: latest.observedAt,
     initiatives: [{ epics: [], metrics: { total: 0 }, supportingIds: [] }],
-    ungrouped: { openCount: 1, noEpic: [{ id: loose.id }] } })
+    ungrouped: { openCount: 2, noEpic: [{ id: loose.id }, { id: '9302' }] } })
+})
+
+it('ignores a superseded board read that finishes after the accepted census', async () => {
+  const { jira, pages } = await adapter()
+  let finish!: (page: object) => void
+  const delayed = new Promise<object>(resolve => { finish = resolve })
+  pages.push(delayed, { issues: [first, child], isLast: true }, 503)
+  const background = jira.observation.get(true, true)
+  await vi.waitFor(() => expect(pages).toHaveLength(2))
+  await jira.observation.get(true)
+  finish({ issues: [], isLast: true })
+  await background
+  expect(await jira.executiveReport(true)).toMatchObject({ stale: true, initiatives: [{ metrics: { total: 1 } }] })
 })
 
 it('omits an unavailable parent and its still-visible child from stale reports', async () => {
@@ -224,14 +244,46 @@ it('stops at the existing page budget and never reports a truncated census as em
   expect(requests).toHaveLength(20)
 })
 
-it('requires owner authorization per read, including cached results, and exposes no write method', async () => {
-  const { jira, pages, requests } = await adapter()
-  const sources = { jiraWork: jira, authorizePulls: async () => authorized } as ReconciliationSources
-  let authorized = false
+async function reportUrl(jira: JiraWork, authorizePulls = async () => true) {
+  const sources = { jiraWork: jira, authorizePulls } as ReconciliationSources
   const server = createServer((req, res) => { void handleReconciliationRequest(sources, req, res) })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   onTestFinished(() => { server.closeAllConnections(); server.close() })
-  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/api/executive-report`
+  return `http://127.0.0.1:${(server.address() as { port: number }).port}/api/executive-report`
+}
+
+it.each(['write', 'eviction'])('serves the verified board census on the first report open after card %s', async change => {
+  const moved = change === 'eviction'
+  const { jira, pages, requests } = await adapter({ moved })
+  const url = await reportUrl(jira)
+  const loose = raw('9301')
+  pages.push({ issues: [first, child, loose], isLast: true })
+  const census = await jira.observation.get()
+  const card = census.data!.cards[0]!
+  if (moved) await expect(jira.listAttachments(card.id)).rejects.toThrow('outside')
+  else jira.confirmCard({ ...card, last_edited_time: new Date(Date.parse(card.last_edited_time) + 1000).toISOString() }, jira.issueEvictionRevision)
+  const response = await fetch(url)
+  expect(response.status).toBe(200)
+  expect(await response.json()).toMatchObject({ ok: true, data: { report: {
+    stale: true, observedAt: census.observedAt, warnings: ['Work project changed. Refresh the report.'],
+    initiatives: [{ epics: moved ? [] : [{ id: first.id }], metrics: { total: moved ? 0 : 1 } }],
+    ungrouped: { openCount: 1, noEpic: [{ id: loose.id }] },
+  } } })
+  expect(requests).toHaveLength(1)
+})
+
+it.each([403, 503, { issues: [first], isLast: false }, { issues: [child], isLast: true }])(
+  'refuses a first report without a verified project census (%j)', async page => {
+    const { jira, pages } = await adapter()
+    pages.push(page)
+    await jira.observation.get()
+    expect((await fetch(await reportUrl(jira))).status).toBe(503)
+  })
+
+it('requires owner authorization per read, including cached results, and exposes no write method', async () => {
+  const { jira, pages, requests } = await adapter()
+  let authorized = false
+  const url = await reportUrl(jira, async () => authorized)
   expect((await fetch(url)).status).toBe(403)
   authorized = true
   expect((await fetch(url, { method: 'POST' })).status).toBe(400)

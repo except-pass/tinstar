@@ -1,5 +1,5 @@
 import { commitRegistry, type RegistryPatch } from './reportRegistry'
-import { projectReport, readRegistry, registryPath, ReportUnavailable, type InventoryIssue, type ReportInventory } from './executiveReport'
+import { inventoryProblem, projectReport, readRegistry, registryPath, ReportUnavailable, type InventoryIssue, type ReportInventory } from './executiveReport'
 import type { ExecutiveReport } from '../../shared/executiveReport'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
@@ -588,7 +588,7 @@ export class JiraWork extends JiraClient {
 
   // Bind report-only fields to the exact accepted census, never to merged or
   // superseded rows. WorkData and its consumers keep the ordinary card shape.
-  private readonly inventories = new WeakMap<WorkData, InventoryIssue[] | string>()
+  private readonly inventories = new WeakMap<WorkData, ReportInventory | string>()
   private lastReport?: ReportInventory
 
   async reportInventory(refresh = false): Promise<ReportInventory> {
@@ -597,14 +597,14 @@ export class JiraWork extends JiraClient {
     if (!observation.data || !observation.observedAt || observation.status !== 'fresh' || observation.coverage !== 'complete') {
       throw new ReportUnavailable('Work project read failed or pagination was incomplete.')
     }
-    const issues = this.inventories.get(observation.data)
-    if (!issues || typeof issues === 'string') throw new ReportUnavailable(issues ?? 'Work project changed. Refresh the report.')
-    return { siteId: this.cloudId, projectId: this.projectId, observedAt: observation.observedAt, issues }
+    const source = this.inventories.get(observation.data)
+    if (!source || typeof source === 'string') throw new ReportUnavailable(source ?? 'Work project changed. Refresh the report.')
+    return source
   }
 
   private checkReportSource(source: ReportInventory) {
     const data = this.observation.peek()?.data
-    if (!data || this.inventories.get(data) !== source.issues) throw new ReportUnavailable('Work project changed. Refresh the report.')
+    if (!data || this.inventories.get(data) !== source) throw new ReportUnavailable('Work project changed. Refresh the report.')
   }
 
   get reportAccessDenied() {
@@ -615,10 +615,7 @@ export class JiraWork extends JiraClient {
     try {
       const source = await this.reportInventory(refresh)
       this.checkReportSource(source)
-      const registry = readRegistry()
-      const report = projectReport(source, registry)
-      this.lastReport = source
-      return report
+      return projectReport(source, readRegistry())
     } catch (error) {
       if (!(error instanceof ReportUnavailable) || !this.lastReport) throw error
       const report = projectReport(this.lastReport, readRegistry())
@@ -635,7 +632,6 @@ export class JiraWork extends JiraClient {
       this.checkReportSource(source)
       const result = commitRegistry(source, patch)
       if (!result.report) return { revision: result.revision }
-      this.lastReport = source
       return { report: result.report }
     } finally { await release() }
   }
@@ -774,21 +770,27 @@ export class JiraWork extends JiraClient {
       const cards = entries.flatMap(([id]) => projected.has(id) ? [projected.get(id)!] : [])
       const data: WorkData = { dataSourceId: `jira:${this.site}:${this.config.projectId}`, schema: {}, cards, hasMore: !censusComplete,
         truncatedRelations: [], missingSchemaProperties: [], scope: 'Configured Jira work project', unverifiedReviewCount }
-      if (!scope && censusComplete) {
+      const observedAt = new Date().toISOString()
+      if (!scope && censusComplete && this.epicIssueTypeId) {
         if (unverifiedReviewCount || cards.length !== rows.size) problem = 'Some work issues could not be verified.'
-        this.inventories.set(data, problem ?? cards.map(card => inventory.get(card.id)!))
+        const issues = cards.map(card => inventory.get(card.id)!)
+        this.inventories.set(data, problem ?? inventoryProblem(issues) ?? {
+          siteId: this.cloudId, projectId: this.projectId, observedAt, issues,
+        })
       }
-      return { observedAt: new Date().toISOString(), coverage: censusComplete ? 'complete' : 'partial',
+      return { observedAt, coverage: censusComplete ? 'complete' : 'partial',
         retainPrevious: !censusComplete, data }
     }, 60_000, 120_000, 'Jira work project read failed; verify project access', Date.now,
       (previous, current) => ({ ...current, cards: retainMissing(previous.cards.filter(card => !this.confirmed.has(card.id) && !this.issueEvictions.has(card.id)), current.cards, card => card.id) }),
       (_previous, current, coverage) => {
-        if (!scope && coverage === 'complete' && this.lastReport) {
-          const visible = new Set(current.cards.map(card => card.id))
-          const source = this.lastReport
-          const issues = source.issues.filter(issue => visible.has(this.qualified(issue.id)) &&
-            (issue.parentId === null || visible.has(this.qualified(issue.parentId))))
-          this.lastReport = { ...source, issues }
+        // Only accepted reads can replace the fallback. A superseded read may finish later.
+        if (!scope && coverage === 'complete') {
+          const source = this.inventories.get(current)
+          if (source && typeof source !== 'string') this.lastReport = source
+          else if (this.lastReport) {
+            const visible = new Set(current.cards.map(card => card.id))
+            this.retainReportIssues(id => visible.has(this.qualified(id)))
+          }
         }
         return current
       })
@@ -824,8 +826,15 @@ export class JiraWork extends JiraClient {
     return true
   }
 
+  private retainReportIssues(visible: (id: string) => boolean) {
+    if (!this.lastReport) return
+    const issues = this.lastReport.issues.filter(issue => visible(issue.id) &&
+      (issue.parentId === null || visible(issue.parentId)))
+    this.lastReport = { ...this.lastReport, issues }
+  }
+
   private evictIssue(id: string, evictionRecheck = false) {
-    this.lastReport = undefined
+    this.retainReportIssues(issueId => issueId !== id)
     const cardId = this.qualified(id)
     const alreadyExcluded = evictionRecheck && this.issueEvictions.get(cardId)?.readmitted === false
     this.issueEvictions.set(cardId, { revision: ++this.issueEvictionRevision, readmitted: false })
