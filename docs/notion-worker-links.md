@@ -297,9 +297,11 @@ practical target; merely copying an old snapshot does not renew it.
 
 Publish the complete `fm-fleet-snapshot.v1` JSON for the exact configured
 `fm_home`, a current parseable `generated` timestamp, and `tasks` as an array.
-Every task row needs a unique nonempty `id`. Spawned tasks also need their real
-nonempty `spawn_gen`. Persistent second-mate rows stay in the snapshot but do
-not need a spawn generation. Tin Star normalizes a row's `kind` to `secondmate`
+Every task row needs a unique nonempty `id`. Publish each worker's real
+`spawn_gen` when available. A missing generation leaves that worker unconfirmed
+without reducing home coverage or preventing sibling observations from refreshing.
+Persistent second-mate rows stay in the snapshot without requiring a generation.
+Tin Star normalizes a row's `kind` to `secondmate`
 when its `kind` or `role` is `secondmate`, or its `id` matches a record's `id` in
 `secondmate_current.records`. Also publish
 `backlog: { present: true, records: [...] }` with unique nonempty backlog record IDs. Explicit empty arrays are valid only
@@ -312,6 +314,13 @@ still establish local inventory coverage with `valid: false` when its exact
 `main_inventory.orphan_in_flight` is a nonempty array of nonblank string IDs
 that each match an `in_flight` backlog record. All other inventory checks still
 apply. These tasks may run elsewhere.
+
+For a partial home snapshot, `partialReason` lists every detected cause (absent
+backlog, invalid inventory, or missing or duplicate IDs in either list) with up
+to three affected task IDs or titles in total, each limited to 80 characters.
+A complete snapshot sets `partialReason` to `null`. See the
+[cache rules](features/reconciliation-floor.md#run-and-configure) for how a partial
+refresh retains omitted workers and affects observation status.
 
 Publish the [coordinator dispatch line](#coordinator-adapter) with the backlog
 note. Runtime state, endpoints and observation freshness remain independent

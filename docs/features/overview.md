@@ -396,8 +396,9 @@ Worker badges and the Inspector's worker status use First Mate's structured
 current state and [fleet PR status](firstmate-observer.md#fleet-pr-status).
 The latest report remains visible as activity.
 
-- **Running** requires a fresh, complete home observation, an endpoint with no
-  missing or dead signal, and fresh execution evidence from a native pane or
+- **Running** requires a worker attempt with `spawn_gen`, a fresh, complete
+  home observation, an endpoint with no missing or dead signal, and fresh
+  execution evidence from a native pane or
   run-step state or an eligible open Codex turn.
 - A fresh blocked state shows **Blocked**, an explicit decision state shows
   **Needs a decision**, and parked, paused and waiting states show **Waiting**.

@@ -51,8 +51,10 @@ No matching log produces `codex: null` and a `codex_reason` such as
 `no_matching_session_modified_within_7_days` or `worker_folder_missing`. A log without
 turn events retains its activity timestamp with `turn_open: null` and
 `codex_reason: "no_turn_events"`. An unreadable log leaves the signal unknown.
-For worker membership and card-level activity facts, fresh recorded `run-step` state
-takes precedence. Unknown or unusable crew state (including a stale run-step
+Without `spawn_gen`, recorded activity is unknown even with a fresh run-step or
+open turn. For identified attempts, fresh recorded `run-step` state takes
+precedence for worker membership and card-level activity facts.
+Unknown or unusable crew state (including a stale run-step
 or an ignored pane-derived state) permits the session fallback.
 It uses a known turn only while the collector observation is less than five minutes
 old and the home observation is fresh. Open means running; closed means waiting.
