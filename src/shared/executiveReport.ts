@@ -15,6 +15,9 @@ export const reportBuckets = {
 export type ReportStatus = keyof typeof reportBuckets
 export type ReportBucket = typeof reportBuckets[ReportStatus]
 
+export const labels: Record<ReportBucket, string> = {
+  done: 'Done', review: 'Review', inProgress: 'In Progress', notStarted: 'Not Started',
+}
 export interface ReportIssue {
   id: string
   key: string

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
-import type { ExecutiveReport, ReportInitiative } from '../../shared/executiveReport'
+import { labels, type ExecutiveReport, type ReportInitiative } from '../../shared/executiveReport'
 import type { ViewScope } from '../../shared/executiveViews'
 import { acquireLock } from '../infra/lock'
 import { projectView } from './projectView'
@@ -13,7 +13,6 @@ const response = z.object({ sentence: z.string(), ids: z.array(z.string()).nonem
 const pending = new Map<string, Promise<void>>()
 
 let queue = Promise.resolve()
-const stages = { review: 'Review', inProgress: 'In Progress', notStarted: 'Not Started', done: 'Done' }
 const retryDue = (stored: unknown) => typeof stored === 'object' && stored !== null &&
   'retryAt' in stored && typeof stored.retryAt === 'number' && stored.retryAt <= Date.now()
 
@@ -25,7 +24,7 @@ function evidence(group: ReportInitiative, scope: ViewScope) {
   const items = scope.depth === 'epic'
     ? group.epics.map(({ id, title, metrics }) => ({ id, title, counts: metrics.counts }))
     : group.epics.flatMap(epic => epic.tasks.map(({ id, title, bucket }) => ({
-      id, title, stage: stages[bucket], ...(recent.has(id) && { finishedThisWeek: true }),
+      id, title, stage: labels[bucket], ...(recent.has(id) && { finishedThisWeek: true }),
     })))
   items.sort((a, b) => a.id.localeCompare(b.id))
   return { initiative: group.name, values, items }
@@ -48,9 +47,9 @@ function validateDraft(value: unknown, input: Evidence) {
       /\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|dozen|couple|half|quarter|third|most|majority|all\s+of|every)\b/i.test(prose) ||
       /\b(January|February|March|April|May|June|July|August|September|October|November|December)\b/.test(prose) ||
       /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow|yesterday|next\s+week)\b/i.test(prose) ||
-      /\b(released|shipped|approved|certified|went[ -]+live|(?:is|are|now)\s+live)\b/i.test(prose)) return
+      /\b(released|shipped|approved|certified|(?:went|is|are|now)\s+live)\b/i.test(prose)) return
   if (/\b(finished|completed?|done)\b/i.test(prose) &&
-      !cited.some(item => 'stage' in item ? item.stage === 'Done' :
+      !cited.some(item => 'stage' in item ? item.stage === labels.done :
         item.counts.done > 0 && !item.counts.review && !item.counts.inProgress && !item.counts.notStarted)) return
   return { sentence: sentence.replace(placeholder, (_, key: keyof Evidence['values']) => String(input.values[key])), ids }
 }

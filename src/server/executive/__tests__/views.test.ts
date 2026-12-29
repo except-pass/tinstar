@@ -229,7 +229,7 @@ it.each([
   'All of them remain.', 'A majority remain.', 'Ready in March.', 'Ready Friday.', 'Ready today.',
   'Ready tomorrow.', 'Ready yesterday.', 'Ready next week.', 'Samples were released.',
   'Samples shipped.', 'Samples were approved.', 'Inspection is live.', 'Samples now live.',
-  'Samples certified.', 'Samples went live.', 'Samples are live.',
+  'Samples certified.', 'Samples went live.', 'Samples went\u00a0live.', 'Samples are live.',
   'Samples finished.', 'Samples completed.', 'Samples done.', 'Samples complete.',
 ].map(text => 'answer.sentence = ' + JSON.stringify(text)).concat([
   "answer.ids.push('hidden')", 'answer.ids = []', 'answer.ids.push(answer.ids[0])',
