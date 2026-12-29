@@ -271,9 +271,6 @@ export function hiddenDecisionIds(list: PendingDecision[], skipping: string[], e
     ...extra,
     ...list
       .filter(entry => {
-        if (entry.purpose !== 'single' && entry.state === 'failed' && !incompleteRun(entry)) {
-          return entry.failureKind !== 'changed' && entry.failureKind !== 'gone'
-        }
         if (entry.action === 'skip') return entry.failureKind === 'uncertain' || entry.failureKind === 'missing'
         return entry.state !== 'failed' || entry.failureKind === 'uncertain' || entry.failureKind === 'missing'
       })

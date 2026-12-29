@@ -154,6 +154,23 @@ function receipt(id: string, result: CardReceipt['result'], reason: string | nul
 }
 
 describe('Bulk review queue (Part A points 3-6)', () => {
+  it('keeps only the timed-out card in its topic and shows why it was not saved', async () => {
+    const cards = [topicCard('DEMO-111', 'Saved card'), topicCard('DEMO-112', 'Timed-out card')]
+    const client = new BulkTestClient({ ...SAMPLE_QUEUE, sample: false, liveActionsEnabled: true,
+      cards: cards.map(card => queueRowFromTopic(card, 'Fleet')), topics: [{ name: 'Fleet', cards }] }, {})
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept 2 cards' }))
+    const reason = 'Not saved. Jira was busy. The card is still in your list, please accept it again.'
+    await act(async () => client.approveCalls[0]!.resolve([
+      receipt('DEMO-111', 'accepted'), receipt('DEMO-112', 'failed', reason),
+    ]))
+    expect(await screen.findByText(reason)).toBeVisible()
+    const topic = screen.getByRole('button', { name: /Fleet.*1 card/ })
+    if (topic.getAttribute('aria-expanded') === 'false') fireEvent.click(topic)
+    expect(screen.getByRole('checkbox', { name: 'Timed-out card' })).toBeVisible()
+    expect(screen.queryByRole('checkbox', { name: 'Saved card' })).toBeNull()
+  })
+
   it('replays the complete frozen topic only when no receipt exists and counts accepted siblings once', async () => {
     const cards = [topicCard('DEMO-111', 'One'), topicCard('DEMO-112', 'Two')]
     const client = new BulkTestClient({ ...SAMPLE_QUEUE, sample: false, liveActionsEnabled: true,
