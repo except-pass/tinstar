@@ -487,7 +487,7 @@ export async function acquireLock(
     }
     if (Date.now() >= deadline) break
     await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS))
-  } while (Date.now() < deadline)
+  } while (true)
   if (lastRecoveryError !== undefined) {
     const detail = describeMarkerError(lastRecoveryError)
     throw new LockTimeoutError(
