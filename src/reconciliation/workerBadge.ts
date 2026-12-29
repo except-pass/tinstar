@@ -52,7 +52,7 @@ export function workerBadge(worker: Execution, now: number, pulls: ReadonlyMap<s
   }
   if (pull === 'merged') return { label: 'PR merged', tone: 'done' }
   const executionState = state && (current.source === 'pane' || current.source === 'run-step' || state === 'done' || state === 'failed') ? current : {}
-  if (homeAuthoritative(worker.observation, now, readFailed) && hasRunningExecution(worker.source, now, executionState)) {
+  if (!!worker.identity.spawn_gen && homeAuthoritative(worker.observation, now, readFailed) && hasRunningExecution(worker.source, now, executionState)) {
     return { label: 'Running', tone: 'running' }
   }
   if (pull === 'closed') return { label: 'PR closed', tone: 'done' }

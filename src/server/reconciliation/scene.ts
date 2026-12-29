@@ -358,7 +358,8 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
       const dispatchConflict = nativeJira && !historical && dispatch &&
         (!dispatchCompatibleWithCard(dispatch, card.source) || referenceStatuses.includes('current'))
       const unresolvedReference = referenceStatuses.includes('unknown')
-      const confirmedEvidence = available && !unresolvedReference
+      const missingSpawnGen = !!execution && !execution.identity.spawn_gen
+      const confirmedEvidence = available && !unresolvedReference && !missingSpawnGen
       const conflict = duplicatePrimary || spawnEvidence || dispatchConflict
       const absent = !conflict && available && !execution && !historical
       const verification = conflict ? 'conflicting' : confirmedEvidence && execution ? 'confirmed' : 'unverified'
@@ -375,6 +376,7 @@ export function reconcileScene(input: SourceSnapshot, now = Date.now()) {
           : unresolvedReference ? 'An explicit competing card reference could not be verified'
             : orphan ? 'In-flight task has no local worker metadata'
             : !available ? `Declared relationship is last-known; ${provider} or worker home unavailable, stale or partial`
+            : missingSpawnGen ? 'Observed worker is missing a spawn generation; link remains unconfirmed'
             : execution ? dispatchSources ? 'Coordinator dispatch line matches the observed Jira card and worker identity'
               : `${provider} First Mate tasks matches exact home, task ID and spawn evidence; this does not establish progress or delivery`
               : historical ? `Historical ${provider} relationship retained; worker is not currently observed`
@@ -554,11 +556,13 @@ export class SceneReconciler {
       if (current.has(id)) continue
       const home = scene.coverage.homes.find(home => home.source.home === previous.identity.fm_home)
       const replacement = scene.executions.find(execution => execution.kind !== 'secondmate' && execution.id === previous.executionId)
+      const unconfirmedSameTask = scene.executions.some(execution => execution.kind !== 'secondmate' &&
+        execution.home === previous.identity.fm_home && execution.identity.task_id === previous.identity.task_id && !execution.identity.spawn_gen)
       const card = scene.cards.find(card => card.id === previous.cardId)
       const notionKnown = fresh(legacy) &&
         !legacy.data?.hasMore && card && declaredLinks(card.source).status === 'valid'
       // Missing local metadata does not end the relationship of a named in-flight task.
-      const retired = notionKnown && !home?.orphanIds?.includes(previous.identity.task_id ?? '') &&
+      const retired = notionKnown && !home?.orphanIds?.includes(previous.identity.task_id ?? '') && !unconfirmedSameTask &&
         home?.observation.status === 'fresh' && home.observation.coverage === 'complete' &&
         (!replacement || scene.claims.some(claim => claim.executionId === replacement.id && claim.basis === 'explicit' && claim.verification === 'confirmed' && claim.state === 'current'))
       this.known.set(id, { ...previous, state: retired || previous.endedAt ? 'historical' : 'last-known',

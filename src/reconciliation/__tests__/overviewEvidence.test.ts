@@ -4,7 +4,8 @@ import { entityTone, gapTargets } from '../overviewModel'
 import { cardWorkerFact, patternCheckSummary, workerLinkSourceHealth } from '../overviewEvidence'
 import { SceneReconciler } from '../../server/reconciliation/scene'
 import { workHealth, combinedPatternResult, sceneWorkHealth, type PatternResult } from '../../shared/workHealth'
-import { activeWorker, workerFact } from '../../shared/workerEvidence'
+import { activeWorker, currentActivity, workerFact } from '../../shared/workerEvidence'
+import { floorWorkerStatus } from '../../shared/floorStatus'
 import { workerBadge } from '../workerBadge'
 import { organizedGroups } from '../../shared/floorOrganization'
 import { initialPresentation } from '../presentation'
@@ -317,6 +318,22 @@ describe('card worker facts', () => {
     helper.source.harness = 'codex'
     helper.source.current_state.state = 'unknown'
     expect(cardWorkerFact(scene, fixtureId(1), now)).toBe('1 worker running · 1 worker, no update since 2026-11-09 20:59 UTC')
+  })
+  it('shows only the working sibling with a start mark as running in a fresh complete home', () => {
+    const sources = fixtureSources({ now })
+    const task = sources.fleet[1]!.observation.data!.tasks.find(task => task.id === 'untracked-worker')!
+    task.spawn_gen = null
+    task.identity.spawn_gen = null
+    const scene = new SceneReconciler().reconcile(sources, now)
+    const unmarked = scene.executions.find(worker => worker.identity.task_id === 'untracked-worker')!
+    const sibling = scene.executions.find(worker => worker.identity.task_id === 'linked-worker')!
+    expect(unmarked.observation).toMatchObject({ status: 'fresh', coverage: 'complete' })
+    expect(workerBadge(unmarked, now, undefined).label).toBe('Unknown')
+    expect(currentActivity(unmarked, now)).toBe('unknown')
+    expect(floorWorkerStatus(unmarked, now)).toBe('No update')
+    expect(workerBadge(sibling, now, undefined).label).toBe('Running')
+    expect(currentActivity(sibling, now)).toBe('working')
+    expect(floorWorkerStatus(sibling, now)).toBe('Running')
   })
   it('keeps wait or unknown worker badges from flipping to Running on a declared paused wait', () => {
     const { worker } = singleWorker()

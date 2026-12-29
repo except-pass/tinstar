@@ -61,7 +61,7 @@ export function recordedState(worker: Execution, now: number): string | null {
 /** Crew-state and session logs are current evidence. Status events date the last
  * update; a historical working event never claims that work is still running. */
 function recordedActivity(worker: Execution, now: number): 'working' | 'waiting' | 'unknown' {
-  if (!fresh(worker.observation, now)) return 'unknown'
+  if (!worker.identity.spawn_gen || !fresh(worker.observation, now)) return 'unknown'
   const recorded = recordedState(worker, now)
   const turn = codexTurn(recorded === null ? { ...worker.source, current_state: { state: 'unknown' } } : worker.source, now)
   if (turn !== null) return turn ? 'working' : 'waiting'

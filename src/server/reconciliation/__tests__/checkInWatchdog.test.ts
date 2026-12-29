@@ -150,6 +150,15 @@ describe('appointment clock and deterministic selection', () => {
     h.snapshot.fleet[1]!.observation.data!.tasks = []
     expect(route()).toBeNull()
   })
+
+  it('keeps a worker without spawn_gen routed to First Mate even when the home is fresh and complete', async () => {
+    const h = await harness()
+    const task = h.snapshot.fleet[1]!.observation.data!.tasks[0]!
+    task.spawn_gen = null
+    task.identity.spawn_gen = null
+    const decision = checkInDecisions(h.snapshot, baseline).find(d => d.cardId === h.card.id)!
+    expect(decision.route).toMatchObject({ via: 'firstmate', worker: null })
+  })
 })
 
 describe('durable lifecycle on the existing bridge', () => {

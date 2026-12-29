@@ -373,3 +373,35 @@ it('lists unconfigured explicit home identities from declarations and snapshot p
   input.fleet[0]!.observation.data!.tasks[0]!.remote = { host: 'stewie', root: '/some/worktree' }
   expect(buildWorkerLinkReport(input).coverage.unconfiguredHomes).not.toContain('/some/worktree')
 })
+
+it('does not confirm or propose backfill for a worker without spawn_gen in a complete home and preserves partialReason', () => {
+  const input = source()
+  const base = input.fleet[0]!.observation.data!.tasks[0]!
+  const confirmed = structuredClone(base)
+  const unstarted = structuredClone(base)
+  unstarted.id = 'unstarted-worker'; unstarted.spawn_gen = null; unstarted.identity.task_id = 'unstarted-worker'; unstarted.identity.spawn_gen = null
+  input.fleet[0]!.observation.data!.tasks = [confirmed, unstarted]
+  input.fleet[0]!.observation.partialReason = null
+  const cardB = structuredClone(input.intentions.data!.cards[0]!)
+  cardB.id = b
+  input.intentions.data!.cards.push(cardB)
+  confirmed.cardReferences = cardReferences({ notion_page_id: a }, 'task')
+  unstarted.cardReferences = cardReferences({ notion_page_id: b }, 'task')
+  declare(input, [link(input, { task_id: confirmed.identity.task_id! })])
+  cardB.properties['First Mate tasks']!.value = JSON.stringify({
+    schema: WORKER_LINK_SCHEMA,
+    tasks: [{ fm_home: '/fixture/hulk', task_id: 'unstarted-worker', first_observed_spawn_gen: 'attempt-1' }],
+  })
+
+  const report = buildWorkerLinkReport(input)
+  expect(report.coverage.homes[0]).toMatchObject({ fm_home: '/fixture/hulk', status: 'fresh', coverage: 'complete', partialReason: null })
+  expect(report.homes[0]!.tiers['already confirmed'].map(row => row.task_id)).toEqual(['linked-worker'])
+  expect(report.homes[0]!.tiers['eligible auto-write']).toEqual([])
+  expect(report.merges).toEqual([])
+  expect(report.findings.some(f => f.cardIds.includes(b) && f.detector === 'confirmed-link')).toBe(false)
+
+  input.fleet[0]!.observation.status = 'partial'
+  input.fleet[0]!.observation.coverage = 'partial'
+  input.fleet[0]!.observation.partialReason = 'backlog absent'
+  expect(buildWorkerLinkReport(input).coverage.homes[0]).toMatchObject({ status: 'partial', coverage: 'partial', partialReason: 'backlog absent' })
+})
