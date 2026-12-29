@@ -436,7 +436,7 @@ export class LockTimeoutError extends Error {}
 const queues = new Map<string, Set<() => void>>()
 
 /** Only the first local writer polls the file. Expired waiters leave without ever taking the lock. */
-export async function acquireOrderedLock(path: string, deadline = Date.now() + ACQUIRE_TIMEOUT_MS): Promise<ReleaseFn> {
+export async function acquireOrderedLock(path: string, deadline: number | null = Date.now() + ACQUIRE_TIMEOUT_MS): Promise<ReleaseFn> {
   const queue = queues.get(path) ?? new Set<() => void>()
   queues.set(path, queue)
   let enter!: () => void
@@ -449,7 +449,7 @@ export async function acquireOrderedLock(path: string, deadline = Date.now() + A
     else queues.delete(path)
   }
   if (queue.size > 1) {
-    const timer = setTimeout(enter, Math.max(0, deadline - Date.now()))
+    const timer = deadline === null ? undefined : setTimeout(enter, Math.max(0, deadline - Date.now()))
     await turn
     clearTimeout(timer)
     if (queue.values().next().value !== enter) {
@@ -458,7 +458,7 @@ export async function acquireOrderedLock(path: string, deadline = Date.now() + A
     }
   }
   try {
-    const release = await acquireLock(path, {}, deadline)
+    const release = await acquireLock(path, {}, deadline ?? undefined)
     return async () => {
       try { await release() } finally { leave() }
     }
@@ -476,7 +476,7 @@ export async function acquireLock(
   mkdirSync(dirname(path), { recursive: true })
   const dir = markerDir(path)
   let lastRecoveryError: unknown
-  while (Date.now() < deadline) {
+  do {
     if (tryCreateMarker(dir, deps)) return makeRelease(dir, deps)
     if (!isOwnerAlive(dir, deps)) {
       const stolen = stealLock(dir, deps)
@@ -485,8 +485,9 @@ export async function acquireLock(
         lastRecoveryError = stolen.claimReleaseError
       }
     }
+    if (Date.now() >= deadline) break
     await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS))
-  }
+  } while (Date.now() < deadline)
   if (lastRecoveryError !== undefined) {
     const detail = describeMarkerError(lastRecoveryError)
     throw new LockTimeoutError(

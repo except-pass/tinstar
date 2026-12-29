@@ -1879,7 +1879,7 @@ export class JiraWork extends JiraClient {
       pending = dispatched
       staged = prior?.jiraWork?.staged === true
       if (preflight && !dispatched && !preflightComplete) throw new JiraWorkInputError('Jira dispatch changed during preflight. Retry the same operation.')
-      if (!prior) await this.receipts.beginJiraWork(key, verb, deadline)
+      if (!prior) await this.receipts.putJiraWork(key, verb, false, undefined, false, undefined, undefined, undefined, deadline)
       return await run({
         marker, dispatched, staged, destination, history,
         stage: async write => {
@@ -1976,7 +1976,11 @@ export class JiraWork extends JiraClient {
         return { ...result, [jiraCreateRejected]: true }
       }
       if (rejected || error instanceof JiraCreateContradiction || auditRejected) {
-        await this.receipts.putJiraWork(key, verb, true, result, staged)
+        try {
+          await this.receipts.putJiraWork(key, verb, true, result, staged)
+        } catch (receiptError) {
+          if (writePolicy !== 'review' || !rejected) throw receiptError
+        }
       }
       return result
     } finally { await unlock?.() }

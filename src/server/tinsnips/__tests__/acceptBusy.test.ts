@@ -2,6 +2,7 @@ import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../../../shared/tinsnipsApi.fixture'
 import * as locks from '../../infra/lock'
+import { CreationReceipts } from '../../reconciliation/workflowReceipts'
 import { liveApi } from './liveApi'
 
 const phone = '192.0.2.10'
@@ -51,11 +52,62 @@ it.each(['jira-work-writes.lock', 'workflow-create-receipts.lock'])(
   }, 15_000,
 )
 
-it('keeps the Jira refusal when a transition was actually rejected', async () => {
+it('dispatches once when checks consume the remaining wait and the receipt lock is free', async () => {
   const { cards, accept } = await ready()
+  const start = Date.now()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(start)
+  const put = CreationReceipts.prototype.putJiraWork
+  vi.spyOn(CreationReceipts.prototype, 'putJiraWork').mockImplementation(function (this: CreationReceipts, ...args) {
+    if (args[2]) clock.mockReturnValue(start + 61_000)
+    return put.apply(this, args)
+  })
+  expect((await accept()).data.items[0].result).toBe('accepted')
+  expect(cards.writes).toEqual([key])
+})
+
+it('keeps the Jira refusal even if its outcome receipt fails', async () => {
+  const { cards, accept } = await ready()
+  const put = CreationReceipts.prototype.putJiraWork
+  const writer = vi.spyOn(CreationReceipts.prototype, 'putJiraWork').mockImplementation(function (this: CreationReceipts, ...args) {
+    if (args[3]?.outcome === 'not-saved') return Promise.reject(new locks.LockTimeoutError())
+    return put.apply(this, args)
+  })
   cards.failures.add(key)
   expect((await accept()).data.items[0]).toMatchObject({ result: 'failed', reason: 'Jira returned HTTP 400' })
+  expect(writer.mock.calls.some(args => args[3]?.outcome === 'not-saved')).toBe(true)
   expect(cards.writes).toEqual([])
+})
+
+it('asks the reviewer to send an unsent return again after the same minute wait', async () => {
+  const { cards, skip, dir } = await ready()
+  const path = join(dir, 'jira-work-writes.lock')
+  const release = await locks.acquireLock(path)
+  const acquire = vi.spyOn(locks, 'acquireOrderedLock')
+  const start = Date.now()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(start)
+  const pending = skip(phone, key)
+  await vi.waitFor(() => expect(acquire).toHaveBeenCalledWith(path, start + 60_000))
+  clock.mockReturnValue(start + 61_000)
+  const answer = await pending
+  await release()
+  expect(answer.data.items[0]).toMatchObject({ result: 'failed',
+    reason: 'Not saved. Jira was busy. The card is still in your list, please send it again.' })
+  expect(cards.status(key)).toBe('Ready for Review')
+  expect(cards.writes).toEqual([])
+})
+
+it('starts the ordinary receipt lock budget at the front of the queue', async () => {
+  const { dir } = await ready()
+  const release = await locks.acquireOrderedLock(join(dir, 'workflow-create-receipts.lock'))
+  const receipts = new CreationReceipts(dir)
+  vi.useFakeTimers()
+  try {
+    const pending = receipts.put('queued', 'create', key)
+    vi.advanceTimersByTime(6_000)
+    await release()
+    await pending
+    expect(await receipts.get('queued')).toMatchObject({ cardId: key })
+  } finally { vi.useRealTimers() }
 })
 
 it('reads back a restart snapshot taken while queued without dispatching the abandoned Accept', async () => {
@@ -78,32 +130,37 @@ it('reads back a restart snapshot taken while queued without dispatching the aba
   expect(restarted.cards.status(key)).toBe('Ready for Review')
 })
 
-it('serves five Accepts once each among competing writers in arrival order', async () => {
-  const rows = Array.from({ length: 5 }, (_, i) => {
+it('saves eight Accepts and competing returns exactly once in arrival order', async () => {
+  const rows = Array.from({ length: 24 }, (_, i) => {
     const row = structuredClone(sample)
     row.packet.card_key = 'DEMO-' + (500 + i)
+    row.packet.card_title = 'TEST CARD ' + i
     return row
   })
-  const { root, cards, select, approve } = await liveApi({ ...device, rows })
-  const ids = []
-  for (const row of rows) ids.push((await select(phone, row.packet.card_key)).data.selection_id)
+  const keys = rows.map(row => row.packet.card_key)
+  const test = { name: 'busy review', cards: keys }
+  const { root, cards, select, approve, skip } = await liveApi({ test, rows })
+  const ids = new Map<string, string>()
+  for (const [i, card] of keys.entries()) {
+    if (i % 3 === 0) ids.set(card, (await select(null, card)).data.selection_id)
+  }
   const path = join(root, 'live', 'tinsnips', 'isolated', 'jira-work-writes.lock')
   const release = await locks.acquireOrderedLock(path)
   const acquire = vi.spyOn(locks, 'acquireOrderedLock')
   const jobs = []
-  const order: number[] = []
-  for (const [i, id] of ids.entries()) {
-    jobs.push(approve(phone, id))
-    await vi.waitFor(() => expect(acquire).toHaveBeenCalledTimes(i * 2 + 1))
-    jobs.push(locks.acquireOrderedLock(path).then(async unlock => {
-      order.push(cards.writes.length)
-      await unlock()
-    }))
+  for (const [i, card] of keys.entries()) {
+    const id = ids.get(card)
+    jobs.push(id ? approve(null, id) : skip(null, card))
+    await vi.waitFor(() => expect(acquire).toHaveBeenCalledTimes(i + 1))
   }
   await release()
-  await Promise.all(jobs)
-  expect(order).toEqual([1, 2, 3, 4, 5])
-  expect(cards.writes).toEqual(rows.map(row => row.packet.card_key))
+  const answers = await Promise.all(jobs)
+  for (const [i, card] of keys.entries()) {
+    const item = answers[i].data.items[0]
+    expect(item).toMatchObject({ card_key: card, result: ids.has(card) ? 'accepted' : 'skipped' })
+    expect(cards.status(card)).toBe(ids.has(card) ? item.destination : 'Queued')
+  }
+  expect(cards.writes).toEqual(keys)
 }, 15_000)
 
 it('drops an expired local waiter without letting its successor bypass the holder', async () => {

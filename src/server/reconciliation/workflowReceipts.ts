@@ -78,7 +78,7 @@ export class CreationReceipts {
   async list(prefix: string) { return Object.entries(await this.read()).filter(([key]) => key.startsWith(prefix)) }
   private async change<T>(edit: (values: Record<string, Receipt>) => T, deadline?: number) {
     if (!this.root) return edit(this.memory)
-    const unlock = await acquireOrderedLock(join(this.root, 'workflow-create-receipts.lock'), deadline)
+    const unlock = await acquireOrderedLock(join(this.root, 'workflow-create-receipts.lock'), deadline ?? null)
     try {
       const values = await this.read(), updated = edit(values)
       const path = join(this.root, 'workflow-create-receipts.json'), temp = `${path}.${randomUUID()}.tmp`
@@ -88,9 +88,6 @@ export class CreationReceipts {
   }
   put(key: string, input: string, cardId?: string, handoff?: HandoffReceiptState) {
     return this.change(values => { values[key] = { input, ...(cardId ? { cardId } : {}), ...(handoff ? { handoff } : {}) } })
-  }
-  beginJiraWork(key: string, kind: string, deadline?: number) {
-    return this.change(values => { values[key] = { input: kind, jiraWork: { dispatched: false } } }, deadline)
   }
   putJiraWork(key: string, kind: string, dispatched: boolean, outcome?: JiraWorkOutcome, staged = false, destination?: string, history?: { total: number; last: string | null }, waitChangeReason?: string, deadline?: number) {
     return this.change(values => { values[key] = { input: kind, jiraWork: { dispatched, ...(waitChangeReason ? { waitChangeReason } : {}), ...(history ? { history } : {}), ...(destination ? { destination } : {}), ...(staged ? { staged } : {}), ...(outcome ? { outcome } : {}) } } }, deadline)

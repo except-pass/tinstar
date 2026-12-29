@@ -983,8 +983,8 @@ export class Actions {
           scope.onChangedRefusal?.([item.card_key])
         }
         item.result = stale && write.verb !== 'Reject Review' ? 'skipped' : 'failed'
-        item.reason = stale ?? ('busy' in result && write.verb !== 'Reject Review'
-          ? 'Not saved. Jira was busy. The card is still in your list, please accept it again.'
+        item.reason = stale ?? ('busy' in result
+          ? `Not saved. Jira was busy. The card is still in your list, please ${write.verb === 'Reject Review' ? 'send' : 'accept'} it again.`
           : result.message)
       }
     } catch { /* Keep the durable uncertain receipt for read-back. */ }
