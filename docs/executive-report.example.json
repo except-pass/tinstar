@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "revision": "demo-revision",
+  "siteId": "demo-site",
+  "projectId": "demo-project",
+  "initiatives": [
+    {
+      "id": "orchard",
+      "name": "Orchard",
+      "purpose": "Catalog the orchard collection.",
+      "icon": "box",
+      "executive": true,
+      "product": true,
+      "labels": ["collection-orchard"],
+      "epicIds": ["9000", "9001"]
+    }
+  ]
+}

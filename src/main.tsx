@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { resetApiBaseFromGlobal } from './apiClient'
 import './index.css'
 import App from './App'
+import { ExecutiveRoute } from './executive/ExecutiveRoute'
 
 // Tauri's Window::eval() injects window.__TINSTAR_API_BASE__ during
 // PageLoadEvent::Started — but webview implementations differ on whether
@@ -13,6 +14,6 @@ resetApiBaseFromGlobal()
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <App />
+    {new URLSearchParams(window.location.search).get('view') === 'executive' ? <ExecutiveRoute /> : <App />}
   </StrictMode>,
 )

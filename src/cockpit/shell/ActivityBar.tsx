@@ -12,6 +12,9 @@ export function ActivityBar({ reviewOpen, onReview, reviewCount = null, overview
     <button type="button" className={`cockpit-activity-button cockpit-overview-button${overviewActive ? ' active' : ''}`} aria-current={overviewActive ? 'page' : undefined} title="Overview" onClick={onOverview}>
       <span className="material-symbols-outlined" aria-hidden="true">dashboard</span><span className="cockpit-activity-label">Overview</span>
     </button>
+    <a className="cockpit-activity-button" title="Executive overview" href="?view=executive">
+      <span className="material-symbols-outlined" aria-hidden="true">bar_chart</span><span className="cockpit-activity-label">Executive</span>
+    </a>
     {onDecisions && <button type="button" className={`cockpit-activity-button${decisionsActive ? ' active' : ''}`} aria-current={decisionsActive ? 'page' : undefined} title="Decisions" onClick={onDecisions}>
       <span className="material-symbols-outlined" aria-hidden="true">rule</span><span className="cockpit-activity-label">Decisions</span>
     </button>}
