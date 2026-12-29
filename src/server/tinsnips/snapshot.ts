@@ -56,7 +56,7 @@ interface CachedSnapshot {
   answer: TinsnipsQueueAnswer
   packets: Map<string, ReviewPacket>
   copies: Map<string, QueueCopy>
-  /** The local inputs that each row was built from. */
+  /** Empty strings mark restored rows for display only. Real inputs are JSON arrays. */
   inputs: Map<string, string>
   /** What the answer was built from. A list restored after a restart has none. */
   targets?: CardListResult['targets']
@@ -135,9 +135,10 @@ export class SnapshotKeeper {
 
       const target = listed?.targets.get(card.card_key)
       const prior = previous.get(card.card_key)
-      // A restored placement has no prior board timestamp. Keep its checked display until a change is known.
-      const edited = hasPlacement(verdict) ? prior?.lastEdited && target?.lastEdited !== prior.lastEdited
-        : !target?.lastEdited || target.lastEdited !== prior?.lastEdited
+      // Older saved placements have no board timestamp. Keep them until a change is known.
+      const lastEdited = prior ? prior.lastEdited : card.source_last_edited
+      const edited = hasPlacement(verdict) ? lastEdited && target?.lastEdited !== lastEdited
+        : !target?.lastEdited || target.lastEdited !== lastEdited
       const revisionChanged = scope === 'live' && ((!snapshot.valid && !snapshot.inputs.has(card.card_key))
         || (listed && (!target || target.id !== card.target_id
           || (target !== prior && edited))))
@@ -422,7 +423,7 @@ export class SnapshotKeeper {
     const parsed = tinsnipsQueueAnswerSchema.safeParse(saved.payload)
     if (!parsed.success) return null
     const restored = { valid: true, answer: { ...parsed.data, refreshing: true }, packets: new Map<string, ReviewPacket>(), copies: new Map<string, QueueCopy>(),
-      inputs: new Map<string, string>() }
+      inputs: new Map(parsed.data.cards.map(card => [card.card_key, ''])) }
     this.memory.set(scope, restored)
     return restored
   }
@@ -562,7 +563,7 @@ export class SnapshotKeeper {
         live_actions_notice: liveActions ? null : LIVE_ACTIONS_OFF_MESSAGE,
         cards: fastCards,
       })
-      onEarly({ valid: true, answer, packets: new Map(), copies: new Map(), inputs: new Map(), targets })
+      onEarly({ valid: true, answer, packets: new Map(), copies: new Map(), inputs: new Map(inputs), targets })
     }
     const timer = previous ? undefined : setTimeout(emitPartial, COLD_PARTIAL_WAIT_MS)
     try {

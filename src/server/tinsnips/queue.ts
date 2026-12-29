@@ -698,6 +698,7 @@ export async function buildQueueAnswer(input: {
       ...(verdict?.short_reading ? { short_reading: true } : {}),
       contract_version: packet?.contract_version ?? null,
       target_id: target.id,
+      source_last_edited: target.lastEdited,
       verdict_at: verdict?.logged_at ?? null,
       result_version: rv,
       area: facts?.area ? cardArea(facts.area) : '',
