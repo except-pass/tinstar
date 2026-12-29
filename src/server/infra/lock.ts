@@ -21,7 +21,7 @@ export type ReleaseFn = () => Promise<void>
 
 export const ACQUIRE_TIMEOUT_MS = 5_000
 const POLL_INTERVAL_MS = 50
-// Leave enough of acquireLock's five-second budget to reclaim a claimant that
+// Leave enough of acquireLock's default five-second budget to reclaim a claimant that
 // crashed immediately after publishing its recovery marker, including modest
 // forward clock skew between observations.
 const RECOVERY_CLAIM_STALE_MS = ACQUIRE_TIMEOUT_MS - 1_000
@@ -435,7 +435,10 @@ export class LockTimeoutError extends Error {}
 
 const queues = new Map<string, Set<() => void>>()
 
-/** Only the first local writer polls the file. Expired waiters leave without ever taking the lock. */
+/**
+ * Only the first local writer polls the file. It gets an attempt even if its
+ * deadline has passed. A null deadline starts the default timeout at the front.
+ */
 export async function acquireOrderedLock(path: string, deadline: number | null = Date.now() + ACQUIRE_TIMEOUT_MS): Promise<ReleaseFn> {
   const queue = queues.get(path) ?? new Set<() => void>()
   queues.set(path, queue)
