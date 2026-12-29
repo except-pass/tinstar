@@ -65,14 +65,15 @@ export function displayed<T extends { card_key: string }>(request: T) {
 }
 
 /** A live scope on invented cards. Every Jira request ends in IsolatedSource. */
-export async function liveApi(options: { tinsnips?: object; whois?: Whois; test?: TestIdentity; titles?: Record<string, string> } = {}) {
+export async function liveApi(options: { tinsnips?: object; whois?: Whois; test?: TestIdentity; titles?: Record<string, string>; rows?: typeof fixture.cards } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'review-live-'))
   const live = new TinsnipsStore(join(root, 'live.sqlite'))
   const store = new TinsnipsStore(join(root, 'isolated.sqlite'))
-  const packets = structuredClone(fixture.cards.map(row => row.packet))
+  const rows = options.rows ?? fixture.cards
+  const packets = structuredClone(rows.map(row => row.packet))
   for (const packet of packets) packet.card_title = options.titles?.[packet.card_key] ?? packet.card_title
   const cards = new IsolatedSource(join(root, 'live'), live, packets)
-  for (const row of fixture.cards) if (row.verdict) {
+  for (const row of rows) if (row.verdict) {
     const pkt = packets.find(p => p.card_key === row.packet.card_key) ?? row.packet
     seedPlacedResult(live, pkt, row.verdict)
   }

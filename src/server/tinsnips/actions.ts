@@ -271,10 +271,17 @@ export class Actions {
       for (const item of entry.answer.items) {
         if (item.result !== 'uncertain') continue
         const write = entry.writes[item.card_key]
+        // A restart can leave the page receipt waiting before Jira dispatch was recorded.
+        if (entry.answer.kind === 'approve' && scope.target && (!write ||
+          !await scope.target.writeDispatched(writeAs(scope.test, login).actor, write.operation_id))) {
+          item.result = 'failed'
+          item.reason = 'Not saved. The change was not sent. Review the card again.'
+          continue
+        }
         if (write) await this.move(scope, entry, item, write, async () => {
           // A lost response may be reconciled, but a GET must never dispatch a new transition.
           throw new Conflict('The change was not sent. Review the card again.')
-        }, req)
+        }, req, true)
       }
       this.save(scope, entry)
     }
@@ -339,18 +346,6 @@ export class Actions {
     const answer = entry.answer
     scope.store.saveOperation(answer.operation_id, entry)
     if (answer.kind !== 'selection') scope.invalidate(changed ?? (answer.review ? [answer.review.review_run.card_key] : answer.items.map(item => item.card_key)))
-  }
-
-  private readonly turns = new Map<Scope, Promise<unknown>>()
-
-  /**
-   * One move at a time. The board's write lock gives up after five seconds and a move takes longer,
-   * so a second acceptance would lose cards to it. It waits here instead, card by card.
-   */
-  private inTurn<T>(scope: Scope, run: () => Promise<T>): Promise<T> {
-    const next = (this.turns.get(scope) ?? Promise.resolve()).then(run)
-    this.turns.set(scope, next.catch(() => {}))
-    return next
   }
 
   private activeIntakeRecord(scope: Scope, packet: ReviewPacket) {
@@ -936,7 +931,7 @@ export class Actions {
     return tinsnipsOperationAnswerSchema.parse(answer)
   }
 
-  private async move(scope: Scope, entry: RecordEntry, item: Item, write: JiraTransition, check: () => Promise<void>, req: IncomingMessage) {
+  private async move(scope: Scope, entry: RecordEntry, item: Item, write: JiraTransition, check: () => Promise<void>, req: IncomingMessage, readBack = false) {
     if (!scope.target) throw new Refused('No transition target is configured.')
     entry.writes[item.card_key] = write
     item.receipt = write.operation_id
@@ -955,7 +950,7 @@ export class Actions {
     const test = scope.test && loadTinsnipsConfigSync(this.root).testIdentity
     const { actor, options } = writeAs(scope.test && { name: scope.test.name, cards: test?.cards ?? [] }, entry.login)
     try {
-      const result = returned ? { outcome: 'saved', message: reasonMissing } : await this.inTurn(scope, async () => scope.target!.transition(write, actor, async current => {
+      const result = returned ? { outcome: 'saved', message: reasonMissing } : await scope.target.transition(write, actor, async current => {
         try {
           if (current.key !== item.card_key || current.status !== 'Ready for Review') {
             this.logRefusal('jira_status_changed', item.card_key)
@@ -963,7 +958,7 @@ export class Actions {
           }
           await check()
         } catch (error) { stale = refusal(error); throw error }
-      }, false, undefined, undefined, { ...options, beforeAudit }))
+      }, false, undefined, undefined, { ...options, beforeAudit })
       if (result.outcome === 'saved') {
         if (!returned) scope.store.removePlacement(item.card_key)
         item.read_back_at = now()
@@ -971,7 +966,7 @@ export class Actions {
         if (write.verb === 'Reject Review' && 'message' in result && result.message) {
           item.reason = reasonMissing
           if ('code' in result && result.code === 'confirmed') return
-          if ((await this.inTurn(scope, () => scope.target!.repairTransitionAudit(write, actor, beforeAudit))).outcome !== 'saved') return
+          if ((await scope.target.repairTransitionAudit(write, actor, beforeAudit)).outcome !== 'saved') return
         }
         item.result = write.verb === 'Reject Review' ? 'skipped' : 'accepted'
         item.reason = typeof item.approval_text === 'string' ? item.approval_text : write.reason ?? null
@@ -979,6 +974,8 @@ export class Actions {
           ? `${item.card_key} moved to Queued in Jira with your reason. If this was a mistake, move it back to Ready for Review in Jira.`
           : `${item.card_key} moved to ${item.destination ?? 'the next status'} in Jira. If this was a mistake, move it back to Ready for Review in Jira.`
       } else if (result.outcome === 'not-saved') {
+        // A timeout during reconciliation says nothing about the original dispatch.
+        if (readBack && 'busy' in result) return
         // A skipped approval leaves the card alone. A refused return is a failure: the owner asked for it.
         if (stale && !isUnreadReason(stale) && write.verb === 'Reject Review') {
           entry.answer.recorded_at = now()
@@ -986,7 +983,9 @@ export class Actions {
           scope.onChangedRefusal?.([item.card_key])
         }
         item.result = stale && write.verb !== 'Reject Review' ? 'skipped' : 'failed'
-        item.reason = stale ?? (scope.test && 'message' in result && result.message || 'The review workflow refused this change.')
+        item.reason = stale ?? ('busy' in result && write.verb !== 'Reject Review'
+          ? 'Not saved. Jira was busy. The card is still in your list, please accept it again.'
+          : result.message)
       }
     } catch { /* Keep the durable uncertain receipt for read-back. */ }
   }

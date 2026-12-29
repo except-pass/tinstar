@@ -757,6 +757,23 @@ describe('accept and immediate advance', () => {
     }
   })
 
+  it('shows the unsaved reason on the next card and restores the failed card in place', async () => {
+    const { a, b, c, queue, details } = threeCards()
+    const client = new ControlledClient(queue, details)
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(b.row.title) }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Accept card' }))
+    const next = await screen.findByRole('dialog', { name: c.row.title })
+    const reason = 'Not saved. Jira was busy. The card is still in your list, please accept it again.'
+    await act(async () => client.approveCalls[0]!.resolve([receipt(b.row.id, 'failed', reason)]))
+    expect(within(next).getByText(reason)).toBeVisible()
+    fireEvent.click(within(next).getByRole('button', { name: 'Close' }))
+    const rows = screen.getAllByRole('button', { name: /Sample card [ABC]/ })
+    expect(rows.map(row => row.textContent)).toEqual([a, b, c].map(card => expect.stringContaining(card.row.title)))
+    expect(client.approveCalls).toHaveLength(1)
+  })
+
   it('drops a retried card ahead when a complete list confirms it has gone', async () => {
     const { a, b, c, queue, details } = threeCards()
     const client = new ControlledClient(queue, details)
