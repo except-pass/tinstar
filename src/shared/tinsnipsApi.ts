@@ -153,6 +153,7 @@ export const tinsnipsQueueCardSchema = z.object({
 export type TinsnipsQueueCard = z.infer<typeof tinsnipsQueueCardSchema>
 
 export const tinsnipsQueueCountsSchema = z.object({
+  waiting: nonNegInt.optional(),
   needs_input: nonNegInt,
   recommended: nonNegInt,
   gathering: nonNegInt,

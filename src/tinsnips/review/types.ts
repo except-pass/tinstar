@@ -82,6 +82,7 @@ export interface QueueAnswer {
   topicsReading?: { done: number; total: number }
   topicUnread?: { id: string; title: string }[]
   counts: {
+    waiting?: number
     needs: number
     recommended: number
     gathering: number

@@ -39,5 +39,5 @@ export function openTestCopy(config: LoadedTinsnipsConfig, root: string, fetcher
 }
 
 /** Adds the banner to the page and to every open dialog, which covers the page behind it. */
-export const testPage = (html: string) => html.replace('</head>', `<style>body::before,dialog[open]::before{content:"${TEST_BANNER}";`
+export const testPage = (html: string) => html.replace('</head>', `<meta name="tinsnips-test-copy"><style>body::before,dialog[open]::before{content:"${TEST_BANNER}";`
   + 'display:block;padding:8px;background:#ffd180;color:#101216;font-weight:700;text-align:center}</style></head>')

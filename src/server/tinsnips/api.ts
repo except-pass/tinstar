@@ -1,3 +1,4 @@
+import { waitingIds } from '../../shared/tinsnipsWaiting'
 import { clipFiles } from './clipDigest'
 import { pendingRemakes, saveSnipStep, snipProgress } from './snipProgress'
 import { finishRemake, remakeHistory } from './remakes'
@@ -455,6 +456,14 @@ export class TinsnipsApi {
           return true
         }
         const refused = query.scope === 'live' && liveOn ? await this.refuseWrite(req) : null
+        const topics = snapshot.answer.topics?.map(group => ({ ...group, cards: group.cards.map(card =>
+          ({ ...card, live_action_allowed: allowed(card.card_key) })) }))
+        const waiting = liveOn && !refused ? waitingIds(
+          cards.map(card => ({ id: card.card_key, group: card.bucket, snipState: card.snip_state, liveActionAllowed: card.live_action_allowed })),
+          (topics ?? []).map(group => ({
+            cards: group.cards.map(card => ({ id: card.card_key, liveActionAllowed: card.live_action_allowed })),
+          })),
+        ).size : 0
         return ok(res, {
           ...snapshot.answer,
           pending_remakes: pendingRemakes(store.db),
@@ -463,12 +472,12 @@ export class TinsnipsApi {
           live_actions_notice: refused ?? (liveOn ? null : isolated ? snapshot.answer.live_actions_notice : LIVE_ACTIONS_OFF_MESSAGE),
           cards,
           counts: {
+            waiting,
             recommended: cards.filter(card => !card.topic && card.bucket === 'recommended').length,
             gathering: cards.filter(card => !card.topic && card.bucket === 'gathering').length,
             needs_input: cards.filter(card => !card.topic && card.bucket === 'needs_input').length,
           },
-          topics: snapshot.answer.topics?.map(group => ({ ...group, cards: group.cards.map(card =>
-            ({ ...card, live_action_allowed: allowed(card.card_key) })) })),
+          topics,
           age_ms: snapshot.answer.age_ms ?? Math.max(0, Date.now() - Date.parse(snapshot.answer.taken_at)),
         }, { headers })
       }

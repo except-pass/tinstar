@@ -36,6 +36,7 @@ interface QueueViewProps {
   onToggleTick: (topicName: string, cardId: string) => void
   onAcceptTopic: (group: TopicGroup) => void
   acceptLocked: boolean
+  decisionsPaused?: boolean
   onMakeSnip: (card: TopicCard, topicName: string) => void
   onRetrySnip?: (card: QueueCard) => void
   onOpenCard: (card: QueueCard) => void
@@ -64,6 +65,7 @@ export function QueueView({
   onToggleTick,
   onAcceptTopic,
   acceptLocked,
+  decisionsPaused = false,
   onMakeSnip,
   onRetrySnip,
   onOpenCard,
@@ -170,7 +172,7 @@ export function QueueView({
         {failedCards.map(item => (
           <div className="flex notice warn" key={item.id}>
             <span className="grow">{item.text ?? `${item.cardId} didn’t save`}</span>
-            {item.onRetry ? <button type="button" onClick={item.onRetry}>Retry</button> : null}
+            {item.onRetry ? <button type="button" disabled={decisionsPaused} onClick={item.onRetry}>Retry</button> : null}
           </div>
         ))}
         {queueError ? (
@@ -213,7 +215,7 @@ export function QueueView({
               const tickedCount = group.cards.filter(card => ticks[card.id] !== false).length
               const canAccept = Boolean(
                 tickedCount > 0 &&
-                !acceptLocked &&
+                !decisionsPaused && !acceptLocked &&
                 (answer.sample || (answer.liveActionsEnabled && group.cards.every(card => ticks[card.id] === false || card.liveActionAllowed))),
               )
               return (
@@ -264,6 +266,7 @@ export function QueueView({
                               <button
                                 type="button"
                                 className="snip"
+                                disabled={decisionsPaused}
                                 onClick={() => onMakeSnip(card, group.name)}
                               >
                                 <ProtoIcon id="film" />
@@ -305,7 +308,7 @@ export function QueueView({
             const fallbackRetryBar = Boolean(card.snipState === 'fallback' && card.fallbackLine && onRetrySnip)
             return (
               <article key={card.id}>
-                <button type="button" className="top" disabled={busy} onClick={() => onOpenCard(card)}>
+                <button type="button" className="top" disabled={busy || (decisionsPaused && card.group === 'skipped')} onClick={() => onOpenCard(card)}>
                   <span className="tile" style={{ color: 'var(--m)' }}>
                     <ProtoIcon id={hasClip ? 'play' : 'check'} />
                   </span>
@@ -332,7 +335,7 @@ export function QueueView({
                 {fallbackRetryBar ? (
                   <div className="base retry-bar">
                     <small>{card.fallbackLine}</small>
-                    <button type="button" className="retry" onClick={() => onRetrySnip!(card)}>
+                    <button type="button" className="retry" disabled={decisionsPaused} onClick={() => onRetrySnip!(card)}>
                       Retry
                     </button>
                   </div>

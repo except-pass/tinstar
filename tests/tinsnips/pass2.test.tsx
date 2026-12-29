@@ -149,15 +149,18 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     expect(reads).toHaveBeenCalledTimes(3)
   })
 
-  it('keeps Bulk selected when accepting the last cached topic before refresh completes', () => {
+  it('keeps Bulk selected when accepting the last server-confirmed topic during refresh', async () => {
     const topic = makeTopicCard('DEMO-401', 'One', 'First line.')
     const queue = makeQueue([{ name: 'Fleet', cards: [topic] }])
     writeCachedQueue(queue)
     const client = new FaultClient(queue)
-    client.loadQueueImpl = () => new Promise(() => {})
+    client.loadQueueImpl = async () => ({ ...queue, refreshing: true })
     render(<TinSnipsApp client={client} />)
     expect(screen.getByRole('button', { name: /^Individual [1-9]/ })).toBeVisible()
-    fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }))
+    const accept = screen.getByRole('button', { name: 'Accept 1 card' })
+    expect(accept).toBeDisabled()
+    await waitFor(() => expect(accept).toBeEnabled())
+    fireEvent.click(accept)
     expect(screen.getByRole('button', { name: 'Bulk 0' })).toHaveClass('on')
   })
 
@@ -204,9 +207,11 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     client.loadQueueImpl = () => new Promise(resolve => { releaseRefresh = resolve })
 
     const first = render(<TinSnipsApp client={client} />)
-    // Usable immediately from frame 1 even before server responds.
-    expect(screen.getByRole('button', { name: 'Accept 1 card' })).toBeEnabled()
+    // Show the cached list immediately, but only decide after a server answer.
+    const accept = screen.getByRole('button', { name: 'Accept 1 card' })
+    expect(accept).toBeDisabled()
     await act(async () => { releaseRefresh(initial) })
+    expect(accept).toBeEnabled()
     expect(localStorage.getItem('tinsnips.queueCache.v1')).not.toContain('Private result')
     first.unmount()
 

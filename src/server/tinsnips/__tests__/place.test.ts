@@ -205,6 +205,43 @@ async function setupPlaceEnv(packets: ReviewPacket[], existingRoot?: string, hol
 }
 
 describe('TinSnips way in (POST /api/tinsnips/place)', () => {
+  it('keeps the waiting count on the displayed list throughout a background refresh', async () => {
+    const packet = makeInventedPacket()
+    const env = await setupPlaceEnv([packet])
+    const queue = async (wait = false) => tinsnipsQueueOkSchema.parse(
+      (await env.ownerCall('queue?scope=live' + (wait ? '&wait=1' : ''))).json,
+    ).data
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    try {
+      expect((await env.placeCall({
+        card_key: packet.card_key, read_at: '2026-12-27T10:10:00Z', place: 'bulk', topic: 'Layout',
+        line: 'The sample tile fits.', destination: 'Done',
+      })).status).toBe(200)
+      const initial = await queue(true)
+      expect(initial.counts.waiting).toBe(1)
+      const list = env.liveCards.listReviewCards.bind(env.liveCards)
+      vi.spyOn(env.liveCards, 'listReviewCards').mockImplementationOnce(async () => {
+        await held
+        return list()
+      })
+      const starting = await queue()
+      const during = await queue()
+      const again = await queue()
+      expect(during.refreshing).toBe(true)
+      expect(again.refreshing).toBe(true)
+      release()
+      const complete = await queue(true)
+      for (const answer of [starting, during, again, complete]) {
+        expect(answer.topics?.[0]?.cards.map(card => card.card_key)).toEqual([packet.card_key])
+        expect(answer.counts.waiting).toBe(initial.counts.waiting)
+      }
+    } finally {
+      release()
+      await env.close()
+    }
+  })
+
   it('adds and removes a row while an earlier card is still being read', async () => {
     const first = makeInventedPacket()
     const second = makeInventedPacket({ card_key: 'DEMO-902', packet_version: 'pkt-902', review_cycle_id: 'rc-902' })
@@ -335,7 +372,7 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
         open_text: 'The percentage label wraps onto two lines on narrow phones.',
         approval_text: null,
       })
-      expect(q.counts).toEqual({ needs_input: 1, recommended: 0, gathering: 0 })
+      expect(q.counts).toEqual({ waiting: 1, needs_input: 1, recommended: 0, gathering: 0 })
 
       // Single card endpoint shows owner_note with doubt and open_text without duplicating approval_text
       const cardRes = tinsnipsCardOkSchema.parse((await env.ownerCall('card/DEMO-901?scope=live')).json).data
@@ -377,7 +414,7 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       })
       expect(refused.status).toBe(403)
       expect(env.liveCards.writes).toEqual([])
-      expect(qAfterOff.counts).toEqual({ needs_input: 0, recommended: 0, gathering: 0 })
+      expect(qAfterOff.counts).toEqual({ waiting: 0, needs_input: 0, recommended: 0, gathering: 0 })
 
       vi.stubEnv('TINSTAR_CONFIG_HOME', env.root)
       const list = join(env.root, 'tinsnips', 'private-words.txt')
@@ -484,7 +521,7 @@ describe('TinSnips way in (POST /api/tinsnips/place)', () => {
       expect(q.topics![0]!.cards).toHaveLength(2)
       expect(q.topics![0]!.cards.every(card => card.live_action_allowed)).toBe(true)
       // Bulk topic cards are excluded from the single-card counts per tinsnipsQueueAnswerSchema
-      expect(q.counts).toEqual({ needs_input: 0, recommended: 0, gathering: 0 })
+      expect(q.counts).toEqual({ waiting: 2, needs_input: 0, recommended: 0, gathering: 0 })
 
       const selRes = tinsnipsSelectionOkSchema.parse((await env.ownerCall('selection', {
         operation_id: 'sel-topic-1',
