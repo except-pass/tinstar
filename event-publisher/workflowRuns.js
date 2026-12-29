@@ -9,6 +9,10 @@ const conclusionPattern = /^[a-z_]+$/
 const pageSize = 100
 const pagesPerTick = 2
 const attemptsPerTick = 8
+// Retain at most 10,000 completions per workflow, even during a growing backlog.
+const cachedPages = 100
+const hour = 60 * 60_000
+const rerunWindow = 31 * 24 * hour
 export const workflowInterval = 60
 export const workflowScanSource = {
   source_id: 'github:workflow-completion', provider: 'github', type: 'workflow-scan',
@@ -131,13 +135,19 @@ function parseLatestBranchRun(body, repository, path, branch) {
     const candidate = { ...ref, conclusion: run.conclusion, headSha: run.head_sha }
     if (!latest || compareRuns(candidate, latest) > 0) latest = candidate
   }
-  return { latest, count: body.workflow_runs.length, total: body.total_count }
+  return {
+    latest, total: body.total_count, ids: body.workflow_runs.map(run => run.id),
+    newestCreated: Math.max(...body.workflow_runs.map(run => Date.parse(run.created_at))),
+  }
 }
 
 async function observeLatestOnBranch({ workflow, deployment, reader, journal, startedAt, now, signal }) {
   const { repository, path, latestOnBranch } = workflow
   const filename = path.split('/').at(-1)
   const route = `repos/${repository}/actions/workflows/${filename}/runs?branch=${encodeURIComponent(latestOnBranch)}&status=success&per_page=${pageSize}`
+  const start = Date.parse(startedAt)
+  const full = !deployment.nextFull || start >= deployment.nextFull
+  let firstIds
   let latest = null
   let reason = null
   try {
@@ -147,10 +157,16 @@ async function observeLatestOnBranch({ workflow, deployment, reader, journal, st
       const response = await reader.sample(`${route}&page=${page}`, deployment.cache[page - 1],
         body => parseLatestBranchRun(body, repository, path, latestOnBranch), signal)
       deployment.cache[page - 1] = response
-      const { latest: candidate, count, total } = response.value
+      const { latest: candidate, ids, total, newestCreated } = response.value
+      if (page === 1) firstIds = new Set(ids)
       if (candidate && (!latest || compareRuns(candidate, latest) > 0)) latest = candidate
-      if (count < pageSize || page * pageSize >= total) {
+      if (ids.length < pageSize || page * pageSize >= total || (full && newestCreated < start - rerunWindow)) {
         deployment.cache.length = page
+        break
+      }
+      // A full page of unfamiliar runs may hide more new completions on the next page.
+      if (!full && ids.some(id => deployment.firstIds.has(id))) {
+        if (deployment.latest && (!latest || compareRuns(deployment.latest, latest) > 0)) latest = deployment.latest
         break
       }
     }
@@ -192,7 +208,7 @@ async function observeLatestOnBranch({ workflow, deployment, reader, journal, st
       confidence_basis: 'latest successful GitHub Actions workflow run on the configured branch',
     },
   }] : []
-  return retryJournalBusy(() => recordStatePoll(journal, deployment.source, {
+  const accepted = await retryJournalBusy(() => recordStatePoll(journal, deployment.source, {
     startedAt,
     observedAt: now().toISOString(),
     maxAgeMs: 3 * workflowInterval * 1000,
@@ -201,6 +217,12 @@ async function observeLatestOnBranch({ workflow, deployment, reader, journal, st
     partial: reason !== null,
     emptyHealthy: true,
   }), { signal, tracker: journal?.busyTracker })
+  if (accepted && !signal?.aborted) {
+    deployment.firstIds = firstIds
+    deployment.latest = latest
+    if (full) deployment.nextFull = start + hour - (deployment.nextFull ? 0 : deployment.offset)
+  }
+  return accepted
 }
 
 export function workflowRunObserver(workflows, reader, { now = () => new Date(), activeWaits } = {}) {
@@ -211,8 +233,9 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
       source: workflowDeploymentSource(workflow),
       topic: workflowDeploymentTopic(workflow),
       cache: [],
+      offset: (configured.size % 60) * 60_000,
     } : null
-    configured.set(source.source_id, { ...workflow, source, deployment })
+    configured.set(source.source_id, { ...workflow, source, deployment, pages: [] })
   }
 
   return async (journal, signal, ready) => {
@@ -267,7 +290,7 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
       activeReason = 'Jira workflow wait census unavailable'
     }
 
-    const observeRuns = async ({ repository, path, source }) => {
+    const observeRuns = async ({ repository, path, source, pages }) => {
       const sourceId = source.source_id
       const scan = await retryBusy(() => journal.workflowScan(sourceId, startedAt))
       const watermark = await retryBusy(() => journal.providerWatermark(sourceId))
@@ -285,10 +308,11 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
       let reason = activeReason
       const filename = path.split('/').at(-1)
       for (let count = 0; count < pagesPerTick; count++, page++) {
+        const previous = pages[page - 1]
         let runs
         try {
           const response = await reader.sample(
-            `${endpoint(repository)}/workflows/${filename}/runs?per_page=${pageSize}&page=${page}`, undefined, body => {
+            `${endpoint(repository)}/workflows/${filename}/runs?per_page=${pageSize}&page=${page}`, previous, body => {
               if (!Array.isArray(body?.workflow_runs) || body.workflow_runs.length > pageSize) {
                 throw new GitHubReadError('unreadable workflow run page')
               }
@@ -298,6 +322,7 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
                 return { ref, sample: completion(run, ref, repository) }
               })
             }, signal)
+          if (page <= cachedPages) pages[page - 1] = response
           runs = response.value
         } catch (error) {
           noteReadFailure(error)
@@ -312,7 +337,14 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
           }
         }
         if (runs.length < pageSize) {
+          pages.length = Math.min(page, cachedPages)
           caughtUp = true
+          break
+        }
+        // A small insertion shifts the following pages. Resume there next tick.
+        const priorHead = previous?.value[0]?.ref.id
+        if (page === 1 && priorHead && runs.slice(1).some(run => run.ref.id === priorHead)) {
+          page++
           break
         }
       }

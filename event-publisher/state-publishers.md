@@ -279,8 +279,10 @@ fresh for three minutes. The workflow relay forwards every report so a queued
 recovery cannot hide an earlier failure. Scan frames carry the source ID
 `github:workflow-completion` and omit provider evidence.
 
-With `latestOnBranch`, a separate scan reads all returned pages of successful
-runs on that branch. Each poll reaffirms the completed success with the latest
+With `latestOnBranch`, a separate scan reads the first page of successful
+runs on that branch and continues until it finds a known run or reaches the end.
+At startup and hourly it checks for reruns through the first page entirely
+older than 31 days by creation time. Each poll reaffirms the completed success with the latest
 update time, including reruns of older runs. The branch topic first appears
 once the publisher observes a success.
 Failed, cancelled, skipped and timed-out runs never advance the revision.
