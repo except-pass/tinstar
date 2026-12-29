@@ -21,6 +21,8 @@ export function tinsnipsStorePath(root = getConfigRoot()): string {
   return join(root, 'tinsnips', 'tinsnips.sqlite')
 }
 
+export const UNSENT_APPROVAL = 'Not saved. The change was not sent. Review the card again.'
+
 const DAY_MS = 24 * 60 * 60 * 1000
 
 export type IntakeJobState = 'queued' | 'running' | 'retry_wait' | 'completed' | 'follow_up' | 'superseded'
@@ -1592,6 +1594,11 @@ export class TinsnipsStore {
       if (request?.state === 'open') block(request)
       for (const item of answer.items) {
         if (item.result !== 'uncertain' || entry.writes[item.card_key]) continue
+        if (answer.kind === 'approve') {
+          item.result = 'failed'
+          item.reason = UNSENT_APPROVAL
+          continue
+        }
         item.result = 'skipped'
         if (request) item.receipt = message
         item.reason = request?.result?.blocker ?? (request?.state === 'answered' ? 'Evidence received.' : 'The change was never sent.')

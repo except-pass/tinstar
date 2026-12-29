@@ -614,7 +614,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
     render(<TinSnipsApp client={client} />)
 
     // Retry on DEMO-757: settled by followOperation receipt -> clears & counts without resending selection
-    const notice757 = await screen.findByText('DEMO-757')
+    const notice757 = await screen.findByText('DEMO-757', { selector: '.pending-fail .card-key' })
     fireEvent.click(within(notice757.closest('.pending-fail') as HTMLElement).getByRole('button', { name: 'Try again' }))
     await waitFor(() => expect(screen.queryByText('DEMO-757')).toBeNull())
     expect(client.approveCalls).toHaveLength(0)
@@ -622,7 +622,7 @@ describe('Pass 2 startup, refresh stability, and AC-06 fault handling', () => {
 
     // Retry on DEMO-758 (still open on board): sends a single-item selection with brand-new operation IDs
     expect(JSON.parse(localStorage.getItem('tinsnips.pendingDecisions')!)).toHaveLength(1)
-    const notice758 = screen.getByText('DEMO-758')
+    const notice758 = screen.getByText('DEMO-758', { selector: '.pending-fail .card-key' })
     fireEvent.click(within(notice758.closest('.pending-fail') as HTMLElement).getByRole('button', { name: 'Try again' }))
     await waitFor(() => expect(client.approveCalls).toHaveLength(1))
     const call = client.approveCalls[0]!

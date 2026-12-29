@@ -201,8 +201,10 @@ it('finalizes only unsent batch items on restart', async () => {
   await start()
   const saved = store.operation(answer.operation_id) as typeof entry
   expect(saved.answer.reconciled).toBe(false)
-  expect(saved.answer.items.map(item => item.result)).toEqual(['uncertain', 'skipped'])
-  expect(saved.answer.approval?.items[1]?.reason).toContain('never sent')
+  expect(saved.answer.items.map(item => item.result)).toEqual(['uncertain', 'failed'])
+  expect(saved.answer.approval?.items[1]).toMatchObject({
+    result: 'failed', reason: 'Not saved. The change was not sent. Review the card again.',
+  })
 })
 
 it('refuses request_changes after a comment or replacement result', async () => {

@@ -67,6 +67,8 @@ If TinSnips can’t reach the server to read the list, it shows **No connection*
 
 **Saving** means a decision is still pending, even after the last card. TinSnips keeps pending **Accept** taps in your browser if the connection drops. If you close the page, reopen it in the same browser on the same device. When online, TinSnips checks what reached the server and sends any missing Accepts. If asked, keep the page open until the decision saves.
 
+**Accept** and **Send Back** wait their turn while other cards are being saved to Jira. The message **Not saved. Jira was busy.** means the decision wasn’t sent and the card stays in your list. If you accepted a topic, only the unsaved cards need another decision. If Jira refuses a change, TinSnips shows the reason.
+
 For a failed decision, use **Try again** beside the card. If the card changed or is no longer available, use **Look again** to check the queue. For a failed clip request, use **Retry**.
 
 Use the speech-bubble **Ask** icon on a task, worker, PR, deployment target or receipt to open a blank question, or right-click a supported field or relationship for an editable draft. Review the question, then send. Questions and answers appear in **Discuss**, under **Needs you**, **Waiting** or **History**; opening an item returns to its originating context. The [Ask reference](docs/features/ask.md) covers gestures, semantic targeting, answer return, and the required owner-authenticated setup and outbound puller.

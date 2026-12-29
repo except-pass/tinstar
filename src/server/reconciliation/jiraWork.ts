@@ -15,7 +15,7 @@ import { pullUrlPattern, releasePull } from '../../shared/pullIdentity'
 import type { HierarchyRef } from '../../shared/designContext'
 import { waitLine } from '../../shared/waitingForPolicy'
 import { jiraProjectCardIdSchema } from '../../shared/workIdentity'
-import { acquireLock } from '../infra/lock'
+import { ACQUIRE_TIMEOUT_MS, acquireLock, acquireOrderedLock, LockTimeoutError } from '../infra/lock'
 import { log } from '../logger'
 import type { JiraWorkConfig } from './config'
 import { adfText, decodeProperty, isWriteRejection, JiraAttachmentPreflightError, JiraClient, JiraMappingError, jiraPropertyKey, jiraTransitionBody, JiraWriteError, jiraText, type JiraSection } from './jira'
@@ -1340,7 +1340,7 @@ export class JiraWork extends JiraClient {
     const { cursor } = retryHistory ?? await this.statusHistory(initial.id, undefined, undefined, undefined, request)
     const author = await this.serviceAccountId()
     if (staged && staged.author !== author) return withheld('Jira service account changed after the automatic Queue was prepared')
-    const unlock = await acquireLock(join(this.root, 'jira-work-writes.lock'))
+    const unlock = await acquireOrderedLock(join(this.root, 'jira-work-writes.lock'))
     try {
       const offers = await request(`issue/${id}/transitions`)
       const transitionId = offeredTransition(offers.transitions, 'Queue', 'Queued')
@@ -1830,7 +1830,7 @@ export class JiraWork extends JiraClient {
   }
 
   private async mutate<T extends (ReturnType<JiraWork['saved']> & { message?: string }) | { outcome: 'card-canceled' }, R = never>(
-    verb: string, input: WriteInput, actor: string, run: (attempt: Attempt) => Promise<T>, writePolicy?: 'handoff' | 'tend' | 'block', preflight?: () => Promise<unknown>,
+    verb: string, input: WriteInput, actor: string, run: (attempt: Attempt) => Promise<T>, writePolicy?: 'handoff' | 'tend' | 'block' | 'review', preflight?: () => Promise<unknown>,
     replaySaved?: (cardId: string, warning?: string) => Promise<R>,
   ) {
     const key = this.receiptKey(actor, input.operation_id)
@@ -1839,6 +1839,7 @@ export class JiraWork extends JiraClient {
     let sent = false
     let staged = false
     const cardId = 'card_id' in input ? input.card_id : undefined
+    const deadline = writePolicy === 'review' ? Date.now() + 60_000 : undefined
     let unlock: Awaited<ReturnType<typeof acquireLock>> | undefined
     try {
       let preflightComplete = false
@@ -1853,7 +1854,7 @@ export class JiraWork extends JiraClient {
       await mkdir(this.root, { recursive: true, mode: 0o700 })
       // Link and blocker edits share a lock so two local callers cannot create
       // conflicting primaries or overwrite an answer derived from the same read.
-      unlock = await acquireLock(join(this.root, 'jira-work-writes.lock'))
+      unlock = await acquireOrderedLock(join(this.root, 'jira-work-writes.lock'), deadline)
       const revision = this.accessRevision
       const evictionRevision = this.issueEvictionRevision
       const prior = await this.receipts.get(key)
@@ -1877,7 +1878,7 @@ export class JiraWork extends JiraClient {
       pending = dispatched
       staged = prior?.jiraWork?.staged === true
       if (preflight && !dispatched && !preflightComplete) throw new JiraWorkInputError('Jira dispatch changed during preflight. Retry the same operation.')
-      if (!prior) await this.receipts.putJiraWork(key, verb, false)
+      if (!prior) await this.receipts.putJiraWork(key, verb, false, undefined, false, undefined, undefined, undefined, deadline)
       return await run({
         marker, dispatched, staged, destination, history,
         stage: async write => {
@@ -1899,7 +1900,8 @@ export class JiraWork extends JiraClient {
           destination = to
           history = cursor
           waitChangeReason = reason
-          await this.receipts.putJiraWork(key, verb, true, undefined, staged, destination, history, reason)
+          const dispatchDeadline = writePolicy === 'review' ? Date.now() + ACQUIRE_TIMEOUT_MS : undefined
+          await this.receipts.putJiraWork(key, verb, true, undefined, staged, destination, history, reason, dispatchDeadline)
           pending = true
           sent = true
         },
@@ -1942,6 +1944,10 @@ export class JiraWork extends JiraClient {
         },
       })
     } catch (error) {
+      if (deadline && error instanceof LockTimeoutError && !pending && !staged) {
+        return { outcome: 'not-saved' as const, code: 'jira-unavailable' as const, operation_id: input.operation_id,
+          card_id: cardId, message: 'Jira was busy.', busy: true }
+      }
       const tend = writePolicy === 'tend'
       if (writePolicy === 'handoff' && sent && error instanceof JiraWriteError && error.method === 'POST' && error.status === 429) {
         await this.receipts.putJiraWork(key, verb, false)
@@ -1970,7 +1976,11 @@ export class JiraWork extends JiraClient {
         return { ...result, [jiraCreateRejected]: true }
       }
       if (rejected || error instanceof JiraCreateContradiction || auditRejected) {
-        await this.receipts.putJiraWork(key, verb, true, result, staged)
+        try {
+          await this.receipts.putJiraWork(key, verb, true, result, staged)
+        } catch (receiptError) {
+          if (writePolicy !== 'review' || !rejected) throw receiptError
+        }
       }
       return result
     } finally { await unlock?.() }
@@ -2824,7 +2834,8 @@ export class JiraWork extends JiraClient {
       ? unmonitoredEventWaitNotice
       : undefined
     const writePolicy = handoffPreflight ? 'handoff' : preferredTransition ? 'tend'
-      : options.suppressWaitChangeHook && input.verb === 'Block' ? 'block' : undefined
+      : options.suppressWaitChangeHook && input.verb === 'Block' ? 'block'
+      : options.ownerGrant === tinsnipsOwnerGrant || testCards ? 'review' : undefined
     return this.mutate('transition', input, actor, async attempt => {
       const id = this.id(input.card_id)
       const note = this.transitionAudit(input, actor)
@@ -3243,7 +3254,7 @@ export class JiraWork extends JiraClient {
     try { id = this.id(input.card_id) }
     catch (error) { return { outcome: 'not-saved' as const, code: 'invalid-work' as const, operation_id: input.operation_id, card_id: input.card_id, message: this.message(error) } }
     await mkdir(this.root, { recursive: true, mode: 0o700 })
-    const unlock = await acquireLock(join(this.root, 'jira-work-writes.lock'))
+    const unlock = await acquireOrderedLock(join(this.root, 'jira-work-writes.lock'))
     const key = this.receiptKey(actor, input.operation_id, 'answer_decision')
     const signature = digest(JSON.stringify({
       kind: 'answer_decision', card_id: input.card_id, question_id: input.question_id,
@@ -3563,7 +3574,7 @@ export class JiraWork extends JiraClient {
       }
     }
     await mkdir(this.root, { recursive: true, mode: 0o700 })
-    const unlock = await acquireLock(join(this.root, 'jira-work-writes.lock'))
+    const unlock = await acquireOrderedLock(join(this.root, 'jira-work-writes.lock'))
     const key = this.receiptKey(actor, input.operation_id, 'attach_work')
     const signature = digest(JSON.stringify({
       card_id: input.card_id,
@@ -3707,7 +3718,7 @@ export class JiraWork extends JiraClient {
     try { id = this.id(input.card_id) }
     catch (error) { return { outcome: 'not-saved' as const, code: 'invalid-work' as const, operation_id: input.operation_id, card_id: input.card_id, message: this.message(error) } }
     await mkdir(this.root, { recursive: true, mode: 0o700 })
-    const unlock = await acquireLock(join(this.root, 'jira-work-writes.lock'))
+    const unlock = await acquireOrderedLock(join(this.root, 'jira-work-writes.lock'))
     const key = this.receiptKey(actor, input.operation_id, 'return_to_mate')
     const signature = digest(JSON.stringify({ kind: 'return_to_mate', card_id: input.card_id, reason: input.reason }))
     let state: DecisionToolReceiptState | undefined

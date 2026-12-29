@@ -19,9 +19,9 @@ import {
 
 export type ReleaseFn = () => Promise<void>
 
-const ACQUIRE_TIMEOUT_MS = 5_000
+export const ACQUIRE_TIMEOUT_MS = 5_000
 const POLL_INTERVAL_MS = 50
-// Leave enough of acquireLock's five-second budget to reclaim a claimant that
+// Leave enough of acquireLock's default five-second budget to reclaim a claimant that
 // crashed immediately after publishing its recovery marker, including modest
 // forward clock skew between observations.
 const RECOVERY_CLAIM_STALE_MS = ACQUIRE_TIMEOUT_MS - 1_000
@@ -431,15 +431,55 @@ function makeRelease(
   }
 }
 
+export class LockTimeoutError extends Error {}
+
+const queues = new Map<string, Set<() => void>>()
+
+/**
+ * Only the first local writer polls the file. It gets an attempt even if its
+ * deadline has passed. A null deadline starts the default timeout at the front.
+ */
+export async function acquireOrderedLock(path: string, deadline: number | null = Date.now() + ACQUIRE_TIMEOUT_MS): Promise<ReleaseFn> {
+  const queue = queues.get(path) ?? new Set<() => void>()
+  queues.set(path, queue)
+  let enter!: () => void
+  const turn = new Promise<void>(resolve => { enter = resolve })
+  queue.add(enter)
+  const leave = () => {
+    if (!queue.delete(enter)) return
+    const next = queue.values().next().value
+    if (next) next()
+    else queues.delete(path)
+  }
+  if (queue.size > 1) {
+    const timer = deadline === null ? undefined : setTimeout(enter, Math.max(0, deadline - Date.now()))
+    await turn
+    clearTimeout(timer)
+    if (queue.values().next().value !== enter) {
+      queue.delete(enter)
+      throw new LockTimeoutError(`timed out acquiring lock at ${path}`)
+    }
+  }
+  try {
+    const release = await acquireLock(path, {}, deadline ?? undefined)
+    return async () => {
+      try { await release() } finally { leave() }
+    }
+  } catch (error) {
+    leave()
+    throw error
+  }
+}
+
 export async function acquireLock(
   path: string,
   deps: LockAcquireDependencies = {},
+  deadline = Date.now() + ACQUIRE_TIMEOUT_MS,
 ): Promise<ReleaseFn> {
   mkdirSync(dirname(path), { recursive: true })
   const dir = markerDir(path)
-  const deadline = Date.now() + ACQUIRE_TIMEOUT_MS
   let lastRecoveryError: unknown
-  while (true) {
+  do {
     if (tryCreateMarker(dir, deps)) return makeRelease(dir, deps)
     if (!isOwnerAlive(dir, deps)) {
       const stolen = stealLock(dir, deps)
@@ -448,18 +488,17 @@ export async function acquireLock(
         lastRecoveryError = stolen.claimReleaseError
       }
     }
-    if (Date.now() >= deadline) {
-      if (lastRecoveryError !== undefined) {
-        const detail = describeMarkerError(lastRecoveryError)
-        throw new Error(
-          `timed out acquiring lock at ${path}; an earlier recovery-claim cleanup also failed${detail ? `: ${detail}` : ''}`,
-          { cause: lastRecoveryError },
-        )
-      }
-      throw new Error(`timed out acquiring lock at ${path}`)
-    }
-    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))
+    if (Date.now() >= deadline) break
+    await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS))
+  } while (true)
+  if (lastRecoveryError !== undefined) {
+    const detail = describeMarkerError(lastRecoveryError)
+    throw new LockTimeoutError(
+      `timed out acquiring lock at ${path}; an earlier recovery-claim cleanup also failed${detail ? `: ${detail}` : ''}`,
+      { cause: lastRecoveryError },
+    )
   }
+  throw new LockTimeoutError(`timed out acquiring lock at ${path}`)
 }
 
 export async function tryAcquireLock(
