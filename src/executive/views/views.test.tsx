@@ -1,7 +1,8 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { executiveReportFixture as source } from '../../shared/executiveReportFixture'
 import { presets } from '../../shared/executiveViews'
+import { InitiativeCard } from '../InitiativeCard'
 import { ExecutiveRoute } from '../ExecutiveRoute'
 import { Editor } from './Editor'
 import { Summary } from './Summary'
@@ -142,4 +143,106 @@ it('prints the report identity, department and snapshot without navigation or co
   rerender(<Summary report={{ ...source, brand: undefined }} scope={scope} />)
   expect(header).toHaveTextContent('Tin Star')
   expect(header.querySelector('img')).toBeNull()
+})
+
+it('shows sources, accepts a scoped owner edit and keeps late text out of Present and print', async () => {
+  const group = source.initiatives[0]!
+  const scope = presets(source)[0]!
+  const result = (data: unknown) => Response.json({ ok: true, data })
+  const page = (pending: boolean) => result({ scope, unavailable: 0, report: { ...source, initiatives: [
+    { ...group, update: { revision: 'current', kind: 'computed', pending } },
+  ] } })
+  let finish!: (response: Response) => void
+  const late = new Promise<Response>(resolve => { finish = resolve })
+  const edit = 'Review of the samples continues.'
+  const fetcher = vi.fn().mockResolvedValueOnce(page(false)).mockResolvedValueOnce(page(true))
+    .mockReturnValueOnce(late).mockResolvedValueOnce(result({ sentence: edit, supportingIds: group.supportingIds,
+      update: { revision: 'current', kind: 'owner' } }))
+  vi.stubGlobal('fetch', fetcher)
+  render(<ExecutiveRoute/>)
+  fireEvent.click(await screen.findByText('Refresh report'))
+  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3))
+  fireEvent.click(screen.getByRole('button', { name: 'Sources and edit for Orchard' }))
+  const dialog = screen.getByRole('dialog')
+  expect(within(dialog).getAllByRole('link')).toHaveLength(group.supportingIds.length)
+  fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: edit } })
+  fireEvent.click(within(dialog).getByText('Save update'))
+  expect(await screen.findByText(edit, { selector: '.ex-hero p' })).toBeVisible()
+  expect(JSON.parse(fetcher.mock.calls[3]![1].body)).toEqual({
+    action: 'sentence', groupId: group.id, scope, revision: 'current', text: edit,
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Present' }))
+  finish(result({ sentence: 'Too late.', supportingIds: [] }))
+  await late
+  fireEvent(window, new Event('beforeprint'))
+  const paper = document.querySelector<HTMLElement>('.ev-paper')!
+  expect(within(paper).getByText(edit)).toBeInTheDocument()
+  expect(document.querySelector('.ex-sources')).toBeNull()
+  expect(screen.queryByText('Too late.')).toBeNull()
+  fireEvent(window, new Event('afterprint'))
+})
+
+it('keeps stale sources readable without offering edits', async () => {
+  const group = source.initiatives[0]!
+  const report = { ...source, stale: true, initiatives: [{ ...group, update: { revision: 'old', kind: 'computed' } }] }
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ ok: true, data: { report } })))
+  render(<ExecutiveRoute/>)
+  fireEvent.click(await screen.findByRole('button', { name: 'Sources for Orchard' }))
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getAllByRole('link')).toHaveLength(group.supportingIds.length)
+  expect(dialog.queryByRole('textbox')).toBeNull()
+})
+
+it.each([200, 404, 503, 403])('handles a pending sentence response with status %i', async status => {
+  const group = source.initiatives[0]!
+  const update = { revision: 'current', kind: 'computed', pending: true }
+  const report = { ...source, initiatives: [{ ...group, update }] }
+  const reply = (data: unknown) => Response.json({ ok: true, data })
+  let draft!: (value: Response) => void
+  let save!: (value: Response) => void
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(reply({ report }))
+    .mockReturnValueOnce(new Promise<Response>(resolve => { draft = resolve }))
+    .mockReturnValueOnce(new Promise<Response>(resolve => { save = resolve })))
+  render(<ExecutiveRoute/>)
+  const present = await screen.findByRole('button', { name: 'Present' })
+  if (status === 200) {
+    fireEvent.click(screen.getByRole('button', { name: 'Sources and edit for Orchard' }))
+    const sentence = 'Samples are ready.'
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: sentence } })
+    fireEvent.click(screen.getByText('Save update'))
+    draft(reply({ sentence: 'Draft arrived.', update: { revision: 'current', kind: 'draft' } }))
+    expect(await screen.findByText('Draft arrived.', { selector: '.ex-hero p' })).toBeInTheDocument()
+    save(reply({ sentence, update: { revision: 'current', kind: 'owner' } }))
+    expect(await screen.findByText(sentence, { selector: '.ex-hero p' })).toBeVisible()
+    return
+  }
+  fireEvent.click(present)
+  await act(async () => draft(Response.json({ ok: false, error: { message: 'Unavailable' } }, { status })))
+  if (status === 403) expect(screen.getByText(/Access to this report/)).toBeVisible()
+  else {
+    expect(screen.getByText('Exit presentation')).toBeVisible()
+    expect(screen.getByText(group.sentence, { selector: '.ex-hero p' })).toBeVisible()
+  }
+})
+
+it('updates an open sentence and its sources together while retaining owner typing', () => {
+  const group = source.initiatives[0]!
+  const task = group.epics[0]!.tasks[1]!
+  const card = (sentence: string, supportingIds: string[]) => <InitiativeCard showSources onSentence={vi.fn()}
+    scope={presets(source)[0]!} group={{ ...group, sentence, supportingIds, update: { revision: 'same', kind: 'draft' } }}/>
+  const { rerender } = render(card(group.sentence, group.supportingIds))
+  fireEvent.click(screen.getByRole('button', { name: 'Sources and edit for Orchard' }))
+  const panel = within(screen.getByRole('dialog'))
+  const input = panel.getByRole('textbox')
+  const draft = 'One task is in the Review stage.'
+  rerender(card(draft, [task.id]))
+  expect(input).toHaveValue(draft)
+  expect(panel.getByRole('link')).toHaveTextContent(task.key)
+  expect(panel.getByText('Save update')).toBeDisabled()
+  fireEvent.change(input, { target: { value: 'Samples are ready.' } })
+  rerender(card(group.sentence, group.supportingIds))
+  expect(input).toHaveValue('Samples are ready.')
+  expect(panel.getByText(group.sentence)).toBeVisible()
+  expect(panel.getAllByRole('link')).toHaveLength(group.supportingIds.length)
+  expect(panel.getByText('Save update')).toBeEnabled()
 })

@@ -1,8 +1,8 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { executiveReportFixture as fixture } from '../../../shared/executiveReportFixture'
 import { presets, type ViewScope } from '../../../shared/executiveViews'
 import { handleExecutiveViews } from '../views'
@@ -17,10 +17,11 @@ let url: string
 const server = createServer((req, res) => {
   void handleExecutiveViews({
     authorizePulls: async () => req.headers['tailscale-user-login'] !== 'revoked',
-    jiraWork: { executiveReport: async () => source },
+    jiraWork: { reportAccessDenied: false, executiveReport: async () => source },
   }, req, res, root)
 })
 beforeEach(async () => {
+  vi.stubEnv('TINSTAR_EXECUTIVE_DRAFT_COMMAND', '')
   source = structuredClone(fixture)
   root = mkdtempSync(join(tmpdir(), 'view-test-'))
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -28,6 +29,7 @@ beforeEach(async () => {
   if (address && typeof address === 'object') url = 'http://127.0.0.1:' + address.port + '/api/executive-views'
 })
 afterEach(async () => {
+  vi.unstubAllEnvs()
   await new Promise<void>(resolve => server.close(() => resolve()))
   rmSync(root, { recursive: true, force: true })
 })
@@ -132,4 +134,149 @@ it('exposes only catalog fields while editing and no task identifiers below task
     expect(group.epicCount).toBe(1)
     expect(group.metrics.days.map((day: { count: number }) => day.count)).toEqual(first.metrics.days.map(day => day.taskIds.length))
   }
+})
+
+const whole = { ...selection, groups: [{ id: orchard!.id, epics: 'all' as const }] }
+const narrow = { ...selection, groups: [selection.groups[1]!] }
+async function show(scope: ViewScope, refresh = false, present = false, login = 'owner') {
+  const result = await send({ action: 'project', scope, refresh, present }, login)
+  expect(result.status).toBe(200)
+  return result.data.report.initiatives[0]
+}
+function sentence(scope: ViewScope, revision: string, text?: string) {
+  return send({ action: 'sentence', scope, groupId: orchard!.id, revision, text })
+}
+
+function fake(change = '') {
+  const path = join(root, 'writer')
+  writeFileSync(path, `#!${process.execPath}
+const fs = require('node:fs')
+const input = JSON.parse(fs.readFileSync(0, 'utf8'))
+fs.appendFileSync(__dirname + '/calls', JSON.stringify(input) + '\\n')
+const answer = input.facts.find(f => f.sentence.includes('{review}'))
+${change}
+console.log(JSON.stringify(answer))
+`, { mode: 0o700 })
+  vi.stubEnv('TINSTAR_EXECUTIVE_DRAFT_COMMAND', path)
+}
+function calls() {
+  return readFileSync(join(root, 'calls'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+}
+
+it('drafts once per revision across opening, applying and refreshing, and isolates edits', async () => {
+  const initial = await show(whole, true)
+  expect(initial.sentence).toBe(orchard!.sentence)
+  expect(initial.metrics).toEqual(orchard!.metrics)
+  expect(readdirSync(root)).toEqual([])
+  const view = (await save(whole)).data
+  fake()
+  const [first] = await Promise.all([show(whole), show(whole)])
+  expect(first.sentence).toBe(initial.sentence)
+  const draft = (await sentence(whole, first.update.revision)).data
+  expect(draft.sentence).toBe('6 tasks are in the Review stage.')
+  expect(draft.supportingIds).toHaveLength(6)
+  expect((await show(whole)).sentence).toBe(draft.sentence)
+  expect((await show(whole, true)).sentence).toBe(draft.sentence)
+  expect(calls()).toHaveLength(1)
+  const edit = 'The collection is under review.'
+  expect((await sentence(whole, first.update.revision, edit)).data.sentence).toBe(edit)
+  expect((await show(whole, false, true))).toMatchObject({ sentence: edit, supportingIds: [] })
+  expect((await show(whole, false, true)).update).toBeUndefined()
+  source.registryRevision = 'new-map'
+  source.initiatives[1]!.name = 'New pottery'
+  expect((await show(whole)).sentence).toBe(edit)
+  vi.stubEnv('TINSTAR_EXECUTIVE_DRAFT_COMMAND', '')
+  expect((await show(whole, false, false, 'different')).sentence).toBe(initial.sentence)
+  vi.stubEnv('TINSTAR_EXECUTIVE_DRAFT_COMMAND', join(root, 'writer'))
+  const partial = await show(narrow)
+  expect(partial.update.kind).toBe('computed')
+  expect((await sentence(narrow, partial.update.revision)).data.sentence).toBe('3 tasks are in the Review stage.')
+  expect(calls()).toHaveLength(2)
+  source.initiatives[0]!.epics[0]!.tasks[1]!.title = 'Revised specimen'
+  expect((await sentence(whole, first.update.revision, edit)).status).toBe(409)
+  const changed = (await send({ action: 'open', id: view.id, present: false, refresh: false })).data.report.initiatives[0]
+  expect(changed.update.pending).toBe(true)
+  await sentence(whole, changed.update.revision)
+  expect((await open(view.id)).data.report.initiatives[0].sentence).toBe(draft.sentence)
+  expect(calls()).toHaveLength(3)
+})
+
+it('cites only contributing epics and expires edits on same-bucket and same-week changes', async () => {
+  const scope = { ...whole, depth: 'epic' as const }
+  const first = await show(scope)
+  const epic = source.initiatives[0]!.epics[0]!
+  expect(first.supportingIds).toEqual([epic.id])
+  const edit = 'Samples are pending review.'
+  await sentence(scope, first.update.revision, edit)
+  epic.tasks[1]!.status = 'Verify in Prod'
+  const second = await show(scope)
+  expect(second.update.kind).toBe('computed')
+  await sentence(scope, second.update.revision, edit)
+  epic.tasks[0]!.resolvedAt = '2031-03-09T04:00:00Z'
+  expect((await show(scope)).update.kind).toBe('computed')
+})
+
+it.each([
+  "answer.sentence = 'Coverage is 92%.'",
+  "answer.sentence = 'Twenty tasks are done.'",
+  "answer.sentence = 'Release was approved.'",
+  "answer.sentence = 'Certification is complete.'",
+  "answer.sentence = 'Ready next Friday.'",
+  "answer.sentence = '{review} tasks are in review.'",
+  "answer.sentence = answer.sentence.slice(0, -1) + ', and ' + input.facts[0].sentence.replace('The', 'the'); answer.ids.push(...input.facts[0].ids)",
+  "answer.ids.push('hidden')",
+  'answer.ids.pop()',
+  "answer.sentence += ' More to come.'",
+])('retains the computed sentence for unsupported output %s', async change => {
+  fake(change)
+  const group = await show(narrow, true)
+  expect((await sentence(narrow, group.update.revision)).data.sentence).toBe(group.sentence)
+  await show(narrow, true)
+  await sentence(narrow, group.update.revision)
+  expect(calls()).toHaveLength(1)
+})
+
+it('describes paused and queued tasks by report stage', async () => {
+  fake()
+  const group = await show(narrow)
+  await sentence(narrow, group.update.revision)
+  expect(calls()[0].facts.map((fact: { sentence: string }) => fact.sentence)).toEqual(expect.arrayContaining([
+    '{inProgress} tasks are in the In Progress stage.',
+    '{notStarted} tasks are in the Not Started stage.',
+  ]))
+})
+
+it('restricts command inputs and saved answers to the selected depth and membership', async () => {
+  const hidden = 'Indigo juniper specimen'
+  source.initiatives[0]!.epics[1]!.tasks[0]!.title = hidden
+  const task = source.initiatives[0]!.epics[0]!.tasks[0]!
+  task.title = 'Personal leave'
+  fake()
+  for (const depth of ['task', 'epic', 'initiative'] as const) for (const trend of [true, false]) {
+    const scope = { ...narrow, depth, trend }
+    const group = await show(scope, true)
+    const result = await sentence(scope, group.update.revision)
+    const input = calls().at(-1)
+    expect(Object.keys(input).sort()).toEqual(['facts', 'values'])
+    const evidence = JSON.stringify(input)
+    expect(evidence).not.toContain(task.title)
+    expect(evidence).not.toContain(task.owner)
+    expect(evidence.includes(task.id)).toBe(depth === 'task')
+    expect(result.data.update.kind).toBe('draft')
+    expect(JSON.stringify([group, result, await show(scope, false, true), evidence])).not.toContain(hidden)
+  }
+  const directory = join(root, 'executive-sentences')
+  for (const file of readdirSync(directory)) expect(readFileSync(join(directory, file), 'utf8')).not.toContain(hidden)
+})
+
+it('drops a late draft after the evidence changes', async () => {
+  fake('setTimeout(() => {}, 250)')
+  const group = await show(narrow, true)
+  const waiting = sentence(narrow, group.update.revision)
+  await vi.waitFor(() => expect(calls()).toHaveLength(1))
+  const task = source.initiatives[0]!.epics[0]!.tasks[1]!
+  task.status = 'Verify in Prod'
+  expect((await waiting).status).toBe(409)
+  task.status = 'Ready for Review'
+  expect((await show(narrow)).update.kind).toBe('computed')
 })

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import type { ReportInitiative } from '../shared/executiveReport'
 import { apiFetch } from '../apiClient'
 import { presets, type ViewCatalog, type ViewResult } from '../shared/executiveViews'
 import { ExecutivePage } from './ExecutivePage'
@@ -12,7 +13,7 @@ interface Page extends ViewResult { selection: Selection }
 function page(result: ViewResult, previous?: Selection): Page {
   const selection = result.view ? { scope: result.view, saved: result.view }
     : result.scope ? { scope: result.scope } : previous ?? { scope: presets(result.report)[0]! }
-  return { ...result, selection }
+  return { ...result, selection: { ...selection } }
 }
 
 export function ExecutiveRoute() {
@@ -53,6 +54,31 @@ export function ExecutiveRoute() {
     void read()
     return () => controller.abort()
   }, [readMode, active, projected])
+
+  async function updateSentence(group: ReportInitiative, text?: string) {
+    if (!projected || !group.update || presenting) return
+    try {
+      const result = await request<Pick<ReportInitiative, 'sentence' | 'supportingIds' | 'update'>>({
+        action: 'sentence', scope: projected.selection.scope, groupId: group.id, revision: group.update.revision, text,
+      })
+      setActive(previous => {
+        if (!previous || !('report' in previous) || previous.selection !== projected.selection) return previous
+        const initiatives = previous.report.initiatives.map(item =>
+          (text ? item.id === group.id && item.update?.revision === group.update?.revision : item === group)
+            ? { ...item, ...result } : item)
+        return { ...previous, report: { ...previous.report, initiatives } }
+      })
+    } catch (error) {
+      if (error instanceof ViewError && [401, 403].includes(error.status)) unavailable(error.message)
+      if (text) throw error
+    }
+  }
+
+  useEffect(() => {
+    if (!presenting) for (const group of projected?.report.initiatives ?? []) {
+      if (group.update?.pending) void updateSentence(group)
+    }
+  }, [projected?.selection, presenting])
 
   async function inventory() {
     try { setError(''); setCatalog(await request<ViewCatalog>({ action: 'catalog' })) }
@@ -104,6 +130,7 @@ export function ExecutiveRoute() {
 
   const { report, selection, unavailable: missing } = projected
   return <ExecutivePage report={error ? { ...report, warnings: [...report.warnings, error] } : report} scope={selection.scope} catalog={catalog}
+    onSentence={presenting || report.stale || loading ? undefined : updateSentence}
     presenting={presenting} onPrint={report.initiatives.length ? () => window.print() : undefined}
     controls={<ViewControls refreshing={loading} report={report} selection={selection} unavailable={missing} onUnavailable={unavailable}
       onScope={(report, _scope, selection, unavailable) => setActive({ report, selection, unavailable })}

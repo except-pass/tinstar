@@ -15,7 +15,10 @@ export function projectView(source: ExecutiveReport, scope: ViewScope, presentin
     if (!group || !included.length) return []
     const result = reportInitiative(group, included, asOf)
     if (scope.depth !== 'task') {
-      return [{ ...result, supportingIds: [], metrics: summaryMetrics(result.metrics), epicCount: included.length,
+      const tasks = new Set(result.supportingIds)
+      const supportingIds = scope.depth === 'initiative' ? [id]
+        : included.filter(epic => epic.tasks.some(task => tasks.has(task.id))).map(epic => epic.id)
+      return [{ ...result, supportingIds, metrics: summaryMetrics(result.metrics), epicCount: included.length,
         epics: scope.depth === 'initiative' ? [] : included.map(epic => ({
           ...epic, metrics: summaryMetrics(epic.metrics), tasks: [],
         })) }]

@@ -65,6 +65,7 @@ export interface ReportInitiative extends InitiativeInfo {
   metrics: ReportMetrics
   sentence: string
   supportingIds: string[]
+  update?: { revision: string; kind: 'computed' | 'draft' | 'owner'; pending?: boolean }
 }
 
 export interface Ungrouped {

@@ -93,6 +93,7 @@ export function ViewControls({ report, selection, unavailable, refreshing, onSco
     // Freeze the exact projection on screen, even if the source has refreshed since Apply.
     const copy = structuredClone(report)
     delete copy.ungrouped
+    for (const group of copy.initiatives) { delete group.update; group.supportingIds = [] }
     setFrozen(copy)
     setNotice('')
     onScope(copy, current.scope, current, 0)

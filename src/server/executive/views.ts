@@ -11,6 +11,7 @@ import { fail, ok } from '../api/envelope'
 import { readBody } from '../api/readBody'
 import { currentOriginAllowlist } from '../api/originAllowlist'
 import { resolveCorsHeaders } from '../api/cors'
+import { ownerText, sentenceFor } from './sentences'
 import { projectView } from './projectView'
 
 const key = z.string().min(1)
@@ -26,6 +27,7 @@ const scope = z.object({
 })
 const version = z.object({ id: z.string().uuid(), revision: z.number().int().positive() })
 const command = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('sentence'), scope, groupId: key, revision: key, text: ownerText.optional() }),
   z.object({ action: z.literal('editor') }),
   z.object({ action: z.literal('catalog') }),
   z.object({ action: z.literal('preset'), name: z.enum(presetNames), present: z.boolean(), refresh: z.boolean() }),
@@ -45,7 +47,7 @@ async function readViews(path: string): Promise<SavedView[]> {
 
 interface Sources {
   authorizePulls?: (req: IncomingMessage) => Promise<boolean>
-  jiraWork?: { executiveReport(refresh: boolean): Promise<ExecutiveReport> }
+  jiraWork?: { readonly reportAccessDenied: boolean; executiveReport(refresh: boolean): Promise<ExecutiveReport> }
 }
 
 export async function handleExecutiveViews(sources: Sources, req: IncomingMessage, res: ServerResponse, root = getConfigRoot()) {
@@ -67,9 +69,12 @@ export async function handleExecutiveViews(sources: Sources, req: IncomingMessag
   catch { return fail(res, 'INVALID_PARAMS', 'Enter a name and select at least one initiative or epic.', opts) }
 
   if (!sources.jiraWork) return fail(res, 'CONFIG_UNAVAILABLE', 'Work project unavailable.', opts)
+  const reportFailure = () => input.action === 'sentence' && sources.jiraWork?.reportAccessDenied
+    ? fail(res, 'FORBIDDEN', 'Access changed.', opts)
+    : fail(res, 'BACKEND_UNAVAILABLE', 'No verified report available.', opts)
   let source: ExecutiveReport
   try { source = await sources.jiraWork.executiveReport('refresh' in input && input.refresh) }
-  catch { return fail(res, 'BACKEND_UNAVAILABLE', 'No verified report available.', opts) }
+  catch { return reportFailure() }
 
   // A fixed filename per owner and workspace keeps logins and site IDs out of paths.
   const partition = createHash('sha256').update(JSON.stringify([source.siteId, source.projectId, login])).digest('hex')
@@ -83,15 +88,49 @@ export async function handleExecutiveViews(sources: Sources, req: IncomingMessag
       }))
       return ok(res, input.action === 'editor' ? { catalog, views: await readViews(path) } : catalog, opts)
     }
-    if (input.action === 'preset') {
-      const selected = presets(source).find(view => view.name === input.name)!
-      return ok(res, { ...projectView(source, selected, input.present), scope: selected }, opts)
-    }
-    if (input.action === 'open' || input.action === 'project') {
-      const view = input.action === 'open' ? (await readViews(path)).find(item => item.id === input.id) : input.scope
+    if (input.action === 'preset' || input.action === 'open' || input.action === 'project' || input.action === 'sentence') {
+      const view = input.action === 'open' ? (await readViews(path)).find(item => item.id === input.id)
+        : input.action === 'preset' ? presets(source).find(view => view.name === input.name) : input.scope
       if (!view) return missing()
-      const result = projectView(source, view, input.present)
-      if (!result.report.initiatives.length) return missing()
+      const present = input.action !== 'sentence' && input.present
+      const result = projectView(source, view, present)
+      if (!result.report.initiatives.length && input.action !== 'preset') return missing()
+      const store = join(root, 'executive-sentences')
+      const current = async () => {
+        if (!await sources.authorizePulls?.(req)) throw new Error('Access changed')
+        return sources.jiraWork!.executiveReport(false)
+      }
+      if (input.action === 'sentence') {
+        const group = result.report.initiatives.find(item => item.id === input.groupId)
+        if (!group) return missing()
+        const record = sentenceFor(store, partition, source, view, group)
+        const conflict = () => fail(res, 'CONFLICT', 'The report changed. Refresh before editing.', opts)
+        if (source.stale || record.revision !== input.revision) return conflict()
+        if (input.text) await record.edit(input.text)
+        else {
+          await record.wait()
+          if (!await sources.authorizePulls?.(req)) return fail(res, 'FORBIDDEN', 'Access changed.', opts)
+          let latest: ExecutiveReport
+          try { latest = await sources.jiraWork.executiveReport(false) }
+          catch { return reportFailure() }
+          if (!record.matches(latest)) return conflict()
+        }
+        await record.apply(false)
+        const { sentence, supportingIds, update } = group
+        return ok(res, { sentence, supportingIds, update }, opts)
+      }
+      const drafts: Array<() => void> = []
+      await Promise.all(result.report.initiatives.map(async group => {
+        const record = sentenceFor(store, partition, source, view, group)
+        const eligible = await record.apply(present)
+        if (eligible) {
+          if (group.update) group.update.pending = true
+          drafts.push(() => record.draft(current))
+        }
+      }))
+      // Send the complete computed report before starting any command.
+      if (drafts.length) res.once('finish', () => drafts.forEach(start => start()))
+      if (input.action === 'preset') return ok(res, { ...result, scope: view }, opts)
       return ok(res, input.action === 'open' ? { ...result, view } : result, opts)
     }
 

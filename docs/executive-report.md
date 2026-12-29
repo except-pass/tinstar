@@ -84,3 +84,35 @@ Success returns `{ ok: true, data: { report } }`. A concurrent edit returns HTTP
 `{ ok: false, error: { code, message, details: { revision } } }`. Refresh before trying
 again. Use the report's `registryRevision` as the next `revision`.
 Unmapping removes explicit assignments only. Jira labels remain authoritative.
+
+## Optional status sentences
+
+Each initiative starts with a computed sentence. **Ungrouped** has no sentence.
+Leave `TINSTAR_EXECUTIVE_DRAFT_COMMAND` unset to disable automatic drafting.
+To enable drafting, set it to an absolute path to a trusted local executable.
+After sending a complete view, the server runs the command in the background
+with an empty environment, the service account's OS permissions and an
+eight-second limit. Opening, applying or refreshing a view can trigger one
+attempt per scope and evidence revision. Reopening unchanged evidence skips it.
+
+Read one JSON object from stdin. It contains only `facts` (each with a placeholder
+sentence and its exact supporting IDs) and numeric `values`. No titles are sent.
+Select one fact and write it unchanged to stdout as JSON, for example
+`{"sentence":"{review} tasks are in the Review stage.","ids":["sample-a","sample-b"]}`.
+Keep the placeholders intact and include each supporting ID once.
+The server checks the wording, support and 30-word limit before filling numbers.
+Unrecognized claims, errors and timeouts leave the computed update in place.
+
+Open the card’s **•••** menu to see the current sentence and its sources.
+If a draft arrives while you type, the sentence and sources update together
+and your text stays in the editor. To replace the sentence, enter up to
+30 words and 300 characters on one line, ending with a period, question
+mark or exclamation point. Select **Save update** after editing.
+Sources remain readable during refresh and on stale snapshots, with editing
+disabled. Present and print keep only the displayed text.
+
+Private records under `executive-sentences` in the configuration directory
+separate owners, Jira projects, initiatives, epic selections, detail levels
+and weekly chart settings. Even a failed attempt consumes that revision.
+A saved owner sentence takes precedence until the evidence changes,
+including task status or finish date.
