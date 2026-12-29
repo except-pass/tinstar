@@ -76,11 +76,11 @@ export class CreationReceipts {
   async get(key: string) { return (await this.read())[key] }
   async entries(prefix: string) { return this.list(prefix) }
   async list(prefix: string) { return Object.entries(await this.read()).filter(([key]) => key.startsWith(prefix)) }
-  private async change<T>(edit: (values: Record<string, Receipt>) => T | Promise<T>, deadline?: number) {
+  private async change<T>(edit: (values: Record<string, Receipt>) => T, deadline?: number) {
     if (!this.root) return edit(this.memory)
     const unlock = await acquireOrderedLock(join(this.root, 'workflow-create-receipts.lock'), deadline ?? null)
     try {
-      const values = await this.read(), updated = await edit(values)
+      const values = await this.read(), updated = edit(values)
       const path = join(this.root, 'workflow-create-receipts.json'), temp = `${path}.${randomUUID()}.tmp`
       await writeFile(temp, JSON.stringify(values), { mode: 0o600 }); await rename(temp, path)
       return updated
@@ -89,11 +89,8 @@ export class CreationReceipts {
   put(key: string, input: string, cardId?: string, handoff?: HandoffReceiptState) {
     return this.change(values => { values[key] = { input, ...(cardId ? { cardId } : {}), ...(handoff ? { handoff } : {}) } })
   }
-  putJiraWork(key: string, kind: string, dispatched: boolean, outcome?: JiraWorkOutcome, staged = false, destination?: string, history?: { total: number; last: string | null }, waitChangeReason?: string, deadline?: number, beforeDispatch?: () => Promise<void>) {
-    return this.change(async values => {
-      if (beforeDispatch) await beforeDispatch()
-      values[key] = { input: kind, jiraWork: { dispatched, ...(waitChangeReason ? { waitChangeReason } : {}), ...(history ? { history } : {}), ...(destination ? { destination } : {}), ...(staged ? { staged } : {}), ...(outcome ? { outcome } : {}) } }
-    }, deadline)
+  putJiraWork(key: string, kind: string, dispatched: boolean, outcome?: JiraWorkOutcome, staged = false, destination?: string, history?: { total: number; last: string | null }, waitChangeReason?: string, deadline?: number) {
+    return this.change(values => { values[key] = { input: kind, jiraWork: { dispatched, ...(waitChangeReason ? { waitChangeReason } : {}), ...(history ? { history } : {}), ...(destination ? { destination } : {}), ...(staged ? { staged } : {}), ...(outcome ? { outcome } : {}) } } }, deadline)
   }
   putDecisionTool(key: string, kind: 'answer_decision' | 'return_to_mate', decisionTool: DecisionToolReceiptState) {
     return this.change(values => { values[key] = { input: kind, decisionTool } })

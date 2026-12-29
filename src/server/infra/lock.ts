@@ -19,7 +19,7 @@ import {
 
 export type ReleaseFn = () => Promise<void>
 
-const ACQUIRE_TIMEOUT_MS = 5_000
+export const ACQUIRE_TIMEOUT_MS = 5_000
 const POLL_INTERVAL_MS = 50
 // Leave enough of acquireLock's five-second budget to reclaim a claimant that
 // crashed immediately after publishing its recovery marker, including modest

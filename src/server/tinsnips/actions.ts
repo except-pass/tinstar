@@ -26,7 +26,7 @@ import { evaluateBulkRule } from './bulkRule'
 import { IsolatedSource } from './isolated'
 import type { InspectorCardTarget } from '../inspector/reader'
 import type { CardSource } from './source'
-import { hasPlacement, type TinsnipsStore } from './store'
+import { hasPlacement, type TinsnipsStore, UNSENT_APPROVAL } from './store'
 import { TinsnipsNotFoundError } from './errors'
 
 export class Conflict extends Error {
@@ -275,7 +275,7 @@ export class Actions {
         if (entry.answer.kind === 'approve' && scope.target && (!write ||
           !await scope.target.writeDispatched(writeAs(scope.test, login).actor, write.operation_id))) {
           item.result = 'failed'
-          item.reason = 'Not saved. The change was not sent. Review the card again.'
+          item.reason = UNSENT_APPROVAL
           continue
         }
         if (write) await this.move(scope, entry, item, write, async () => {

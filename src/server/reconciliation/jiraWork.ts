@@ -15,7 +15,7 @@ import { pullUrlPattern, releasePull } from '../../shared/pullIdentity'
 import type { HierarchyRef } from '../../shared/designContext'
 import { waitLine } from '../../shared/waitingForPolicy'
 import { jiraProjectCardIdSchema } from '../../shared/workIdentity'
-import { acquireLock, acquireOrderedLock, LockTimeoutError } from '../infra/lock'
+import { ACQUIRE_TIMEOUT_MS, acquireLock, acquireOrderedLock, LockTimeoutError } from '../infra/lock'
 import { log } from '../logger'
 import type { JiraWorkConfig } from './config'
 import { adfText, decodeProperty, isWriteRejection, JiraAttachmentPreflightError, JiraClient, JiraMappingError, jiraPropertyKey, jiraTransitionBody, JiraWriteError, jiraText, type JiraSection } from './jira'
@@ -224,7 +224,7 @@ type Attempt = {
   stage: (write: () => Promise<unknown>) => Promise<void>
   destination?: string
   history?: JiraHistoryCursor
-  dispatch: (destination?: string, history?: JiraHistoryCursor, waitChangeReason?: string, beforeDispatch?: () => Promise<void>) => Promise<void>
+  dispatch: (destination?: string, history?: JiraHistoryCursor, waitChangeReason?: string) => Promise<void>
   write: (path: string, method: 'PUT' | 'POST', body: unknown) => Promise<void>
   confirm: (card: Issue, warning?: string | false) => Promise<ReturnType<JiraWork['saved']> & { message?: string }>
 }
@@ -1839,7 +1839,6 @@ export class JiraWork extends JiraClient {
     let sent = false
     let staged = false
     const cardId = 'card_id' in input ? input.card_id : undefined
-    // A review decision has one wait budget across the write and pre-dispatch receipt locks.
     const deadline = writePolicy === 'review' ? Date.now() + 60_000 : undefined
     let unlock: Awaited<ReturnType<typeof acquireLock>> | undefined
     try {
@@ -1897,11 +1896,12 @@ export class JiraWork extends JiraClient {
             if (writePolicy === 'block') throw error
           }
         },
-        dispatch: async (to, cursor, reason, beforeDispatch) => {
+        dispatch: async (to, cursor, reason) => {
           destination = to
           history = cursor
           waitChangeReason = reason
-          await this.receipts.putJiraWork(key, verb, true, undefined, staged, destination, history, reason, deadline, beforeDispatch)
+          const dispatchDeadline = writePolicy === 'review' ? Date.now() + ACQUIRE_TIMEOUT_MS : undefined
+          await this.receipts.putJiraWork(key, verb, true, undefined, staged, destination, history, reason, dispatchDeadline)
           pending = true
           sent = true
         },
@@ -2894,9 +2894,8 @@ export class JiraWork extends JiraClient {
       const response = await this.request(`issue/${id}/transitions`)
       const current = await this.read(id)
       const prerequisite = input.verb === 'Queue' || input.verb === 'Start' || input.verb === 'Resolve Wait' ? await this.prerequisite(current) : undefined
-      const transitionState = (issue: Issue) => ({ ...issue, blocker: this.externalPresent(issue) ||
-        (prerequisite ? prerequisite.state !== 'satisfied' : this.nativeBlockers(issue).length > 0) })
-      const state = transitionState(current)
+      const state = { ...current, blocker: this.externalPresent(current) ||
+        (prerequisite ? prerequisite.state !== 'satisfied' : this.nativeBlockers(current).length > 0) }
       const requested = checkJiraTransition(state, input, {
         skipBlockWaitPolicy: options.suppressWaitChangeHook,
         requireWaitRegistration: this.requireWaitRegistration,
@@ -2907,25 +2906,17 @@ export class JiraWork extends JiraClient {
       const transitionId = offeredTransition(response.transitions, input.verb, to, preferredTransition)
       if (!transitionId) throw new JiraWorkInputError('Jira does not offer the requested named transition to that status')
       if (wait && this.nativeBlockers(current).length) throw new JiraWorkInputError('Remove the native Jira blocker before choosing an external blocker')
-      const validate = async (issue: Issue) => {
-        if (beforeWrite) {
-          // The status coordinator verifies the candidate again immediately before Start.
-          const followOn = input.verb === 'Start' && issue.followOn ? this.publicFollowOn(issue.followOn) : undefined
-          await beforeWrite(this.view(issue, prerequisite, followOn), issue.decisions, attempt.staged && waitMatches(issue))
-        }
-        if (testCards) {
-          const latest = await this.read(id)
-          if (!testCards.includes(latest.key) || !latest.name.startsWith('TEST CARD')) {
-            throw new JiraWorkInputError('The test copy may change only its listed cards named TEST CARD.')
-          }
+      if (beforeWrite) {
+        // The status coordinator verifies the candidate again immediately before Start.
+        const followOn = input.verb === 'Start' && current.followOn ? this.publicFollowOn(current.followOn) : undefined
+        await beforeWrite(this.view(current, prerequisite, followOn), current.decisions, attempt.staged && waitMatches(current))
+      }
+      if (testCards) {
+        const latest = await this.read(id)
+        if (!testCards.includes(latest.key) || !latest.name.startsWith('TEST CARD')) {
+          throw new JiraWorkInputError('The test copy may change only its listed cards named TEST CARD.')
         }
       }
-      const beforeDispatch = writePolicy === 'review' ? async () => {
-        const latest = await this.read(id)
-        checkJiraTransition(transitionState(latest), input)
-        await validate(latest)
-      } : undefined
-      if (!beforeDispatch) await validate(current)
       if (wait && !waitMatches(current)) {
         if (attempt.dispatched || (attempt.staged && writePolicy !== 'block')) throw new JiraWorkInputError('The staged wait no longer matches Jira. Check the blocker and next check-in before starting a new operation.')
         // A screenless Jira transition accepts only the transition ID. Commit
@@ -2947,7 +2938,7 @@ export class JiraWork extends JiraClient {
         ? await this.statusHistoryCursor(current.id, AbortSignal.timeout(2_000)) : undefined
       const change = !options.suppressWaitChangeHook && (current.status === 'Waiting For' || to === 'Waiting For')
         ? `Jira ${input.verb} transition (${current.status} -> ${to}); old wait listener ended` : undefined
-      await attempt.dispatch(to === requested ? undefined : to, history, change, beforeDispatch)
+      await attempt.dispatch(to === requested ? undefined : to, history, change)
       await attempt.write(`issue/${id}/transitions`, 'POST', jiraTransitionBody(transitionId, actor)).catch(error => {
         if (preferredTransition || !note || isWriteRejection(error)) throw error
       })
