@@ -206,6 +206,7 @@ export class EventerService {
     this.onCardWaitStep = options.onCardWaitStep
     this.store = new EventerStore({
       dbPath: config.dbPath,
+      cardNotices: config.cardNotices,
       readOnly: options.readOnly,
       configRoot: this.configRoot,
       maxEvents: config.retention.maxEvents,

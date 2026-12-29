@@ -1,3 +1,4 @@
+import { classifyNotice, factCardNotice } from './cardNotices.js'
 import { readFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { jetstream, JetStreamApiCodes, JetStreamApiError } from '@nats-io/jetstream'
@@ -88,7 +89,7 @@ export function factTopic(event) {
   return `tinstar.fact.${event.source.provider}.${event.subject.type}.${subject}`
 }
 
-function relayFrame(journal, config, event) {
+export function relayFrame(journal, config, event, now = Date.now()) {
   if (config.kind === 'inbox') return event.inboxDelivery
   if (config.kind === 'jira-owner') return event.jiraOwnerRoute === config.mate && jiraOwnerInbox(event)
   if (config.kind === 'state' || config.kind === 'workflow-state') {
@@ -120,12 +121,11 @@ function relayFrame(journal, config, event) {
     return config.subjectPrefixes.some(prefix => state.topic === prefix || state.topic.startsWith(prefix + '.')) && state
   }
   if (!config.eventTypes.has(event.event_type) || event.stateObservation || event.inboxDelivery || restrictedComment(event)) return
-  const { jiraOwnerRoute: _, jiraOwnerNotice: _notice, ...fact } = event
+  const { jiraOwnerRoute: _, jiraOwnerNotice: _notice, jiraCaller: _caller, card_notice: _prior, ...fact } = event
+  const cardNotice = factCardNotice(config.cardNotices, event, now)
   if (fact.event_type === 'ticket.blockerCondition.changed') fact.change = { field: 'blockerCondition' }
-  if (fact.event_type === 'ticket.comment.created') {
-    return { ...commentFactNotice(fact), kind: 'fact', topic: factTopic(event) }
-  }
-  return { ...fact, kind: 'fact', topic: factTopic(event) }
+  const payload = fact.event_type === 'ticket.comment.created' ? commentFactNotice(fact) : fact
+  return { ...payload, kind: 'fact', topic: factTopic(event), ...(cardNotice ? { card_notice: cardNotice } : {}) }
 }
 
 const commentReferenceKeys = ['interface', 'issue_id', 'issue_key', 'webhook_event', 'comment_id', 'issue_status']
@@ -154,8 +154,21 @@ function commentFactNotice(fact) {
   }
 }
 
-export async function publishPage(journal, config, js, sequence, signal) {
+export async function publishPage(journal, config, js, sequence, signal, now = Date.now) {
   const tracker = journal?.busyTracker
+  if (config.kind === 'jira-owner') {
+    const notes = await retryJournalBusy(() => journal.dueNotices(config.name, config.cardNotices, now()), { signal, tracker })
+    for (const { id, route, body } of notes) {
+      if (signal.aborted) return sequence
+      const frame = { schema: 'tinstar.inbox.v1', event_id: id, topic: 'inbox.mate.' + route, body }
+      try {
+        await js.publish(frame.topic, Buffer.from(JSON.stringify(frame)), { msgID: id, expect: { streamName: config.stream } })
+      } catch (error) {
+        throw new RelayTransportError(`card notice publish failed (${error.name})`)
+      }
+      await retryJournalBusy(() => journal.acknowledgeNotice(id), { signal, tracker })
+    }
+  }
   const skipped = []
   const flushSkipped = async () => {
     if (!skipped.length || signal.aborted) return
@@ -177,7 +190,16 @@ export async function publishPage(journal, config, js, sequence, signal) {
     let outcome = 'not_selected'
     let frame = null
     if (event.source.mode !== 'fixture') {
-      frame = await retryJournalBusy(() => relayFrame(journal, config, event), { signal, tracker })
+      frame = await retryJournalBusy(() => relayFrame(journal, config, event, now()), { signal, tracker })
+      if (frame && config.kind === 'jira-owner') {
+        const at = now()
+        const { rule, notice } = classifyNotice(config.cardNotices, config.mate, event, at)
+        if (notice || rule === 'self') {
+          skipped.push({ sequence: event.sequence, sourceId: event.source.source_id,
+            outcome: notice ? 'forwarded' : 'not_selected', held: notice, id: event.event_id, route: config.mate, now: at })
+          continue
+        }
+      }
       if (frame) {
         await flushSkipped()
         if (signal.aborted) break

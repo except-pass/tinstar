@@ -302,13 +302,16 @@ export class EventerDeliveryDispatcher {
     }, retryNow)
   }
 
-  async deliverOne(deliveryId: string): Promise<EventerDelivery | null> {
+  async deliverOne(deliveryId: string, ready?: Set<string>): Promise<EventerDelivery | null> {
     if (this.inFlight.has(deliveryId)) return null
     const record = this.store.getDelivery(deliveryId)
     if (!record) return null
     if (record.delivery.status !== 'pending' && record.delivery.status !== 'retrying') {
       return record.delivery
     }
+    const notice = this.store.noticeFor(deliveryId, this.now())
+    if (notice && !notice.body && !(ready && notice.ready)) return null
+    if (notice?.body) record.message = notice.body
     this.inFlight.add(deliveryId)
     try {
       const { recipient } = record.delivery
@@ -322,7 +325,7 @@ export class EventerDeliveryDispatcher {
         ? { card_id: record.delivery.card_id, card_key: record.delivery.card_key, wait_generation: '' }
         : null)
 
-      if (cardBinding) {
+      if (cardBinding && !notice?.body) {
         const inactive = (bound: EventerListener) => bound.status === 'cancelled' || bound.status === 'failed_to_arm' ||
           (bound.status === 'paused' && this.store.getCardWaitIntent(bound.operation_id)?.phase !== 'armed')
         if (!listener || inactive(listener)) {
@@ -428,6 +431,11 @@ export class EventerDeliveryDispatcher {
         }
       }
 
+      // Check each bound wait before freezing the batch. Retries use the same frozen payload.
+      if (notice?.ready && ready && (!this.targetResolver || resolvedBinding)) {
+        ready.add(deliveryId)
+        return null
+      }
       if (this.targetResolver && !resolvedBinding) {
         result = {
           outcome: 'failed_terminal',
@@ -554,7 +562,10 @@ export class EventerDeliveryDispatcher {
   async drainDue(nowMs = this.now()): Promise<EventerDelivery[]> {
     const due = this.store.getDueDeliveries(nowMs)
     if (!due.length) return []
-    const settled = await Promise.allSettled(due.map(d => this.deliverOne(d.delivery.delivery_id)))
+    const ready = new Set<string>()
+    const settled = await Promise.allSettled(due.map(d => this.deliverOne(d.delivery.delivery_id, ready)))
+    const batches = this.store.prepareNoticeDeliveries(ready, nowMs)
+    settled.push(...await Promise.allSettled(batches.map(id => this.deliverOne(id))))
     const results: EventerDelivery[] = []
     for (const item of settled) {
       if (item.status === 'fulfilled' && item.value) results.push(item.value)

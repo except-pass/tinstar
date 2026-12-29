@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url'
 import { checkOwnerSubject, publishPage, readRelayConfig } from '../jetstream.js'
 import { JetStreamApiError, JetStreamApiCodes } from '@nats-io/jetstream'
 import { Journal } from '../journal.js'
-import { auditCaller, jiraConfig, jiraOwnerInbox, matchesDependencyTarget } from '../jira.js'
+import { auditCaller, jiraConfig, jiraOwnerInbox, matchesDependencyTarget, prepareJiraDelivery } from '../jira.js'
 import { loadOwnerRouting, normalizeActorTarget, resolveOwnerRoute } from '../ownerRouting.js'
 import { deliverMessage, deliveryRequestId } from '../subscriber.js'
 
@@ -1244,4 +1244,37 @@ test('suppressSelfComments skips self-echo comments while Waiting For highlights
   } finally {
     journal.close()
   }
+})
+
+test('bundling preserves owner filters and only routes assignment, not creation', async () => {
+  const cardNotices = { recipients: { fern: ['Fern'], oak: ['Oak'] }, signingAccountId: 'writer',
+    alwaysAtOnce: [], until: new Date(Date.now() + 3600000).toISOString() }
+  const routing = { owners: { Fern: 'fern', Oak: 'oak' }, enabledHomes: new Set(['fern', 'oak']), cardNotices }
+  const config = jiraConfig(jira, routing)
+  const ticket = { ...issue, fields: { ...issue.fields, [jira.fields.owner]: { value: 'Fern' } } }
+  const prepare = async body => (await prepareJiraDelivery(config, '', ticket, body, 'sample', new Date().toISOString(), secret)).events[0]
+  equal((await prepare(webhookEvent('jira:issue_created'))).jiraOwnerRoute, undefined)
+  const update = webhookEvent('jira:issue_updated', { changelog: {
+    id: '12', items: [{ fieldId: jira.fields.owner, fromString: 'Fern', toString: 'Oak' }],
+    historyMetadata: { type: 'tinstar.caller', extraData: { caller: 'Fern' } },
+  } })
+  const assigned = await prepare(update)
+  equal(assigned.jiraOwnerRoute, 'oak')
+  equal(assigned.jiraCaller, 'Fern')
+  const unsigned = webhookEvent('comment_created', { comment: {
+    id: '13', author: { accountId: 'other' }, body: 'Recorded via Tin Star (Fern)',
+  } })
+  equal((await prepare(unsigned)).jiraOwnerRoute, undefined)
+  const long = webhookEvent('comment_created', { comment: {
+    id: '14', author: { accountId: 'writer' }, body: 'x'.repeat(5000) + '\nRecorded via Tin Star (Fern)',
+  } })
+  equal((await prepare(long)).jiraOwnerRoute, undefined)
+  routing.selfStatusOwners = new Set(['Fern'])
+  update.changelog.items = [{ fieldId: 'status', fromString: 'Open', toString: 'Active' }]
+  const status = await prepare(update)
+  equal(status.jiraOwnerRoute, undefined)
+  equal(status.jiraCaller, 'Fern')
+  delete routing.cardNotices
+  equal((await prepare(webhookEvent('jira:issue_created'))).jiraOwnerRoute, undefined)
+  equal((await prepare(unsigned)).jiraOwnerRoute, undefined)
 })

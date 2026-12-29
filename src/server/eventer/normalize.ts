@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import {
   eventerFactSchema,
   eventerFamilySchema,
@@ -7,6 +8,18 @@ import {
   type EventerFamily,
   type EventerStateObservation,
 } from '../../shared/eventer'
+
+// Routing metadata travels only as far as the delivery reservation, never into history.
+const cardNoticeSchema = z.object({
+  rules: z.record(z.enum(['held', 'self'])),
+  notice: z.object({
+    card: z.string().min(1),
+    line: z.string().min(1).max(3940).regex(/^[^\r\n\0]+$/),
+    url: z.string().url().startsWith('https://'),
+  }).strict().optional(),
+}).strict()
+
+export type IncomingFact = EventerFact & { card_notice?: z.infer<typeof cardNoticeSchema> }
 
 const validEnvironments = new Set<EventerEnvironment>(['prod', 'staging', 'dev', 'lab', 'test', 'fixture'])
 const singleInstanceProviders = new Set(['jira', 'github', 'firstmate'])
@@ -471,7 +484,7 @@ export function normalizeIncomingEvent(
   subject: string,
   payload: unknown,
   nowIso = new Date().toISOString(),
-): EventerFact | EventerStateObservation | null {
+): IncomingFact | EventerStateObservation | null {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null
 
   const canonicalFact = eventerFactSchema.safeParse(payload)
@@ -611,7 +624,12 @@ export function normalizeIncomingEvent(
       ...(Object.keys(fields).length ? { fields } : {}),
     }
     const checked = eventerFactSchema.safeParse(normalized)
-    return checked.success ? checked.data : null
+    if (!checked.success) return null
+    if (source?.provider === 'jira' && raw.event_type.startsWith('ticket.') && !isRestricted && raw.card_notice) {
+      const parsed = cardNoticeSchema.safeParse(raw.card_notice)
+      if (parsed.success) return { ...checked.data, card_notice: parsed.data }
+    }
+    return checked.data
   }
 
   return null
