@@ -1,85 +1,30 @@
 import { useRef } from 'react'
-import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
+import type { KeyboardEvent, MouseEvent as ReactMouseEvent } from 'react'
 
 const DOUBLE_TAP_MS = 350
 const DOUBLE_TAP_PX = 48
 
-export interface TapLikeEvent {
-  clientX?: number
-  clientY?: number
-  detail?: number
-  pointerType?: string
-  timeStamp?: number
-  nativeEvent?: {
-    clientX?: number
-    clientY?: number
-    detail?: number
-    pointerType?: string
-    timeStamp?: number
-  }
+export const reviewTransition = {
+  'data-review-transition': '',
+  onKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
+  },
 }
 
-interface TapPoint {
-  at: number
-  fromEvent: boolean
-  clockAt: number
-  x: number
-  y: number
-}
-
-function pointerTapCoords(event?: TapLikeEvent): { x: number; y: number } | null {
-  if (!event) return null
-  const native = event.nativeEvent ?? event
-  const pointerType = typeof (native as { pointerType?: unknown }).pointerType === 'string'
-    ? (native as { pointerType: string }).pointerType
-    : ''
-  const detail = typeof native.detail === 'number' ? native.detail : 0
-  const x = typeof native.clientX === 'number' ? native.clientX : 0
-  const y = typeof native.clientY === 'number' ? native.clientY : 0
-  // Keyboard activation (Enter / Space) and unpositioned synthetic clicks have detail === 0 and (0, 0) with no pointerType.
-  if (!pointerType && detail === 0 && x === 0 && y === 0) return null
-  return { x, y }
-}
-
-function eventTime(event?: TapLikeEvent): { at: number; fromEvent: boolean; clockAt: number } {
-  const clockAt = Date.now()
-  const native = event?.nativeEvent ?? event
-  const ts = native && typeof native.timeStamp === 'number' && Number.isFinite(native.timeStamp) && native.timeStamp > 0
-    ? native.timeStamp
-    : null
-  return ts !== null ? { at: ts, fromEvent: true, clockAt } : { at: clockAt, fromEvent: false, clockAt }
-}
-
-function isDoubleTap(prev: TapPoint | null, coords: { x: number; y: number } | null, time: { at: number; fromEvent: boolean; clockAt: number }): boolean {
-  if (!prev || !coords) return false
-  const elapsed = prev.fromEvent && time.fromEvent ? time.at - prev.at : time.clockAt - prev.clockAt
-  return elapsed <= DOUBLE_TAP_MS && Math.hypot(coords.x - prev.x, coords.y - prev.y) <= DOUBLE_TAP_PX
-}
-
-export function ignoreKeyRepeat(event: ReactKeyboardEvent<HTMLButtonElement>) {
-  if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
-}
-
-/**
- * Drops only the second half of a double tap (same place within 48 px and 350 ms by event timeStamp).
- * Deliberate taps at another spot, taps after the window, and separate keyboard presses count at once;
- * repeated key presses while a key is held are ignored.
- */
 export function useTapGuard() {
-  const lastTap = useRef<TapPoint | null>(null)
-  return useRef({
-    /** Checks without recording a tap (for elements behind a dialog that a decision tap just closed). */
-    allows: (event?: TapLikeEvent) => !isDoubleTap(lastTap.current, pointerTapCoords(event), eventTime(event)),
-    counts: (event?: TapLikeEvent) => {
-      const coords = pointerTapCoords(event)
-      if (!coords) {
-        lastTap.current = null
-        return true
-      }
-      const time = eventTime(event)
-      if (isDoubleTap(lastTap.current, coords, time)) return false
-      lastTap.current = { ...time, x: coords.x, y: coords.y }
-      return true
-    },
-  }).current
+  const lastTap = useRef<{ x: number; y: number; at: number } | null>(null)
+  return (event: ReactMouseEvent<HTMLDivElement>) => {
+    const click = event.nativeEvent
+    const { clientX: x, clientY: y, timeStamp: at } = click
+    const positioned = click.detail || x || y || ('pointerType' in click && click.pointerType)
+    const prev = lastTap.current
+    if (positioned && prev && at - prev.at <= DOUBLE_TAP_MS && Math.hypot(x - prev.x, y - prev.y) <= DOUBLE_TAP_PX) {
+      event.stopPropagation()
+      event.preventDefault()
+      return
+    }
+    if (event.target instanceof Element && event.target.closest('button[data-review-transition]:enabled')) {
+      lastTap.current = positioned ? { x, y, at } : null
+    }
+  }
 }

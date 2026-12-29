@@ -57,7 +57,7 @@ import { TestRecordsBand } from './TestRecordsBand'
 import { SkipSheet } from './SkipSheet'
 import type { CardAnswer, CardDetail, CardReceipt, QueueAnswer, QueueCard, TopicGroup } from './types'
 import { clearTakenOut, readTakenOut, stillTakenOut, takenOutDetail, takenOutRecord, topicCard, withTakenOut, writeTakenOut, type TakenOut } from './takenOut'
-import { ignoreKeyRepeat, useTapGuard, type TapLikeEvent } from './tapGuard'
+import { reviewTransition, useTapGuard } from './tapGuard'
 import './tinsnips.css'
 
 const RETRY_MS = 30_000
@@ -183,7 +183,7 @@ function MessageLine({ line, dismiss }: { line: Message; dismiss: (line: Message
   return (
     <div role="status">
       {line.text}
-      {line.persistent && <button type="button" onClick={() => dismiss(line)}>Close</button>}
+      {line.persistent && <button type="button" {...reviewTransition} onClick={() => dismiss(line)}>Close</button>}
     </div>
   )
 }
@@ -191,6 +191,7 @@ function MessageLine({ line, dismiss }: { line: Message; dismiss: (line: Message
 const onQualityPage = () => new URLSearchParams(window.location.search).has('quality')
 
 export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
+  const guardTap = useTapGuard()
   const [quality, setQuality] = useState(onQualityPage)
   useEffect(() => {
     const navigate = () => setQuality(onQualityPage())
@@ -200,7 +201,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const feedback = useMemo(() => new FeedbackQueue(client.sample), [client.sample])
   useEffect(() => feedback.start(), [feedback])
   return <FeedbackContext.Provider value={feedback}>{
-    quality ? <QualityPage sample={client.sample} /> : <Review client={client} feedback={feedback} />
+    quality ? <QualityPage sample={client.sample} /> : <div onClickCapture={guardTap}><Review client={client} feedback={feedback} /></div>
   }</FeedbackContext.Provider>
 }
 
@@ -449,7 +450,6 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
   const detailNotice = detail && detail.id === current?.id ? detail.liveActionsNotice : null
   const actionsEnabled = !connectionNotice && !detailNotice && !current?.skipId && current?.group !== 'skipped' && (!fromTopic || Boolean(currentTopicCard)) && cardActions(current)
   const detailReady = Boolean(detail && current && detail.id === current.id)
-  const tapGuard = useTapGuard()
   const versionReloadFor = useRef<string | null>(null)
   const restored = useRef(false)
   const returning = useRef<ReturnType<typeof loadReturnState>>(null)
@@ -792,14 +792,13 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     return before?.name ?? null
   }
 
-  const acceptTopicGroup = (group: TopicGroup, event?: TapLikeEvent) => {
+  const acceptTopicGroup = (group: TopicGroup) => {
     if (!liveQueue || connectionNotice) return
     const ticks = topicTicks[group.name] ?? {}
     const chosen = group.cards.filter(card => ticks[card.id] !== false)
     const left = group.cards.filter(card => ticks[card.id] === false)
     if (!chosen.length) return
     if (!(liveQueue.sample || (liveQueue.liveActionsEnabled && chosen.every(card => card.liveActionAllowed)))) return
-    if (!tapGuard.counts(event)) return
 
     updateAcceptedThisVisit(true)
 
@@ -1705,7 +1704,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     }
   }
 
-  const runApprove = (event?: TapLikeEvent) => {
+  const runApprove = () => {
     if (!liveQueue || !detail || !current || !detailReady || detail.id !== current.id) return
     if (!actionsEnabled || detail.gathering || detail.stale || detail.hold) return
     if (!detail.destination) {
@@ -1713,7 +1712,6 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       return
     }
     if (!guardSend()) return
-    if (!tapGuard.counts(event)) return
     updateAcceptedThisVisit(true)
     const offline = typeof navigator !== 'undefined' && navigator.onLine === false
     const frozen: PendingDecision = {
@@ -1734,8 +1732,8 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     void sendApproval([frozen], 'send')
   }
 
-  const retryPending = connectionNotice ? undefined : (entry: PendingDecision, event: TapLikeEvent) => {
-    if (navigator.onLine === false || !tapGuard.counts(event)) return
+  const retryPending = connectionNotice ? undefined : (entry: PendingDecision) => {
+    if (navigator.onLine === false) return
     const match = pendingRef.current.find(item =>
       item.cardId === entry.cardId && item.intent.approveOperationId === entry.intent.approveOperationId)
     if (!match || inFlightApprovals.current.has(match.intent.approveOperationId)) return
@@ -1819,10 +1817,9 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     })
   }
 
-  const runSkip = (path: 'later' | 'request_changes', note: string | null, event?: TapLikeEvent) => {
+  const runSkip = (path: 'later' | 'request_changes', note: string | null) => {
     if (!liveQueue || !actionsEnabled || modalBusy || !detail || !current) return
     if (!guardSend()) return
-    if (!tapGuard.counts(event)) return
     navigation.current++
     const action: PendingAction = path === 'request_changes' ? 'send_back' : 'skip'
     const operationId = newOperationId()
@@ -1849,9 +1846,8 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     void sendApproval([frozen], 'send')
   }
 
-  const runSkipLoading = (event?: TapLikeEvent) => {
+  const runSkipLoading = () => {
     if (!liveQueue || !actionsEnabled || modalBusy || !current || !current.packetVersion) return
-    if (!tapGuard.counts(event)) return
     navigation.current++
     const operationId = newOperationId()
     const intent: ApproveIntent = { selectionOperationId: operationId, approveOperationId: operationId }
@@ -1957,6 +1953,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           <button
             className="mint"
             type="button"
+            {...reviewTransition}
             onClick={() => {
               authRefusedRef.current = false
               resumeRef.current()
@@ -2077,8 +2074,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
               onLookAgain={lookAgainPending}
               className="pending-status pending-queue"
             />
-            <button className="btn" type="button" onKeyDown={ignoreKeyRepeat} onClick={event => {
-              if (!tapGuard.counts(event)) return
+            <button className="btn" type="button" {...reviewTransition} onClick={() => {
               navigation.current++
               setFinished(null)
               setSavedReceipts([])
@@ -2121,12 +2117,11 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
               [topicName]: { ...topicTicks[topicName], [cardId]: topicTicks[topicName]?.[cardId] === false },
             })
           }}
-          onAcceptTopic={(group, event) => acceptTopicGroup(group, event)}
+          onAcceptTopic={acceptTopicGroup}
           decisionsPaused={Boolean(connectionNotice)}
-          onMakeSnip={(card, topic, event) => tapGuard.counts(event) && requestMakeSnip(snipEntryFromTopic(card, newOperationId(), topic), false)}
+          onMakeSnip={(card, topic) => requestMakeSnip(snipEntryFromTopic(card, newOperationId(), topic), false)}
           onRetrySnip={card => requestMakeSnip(snipEntryFromCard(card, newOperationId()), false)}
-          onOpenCard={(card, event) => {
-            if (!tapGuard.allows(event)) return
+          onOpenCard={card => {
             if (card.group === 'skipped' && card.skipId) {
               if (connectionNotice) return
               restoreSkip(card.id, card.skipId)
@@ -2152,8 +2147,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
               <small className="top-id">
                 {current.id}{(current.topic?.trim() || (current.area && current.area !== 'Not recorded' ? current.area.trim() : '')) ? ` · ${current.topic?.trim() || current.area.trim()}` : ''}
               </small>
-              <button type="button" onKeyDown={ignoreKeyRepeat} onClick={event => {
-                if (!tapGuard.counts(event)) return
+              <button type="button" {...reviewTransition} onClick={() => {
                 closeDetail()
                 dropCardHistory()
               }}>
@@ -2200,11 +2194,11 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           <footer><div className="wrap">
             {current.destination && <div className="transit">Accepting moves this card to <b>{current.destination}</b></div>}
             {!cardError && actionsEnabled && !modalBusy && current.packetVersion ? (
-              <button type="button" className="btn" onKeyDown={ignoreKeyRepeat} onClick={runSkipLoading}>
+              <button type="button" className="btn" {...reviewTransition} onClick={runSkipLoading}>
                 Skip
               </button>
             ) : (
-              <button type="button" className="btn" onKeyDown={ignoreKeyRepeat} onClick={event => { if (tapGuard.counts(event)) advance(false) }}>
+              <button type="button" className="btn" {...reviewTransition} onClick={() => advance(false)}>
                 {pos + 1 < flow.length ? 'Continue' : 'Back to queue'}
               </button>
             )}
@@ -2234,23 +2228,21 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           onPlaybackStarted={() => setClipSessionStarted(true)}
           soundMuted={soundMuted}
           onSoundChange={updateSoundMuted}
-          onCloseEvidence={tapGuard.counts}
-          onClose={event => {
-            if (!tapGuard.counts(event)) return
+          onClose={() => {
             closeDetail()
             dropCardHistory()
           }}
-          onSkip={event => { if (actionsEnabled && !modalBusy) runSkip('later', null, event) }}
-          onSendBack={event => {
-            if (actionsEnabled && !modalBusy && tapGuard.allows(event)) {
+          onSkip={() => runSkip('later', null)}
+          onSendBack={() => {
+            if (actionsEnabled && !modalBusy) {
               navigation.current++
               setSkipError(null)
               setSkipOpen(true)
             }
           }}
           onStageApproval={() => { navigation.current++; setStagedApproval(true) }}
-          onApprove={event => runApprove(event)}
-          onMakeSnip={event => tapGuard.counts(event) && requestMakeSnip(snipEntryFromCard({
+          onApprove={runApprove}
+          onMakeSnip={() => requestMakeSnip(snipEntryFromCard({
             id: detail.id,
             title: cardDisplayTitle({ line: current?.line ?? detail.line ?? savedLine, preparedTitle: detail.preparedTitle, title: detail.title }),
             line: current?.line ?? detail.line ?? savedLine ?? null,
@@ -2291,14 +2283,11 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           error={skipError}
           initialNote={draftFor(detail.id, detail.packetVersion)}
           onNoteChange={note => saveDraft(detail.id, detail.packetVersion, note)}
-          onCancel={event => {
-            if (!tapGuard.counts(event)) return
+          onCancel={() => {
             setSkipOpen(false)
             leaveOverlay()
           }}
-          onSendBack={(note, event) => {
-            runSkip('request_changes', note, event)
-          }}
+          onSendBack={note => runSkip('request_changes', note)}
         />
       ) : null}
     </>

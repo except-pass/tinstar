@@ -1,6 +1,6 @@
 import { displayedVersion, Feedback } from './Feedback'
 import { cardDisplayTitle } from '../../shared/snipText'
-import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { LIVE_ACTIONS_OFF_MESSAGE } from '../../shared/tinsnipsApi'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
@@ -9,7 +9,7 @@ import { FindingText } from './FindingText'
 import { FormatStage } from './FormatStage'
 import { readSwipe, swipeAllowed } from './gestures'
 import { Icon, ProtoIcon } from './icons'
-import { ignoreKeyRepeat } from './tapGuard'
+import { reviewTransition } from './tapGuard'
 import { ContextAnchor, LinkedText, isSafeHttpUrl, sameOriginMediaUrl, sourceStateLabel } from './links'
 import type { CardDetail, ChapterView } from './types'
 import type { ReadingPlace } from './returnState'
@@ -40,16 +40,15 @@ interface DetailViewProps {
   busy: boolean
   actionError: string | null
   receiptMessage: ReactNode
-  onCloseEvidence?: (event: ReactMouseEvent<HTMLButtonElement>) => boolean
-  onClose: (event?: ReactMouseEvent<HTMLButtonElement>) => void
-  onSkip: (event?: ReactMouseEvent<HTMLButtonElement>) => void
-  onSendBack?: (event: ReactMouseEvent<HTMLButtonElement>) => void
-  onApprove: (event?: ReactMouseEvent<HTMLButtonElement>) => void
+  onClose: () => void
+  onSkip: () => void
+  onSendBack?: () => void
+  onApprove: () => void
   onStageApproval: () => void
   onOpenEvidence?: () => void
   onLeaveForEvidence: (snapshot: PlaybackSnapshot) => void
   onRestoreUsed: () => void
-  onMakeSnip?: (event: ReactMouseEvent<HTMLButtonElement>) => void
+  onMakeSnip?: () => void
   pendingBanner?: ReactNode
   sessionAutoplay?: boolean
   onPlaybackStarted?: () => void
@@ -93,7 +92,6 @@ export function DetailView({
   busy,
   actionError,
   receiptMessage,
-  onCloseEvidence,
   onClose,
   onSkip,
   onSendBack,
@@ -359,10 +357,10 @@ export function DetailView({
     jump(Math.max(0, target), activeChapter.id, file, !paused, false)
   }
 
-  const skip = (event?: ReactMouseEvent<HTMLButtonElement>) => {
+  const skip = () => {
     if (!actionsEnabled || busy) return
     videoRef.current?.pause()
-    onSkip(event)
+    onSkip()
   }
 
   const prose = (text: string) => <LinkedText text={text} onLeave={leaveForEvidence} />
@@ -429,7 +427,7 @@ export function DetailView({
         {sample && <TestRecordsBand />}
         <div className="wrap">
           <small className="top-id">{topLine}</small>
-          <button type="button" onKeyDown={ignoreKeyRepeat} onClick={onClose}>
+          <button type="button" {...reviewTransition} onClick={onClose}>
             Close <Icon id="close" size={16} />
           </button>
         </div>
@@ -630,10 +628,10 @@ export function DetailView({
               type="button"
               className="mint"
               disabled={busy}
-              onKeyDown={ignoreKeyRepeat}
-              onClick={event => {
+              {...reviewTransition}
+              onClick={() => {
                 videoRef.current?.pause()
-                onMakeSnip(event)
+                onMakeSnip()
               }}
             >
               <ProtoIcon id="film" />
@@ -913,22 +911,22 @@ export function DetailView({
                 type="button"
                 className="btn"
                 disabled={busy}
-                onKeyDown={ignoreKeyRepeat}
-                onClick={event => {
+                {...reviewTransition}
+                onClick={() => {
                   videoRef.current?.pause()
-                  onSendBack(event)
+                  onSendBack()
                 }}
               >
                 Send Back
               </button>
             ) : null}
             {actionsEnabled ? (
-              <button className="btn" type="button" onClick={skip} onKeyDown={ignoreKeyRepeat} disabled={busy}>
+              <button className="btn" type="button" onClick={skip} {...reviewTransition} disabled={busy}>
                 Skip
               </button>
             ) : null}
             {canApprove || (actionsEnabled && !card.hold && Boolean(card.destination) && busy) ? (
-              <button className="btn green" type="button" onClick={onApprove} onKeyDown={ignoreKeyRepeat} disabled={!canApprove}>
+              <button className="btn green" type="button" onClick={onApprove} {...reviewTransition} disabled={!canApprove}>
                 Accept card
               </button>
             ) : null}
@@ -948,7 +946,7 @@ export function DetailView({
         >
           <div className="space">
             <h2>{enlarge.label}</h2>
-            <button className="icon" type="button" aria-label="Close panel" onKeyDown={ignoreKeyRepeat} onClick={event => { if (!onCloseEvidence || onCloseEvidence(event)) setEnlarge(null) }}>
+            <button className="icon" type="button" aria-label="Close panel" {...reviewTransition} onClick={() => setEnlarge(null)}>
               <Icon id="close" />
             </button>
           </div>

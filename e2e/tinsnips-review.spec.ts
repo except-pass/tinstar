@@ -156,7 +156,7 @@ test('phone taps advance single and topic review during slow approvals and Send 
   const server = await createServer({ server: { host: '127.0.0.1', port: 0, hmr: false } })
   const approved: string[] = []
   const sentBack: string[] = []
-  const singles = Array.from({ length: 8 }, (_, i) => ({
+  const singles = Array.from({ length: 12 }, (_, i) => ({
     ...fixture.queue.cards[0]!,
     card_key: `DEMO-S${i + 1}`,
     card_title: `Single item ${i + 1}`,
@@ -165,7 +165,7 @@ test('phone taps advance single and topic review during slow approvals and Send 
     live_action_allowed: true,
     owner_note: { asked_for: 'Check layout.', got: `Single item ${i + 1} fits.`, question: 'Accept this?', more: 'Phone view.' },
   }))
-  const topics = Array.from({ length: 4 }, (_, i) => ({
+  const topics = Array.from({ length: 12 }, (_, i) => ({
     name: `Topic ${i + 1}`,
     cards: [{
       ...fixture.queue.cards[0]!,
@@ -282,11 +282,21 @@ test('phone taps advance single and topic review during slow approvals and Send 
     await page.goto(server.resolvedUrls!.local[0] + 'tinsnips.html?scope=isolated')
     const topicButton = page.getByRole('button', { name: 'Accept 1 card' })
     await expect(topicButton).toBeEnabled()
+    const topicHeader = (index: number) => page.getByRole('button', { name: new RegExp(`^Topic ${index} `) })
+    const header = (await topicHeader(1).boundingBox())!
     const topicBox = (await topicButton.boundingBox())!
+    const topicPoint = { x: topicBox.x + topicBox.width / 2, y: header.y + header.height / 2 }
     for (let i = 1; i <= 3; i++) {
       if (i > 1) await page.waitForTimeout(400)
-      await page.touchscreen.tap(topicBox.x + topicBox.width / 2, topicBox.y + topicBox.height / 2)
-      await expect(page.getByRole('button', { name: new RegExp(`Topic ${i + 1} `) })).toHaveAttribute('aria-expanded', 'true')
+      await topicButton.evaluate((button, y) => {
+        const rect = button.getBoundingClientRect()
+        window.scrollBy(0, rect.top + rect.height / 2 - y)
+      }, topicPoint.y)
+      await page.touchscreen.tap(topicPoint.x, topicPoint.y)
+      if (i === 1) await page.touchscreen.tap(topicPoint.x, topicPoint.y)
+      await expect(topicHeader(i + 1)).toHaveAttribute('aria-expanded', 'true')
+      expect(await topicHeader(i + 1).evaluate((button, point) =>
+        button.contains(document.elementFromPoint(point.x, point.y)), topicPoint)).toBe(true)
       await expect(page.getByText(`Topic line ${i + 1}`)).toBeVisible()
       await expect(topicButton).toBeEnabled()
     }
@@ -294,10 +304,28 @@ test('phone taps advance single and topic review during slow approvals and Send 
     await expect.poll(() => [...approved].sort(), { timeout: 15_000 }).toEqual(topicIds)
 
     await page.getByRole('button', { name: /^Individual/ }).tap()
-    await page.getByRole('button', { name: /Single item 1/ }).tap()
+    const lastRow = page.getByRole('button', { name: /Single item 12/ })
+    await lastRow.press('Enter')
     const accept = page.getByRole('button', { name: 'Accept card' })
     await expect(accept).toBeEnabled()
     const box = (await accept.boundingBox())!
+    const rowPoint = { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+    await page.getByRole('button', { name: 'Close', exact: true }).press('Enter')
+    await lastRow.evaluate((row, y) => {
+      const rect = row.getBoundingClientRect()
+      window.scrollBy(0, rect.top + rect.height / 2 - y)
+    }, rowPoint.y)
+    expect(await lastRow.evaluate((row, point) =>
+      window.scrollY > 0 && row.contains(document.elementFromPoint(point.x, point.y)), rowPoint)).toBe(true)
+    await page.touchscreen.tap(rowPoint.x, rowPoint.y)
+    await page.touchscreen.tap(rowPoint.x, rowPoint.y)
+    await expect(page.getByRole('dialog', { name: 'Single item 12' })).toBeVisible()
+    expect(await accept.evaluate((button, point) =>
+      button.contains(document.elementFromPoint(point.x, point.y)), rowPoint)).toBe(true)
+    expect([...selections.values()].flat().sort()).toEqual(topicIds)
+    await page.getByRole('button', { name: 'Close', exact: true }).press('Enter')
+    await page.getByRole('button', { name: /Single item 1\b/ }).tap()
+    await expect(accept).toBeEnabled()
     for (let i = 1; i <= 3; i++) {
       if (i > 1) await page.waitForTimeout(400)
       await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)

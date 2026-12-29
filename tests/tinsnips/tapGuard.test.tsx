@@ -149,8 +149,12 @@ describe('tap guard and connection recovery', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(20) })
 
     fireEvent.click(screen.getByRole('button', { name: /^Individual/ }))
-    fireEvent.click(screen.getByRole('button', { name: /Sample card 1/ }))
+    const rowTap = { clientX: 270, clientY: 790, detail: 1 }
+    fireEvent.click(screen.getByRole('button', { name: /Sample card 1/ }), rowTap)
     await act(async () => { await vi.advanceTimersByTimeAsync(20) })
+    expect(fireEvent.click(screen.getByRole('button', { name: 'Accept card' }), rowTap)).toBe(false)
+    expect(client.approveCalls).toHaveLength(0)
+    await act(async () => { await vi.advanceTimersByTimeAsync(400) })
 
     // Tap 1 at (270, 790) accepts card 1 and renders card 2 enabled at once.
     fireEvent.click(screen.getByRole('button', { name: 'Accept card' }), { clientX: 270, clientY: 790, detail: 1 })
@@ -287,6 +291,12 @@ describe('tap guard and connection recovery', () => {
     render(<TinSnipsApp client={client} />)
     await act(async () => { await vi.advanceTimersByTimeAsync(20) })
 
+    const tick = screen.getByRole('checkbox', { name: 'Topic line 1' })
+    const tickTap = { clientX: 40, clientY: 300, detail: 1 }
+    fireEvent.click(tick, tickTap)
+    expect(tick).not.toBeChecked()
+    fireEvent.click(tick, tickTap)
+    expect(tick).toBeChecked()
     fireEvent.click(screen.getByRole('button', { name: 'Accept 1 card' }), { clientX: 260, clientY: 420, detail: 1 })
     expect(client.approveCalls).toHaveLength(1)
     expect(screen.getByText('Topic line 2')).toBeVisible()
@@ -295,7 +305,12 @@ describe('tap guard and connection recovery', () => {
 
     // Same-spot double tap within 350ms is dropped.
     await act(async () => { await vi.advanceTimersByTimeAsync(150) })
-    fireEvent.click(secondBtn, { clientX: 262, clientY: 420, detail: 1 })
+    const repeat = { clientX: 262, clientY: 420, detail: 1 }
+    expect(fireEvent.click(screen.getByText('Settings'), repeat)).toBe(false)
+    expect(fireEvent.click(screen.getByRole('checkbox', { name: 'Topic line 2' }), repeat)).toBe(false)
+    expect(fireEvent.click(screen.getByRole('button', { name: /^Individual/ }), repeat)).toBe(false)
+    expect(secondBtn).toBeEnabled()
+    fireEvent.click(secondBtn, repeat)
     expect(client.approveCalls).toHaveLength(1)
 
     // Different-place deliberate tap counts immediately without waiting 650ms.
