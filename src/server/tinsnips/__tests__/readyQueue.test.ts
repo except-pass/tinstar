@@ -198,8 +198,8 @@ it('marks a wait as refreshing while A opens and lists again after B leaves revi
   expect(checked.cards.map(row => row.card_key)).toEqual([a.card_key])
 })
 
-it.each(['immediate', 'refresh', 'second restart', 'source edit', 'partial'])(
-  'keeps checked rows through five decisions after restart (%s)', async scenario => {
+it.each(['immediate', 'refresh', 'second restart', 'source edit', 'partial', 'reread'])(
+  'keeps checked rows through five decisions (%s)', async scenario => {
     const root = await mkdtemp(join(tmpdir(), 'tinsnips-decisions-'))
     roots.push(root)
     const store = new TinsnipsStore(':memory:')
@@ -222,17 +222,34 @@ it.each(['immediate', 'refresh', 'second restart', 'source edit', 'partial'])(
     const partial = scenario === 'partial'
     if (!partial) {
       expect((await current.queue(source, { wait: true })).answer.cards).toHaveLength(8)
-      current = keeper()
+      if (scenario === 'reread') {
+        targets[1]!.lastEdited = 'changed'
+        targets[7]!.lastEdited = 'changed'
+      } else current = keeper()
     }
+    const progressive = partial || scenario === 'reread'
+    const second = packets[1]!.card_key
+    const secondRow = async () => (await current.queue(source)).answer.cards.find(row => row.card_key === second)
+    let releaseSecond!: () => void
+    const secondHeld = new Promise<void>(resolve => { releaseSecond = resolve })
     const read = source.readPacket.bind(source)
     let release!: () => void
     const held = new Promise<void>(resolve => { release = resolve })
     const reading = vi.spyOn(source, 'readPacket').mockImplementation(async target => {
-      if (!partial || target.key === packets[7]!.card_key) await held
+      if (progressive && target.key === second) await secondHeld
+      if (!progressive || target.key === packets[7]!.card_key) await held
       return read(target)
     })
     try {
       await current.queue(source)
+      if (progressive) {
+        await vi.waitFor(async () => {
+          expect(await secondRow()).toMatchObject({ bucket: 'gathering', packet_version: null })
+          expect(reading.mock.calls.some(([target]) => target.key === packets[7]!.card_key)).toBe(true)
+        })
+        releaseSecond()
+        await vi.waitFor(async () => expect(await secondRow()).toMatchObject({ eligible: true, packet_version: packets[1]!.packet_version }))
+      }
       if (scenario === 'refresh') await vi.waitFor(() => expect(reading).toHaveBeenCalled())
       if (scenario === 'source edit') {
         targets[7]!.lastEdited = 'changed'
@@ -251,13 +268,21 @@ it.each(['immediate', 'refresh', 'second restart', 'source edit', 'partial'])(
         const { cards } = (await current.queue(source)).answer
         expect(cards.map(row => row.card_key)).toEqual(packets.slice(index + 1).map(row => row.card_key))
         for (const row of packets.slice(index + 1)) {
-          const pending = row === packets[7] && (partial || scenario === 'source edit')
+          const pending = row === packets[7] && (progressive || scenario === 'source edit')
           expect(cards.find(card => card.card_key === row.card_key)).toMatchObject(
             pending ? { bucket: 'gathering', packet_version: null } : { eligible: true, packet_version: row.packet_version },
           )
         }
+        if (progressive && index === 0) {
+          current.observeListing('live', await source.listReviewCards())
+          expect(await secondRow()).toMatchObject({ eligible: true, packet_version: packets[1]!.packet_version })
+          targets[1]!.lastEdited = 'newer'
+          current.observeListing('live', await source.listReviewCards())
+          expect(await secondRow()).toMatchObject({ bucket: 'gathering', packet_version: null })
+        }
       }
     } finally {
+      releaseSecond()
       release()
       await current.queue(source, { wait: true })
     }
