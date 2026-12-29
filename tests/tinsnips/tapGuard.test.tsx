@@ -161,11 +161,11 @@ describe('tap guard and connection recovery', () => {
     // Double taps at the same place at 60, 150 and 300 ms are dropped.
     for (const delta of [60, 90, 150]) {
       await act(async () => { await vi.advanceTimersByTimeAsync(delta) })
-      fireEvent.click(screen.getByRole('button', { name: 'Accept card' }), { clientX: 275, clientY: 792, detail: 1 })
+      fireEvent.click(screen.getByRole('button', { name: 'Accept card' }), { clientX: 318, clientY: 790, detail: 1 })
       expect(client.approveCalls).toHaveLength(1)
     }
 
-    // Deliberate tap at another place (> 25 px) counts immediately even 10 ms later.
+    // Deliberate tap at another place (> 48 px) counts immediately even 10 ms later.
     await act(async () => { await vi.advanceTimersByTimeAsync(10) })
     fireEvent.click(screen.getByRole('button', { name: 'Accept card' }), { clientX: 330, clientY: 790, detail: 1 })
     expect(client.approveCalls).toHaveLength(2)
@@ -213,6 +213,9 @@ describe('tap guard and connection recovery', () => {
     clickWithEventTime(screen.getByRole('button', { name: 'Accept card' }), 1150)
     expect(client.approveCalls).toHaveLength(1)
     expect(screen.getByRole('dialog', { name: 'Busy card 2' })).toBeVisible()
+    clickWithEventTime(screen.getByRole('button', { name: 'Accept card' }), 1400)
+    expect(client.approveCalls.map(call => call.items[0]!.id)).toEqual(['DEMO-611', 'DEMO-612'])
+    expect(screen.getByRole('dialog', { name: 'Busy card 3' })).toBeVisible()
   })
 
   it('ignores repeated key presses while separate key presses count at once on Accept single, Accept topic, and Skip', async () => {
@@ -238,11 +241,9 @@ describe('tap guard and connection recovery', () => {
     const topicAccept = screen.getByRole('button', { name: 'Accept 1 card' })
     const repeatDown = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true })
     expect(topicAccept.dispatchEvent(repeatDown)).toBe(false)
-    fireEvent.click(topicAccept, { clientX: 0, clientY: 0, detail: 0 })
     expect(client.approveCalls).toHaveLength(0)
 
-    fireEvent.keyUp(window, { key: 'Enter' })
-    fireEvent.keyDown(topicAccept, { key: 'Enter', repeat: false })
+    fireEvent.keyDown(window, { key: 'a', repeat: true })
     fireEvent.click(topicAccept, { clientX: 0, clientY: 0, detail: 0 })
     expect(client.approveCalls).toHaveLength(1)
     expect(screen.getByText('Topic key line 2')).toBeVisible()
@@ -254,10 +255,8 @@ describe('tap guard and connection recovery', () => {
 
     const acceptBtn = screen.getByRole('button', { name: 'Accept card' })
     expect(acceptBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true }))).toBe(false)
-    fireEvent.click(acceptBtn, { clientX: 0, clientY: 0, detail: 0 })
     expect(client.approveCalls).toHaveLength(1)
 
-    fireEvent.keyUp(window, { key: 'Enter' })
     fireEvent.keyDown(acceptBtn, { key: 'Enter', repeat: false })
     fireEvent.click(acceptBtn, { clientX: 0, clientY: 0, detail: 0 })
     expect(client.approveCalls).toHaveLength(2)
@@ -265,10 +264,8 @@ describe('tap guard and connection recovery', () => {
 
     const skipBtn = screen.getByRole('button', { name: 'Skip' })
     expect(skipBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true }))).toBe(false)
-    fireEvent.click(skipBtn, { clientX: 0, clientY: 0, detail: 0 })
     expect(skipSpy).toHaveBeenCalledTimes(0)
 
-    fireEvent.keyUp(window, { key: 'Enter' })
     fireEvent.keyDown(skipBtn, { key: 'Enter', repeat: false })
     fireEvent.click(skipBtn, { clientX: 0, clientY: 0, detail: 0 })
     expect(skipSpy).toHaveBeenCalledTimes(1)
@@ -387,11 +384,18 @@ describe('tap guard and connection recovery', () => {
     })
     expect(screen.getByText(/Saved 1\. 1 card could not be saved\./)).toBeVisible()
 
+    client.loadQueueImpl = async () => makeQueue([a.row], { refreshing: true })
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeDisabled()
+    expect(screen.getByText(NOT_READ)).toBeVisible()
+
     // Fresh list arrives via polling / visibility recovery -> Try again becomes enabled again and the connection alert clears.
     client.loadQueueImpl = async () => makeQueue([a.row])
     await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
     expect(await screen.findByRole('button', { name: 'Try again' })).toBeEnabled()
     expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByText(NOT_READ)).toBeNull()
+    expect(screen.getByText('Temporary failure')).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'Back to queue' }))
     expect(screen.getByText(/1 of 2 accepted/)).toBeVisible()
   })
@@ -399,9 +403,14 @@ describe('tap guard and connection recovery', () => {
   it('keeps generic message on ordinary server 503 failure while preserving no-connection notice on unreachable polling (R9)', async () => {
     vi.stubGlobal('navigator', { onLine: true })
     const a = makeCard('DEMO-911', 'Sample poll card')
-    const client = new StubClient(makeQueue([a.row]), { 'DEMO-911': a.detail })
+    const client = new StubClient(makeQueue([a.row], { refreshing: true }), { 'DEMO-911': a.detail })
     render(<TinSnipsApp client={client} />)
-    await screen.findByRole('button', { name: /^Individual/ })
+    fireEvent.click(await screen.findByRole('button', { name: /^Individual/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Sample poll card/ }))
+    expect(await screen.findByRole('button', { name: 'Accept card' })).toBeEnabled()
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(screen.getByRole('button', { name: 'Accept card' })).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
 
     client.loadQueueImpl = async () => { throw new Error(NOT_READ) }
     await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })

@@ -1,9 +1,11 @@
+import type { MouseEvent } from 'react'
+import { ignoreKeyRepeat } from './tapGuard'
 import { failedDecisions, savingDecisions, savingSummary, type PendingDecision } from './pendingDecisions'
 
 interface PendingStatusProps {
   persisted: boolean
   pending: PendingDecision[]
-  onTryAgain?: (entry: PendingDecision) => void
+  onTryAgain?: (entry: PendingDecision, event: MouseEvent<HTMLButtonElement>) => void
   onLookAgain: (entry: PendingDecision) => void
   omitSavingLine?: boolean
   authRefused?: boolean
@@ -58,7 +60,8 @@ export function PendingStatus({
               className="btn"
               type="button"
               disabled={!retry}
-              onClick={() => retry?.(entry)}
+              onKeyDown={ignoreKeyRepeat}
+              onClick={event => retry?.(entry, event)}
             >
               {lookAgain ? 'Look again' : 'Try again'}
             </button>

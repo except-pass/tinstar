@@ -37,7 +37,7 @@ interface QueueViewProps {
   onToggleTick: (topicName: string, cardId: string) => void
   onAcceptTopic: (group: TopicGroup, event?: React.MouseEvent) => void
   decisionsPaused?: boolean
-  onMakeSnip: (card: TopicCard, topicName: string) => void
+  onMakeSnip: (card: TopicCard, topicName: string, event: React.MouseEvent) => void
   onRetrySnip?: (card: QueueCard) => void
   onOpenCard: (card: QueueCard, event?: React.MouseEvent) => void
   queueError?: string | null
@@ -266,7 +266,8 @@ export function QueueView({
                                 type="button"
                                 className="snip"
                                 disabled={decisionsPaused}
-                                onClick={() => onMakeSnip(card, group.name)}
+                                onKeyDown={ignoreKeyRepeat}
+                                onClick={event => onMakeSnip(card, group.name, event)}
                               >
                                 <ProtoIcon id="film" />
                                 Make Snip

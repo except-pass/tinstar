@@ -152,9 +152,10 @@ test('lists the other twelve placements while the first card never answers', asy
   }
 })
 
-test('real touch taps accept immediately across single and topic review while double taps at 60, 150 and 300 ms accept once', async ({ page }) => {
+test('phone taps advance single and topic review during slow approvals and Send Back double taps never accept', async ({ page }) => {
   const server = await createServer({ server: { host: '127.0.0.1', port: 0, hmr: false } })
   const approved: string[] = []
+  const sentBack: string[] = []
   const singles = Array.from({ length: 8 }, (_, i) => ({
     ...fixture.queue.cards[0]!,
     card_key: `DEMO-S${i + 1}`,
@@ -200,6 +201,11 @@ test('real touch taps accept immediately across single and topic review while do
       detail.packet.card_title = row?.card_title ?? key
       detail.packet.review_cycle_id = row?.review_cycle_id ?? `rc-${key}`
       detail.packet.packet_version = row?.packet_version ?? `pkt-${key}`
+      if (detail.verdict) {
+        detail.verdict.review_cycle_id = detail.packet.review_cycle_id
+        detail.verdict.packet_version = detail.packet.packet_version
+      }
+      detail.owner_note = row?.owner_note
       detail.live_actions_enabled = true
       detail.destination = 'Done'
       return route.fulfill({ json: { ok: true, data: detail } })
@@ -236,17 +242,23 @@ test('real touch taps accept immediately across single and topic review while do
       })
     }
     if (url.pathname.includes('/operation/')) return route.fulfill({ status: 404 })
-    if (url.pathname.endsWith('/approve')) {
-      const body = JSON.parse(route.request().postData() ?? '{}') as { operation_id: string; selection_id: string }
-      const keys = selections.get(body.selection_id) ?? []
-      approved.push(...keys)
+    const skip = url.pathname.endsWith('/skip')
+    if (skip || url.pathname.endsWith('/approve')) {
+      const body = route.request().postDataJSON()
+      const keys: string[] = skip ? [body.card_key] : selections.get(body.selection_id) ?? []
+      if (skip) {
+        if (body.path === 'request_changes') sentBack.push(...keys)
+      } else {
+        await new Promise(resolve => setTimeout(resolve, 5000))
+        approved.push(...keys)
+      }
       return route.fulfill({
         json: {
           ok: true,
           data: {
             operation_id: body.operation_id,
-            kind: 'approve',
-            selection_id: body.selection_id,
+            kind: skip ? 'skip' : 'approve',
+            selection_id: body.selection_id ?? null,
             approved_by: 'demo',
             recommended_by: 'Inspector',
             recorded_at: '2026-12-29T00:00:00Z',
@@ -257,7 +269,7 @@ test('real touch taps accept immediately across single and topic review while do
             review: null,
             items: keys.map(k => ({
               card_key: k, card_title: k, question: null, approval_text: null,
-              result: 'accepted', reason: null, receipt: 'done', destination: 'Done', read_back_at: '2026-12-29T00:00:00Z',
+              result: skip ? 'skipped' : 'accepted', reason: null, receipt: 'done', destination: 'Done', read_back_at: '2026-12-29T00:00:00Z',
             })),
           },
         },
@@ -268,63 +280,61 @@ test('real touch taps accept immediately across single and topic review while do
   try {
     await server.listen()
     await page.goto(server.resolvedUrls!.local[0] + 'tinsnips.html?scope=isolated')
-    // Topic review: immediate deliberate tap at another place works at once; double tap at 150ms accepts only 1 topic.
-    const acceptTopic = page.getByRole('button', { name: 'Accept 1 card' })
-    await expect(acceptTopic).toBeEnabled()
-    const tBox = (await acceptTopic.boundingBox())!
-    await page.touchscreen.tap(tBox.x + 20, tBox.y + tBox.height / 2)
-    await expect(page.getByText('Topic line 2')).toBeVisible()
-    await expect(acceptTopic).toBeEnabled()
-    await page.waitForTimeout(150)
-    await page.touchscreen.tap(tBox.x + 20, tBox.y + tBox.height / 2)
-    await expect(page.getByText('Topic line 2')).toBeVisible()
-    // Deliberate tap at another spot on the button counts at once without waiting 650ms.
-    const tBox2 = (await acceptTopic.boundingBox())!
-    await page.touchscreen.tap(tBox2.x + tBox2.width - 20, tBox2.y + tBox2.height / 2)
-    await expect(page.getByText('Topic line 3')).toBeVisible()
+    const topicButton = page.getByRole('button', { name: 'Accept 1 card' })
+    await expect(topicButton).toBeEnabled()
+    const topicBox = (await topicButton.boundingBox())!
+    for (let i = 1; i <= 3; i++) {
+      if (i > 1) await page.waitForTimeout(400)
+      await page.touchscreen.tap(topicBox.x + topicBox.width / 2, topicBox.y + topicBox.height / 2)
+      await expect(page.getByRole('button', { name: new RegExp(`Topic ${i + 1} `) })).toHaveAttribute('aria-expanded', 'true')
+      await expect(page.getByText(`Topic line ${i + 1}`)).toBeVisible()
+      await expect(topicButton).toBeEnabled()
+    }
+    const topicIds = ['DEMO-T1', 'DEMO-T2', 'DEMO-T3']
+    await expect.poll(() => [...approved].sort(), { timeout: 15_000 }).toEqual(topicIds)
 
-    // Single review: double taps at 60, 150, 300 ms accept only one card; different-spot tap and keyboard work at once.
     await page.getByRole('button', { name: /^Individual/ }).tap()
     await page.getByRole('button', { name: /Single item 1/ }).tap()
-    await expect(page.getByRole('dialog', { name: 'Single item 1' })).toBeVisible()
-    for (const [idx, gap] of [60, 150, 300].entries()) {
-      const expectedBefore = `Single item ${idx + 1}`
-      const expectedAfter = `Single item ${idx + 2}`
-      await expect(page.getByRole('dialog', { name: expectedBefore })).toBeVisible()
-      const btn = page.getByRole('button', { name: 'Accept card' })
-      await expect(btn).toBeEnabled()
-      const box = (await btn.boundingBox())!
-      const tapX = box.x + (idx % 2 === 0 ? 18 : box.width - 18)
-      const tapY = box.y + box.height / 2
-      const firstTapAt = Date.now()
-      await page.touchscreen.tap(tapX, tapY)
-      const remaining = gap - (Date.now() - firstTapAt)
-      if (remaining > 0) await page.waitForTimeout(remaining)
-      await page.touchscreen.tap(tapX, tapY)
-      // Must still be on expectedAfter after the double-tap guard dropped the second tap.
-      await expect(page.getByRole('dialog', { name: expectedAfter })).toBeVisible()
-      await expect(page.getByRole('button', { name: 'Accept card' })).toBeEnabled()
-      await page.waitForTimeout(370)
+    const accept = page.getByRole('button', { name: 'Accept card' })
+    await expect(accept).toBeEnabled()
+    const box = (await accept.boundingBox())!
+    for (let i = 1; i <= 3; i++) {
+      if (i > 1) await page.waitForTimeout(400)
+      await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)
+      const next = page.getByRole('dialog', { name: `Single item ${i + 1}` })
+      await expect(next).toBeVisible()
+      await expect(next.getByText(`Single item ${i + 1} fits.`)).toBeVisible()
+      await expect(accept).toBeEnabled()
     }
-    // Keyboard press on Accept card works at once, and holding Enter accepts only one card.
-    const btnNow = page.getByRole('button', { name: 'Accept card' })
-    await btnNow.focus()
+    const expected = ['DEMO-S1', 'DEMO-S2', 'DEMO-S3', ...topicIds]
+    await expect.poll(() => [...approved].sort(), { timeout: 15_000 }).toEqual(expected)
+
+    await page.getByRole('button', { name: 'Send Back' }).tap()
+    await page.getByLabel('Review note').fill('Please check the layout.')
+    const confirm = page.getByRole('dialog', { name: 'What should the team change?' }).getByRole('button', { name: 'Send Back' })
+    const sendBox = (await confirm.boundingBox())!
+    const x = Math.min(sendBox.x + sendBox.width, box.x + box.width) - 10
+    const y = Math.min(sendBox.y + sendBox.height, box.y + box.height) - 10
+    expect(x).toBeGreaterThan(Math.max(sendBox.x, box.x))
+    expect(y).toBeGreaterThan(Math.max(sendBox.y, box.y))
+    await page.touchscreen.tap(x, y)
+    await page.touchscreen.tap(x, y)
+    await expect(page.getByRole('dialog', { name: 'Single item 5' })).toBeVisible()
+    await expect(accept).toBeEnabled()
+    expect(await accept.evaluate((button, point) => button.contains(document.elementFromPoint(point.x, point.y)), { x, y })).toBe(true)
+    await expect.poll(() => sentBack).toEqual(['DEMO-S4'])
+
+    await accept.focus()
     await page.keyboard.down('Enter')
-    await expect(page.getByRole('dialog', { name: 'Single item 5' })).toBeVisible()
-    // Keep Enter held while focusing the next Accept card button past the key-repeat delay.
-    await page.getByRole('button', { name: 'Accept card' }).focus()
-    await page.waitForTimeout(750)
-    await expect(page.getByRole('dialog', { name: 'Single item 5' })).toBeVisible()
-    await page.keyboard.up('Enter')
-    // A separate Enter press after releasing works at once.
-    await page.getByRole('button', { name: 'Accept card' }).focus()
-    await page.keyboard.press('Enter')
     await expect(page.getByRole('dialog', { name: 'Single item 6' })).toBeVisible()
-    // Immediate deliberate tap at a different spot (< 50ms after appearing) accepts at once.
-    const box6 = (await page.getByRole('button', { name: 'Accept card' }).boundingBox())!
-    await page.touchscreen.tap(box6.x + box6.width - 18, box6.y + box6.height / 2)
+    await accept.focus()
+    await page.keyboard.down('Enter')
+    await page.keyboard.up('Enter')
+    await expect(page.getByRole('dialog', { name: 'Single item 6' })).toBeVisible()
+    await accept.press('Enter')
     await expect(page.getByRole('dialog', { name: 'Single item 7' })).toBeVisible()
-    await expect.poll(() => approved.length).toBe(8)
+    await expect.poll(() => [...approved].sort(), { timeout: 15_000 })
+      .toEqual(['DEMO-S1', 'DEMO-S2', 'DEMO-S3', 'DEMO-S5', 'DEMO-S6', ...topicIds])
   } finally {
     await server.close()
   }

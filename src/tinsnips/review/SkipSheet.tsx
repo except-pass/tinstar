@@ -1,3 +1,5 @@
+import type { MouseEvent } from 'react'
+import { ignoreKeyRepeat } from './tapGuard'
 import { useEffect, useRef, useState } from 'react'
 import { Icon } from './icons'
 
@@ -6,8 +8,8 @@ interface SkipSheetProps {
   error: string | null
   initialNote?: string
   onNoteChange?: (note: string) => void
-  onCancel: () => void
-  onSendBack: (note: string) => void
+  onCancel: (event?: MouseEvent<HTMLButtonElement>) => void
+  onSendBack: (note: string, event: MouseEvent<HTMLButtonElement>) => void
 }
 
 export function SkipSheet({
@@ -45,7 +47,7 @@ export function SkipSheet({
     >
       <div className="space">
         <h2 id="skip-title">What should the team change?</h2>
-        <button className="icon" type="button" aria-label="Close panel" onClick={onCancel}>
+        <button className="icon" type="button" aria-label="Close panel" onKeyDown={ignoreKeyRepeat} onClick={onCancel}>
           <Icon id="close" />
         </button>
       </div>
@@ -64,14 +66,15 @@ export function SkipSheet({
         disabled={busy}
       />
       <div className="actions">
-        <button className="btn" type="button" onClick={onCancel}>
+        <button className="btn" type="button" onKeyDown={ignoreKeyRepeat} onClick={onCancel}>
           Cancel
         </button>
         <button
           className="btn green"
           type="button"
           disabled={!note.trim() || busy}
-          onClick={() => onSendBack(note)}
+          onKeyDown={ignoreKeyRepeat}
+          onClick={event => onSendBack(note, event)}
         >
           Send Back
         </button>

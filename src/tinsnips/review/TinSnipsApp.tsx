@@ -487,8 +487,15 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     updateTaken(saved => ({ ...saved, ...Object.fromEntries(cards.map(card => [card.id, takenOutRecord(card, topic)])) }))
   const putBack = (id: string) => updateTaken(({ [id]: _gone, ...others }) => others)
 
+  const recoveringList = useRef(false)
   const listIsFresh = useRef(false)
   const applyQueue = (next: QueueAnswer, fresh = false) => {
+    if (recoveringList.current && next.refreshing) {
+      setLookAgain(count => count + 1)
+      return
+    }
+    recoveringList.current = false
+    setQueueError(null)
     setListReady(navigator.onLine !== false)
     listIsFresh.current = fresh
     const complete = completeList(next, fresh)
@@ -551,7 +558,6 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       if (queueLoadInFlight.current === active) queueLoadInFlight.current = null
     }
     if (gen !== authGen.current || read !== queueRead.current) return next
-    setQueueError(null)
     applyQueue(next, !next.refreshing)
     return next
   }
@@ -629,11 +635,10 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     setQueueError(errorMessage(err, fallback))
   }
   const markQueueReadFailed = (err: unknown, retryLater = false) => {
-    const message = queueReadErrorMessage(err)
+    recoveringList.current = true
     setListReady(false)
-    setQueueError(message)
+    setQueueError(queueReadErrorMessage(err))
     if (retryLater) setLookAgain(count => count + 1)
-    return message
   }
   const refreshQueue = () => reloadQueue().catch((err: unknown) => {
     if (isAuthError(err)) applyAuthClearIfNeeded(err, LIST_NOT_REFRESHED)
@@ -672,8 +677,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       queueLoadInFlight.current = active
       void active.then(next => {
         if (!currentView || gen !== authGen.current || read !== queueRead.current) return
-        setQueueError(null)
-        applyQueue(next, true)
+        applyQueue(next, !next.refreshing)
       }).catch((err: unknown) => {
         if (!currentView || gen !== authGen.current) return
         if (isAuthError(err)) {
@@ -771,12 +775,10 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     void active.then(next => {
       if (gen !== authGen.current || read !== queueRead.current) return
       applyQueue(next)
-      setQueueError(null)
     }).catch((err: unknown) => {
       if (gen !== authGen.current) return
-      setListReady(false)
-      applyAuthClearIfNeeded(err, 'The review queue could not be read.')
-      if (queue && !isAuthError(err)) setLookAgain(count => count + 1)
+      if (isAuthError(err)) applyAuthClearIfNeeded(err, 'The review queue could not be read.')
+      else markQueueReadFailed(err, true)
     }).finally(() => {
       if (queueLoadInFlight.current === active) queueLoadInFlight.current = null
     })
@@ -942,6 +944,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     }
     const onOffline = () => {
       queueRead.current++
+      recoveringList.current = true
       setListReady(false)
       setQueueError(OFFLINE)
     }
@@ -1308,7 +1311,6 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
   }
 
   const closeDetail = () => {
-    tapGuard.changed()
     navigation.current++
     setSkipOpen(false)
     setStagedApproval(false)
@@ -1524,22 +1526,18 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       }
       if (!nextReceipts) {
         if (confirmedNotSaved) {
-          let freshQ: QueueAnswer
+          let freshQ: QueueAnswer | undefined
           try {
             freshQ = await client.loadQueue(undefined, true)
           } catch (err: unknown) {
             if (isAuthError(err)) throw err
             if (gen !== authGen.current) return
-            const message = markQueueReadFailed(err, true)
-            replacePendingEntry(decision, {
-              ...decision, state: 'failed', failureKind: 'retryable', error: message,
-            })
-            return
+            markQueueReadFailed(err, true)
           }
           if (gen !== authGen.current) return
-          if (freshQ.refreshing) {
+          if (!freshQ || freshQ.refreshing) {
             replacePendingEntry(decision, {
-              ...decision, state: 'failed', failureKind: 'retryable', error: LIST_NOT_REFRESHED,
+              ...decision, state: 'failed', failureKind: 'retryable', error: retry?.error,
             })
             return
           }
@@ -1736,8 +1734,8 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     void sendApproval([frozen], 'send')
   }
 
-  const retryPending = connectionNotice ? undefined : (entry: PendingDecision) => {
-    if (navigator.onLine === false) return
+  const retryPending = connectionNotice ? undefined : (entry: PendingDecision, event: TapLikeEvent) => {
+    if (navigator.onLine === false || !tapGuard.counts(event)) return
     const match = pendingRef.current.find(item =>
       item.cardId === entry.cardId && item.intent.approveOperationId === entry.intent.approveOperationId)
     if (!match || inFlightApprovals.current.has(match.intent.approveOperationId)) return
@@ -1824,7 +1822,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
   const runSkip = (path: 'later' | 'request_changes', note: string | null, event?: TapLikeEvent) => {
     if (!liveQueue || !actionsEnabled || modalBusy || !detail || !current) return
     if (!guardSend()) return
-    if (path === 'later' && !tapGuard.counts(event)) return
+    if (!tapGuard.counts(event)) return
     navigation.current++
     const action: PendingAction = path === 'request_changes' ? 'send_back' : 'skip'
     const operationId = newOperationId()
@@ -1961,7 +1959,6 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
             type="button"
             onClick={() => {
               authRefusedRef.current = false
-              setQueueError(null)
               resumeRef.current()
               void reloadQueue(setReadingCount).catch((err: unknown) => applyAuthClearIfNeeded(err, 'The review queue could not be read.'))
             }}
@@ -2080,7 +2077,12 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
               onLookAgain={lookAgainPending}
               className="pending-status pending-queue"
             />
-            <button className="btn" type="button" onClick={() => { navigation.current++; setFinished(null); setSavedReceipts([]) }}>Back to queue</button>
+            <button className="btn" type="button" onKeyDown={ignoreKeyRepeat} onClick={event => {
+              if (!tapGuard.counts(event)) return
+              navigation.current++
+              setFinished(null)
+              setSavedReceipts([])
+            }}>Back to queue</button>
           </main>
         )
       })() : null}
@@ -2121,7 +2123,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           }}
           onAcceptTopic={(group, event) => acceptTopicGroup(group, event)}
           decisionsPaused={Boolean(connectionNotice)}
-          onMakeSnip={card => requestMakeSnip(snipEntryFromTopic(card, newOperationId(), queue?.topics.find(g => g.cards.some(c => c.id === card.id))?.name ?? null), false)}
+          onMakeSnip={(card, topic, event) => tapGuard.counts(event) && requestMakeSnip(snipEntryFromTopic(card, newOperationId(), topic), false)}
           onRetrySnip={card => requestMakeSnip(snipEntryFromCard(card, newOperationId()), false)}
           onOpenCard={(card, event) => {
             if (!tapGuard.allows(event)) return
@@ -2150,7 +2152,8 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
               <small className="top-id">
                 {current.id}{(current.topic?.trim() || (current.area && current.area !== 'Not recorded' ? current.area.trim() : '')) ? ` · ${current.topic?.trim() || current.area.trim()}` : ''}
               </small>
-              <button type="button" onClick={() => {
+              <button type="button" onKeyDown={ignoreKeyRepeat} onClick={event => {
+                if (!tapGuard.counts(event)) return
                 closeDetail()
                 dropCardHistory()
               }}>
@@ -2201,7 +2204,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
                 Skip
               </button>
             ) : (
-              <button type="button" className="btn" onClick={() => advance(false)}>
+              <button type="button" className="btn" onKeyDown={ignoreKeyRepeat} onClick={event => { if (tapGuard.counts(event)) advance(false) }}>
                 {pos + 1 < flow.length ? 'Continue' : 'Back to queue'}
               </button>
             )}
@@ -2231,13 +2234,15 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           onPlaybackStarted={() => setClipSessionStarted(true)}
           soundMuted={soundMuted}
           onSoundChange={updateSoundMuted}
-          onClose={() => {
+          onCloseEvidence={tapGuard.counts}
+          onClose={event => {
+            if (!tapGuard.counts(event)) return
             closeDetail()
             dropCardHistory()
           }}
           onSkip={event => { if (actionsEnabled && !modalBusy) runSkip('later', null, event) }}
-          onSendBack={() => {
-            if (actionsEnabled && !modalBusy) {
+          onSendBack={event => {
+            if (actionsEnabled && !modalBusy && tapGuard.allows(event)) {
               navigation.current++
               setSkipError(null)
               setSkipOpen(true)
@@ -2245,7 +2250,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           }}
           onStageApproval={() => { navigation.current++; setStagedApproval(true) }}
           onApprove={event => runApprove(event)}
-          onMakeSnip={() => requestMakeSnip(snipEntryFromCard({
+          onMakeSnip={event => tapGuard.counts(event) && requestMakeSnip(snipEntryFromCard({
             id: detail.id,
             title: cardDisplayTitle({ line: current?.line ?? detail.line ?? savedLine, preparedTitle: detail.preparedTitle, title: detail.title }),
             line: current?.line ?? detail.line ?? savedLine ?? null,
@@ -2286,12 +2291,13 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           error={skipError}
           initialNote={draftFor(detail.id, detail.packetVersion)}
           onNoteChange={note => saveDraft(detail.id, detail.packetVersion, note)}
-          onCancel={() => {
+          onCancel={event => {
+            if (!tapGuard.counts(event)) return
             setSkipOpen(false)
             leaveOverlay()
           }}
-          onSendBack={note => {
-            runSkip('request_changes', note)
+          onSendBack={(note, event) => {
+            runSkip('request_changes', note, event)
           }}
         />
       ) : null}

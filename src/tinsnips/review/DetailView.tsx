@@ -40,15 +40,16 @@ interface DetailViewProps {
   busy: boolean
   actionError: string | null
   receiptMessage: ReactNode
-  onClose: () => void
+  onCloseEvidence?: (event: ReactMouseEvent<HTMLButtonElement>) => boolean
+  onClose: (event?: ReactMouseEvent<HTMLButtonElement>) => void
   onSkip: (event?: ReactMouseEvent<HTMLButtonElement>) => void
-  onSendBack?: () => void
+  onSendBack?: (event: ReactMouseEvent<HTMLButtonElement>) => void
   onApprove: (event?: ReactMouseEvent<HTMLButtonElement>) => void
   onStageApproval: () => void
   onOpenEvidence?: () => void
   onLeaveForEvidence: (snapshot: PlaybackSnapshot) => void
   onRestoreUsed: () => void
-  onMakeSnip?: () => void
+  onMakeSnip?: (event: ReactMouseEvent<HTMLButtonElement>) => void
   pendingBanner?: ReactNode
   sessionAutoplay?: boolean
   onPlaybackStarted?: () => void
@@ -92,6 +93,7 @@ export function DetailView({
   busy,
   actionError,
   receiptMessage,
+  onCloseEvidence,
   onClose,
   onSkip,
   onSendBack,
@@ -427,7 +429,7 @@ export function DetailView({
         {sample && <TestRecordsBand />}
         <div className="wrap">
           <small className="top-id">{topLine}</small>
-          <button type="button" onClick={onClose}>
+          <button type="button" onKeyDown={ignoreKeyRepeat} onClick={onClose}>
             Close <Icon id="close" size={16} />
           </button>
         </div>
@@ -628,9 +630,10 @@ export function DetailView({
               type="button"
               className="mint"
               disabled={busy}
-              onClick={() => {
+              onKeyDown={ignoreKeyRepeat}
+              onClick={event => {
                 videoRef.current?.pause()
-                onMakeSnip()
+                onMakeSnip(event)
               }}
             >
               <ProtoIcon id="film" />
@@ -910,9 +913,10 @@ export function DetailView({
                 type="button"
                 className="btn"
                 disabled={busy}
-                onClick={() => {
+                onKeyDown={ignoreKeyRepeat}
+                onClick={event => {
                   videoRef.current?.pause()
-                  onSendBack()
+                  onSendBack(event)
                 }}
               >
                 Send Back
@@ -944,7 +948,7 @@ export function DetailView({
         >
           <div className="space">
             <h2>{enlarge.label}</h2>
-            <button className="icon" type="button" aria-label="Close panel" onClick={() => setEnlarge(null)}>
+            <button className="icon" type="button" aria-label="Close panel" onKeyDown={ignoreKeyRepeat} onClick={event => { if (!onCloseEvidence || onCloseEvidence(event)) setEnlarge(null) }}>
               <Icon id="close" />
             </button>
           </div>
