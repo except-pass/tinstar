@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 import { createServer } from 'vite'
+import { emptyFeedback } from '../src/shared/snipFeedback'
 import { SnapshotKeeper } from '../src/server/tinsnips/snapshot'
 import { MemoryCardSource } from '../src/server/tinsnips/source'
 import { intakeVersionKey, TinsnipsStore } from '../src/server/tinsnips/store'
@@ -192,7 +193,7 @@ test('phone taps advance single and topic review during slow approvals and Send 
   await page.route('**/api/**', async route => {
     const url = new URL(route.request().url())
     if (url.pathname.endsWith('/queue')) return route.fulfill({ json: { ok: true, data: queue } })
-    if (url.pathname.endsWith('/feedback')) return route.fulfill({ json: { ok: true, data: { entries: [] } } })
+    if (url.pathname.endsWith('/feedback')) return route.fulfill({ json: { ok: true, data: emptyFeedback } })
     if (url.pathname.includes('/card/')) {
       const key = decodeURIComponent(url.pathname.split('/card/')[1]!)
       const detail = structuredClone(fixture.cards[0]!)
@@ -283,6 +284,27 @@ test('phone taps advance single and topic review during slow approvals and Send 
     const topicButton = page.getByRole('button', { name: 'Accept 1 card' })
     await expect(topicButton).toBeEnabled()
     const topicHeader = (index: number) => page.getByRole('button', { name: new RegExp(`^Topic ${index} `) })
+    await topicHeader(12).press('Enter')
+    await page.getByRole('button', { name: 'Rate summary DEMO-T12' }).press('Enter')
+    const rating = page.getByRole('group', { name: 'Was this a good Snip?' })
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
+    const collapsed = (await topicButton.boundingBox())!
+    await rating.getByRole('button', { name: 'Thumbs down' }).press('Enter')
+    const dismiss = rating.getByRole('button', { name: 'Dismiss' })
+    const point = await dismiss.evaluate((button, y) => {
+      const rect = button.getBoundingClientRect()
+      window.scrollBy(0, rect.top + rect.height / 2 - y)
+      return { x: rect.left + rect.width / 2, y }
+    }, collapsed.y + collapsed.height / 2)
+    expect(await dismiss.evaluate((button, p) => button.contains(document.elementFromPoint(p.x, p.y)), point)).toBe(true)
+    await page.touchscreen.tap(point.x, point.y)
+    await page.touchscreen.tap(point.x, point.y)
+    await expect(dismiss).toBeHidden()
+    expect(await topicButton.evaluate((button, p) => button.contains(document.elementFromPoint(p.x, p.y)), point)).toBe(true)
+    await expect(topicHeader(12)).toHaveAttribute('aria-expanded', 'true')
+    expect(selections.size).toBe(0)
+    await topicHeader(1).press('Enter')
+    await page.evaluate(() => window.scrollTo(0, 0))
     const header = (await topicHeader(1).boundingBox())!
     const topicBox = (await topicButton.boundingBox())!
     const topicPoint = { x: topicBox.x + topicBox.width / 2, y: header.y + header.height / 2 }

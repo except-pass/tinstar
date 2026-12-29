@@ -9,7 +9,7 @@ import { FindingText } from './FindingText'
 import { FormatStage } from './FormatStage'
 import { readSwipe, swipeAllowed } from './gestures'
 import { Icon, ProtoIcon } from './icons'
-import { reviewTransition } from './tapGuard'
+import { ignoreKeyRepeat } from './tapGuard'
 import { ContextAnchor, LinkedText, isSafeHttpUrl, sameOriginMediaUrl, sourceStateLabel } from './links'
 import type { CardDetail, ChapterView } from './types'
 import type { ReadingPlace } from './returnState'
@@ -427,7 +427,7 @@ export function DetailView({
         {sample && <TestRecordsBand />}
         <div className="wrap">
           <small className="top-id">{topLine}</small>
-          <button type="button" {...reviewTransition} onClick={onClose}>
+          <button type="button" onKeyDown={ignoreKeyRepeat} onClick={onClose}>
             Close <Icon id="close" size={16} />
           </button>
         </div>
@@ -628,7 +628,7 @@ export function DetailView({
               type="button"
               className="mint"
               disabled={busy}
-              {...reviewTransition}
+              onKeyDown={ignoreKeyRepeat}
               onClick={() => {
                 videoRef.current?.pause()
                 onMakeSnip()
@@ -911,7 +911,7 @@ export function DetailView({
                 type="button"
                 className="btn"
                 disabled={busy}
-                {...reviewTransition}
+                onKeyDown={ignoreKeyRepeat}
                 onClick={() => {
                   videoRef.current?.pause()
                   onSendBack()
@@ -921,12 +921,12 @@ export function DetailView({
               </button>
             ) : null}
             {actionsEnabled ? (
-              <button className="btn" type="button" onClick={skip} {...reviewTransition} disabled={busy}>
+              <button className="btn" type="button" onClick={skip} onKeyDown={ignoreKeyRepeat} disabled={busy}>
                 Skip
               </button>
             ) : null}
             {canApprove || (actionsEnabled && !card.hold && Boolean(card.destination) && busy) ? (
-              <button className="btn green" type="button" onClick={onApprove} {...reviewTransition} disabled={!canApprove}>
+              <button className="btn green" type="button" onClick={onApprove} onKeyDown={ignoreKeyRepeat} disabled={!canApprove}>
                 Accept card
               </button>
             ) : null}
@@ -946,7 +946,7 @@ export function DetailView({
         >
           <div className="space">
             <h2>{enlarge.label}</h2>
-            <button className="icon" type="button" aria-label="Close panel" {...reviewTransition} onClick={() => setEnlarge(null)}>
+            <button className="icon" type="button" aria-label="Close panel" onKeyDown={ignoreKeyRepeat} onClick={() => setEnlarge(null)}>
               <Icon id="close" />
             </button>
           </div>

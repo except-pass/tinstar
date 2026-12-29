@@ -57,7 +57,7 @@ import { TestRecordsBand } from './TestRecordsBand'
 import { SkipSheet } from './SkipSheet'
 import type { CardAnswer, CardDetail, CardReceipt, QueueAnswer, QueueCard, TopicGroup } from './types'
 import { clearTakenOut, readTakenOut, stillTakenOut, takenOutDetail, takenOutRecord, topicCard, withTakenOut, writeTakenOut, type TakenOut } from './takenOut'
-import { reviewTransition, useTapGuard } from './tapGuard'
+import { ignoreKeyRepeat, useTapGuard } from './tapGuard'
 import './tinsnips.css'
 
 const RETRY_MS = 30_000
@@ -65,6 +65,7 @@ const PREPARING_POLL_MS = 5_000
 const REFRESHING_POLL_MS = 2_000
 const IDLE_POLL_MS = 3_000
 const OFFLINE = 'No connection. Decisions are paused.'
+const CHECKING_LIST = 'Checking the list before you can decide.'
 const LIST_NOT_REFRESHED = 'Could not refresh the list.'
 
 function queueReadErrorMessage(err: unknown): string {
@@ -183,7 +184,7 @@ function MessageLine({ line, dismiss }: { line: Message; dismiss: (line: Message
   return (
     <div role="status">
       {line.text}
-      {line.persistent && <button type="button" {...reviewTransition} onClick={() => dismiss(line)}>Close</button>}
+      {line.persistent && <button type="button" onKeyDown={ignoreKeyRepeat} onClick={() => dismiss(line)}>Close</button>}
     </div>
   )
 }
@@ -423,7 +424,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
 
   const offline = navigator.onLine === false
   const connectionNotice = offline ? OFFLINE
-    : listReady ? null : queueError ?? 'Checking the list before you can decide.'
+    : listReady ? null : queueError ?? CHECKING_LIST
   const listNotice = connectionNotice ?? queueError
   useAppBadge(
     listReady && !client.sample ? queue : null, pending,
@@ -490,7 +491,9 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
   const recoveringList = useRef(false)
   const listIsFresh = useRef(false)
   const applyQueue = (next: QueueAnswer, fresh = false) => {
+    setAuthRefused(false)
     if (recoveringList.current && next.refreshing) {
+      if (authRefused) setQueueError(CHECKING_LIST)
       setLookAgain(count => count + 1)
       return
     }
@@ -527,7 +530,6 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       if (!topicOrderRef.current.includes(group.name)) topicOrderRef.current.push(group.name)
     }
     queueRef.current = next
-    setAuthRefused(false)
     setQueue(next)
     const visible = withPending(withTakenOut(withSnipRequests(next, snipRef.current), takenRef.current), currentHiddenIds(), pendingRef.current)
     const initial = initialQueueTab(visible)
@@ -1494,6 +1496,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     }, onProgress).then(receipt => [receipt])
 
     let confirmedNotSaved = retry?.failureKind === 'retryable'
+    let checkedReceipt: CardReceipt | undefined
     let currentTargets = decisions
     try {
       let nextReceipts: CardReceipt[] | null = null
@@ -1509,6 +1512,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           replacePendingEntry(decision, { ...decision, state: 'failed', failureKind: 'missing', error: 'Not saved yet.' })
           return
         }
+        checkedReceipt = nextReceipts?.find(item => item.id === decision.cardId)
         if (nextReceipts && !isSkip) {
           const settled = settleApprovals(openGroup(opId), nextReceipts)
           if (mode !== 'check' || settled.get(decision.cardId)?.failureKind !== 'retryable') {
@@ -1518,7 +1522,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           confirmedNotSaved = true
           currentTargets = [decision]
           nextReceipts = null
-        } else if (mode === 'check' && nextReceipts?.some(item => item.id === decision.cardId && item.result === 'failed')) {
+        } else if (mode === 'check' && checkedReceipt?.result === 'failed') {
           confirmedNotSaved = true
           nextReceipts = null
         }
@@ -1536,7 +1540,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           if (gen !== authGen.current) return
           if (!freshQ || freshQ.refreshing) {
             replacePendingEntry(decision, {
-              ...decision, state: 'failed', failureKind: 'retryable', error: retry?.error,
+              ...decision, state: 'failed', failureKind: 'retryable', error: checkedReceipt?.reason || retry?.error,
             })
             return
           }
@@ -1953,7 +1957,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           <button
             className="mint"
             type="button"
-            {...reviewTransition}
+            onKeyDown={ignoreKeyRepeat}
             onClick={() => {
               authRefusedRef.current = false
               resumeRef.current()
@@ -2074,7 +2078,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
               onLookAgain={lookAgainPending}
               className="pending-status pending-queue"
             />
-            <button className="btn" type="button" {...reviewTransition} onClick={() => {
+            <button className="btn" type="button" onKeyDown={ignoreKeyRepeat} onClick={() => {
               navigation.current++
               setFinished(null)
               setSavedReceipts([])
@@ -2147,7 +2151,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
               <small className="top-id">
                 {current.id}{(current.topic?.trim() || (current.area && current.area !== 'Not recorded' ? current.area.trim() : '')) ? ` · ${current.topic?.trim() || current.area.trim()}` : ''}
               </small>
-              <button type="button" {...reviewTransition} onClick={() => {
+              <button type="button" onKeyDown={ignoreKeyRepeat} onClick={() => {
                 closeDetail()
                 dropCardHistory()
               }}>
@@ -2194,11 +2198,11 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           <footer><div className="wrap">
             {current.destination && <div className="transit">Accepting moves this card to <b>{current.destination}</b></div>}
             {!cardError && actionsEnabled && !modalBusy && current.packetVersion ? (
-              <button type="button" className="btn" {...reviewTransition} onClick={runSkipLoading}>
+              <button type="button" className="btn" onKeyDown={ignoreKeyRepeat} onClick={runSkipLoading}>
                 Skip
               </button>
             ) : (
-              <button type="button" className="btn" {...reviewTransition} onClick={() => advance(false)}>
+              <button type="button" className="btn" onKeyDown={ignoreKeyRepeat} onClick={() => advance(false)}>
                 {pos + 1 < flow.length ? 'Continue' : 'Back to queue'}
               </button>
             )}

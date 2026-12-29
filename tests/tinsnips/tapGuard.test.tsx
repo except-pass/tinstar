@@ -171,7 +171,7 @@ describe('tap guard and connection recovery', () => {
 
     // Deliberate tap at another place (> 48 px) counts immediately even 10 ms later.
     await act(async () => { await vi.advanceTimersByTimeAsync(10) })
-    fireEvent.click(screen.getByRole('button', { name: 'Accept card' }), { clientX: 330, clientY: 790, detail: 1 })
+    fireEvent.click(screen.getByRole('button', { name: 'Accept card' }), { clientX: 370, clientY: 790, detail: 1 })
     expect(client.approveCalls).toHaveLength(2)
     expect(screen.getByRole('dialog', { name: 'Sample card 3' })).toBeVisible()
 
@@ -217,7 +217,7 @@ describe('tap guard and connection recovery', () => {
     clickWithEventTime(screen.getByRole('button', { name: 'Accept card' }), 1150)
     expect(client.approveCalls).toHaveLength(1)
     expect(screen.getByRole('dialog', { name: 'Busy card 2' })).toBeVisible()
-    clickWithEventTime(screen.getByRole('button', { name: 'Accept card' }), 1400)
+    clickWithEventTime(screen.getByRole('button', { name: 'Accept card' }), 1550)
     expect(client.approveCalls.map(call => call.items[0]!.id)).toEqual(['DEMO-611', 'DEMO-612'])
     expect(screen.getByRole('dialog', { name: 'Busy card 3' })).toBeVisible()
   })
@@ -386,7 +386,7 @@ describe('tap guard and connection recovery', () => {
     const tryAgain = await screen.findByRole('button', { name: 'Try again' })
     expect(tryAgain).toBeEnabled()
     await act(async () => { fireEvent.click(tryAgain) })
-    await act(async () => { client.followCalls[0]!.resolve([receipt('DEMO-901', 'failed', 'Temporary failure')]) })
+    await act(async () => { client.followCalls[0]!.resolve([receipt('DEMO-901', 'failed', 'Approval refused by reviewer')]) })
 
     // R8 + R9: Try again is disabled until a fresh list arrives, and page plainly states no connection.
     expect(await screen.findByRole('button', { name: 'Try again' })).toBeDisabled()
@@ -410,9 +410,57 @@ describe('tap guard and connection recovery', () => {
     expect(await screen.findByRole('button', { name: 'Try again' })).toBeEnabled()
     expect(screen.queryByRole('alert')).toBeNull()
     expect(screen.queryByText(NOT_READ)).toBeNull()
-    expect(screen.getByText('Temporary failure')).toBeVisible()
+    expect(screen.getByText('Approval refused by reviewer')).toBeVisible()
+    expect(screen.queryByText('Temporary failure')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Back to queue' }))
     expect(screen.getByText(/1 of 2 accepted/)).toBeVisible()
+  })
+
+  it.each([
+    { action: 'Skip', reason: 'Confirmed refusal' },
+    { action: 'Send Back', reason: 'Confirmed refusal' },
+    { action: 'Skip', reason: null },
+  ])('keeps the latest $action failure when the lookup reason is $reason', async ({ action, reason }) => {
+    const card = makeCard('DEMO-920', 'Retry card')
+    const client = new StubClient(makeQueue([card.row]), { 'DEMO-920': card.detail })
+    vi.spyOn(client, 'skip').mockResolvedValueOnce(receipt(card.row.id, 'failed', 'Original refusal'))
+    render(<TinSnipsApp client={client} />)
+    fireEvent.click(await screen.findByRole('button', { name: /Retry card/ }))
+    fireEvent.click(await screen.findByRole('button', { name: action }))
+    if (action === 'Send Back') {
+      const sheet = screen.getByRole('dialog', { name: 'What should the team change?' })
+      fireEvent.change(within(sheet).getByLabelText('Review note'), { target: { value: 'Check spacing' } })
+      fireEvent.click(within(sheet).getByRole('button', { name: 'Send Back' }))
+    }
+    expect(await screen.findByText('Original refusal')).toBeVisible()
+    client.queue = { ...client.queue, refreshing: true }
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await act(async () => { client.followCalls[0]!.resolve([receipt(card.row.id, 'failed', reason)]) })
+    expect(screen.getByText(reason ?? 'Original refusal')).toBeVisible()
+    expect(client.skip).toHaveBeenCalledTimes(1)
+  })
+
+  it('resumes polling after access returns with a refreshing list', async () => {
+    vi.useFakeTimers()
+    const card = makeCard('DEMO-930', 'Restored card')
+    const client = new StubClient(makeQueue([card.row]), { 'DEMO-930': card.detail })
+    const read = vi.spyOn(client, 'loadQueue')
+      .mockRejectedValueOnce(new Error(NOT_READ))
+      .mockRejectedValueOnce(Object.assign(new Error('Access refused'), { status: 401 }))
+      .mockResolvedValueOnce({ ...client.queue, refreshing: true })
+    await act(async () => { render(<TinSnipsApp client={client} />) })
+    expect(screen.getByText(NOT_READ)).toBeVisible()
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+    expect(screen.getByText('Access refused')).toBeVisible()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Try again' })) })
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(screen.queryByText('Access refused')).toBeNull()
+    expect(screen.queryByRole('button', { name: /Restored card/ })).toBeNull()
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+    expect(read).toHaveBeenCalledTimes(4)
+    fireEvent.click(screen.getByRole('button', { name: /Restored card/ }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(20) })
+    expect(screen.getByRole('button', { name: 'Accept card' })).toBeEnabled()
   })
 
   it('keeps generic message on ordinary server 503 failure while preserving no-connection notice on unreachable polling (R9)', async () => {
