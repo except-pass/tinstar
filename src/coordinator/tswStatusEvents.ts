@@ -46,6 +46,7 @@ export function authority(label: string) {
 }
 
 function* classify(id: string, task: Task | undefined, now: number) {
+  if (!task?.identity.spawn_gen) return
   function event(details: EventDetails, witness: unknown, evidence: string, expiresAt?: number) {
     return { details, witness, evidence, expiresAt }
   }

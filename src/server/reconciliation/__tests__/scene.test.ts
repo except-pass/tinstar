@@ -658,4 +658,32 @@ describe('execution liveness', () => {
     expect(unobserved.findings.some(f => f.kind === 'task-execution-gap' || f.kind === 'untracked-worker')).toBe(false)
     expect(unobserved.coverage.absenceConclusions).toBe('suppressed')
   })
+
+  it('keeps a worker without spawn_gen unconfirmed in a complete home while confirming sibling workers', () => {
+    const confirmedTask = task('confirmed-worker', a, { spawn_gen: 'attempt-1', identity: { fm_home: '/farm/hulk', task_id: 'confirmed-worker', spawn_gen: 'attempt-1' } })
+    const unstartedTask = task('unstarted-worker', b, { spawn_gen: null, identity: { fm_home: '/farm/hulk', task_id: 'unstarted-worker', spawn_gen: null } })
+    const cardA = card(a), cardB = card(b), cardC = card(c)
+    const source = snapshot([confirmedTask, unstartedTask], [cardA, cardB, cardC])
+    cardB.properties['First Mate tasks']!.value = JSON.stringify({ schema: 'tinstar.fm-links.v1', tasks: [{ fm_home: '/farm/hulk', task_id: 'unstarted-worker', first_observed_spawn_gen: 'attempt-1' }] })
+    // Also test candidate references without declaration (cardC) and Jira dispatch without spawn_gen
+    unstartedTask.cardReferences.push({ pageId: c, basis: 'explicit', source: 'task.notion_page_id' })
+    const scene = new SceneReconciler().reconcile(source, now)
+    expect(scene.claims.filter(claim => claim.cardId === a)).toEqual([expect.objectContaining({ verification: 'confirmed', state: 'current' })])
+    expect(scene.claims.filter(claim => claim.cardId === b).every(claim => claim.verification !== 'confirmed')).toBe(true)
+    expect(scene.claims.filter(claim => claim.cardId === c).every(claim => claim.verification !== 'confirmed')).toBe(true)
+    expect(scene.findings.some(f => f.cardIds.includes(b) && f.kind === 'confirmed-link')).toBe(false)
+    expect(workHealth(scene, a, now).workerCount).toBe(1)
+    expect(workHealth(scene, b, now).workerCount).toBe(0)
+    expect(workHealth(scene, c, now).workerCount).toBe(0)
+
+    // Missing worker from a partial list is not retired by SceneReconciler.
+    const reconciler = new SceneReconciler()
+    reconciler.reconcile(snapshot([confirmedTask], [cardA]), now)
+    const partialSource = snapshot([], [cardA])
+    partialSource.fleet[0]!.observation.status = 'stale'
+    partialSource.fleet[0]!.observation.coverage = 'partial'
+    partialSource.fleet[0]!.observation.partialReason = 'backlog absent'
+    const retained = reconciler.reconcile(partialSource, now + 10_000)
+    expect(retained.claimHistory).toEqual([expect.objectContaining({ cardId: a, state: 'last-known', endedAt: null })])
+  })
 })

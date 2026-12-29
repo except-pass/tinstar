@@ -5,6 +5,7 @@ interface ObservationMetadata {
   attemptedAt: string
   expiresAt: string | null
   error: string | null
+  partialReason?: string | null
 }
 
 export interface Observation<T> extends ObservationMetadata {
@@ -12,7 +13,7 @@ export interface Observation<T> extends ObservationMetadata {
   sources?: Array<ObservationMetadata & { source: string; hasMore?: boolean }>
 }
 
-export interface ReadResult<T> { data: T; observedAt: string; coverage: 'complete' | 'partial'; retainPrevious?: boolean }
+export interface ReadResult<T> { data: T; observedAt: string; coverage: 'complete' | 'partial'; retainPrevious?: boolean; partialReason?: string | null }
 
 export function ageObservation<T>(value: Observation<T>, now = Date.now()): Observation<T> {
   return value.expiresAt && now >= Date.parse(value.expiresAt)
@@ -33,7 +34,8 @@ export class CachedObservation<T> {
 
   discard() {
     this.cached = { status: 'unknown', coverage: 'unknown', data: null, observedAt: null,
-      attemptedAt: new Date(this.now()).toISOString(), expiresAt: null, error: this.failureMessage }
+      attemptedAt: new Date(this.now()).toISOString(), expiresAt: null, error: this.failureMessage,
+      ...(this.cached && 'partialReason' in this.cached ? { partialReason: null } : {}) }
     this.pending = null
     this.retryAt = this.now() + this.ttlMs
     this.changes = []
@@ -74,7 +76,7 @@ export class CachedObservation<T> {
   private async refresh(background: boolean, request: Promise<Observation<T>>): Promise<Observation<T>> {
     const attemptedAt = new Date(this.now()).toISOString()
     try {
-      const { retainPrevious, ...result } = await this.read(background)
+      const { retainPrevious, partialReason, ...result } = await this.read(background)
       if (this.pending?.value !== request) return this.pending?.value ?? this.current()
       for (const change of this.changes) result.data = change(result.data)
       const observed = Date.parse(result.observedAt)
@@ -87,6 +89,7 @@ export class CachedObservation<T> {
         status: merged ? 'stale' : result.coverage === 'complete' ? 'fresh' : 'partial',
         observedAt: merged ? previous.observedAt : result.observedAt,
         attemptedAt, expiresAt: merged ? previous.expiresAt : new Date(observed + this.maxAgeMs).toISOString(), error: null,
+        ...(partialReason !== undefined ? { partialReason: result.coverage === 'complete' ? null : partialReason } : {}),
       }
     } catch {
       if (this.pending?.value !== request) return this.pending?.value ?? this.current()
@@ -96,6 +99,7 @@ export class CachedObservation<T> {
         status: this.cached?.data ? 'stale' : 'unknown', coverage: 'unknown', attemptedAt,
         observedAt: this.cached?.observedAt ?? null, expiresAt: this.cached?.expiresAt ?? null,
         data: this.cached?.data ?? null, error: this.failureMessage,
+        ...(this.cached && 'partialReason' in this.cached ? { partialReason: null } : {}),
       }
     }
     this.retryAt = this.now() + this.ttlMs
