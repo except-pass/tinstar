@@ -39,6 +39,10 @@ Use the [Inspector reviewer CLI](docs/features/review-packet.md#inspector-review
 
 Open [TinSnips](docs/features/review-packet.md#private-tinsnips-review) at `/tinsnips` on your phone or desktop. A reviewing agent [places finished cards](docs/features/review-packet.md#agent-placement) in the **Review queue**. Only you can accept them.
 
+On a computer or Android phone, use your browser’s **Install app** option if available. The TinSnips icon opens the review queue directly, separate from Tin Star.
+
+On systems that support numeric app badges, the icon shows how many cards are ready for your decision. While the queue is open, TinSnips updates the server’s count as you decide and clears the badge at zero. Skipped cards stay out of the count until you restore them. The badge does not update while the app is closed.
+
 Cards appear as they become ready. The first usable list, even a saved copy, opens **Bulk** if it has cards. Otherwise, it opens **Individual** as soon as an individual review is ready. **Preparing** opens only when neither has cards, topic reading has finished and Snips are in progress. Reviewing cards and refreshing the list keep you on the same tab. TinSnips remembers your manual selection across reloads in the same browser tab.
 
 - **Bulk** opens the first topic with its cards checked. Untick any you want to review separately. One tap on **Accept N cards** confirms just the checked cards and opens the next topic while the decision saves. Unchecked cards move to Individual when you accept.
@@ -53,7 +57,9 @@ If **Speak feedback** is available, tap it to record. Tap **Stop recording** to 
 
 Choose **Remake Snip** beside **Dismiss** to request a new version immediately using your selected reasons and typed comment. You can accept or move on while it’s pending. A remake leaves the card and your decision unchanged. Open [Snip quality](docs/snip-quality.md) from the queue to compare versions or see rating trends.
 
-**Saving** means a decision is still pending, even after the last card. TinSnips keeps **Accept** taps in your browser, including offline. If you close the page, reopen it in the same browser on the same device. When online, TinSnips checks what reached the server and sends any missing Accepts. If asked, keep the page open until the decision saves.
+If you lose your connection, TinSnips pauses new decisions. A saved list may still be visible. Wait for TinSnips to reconnect and confirm the list before deciding.
+
+**Saving** means a decision is still pending, even after the last card. TinSnips keeps pending **Accept** taps in your browser if the connection drops. If you close the page, reopen it in the same browser on the same device. When online, TinSnips checks what reached the server and sends any missing Accepts. If asked, keep the page open until the decision saves.
 
 For a failed decision, use **Try again** beside the card. If the card changed or is no longer available, use **Look again** to check the queue. For a failed clip request, use **Retry**.
 
