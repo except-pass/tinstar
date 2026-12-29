@@ -664,10 +664,13 @@ describe('execution liveness', () => {
     const unstartedTask = task('unstarted-worker', b, { spawn_gen: null, identity: { fm_home: '/farm/hulk', task_id: 'unstarted-worker', spawn_gen: null } })
     const cardA = card(a), cardB = card(b), cardC = card(c)
     const source = snapshot([confirmedTask, unstartedTask], [cardA, cardB, cardC])
+    source.fleet[0]!.observation.partialReason = null
     cardB.properties['First Mate tasks']!.value = JSON.stringify({ schema: 'tinstar.fm-links.v1', tasks: [{ fm_home: '/farm/hulk', task_id: 'unstarted-worker', first_observed_spawn_gen: 'attempt-1' }] })
     // Also test candidate references without declaration (cardC) and Jira dispatch without spawn_gen
     unstartedTask.cardReferences.push({ pageId: c, basis: 'explicit', source: 'task.notion_page_id' })
     const scene = new SceneReconciler().reconcile(source, now)
+    expect(scene.executions.find(worker => worker.identity.task_id === 'confirmed-worker')?.observation)
+      .toMatchObject({ status: 'fresh', coverage: 'complete', partialReason: null })
     expect(scene.claims.filter(claim => claim.cardId === a)).toEqual([expect.objectContaining({ verification: 'confirmed', state: 'current' })])
     expect(scene.claims.filter(claim => claim.cardId === b).every(claim => claim.verification !== 'confirmed')).toBe(true)
     expect(scene.claims.filter(claim => claim.cardId === c).every(claim => claim.verification !== 'confirmed')).toBe(true)

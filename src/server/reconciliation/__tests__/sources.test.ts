@@ -385,6 +385,25 @@ describe('fleet collection', () => {
       expect(obs.partialReason).not.toContain('k4')
     }
 
+    await writeFile(file, JSON.stringify({ ...snapshot(),
+      main_inventory: { valid: false, orphan_in_flight: ['orphan'] },
+      backlog: { present: true, records: [{ title: 'missing' }, { id: 'dup' }, { id: 'dup' }] },
+      tasks: [{ ...baseTask, id: null, backlog: { title: 'fourth' } }, baseTask, baseTask],
+    }))
+    expect((await fleetObservation({ home: '/farm/hulk', snapshotFile: file }).get()).partialReason).toBe(
+      'inventory invalid (orphan); backlog row without id: missing; two backlog rows with the same id: dup; task without id; two tasks with the same id')
+
+    for (const [override, partialReason] of [
+      [{ backlog: { present: true, records: [{ id: ' ' }, { id: ' ' }] } }, 'two backlog rows with the same id'],
+      [{ tasks: [' ', ' '].map(id => ({ ...baseTask, id })) }, 'two tasks with the same id'],
+      [{ tasks: [{ ...baseTask, id: null, backlog: {}, title: null, branch: 'branch', spawn_gen: 'attempt' }] }, 'task without id'],
+      [{ tasks: [{ ...baseTask, id: null, backlog: { title: ' ' }, title: 'raw title' }] }, 'task without id: raw title'],
+    ] as const) {
+      await writeFile(file, JSON.stringify({ ...snapshot(), ...override }))
+      expect(await fleetObservation({ home: '/farm/hulk', snapshotFile: file }).get())
+        .toMatchObject({ status: 'partial', coverage: 'partial', partialReason })
+    }
+
     // Complete -> truly incomplete preserves retainMissing, previous observedAt/expiresAt, status 'stale', error null, and sets partialReason.
     await writeFile(file, JSON.stringify({ ...snapshot(), tasks: [
       { ...baseTask, id: 'kept-worker', spawn_gen: 'attempt-1' },

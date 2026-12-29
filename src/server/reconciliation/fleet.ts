@@ -127,37 +127,35 @@ export function fleetObservation(source: FleetSource) {
     const namedOnly = inventory.valid === false && inventory.reason === 'in-flight backlog item has no child metadata' &&
       Array.isArray(backlog) && orphans.length > 0 && orphans.every(id => backlog.some(row => record(row).id === id && record(row).state === 'in_flight'))
     const clip = (value: string, max = 80) => value.replace(/\s+/g, ' ').trim().slice(0, max)
-    const affectedNames = (values: Array<string | null | undefined>) =>
-      [...new Set(values.map(value => value ? clip(value) : '').filter(Boolean))].slice(0, 3)
-    const duplicateNames = (values: Array<string | null>) => {
+    const duplicateIds = (values: Array<string | null>) => {
       const counts = new Map<string, number>()
       for (const value of values) if (value) counts.set(value, (counts.get(value) ?? 0) + 1)
-      return affectedNames([...counts.entries()].filter(([, count]) => count > 1).map(([value]) => value))
+      return [...counts.entries()].filter(([, count]) => count > 1).map(([value]) => value)
     }
     const reasons: string[] = []
+    let remainingNames = 3
+    const addReason = (reason: string, values: Array<string | null>, inventory = false) => {
+      const names = [...new Set(values.map(value => value ? clip(value) : '').filter(Boolean))].slice(0, remainingNames)
+      remainingNames -= names.length
+      const list = names.join(', ')
+      reasons.push(!list ? reason : inventory ? `${reason} (${list})` : `${reason}: ${list}`)
+    }
     if (!Array.isArray(backlog) || snapshot.backlog?.present !== true) reasons.push('backlog absent')
     if (inventory.valid !== true && !namedOnly) {
       const inventoryReason = text(inventory.reason)
-      const orphanNames = affectedNames(orphans)
-      reasons.push([inventoryReason ? `inventory invalid: ${clip(inventoryReason, 160)}` : 'inventory invalid',
-        ...(orphanNames.length ? [`(${orphanNames.join(', ')})`] : [])].join(' '))
+      addReason(inventoryReason ? `inventory invalid: ${clip(inventoryReason, 160)}` : 'inventory invalid', orphans, true)
     }
     if (Array.isArray(backlog)) {
       const missingBacklog = backlog.filter(row => !text(record(row).id))
-      if (missingBacklog.length) {
-        const names = affectedNames(missingBacklog.map(row => text(record(row).title)))
-        reasons.push(names.length ? `backlog row without id: ${names.join(', ')}` : 'backlog row without id')
-      }
-      const duplicateBacklog = duplicateNames(backlog.map(row => text(record(row).id)))
-      if (duplicateBacklog.length) reasons.push(`two backlog rows with the same id: ${duplicateBacklog.join(', ')}`)
+      if (missingBacklog.length) addReason('backlog row without id', missingBacklog.map(row => text(record(row).title)))
+      const duplicateBacklog = duplicateIds(backlog.map(row => text(record(row).id)))
+      if (duplicateBacklog.length) addReason('two backlog rows with the same id', duplicateBacklog)
     }
-    const missingTasks = tasks.flatMap((task, index) => task.identity.task_id ? [] : [text(task.backlog.title) ?? text(record(snapshot.tasks[index]).title) ?? text(task.branch) ?? task.identity.spawn_gen ?? ''])
-    if (missingTasks.length) {
-      const names = affectedNames(missingTasks)
-      reasons.push(names.length ? `task without id: ${names.join(', ')}` : 'task without id')
-    }
-    const duplicateTasks = duplicateNames(tasks.map(task => task.identity.task_id))
-    if (duplicateTasks.length) reasons.push(`two tasks with the same id: ${duplicateTasks.join(', ')}`)
+    const missingTasks = tasks.flatMap((task, index) => task.identity.task_id ? [] :
+      [text(task.backlog.title)?.trim() || text(record(snapshot.tasks[index]).title)])
+    if (missingTasks.length) addReason('task without id', missingTasks)
+    const duplicateTasks = duplicateIds(tasks.map(task => task.identity.task_id))
+    if (duplicateTasks.length) addReason('two tasks with the same id', duplicateTasks)
     // A missing spawn_gen keeps that single worker unconfirmed without marking the list partial.
     // Duplicate backlog IDs can hide contradictory dispatch notes behind a first-match join.
     const partialReason = reasons.length ? reasons.join('; ') : null

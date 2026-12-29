@@ -34,8 +34,7 @@ export class CachedObservation<T> {
 
   discard() {
     this.cached = { status: 'unknown', coverage: 'unknown', data: null, observedAt: null,
-      attemptedAt: new Date(this.now()).toISOString(), expiresAt: null, error: this.failureMessage,
-      ...(this.cached && 'partialReason' in this.cached ? { partialReason: null } : {}) }
+      attemptedAt: new Date(this.now()).toISOString(), expiresAt: null, error: this.failureMessage }
     this.pending = null
     this.retryAt = this.now() + this.ttlMs
     this.changes = []
