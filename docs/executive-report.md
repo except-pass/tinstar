@@ -90,18 +90,39 @@ Unmapping removes explicit assignments only. Jira labels remain authoritative.
 Each initiative starts with a computed sentence. **Ungrouped** has no sentence.
 Leave `TINSTAR_EXECUTIVE_DRAFT_COMMAND` unset to disable automatic drafting.
 To enable drafting, set it to an absolute path to a trusted local executable.
-After sending a complete view, the server runs the command in the background
-with an empty environment, the service account's OS permissions and an
-eight-second limit. Opening, applying or refreshing a view can trigger one
-attempt per scope and evidence revision. Reopening unchanged evidence skips it.
+The server sends the report first, then runs one command at a time with
+an empty environment, the service account's OS permissions and a 60-second
+limit. At initiative depth there are no visible source titles, so the server
+skips drafting.
 
-Read one JSON object from stdin. It contains only `facts` (each with a placeholder
-sentence and its exact supporting IDs) and numeric `values`. No titles are sent.
-Select one fact and write it unchanged to stdout as JSON, for example
-`{"sentence":"{review} tasks are in the Review stage.","ids":["sample-a","sample-b"]}`.
-Keep the placeholders intact and include each supporting ID once.
-The server checks the wording, support and 30-word limit before filling numbers.
-Unrecognized claims, errors and timeouts leave the computed update in place.
+Read one JSON object from stdin with these fields.
+
+- `initiative` is the initiative name.
+- `values` contains numeric `done`, `review`, `inProgress` and `notStarted`
+  counts for the whole selection. When the weekly chart is on and history is
+  complete, it also contains `doneThisWeek` and `doneLastWeek`.
+- `items` contains up to 60 visible sources. At task depth each has `id`,
+  `title` and `stage` (Done, Review, In Progress or Not Started). Tasks finished
+  in the past week also have `finishedThisWeek: true`. At epic depth each
+  item has `id`, `title` and `counts` with the four stage totals. Recent
+  finishes come first, followed by Review, In Progress, Not Started and
+  other Done work. No owner, issue key, link or comment is included.
+
+Write a single JSON object to stdout. For example, given a finished inventory
+and labels in review, the command could return
+`{"sentence":"Inventory is complete and labels are in review.","ids":["inventory","labels"]}`.
+Cite at least one supplied ID and use each ID at most once. A completion
+claim requires a Done source. Keep the sentence on one line, ending in
+`.`, `?` or `!`, with at most 30 words and 300 characters.
+
+Use placeholders such as `{review}` for numbers. The server fills them from
+`values`. Omit digits, percentages, number words, month and weekday names,
+relative dates and claims of release, approval, certification or going live.
+Errors, timeouts and refused answers leave the computed sentence in place.
+Opening, applying or refreshing an unchanged view reuses the result. A crash
+or timeout allows one retry on the next opening after 30 minutes. A refused
+answer gets no retry. An accepted draft appears automatically in the open
+report while Present keeps its frozen snapshot.
 
 Open the card’s **•••** menu to see the current sentence and its sources.
 If a draft arrives while you type, the sentence and sources update together
@@ -113,6 +134,6 @@ disabled. Present and print keep only the displayed text.
 
 Private records under `executive-sentences` in the configuration directory
 separate owners, Jira projects, initiatives, epic selections, detail levels
-and weekly chart settings. Even a failed attempt consumes that revision.
+and weekly chart settings.
 A saved owner sentence takes precedence until the evidence changes,
-including task status or finish date.
+including a visible title, membership, task status or finish date.
