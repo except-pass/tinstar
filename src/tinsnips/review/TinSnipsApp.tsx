@@ -522,7 +522,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       }
     }
     if (complete) {
-      updateTaken(saved => stillTakenOut(saved, next))
+      updateTaken(saved => stillTakenOut(saved, next, hiddenDecisionIds(pendingList, [])))
       updateSnips(saved => stillSnipRequested(saved, next))
     }
     if (!next.refreshing || !emptyQueue(next)) writeCachedQueue(next)

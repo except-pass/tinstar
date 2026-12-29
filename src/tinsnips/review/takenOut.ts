@@ -30,11 +30,11 @@ const same = (card: { textVersion?: string; line: string; destination: string | 
 export const topicCard = (answer: QueueAnswer | null, id: string | undefined): TopicCard | undefined =>
   answer?.topics.flatMap(group => group.cards).find(card => card.id === id)
 
-/** Without the cards that changed or that are in no topic any more. */
-export function stillTakenOut(taken: TakenOut, answer: QueueAnswer): TakenOut {
+/** A pending decision can temporarily remove a card from every topic. */
+export function stillTakenOut(taken: TakenOut, answer: QueueAnswer, pendingIds: ReadonlySet<string>): TakenOut {
   return Object.fromEntries(Object.entries(taken).filter(([id, saved]) => {
     const card = topicCard(answer, id)
-    return Boolean(card && same(card, saved))
+    return card ? same(card, saved) : pendingIds.has(id)
   }))
 }
 
