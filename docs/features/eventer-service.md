@@ -177,3 +177,18 @@ If the service connects with `TINSTAR_EVENTER_NKEY_SEED` or falls back to `TINST
   - Publish to `inbox.mate.>`
 
 Check `events(action="sources")` for upstream connection failures (`eventer:broker` becomes `unavailable`). For inbox failures, inspect the affected delivery with `subscriptions(action="inspect", listener_id=...)`.
+
+## Hourly card notices
+
+Set `reconciliation.eventer.cardNotices` to the same shape as the
+[publisher's private setting](../../event-publisher/README.md#hourly-card-notices).
+Set `journalPath` to the local publisher journal. Eventer looks up the
+matching event read-only because shared facts omit private attribution.
+Missing evidence means immediate delivery. Restart the backend as for other
+Eventer settings. The feature defaults to off.
+
+Eventer sends one note per inbox at the UTC hour, splitting long notes.
+Pending lines survive restart and flush when the setting expires or is
+removed. Each matched delivery retains its own history and shares the
+inbox receipt. Webhooks, reminders, timeouts and wait resolution use their
+usual delivery paths.

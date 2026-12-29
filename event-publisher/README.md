@@ -652,3 +652,35 @@ use the separate source scopes described above.
 ```sh
 npm test
 ```
+
+## Hourly card notices
+
+The optional `cardNotices` object belongs in the private Owner routing file.
+Point the Jira publisher and its owner relays at the same file with
+`TINSTAR_JIRA_OWNER_ROUTING_FILE`. Restart those processes after a change.
+Use inbox routes only. Leave webhook destinations out of the map.
+
+```json
+{
+  "cardNotices": {
+    "recipients": { "fern": ["Fern", "Fern Helper"], "oak": ["Oak"] },
+    "signingAccountId": "example-writer",
+    "alwaysAtOnce": ["Lead*", "Reviewer"],
+    "atOncePhrases": ["confirmed incident", "device test failed", "merge approved"],
+    "until": "2030-01-01T12:00:00Z"
+  }
+}
+```
+
+Keys select recipients and values list their exact caller aliases. Only
+these callers can produce ordinary notices. A comment also needs the signing
+account and an audit header or footer. Unknown callers, priority callers
+(trailing `*` matches any suffix), requests, decision answers, assignments,
+actor waits and completed dependencies wake immediately. Phrase and recipient
+mentions ignore case. The optional phrases let operators identify urgent
+comments in their own terminology. A verified recipient's own activity
+does not wake that recipient.
+
+Each owner relay sends pending lines at the next UTC hour and catches up
+on startup. Removing the setting or reaching `until` releases pending lines
+and restores normal routing. Eventer has a [separate setting](../docs/features/eventer-service.md#hourly-card-notices).

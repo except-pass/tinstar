@@ -1,3 +1,4 @@
+import { holdNotice, noticeSchema, prepareNotices, recipientNames } from './cardNotices.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, lstatSync, mkdirSync, openSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -38,6 +39,7 @@ const releaseStatusEvent = `json_extract(envelope, '$.event_type') IN (
 const releaseMoved = `json_extract(envelope, '$.evidence.action') IN ('moved', 'deleted', 'restored')`
 
 const schema = `
+${noticeSchema}
 CREATE TABLE IF NOT EXISTS homes (
   home_id TEXT PRIMARY KEY,
   path TEXT NOT NULL
@@ -1445,6 +1447,18 @@ export class Journal {
     }
   }
 
+  dueNotices(name, settings, now) {
+    const first = this.db.prepare('SELECT due, route FROM card_notices WHERE destination=? AND batch IS NULL ORDER BY due LIMIT 1').get(name)
+    if (first && (first.due <= now || !recipientNames(settings, first.route, now))) {
+      this.#writeTransaction(() => prepareNotices(this.db, name, settings, now))
+    }
+    return this.db.prepare('SELECT id, route, body FROM card_notices WHERE destination=? AND body IS NOT NULL').all(name)
+  }
+
+  acknowledgeNotice(id) {
+    this.db.prepare('DELETE FROM card_notices WHERE batch=?').run(id)
+  }
+
   updateRelay(name, sequence, health, reason = null, ackAt = null, accounting = null) {
     const now = new Date().toISOString()
     const items = Array.isArray(accounting) ? accounting : accounting?.sourceId ? [{ ...accounting, sequence }] : []
@@ -1468,6 +1482,9 @@ export class Journal {
     }
     try {
       this.#writeTransaction(() => {
+        for (const item of items) {
+          if (item.held) holdNotice(this.db, item.id, name, item.route, item.held, item.now)
+        }
         this.db.prepare(`
           UPDATE jetstream_relays
           SET sequence = MAX(sequence, ?), health = ?, reason = ?,

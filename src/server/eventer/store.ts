@@ -1,3 +1,6 @@
+import { classifyNotice, holdNotice, noticeSchema, prepareNotices, recipientNames } from '../../../event-publisher/cardNotices.js'
+import { Journal } from '../../../event-publisher/journal.js'
+import type { EventerConfig } from '../reconciliation/config'
 import { workflowInterval } from '../../../event-publisher/workflowRuns.js'
 import { workflowScanTopic } from '../../../event-publisher/ownerRouting.js'
 import { isDeepStrictEqual } from 'node:util'
@@ -81,6 +84,8 @@ export class EventerAuthorizationError extends Error {}
 export class EventerStateTransitionError extends Error {}
 
 export interface EventerStoreOptions {
+  cardNotices?: EventerConfig['cardNotices']
+  journalPath?: string
   readOnly?: boolean
   dbPath?: string
   configRoot?: string
@@ -345,7 +350,7 @@ export class EventerStore {
   private db: SqliteDatabase
   private listeners = new Set<(delta: EventerDelta) => void>()
 
-  constructor(options: EventerStoreOptions = {}) {
+  constructor(private readonly options: EventerStoreOptions = {}) {
     this.dbPath = options.dbPath ?? join(options.configRoot ?? process.cwd(), 'eventer.sqlite')
     this.maxEvents = options.maxEvents ?? 1000
     this.maxDeltas = options.maxDeltas ?? Math.max(this.maxEvents * 5, 5000)
@@ -377,6 +382,7 @@ export class EventerStore {
   }
 
   private initSchema(): void {
+    this.db.exec(noticeSchema)
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS eventer_feed_meta (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1010,6 +1016,11 @@ export class EventerStore {
     if (this.closedWatchRetentionMs !== null) {
       const closedCutoffIso = new Date(nowMs - this.closedWatchRetentionMs).toISOString()
       this.db.prepare(`
+        DELETE FROM card_notices WHERE batch IS NULL AND id IN (
+          SELECT delivery_id FROM eventer_deliveries WHERE status = 'obsolete'
+        )
+      `).run()
+      this.db.prepare(`
         DELETE FROM eventer_deliveries WHERE status IN ('accepted', 'obsolete') AND updated_at < ?
           AND EXISTS (
             SELECT 1 FROM eventer_listeners l
@@ -1230,6 +1241,47 @@ export class EventerStore {
     return rows.map(r => JSON.parse(r.gap_json) as EventerCoverageGap)
   }
 
+  private reserveNotice(delivery: EventerDelivery, target: ResolvedTargetBinding, now: number) {
+    const { journalPath, cardNotices } = this.options
+    const recipient = target.recipient
+    const route = recipient.kind === 'mate' ? recipient.mate
+      : recipient.kind === 'worker' ? recipient.home.split('/').filter(Boolean).pop()
+      : recipient.kind === 'bot' && !target.webhookUrl && recipient.route.startsWith('inbox.mate.')
+        ? recipient.route.slice('inbox.mate.'.length) : undefined
+    if (!route || !journalPath || !delivery.match_event_id || !recipientNames(cardNotices, route, now)) return
+    // The broker intentionally strips comment bodies and authors. Only trust the local journal.
+    let event
+    try {
+      const journal = new Journal(journalPath, { readOnly: true, busyTimeoutMs: 0 })
+      try { event = journal.inspect(delivery.match_event_id) } finally { journal.close() }
+    } catch {
+      return // Missing attribution must never delay a wake.
+    }
+    if (event?.source?.provider !== 'jira') return
+    const { rule, notice } = classifyNotice(cardNotices, route, event, now)
+    if (rule === 'self') {
+      delivery.status = 'obsolete'
+      delivery.parked_reason = 'Own card activity'
+    }
+    if (notice) holdNotice(this.db, delivery.delivery_id, 'listener', route, notice, now)
+  }
+
+  noticeFor(id: string, now: number) {
+    const row = this.db.prepare('SELECT batch, body, route, due FROM card_notices WHERE id=?').get(id)
+    if (!row) return
+    if (row.batch) return row.body ? { body: String(row.body) } : { ready: false }
+    return { ready: Number(row.due) <= now || !recipientNames(this.options.cardNotices, row.route, now) }
+  }
+
+  prepareNoticeDeliveries(ids: Set<string>, now: number): string[] {
+    if (!ids.size) return []
+    return this.inTx(() => {
+      prepareNotices(this.db, 'listener', this.options.cardNotices, now, ids)
+      return (this.db.prepare('SELECT id FROM card_notices WHERE body IS NOT NULL').all() as { id: string }[])
+        .map(row => row.id).filter(id => ids.has(id))
+    })
+  }
+
   private insertDeliveryForReservation(
     listener: EventerListener,
     reservation: NonNullable<ReturnType<typeof evaluateWatch>['reservation']>,
@@ -1282,6 +1334,9 @@ export class EventerStore {
       reservation.cause === 'timeout' ||
       listener.condition.type === 'date_time' ||
       listener.condition.type === 'missing_expected_event'
+    if (!includeReasonInMessage && listener.action.kind !== 'resolve_wait' && listener.action.kind !== 'webhook') {
+      this.reserveNotice(delivery, target, nowMs)
+    }
     const baseMessage = listener.action.message
       ? (includeReasonInMessage ? `${listener.action.message} (${reservation.reason})` : listener.action.message)
       : `${listener.label}: ${reservation.reason}`
@@ -1310,7 +1365,7 @@ export class EventerStore {
       message,
       target.webhookTokenFile ?? null,
       delivery.status,
-      null,
+      delivery.parked_reason,
       nowMs,
       JSON.stringify(delivery.attempts),
       JSON.stringify(delivery.acceptance),
@@ -3157,12 +3212,16 @@ export class EventerStore {
   }
 
   getDueDeliveries(nowMs = this.now()): StoredDeliveryRecord[] {
+    const settings = this.options.cardNotices
+    const active = Object.keys(settings?.recipients ?? {}).filter(route => recipientNames(settings, route, nowMs))
     const rows = this.db.prepare(`
-      SELECT * FROM eventer_deliveries
-      WHERE status IN ('pending', 'retrying')
-        AND (next_attempt_at_ms IS NULL OR next_attempt_at_ms <= ?)
+      SELECT d.* FROM eventer_deliveries d LEFT JOIN card_notices n ON n.id = d.delivery_id
+      WHERE d.status IN ('pending', 'retrying')
+        AND (n.batch IS NULL OR n.body IS NOT NULL)
+        AND (n.id IS NULL OR n.body IS NOT NULL OR n.due <= ? OR n.route NOT IN (SELECT value FROM json_each(?)))
+        AND (d.next_attempt_at_ms IS NULL OR d.next_attempt_at_ms <= ?)
       ORDER BY next_attempt_at_ms ASC, delivery_id ASC
-    `).all(nowMs) as Array<Record<string, unknown>>
+    `).all(nowMs, JSON.stringify(active), nowMs) as Array<Record<string, unknown>>
     return rows.map(r => this.rowToDelivery(r))
   }
 
@@ -3183,8 +3242,8 @@ export class EventerStore {
     nowMs = this.now(),
   ): EventerDelivery {
     const nowIso = new Date(nowMs).toISOString()
-    let emitDelta: EventerDelta | null = null
-    const updated = this.inTx(() => {
+    const deltas: EventerDelta[] = []
+    const record = (deliveryId: string) => {
       const row = this.db.prepare('SELECT * FROM eventer_deliveries WHERE delivery_id = ?').get(deliveryId) as Record<string, unknown> | undefined
       if (!row) throw new EventerNotFoundError(`Delivery ${deliveryId} not found`)
       const current = this.rowToDelivery(row)
@@ -3233,10 +3292,19 @@ export class EventerStore {
         nowIso,
         deliveryId,
       )
-      emitDelta = this.appendDelta([{ kind: 'delivery_updated', delivery: nextDelivery }], nowIso, nowMs)
+      deltas.push(this.appendDelta([{ kind: 'delivery_updated', delivery: nextDelivery }], nowIso, nowMs))
       return nextDelivery
+    }
+    const updated = this.inTx(() => {
+      const primary = record(deliveryId)
+      const members = this.db.prepare('SELECT id FROM card_notices WHERE batch=? AND id<>?').all(deliveryId, deliveryId)
+      for (const member of members) record(String(member.id))
+      if (attemptResult.nextStatus === 'accepted') {
+        this.db.prepare('DELETE FROM card_notices WHERE batch=?').run(deliveryId)
+      }
+      return primary
     })
-    if (emitDelta) this.emitDeltas([emitDelta])
+    this.emitDeltas(deltas)
     return updated
   }
 

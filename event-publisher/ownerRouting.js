@@ -76,6 +76,7 @@ export function loadOwnerRouting(path = process.env.TINSTAR_JIRA_OWNER_ROUTING_F
     }
   }
   return {
+    ...(config.cardNotices ? { cardNotices: config.cardNotices } : {}),
     owners: /** @type {Record<string, string | null>} */ (owners),
     ...(selfStatusOwners.length ? { selfStatusOwners: new Set(/** @type {string[]} */ (selfStatusOwners)) } : {}),
     enabledHomes: new Set(/** @type {string[]} */ (enabledHomes)),

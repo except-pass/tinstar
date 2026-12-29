@@ -1,3 +1,4 @@
+import { decisionDestinations, recipientNames } from './cardNotices.js'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
@@ -204,7 +205,6 @@ export const restrictedComment = event => event.event_type === 'ticket.comment.c
   event.evidence?.source_reference?.comment_visibility_restricted === true
 
 const ownerRoutedTypes = new Set(['ticket.status.changed', 'ticket.comment.created', 'ticket.owner.changed'])
-const decisionDestinations = new Set(['Queued', 'In Progress', 'Ready for Review', 'Waiting for Prod Release', 'Verify in Prod'])
 
 /**
  * Extract the Tin Star caller name from a comment's audit line, if present.
@@ -394,7 +394,10 @@ async function statusCaller(config, token, issueId, changelog, reads) {
 async function journalOwnerRoute(config, token, issue, body, deliveryId, observedAt, events, redact, reads) {
   if (!config.ownerRouting) return { events, unrouted: 0, unmappedActors: 0 }
   const items = body.changelog?.items
-  const routable = entry => ownerRoutedTypes.has(entry.event_type) && !restrictedComment(entry)
+  const settings = config.ownerRouting.cardNotices
+  const now = Date.now()
+  const routable = entry => (ownerRoutedTypes.has(entry.event_type) ||
+    (entry.event_type === 'ticket.created' && Date.parse(settings?.until) > now)) && !restrictedComment(entry)
   const hasRoutable = events.some(routable)
   const hasComment = events.some(entry => entry.event_type === 'ticket.comment.created' && !restrictedComment(entry))
   const ownerChange = changelogItem(items, config.fields.owner)
@@ -413,14 +416,19 @@ async function journalOwnerRoute(config, token, issue, body, deliveryId, observe
   }
 
   const { route, unrouted: entryUnrouted } = resolveOwnerRoute(config.ownerRouting, typeof ownerValue === 'string' ? ownerValue : null)
-  const selfStatus = typeof route === 'string' && config.ownerRouting.selfStatusOwners?.has(ownerValue) &&
-    events.some(entry => entry.event_type === 'ticket.status.changed') &&
-    await statusCaller(config, token, issue.id, body.changelog, reads) === ownerValue
+  const bundled = recipientNames(settings, route, now)
+  const checkStatus = typeof route === 'string' && config.ownerRouting.selfStatusOwners?.has(ownerValue) &&
+    events.some(entry => entry.event_type === 'ticket.status.changed')
+  let caller
+  if (body.changelog && (checkStatus || (bundled && events.length))) {
+    caller = await statusCaller(config, token, issue.id, body.changelog, reads)
+  }
+  const selfStatus = !bundled && checkStatus && caller === ownerValue
   let unrouted = 0
   const routedEvents = events.map(entry => {
-    if (!routable(entry)) return entry
+    if (!routable(entry) || (entry.event_type === 'ticket.created' && !bundled)) return entry
     const selfComment = isSelfAuthoredComment(entry, ownerValue, body.comment?.body)
-    if (selfComment && config.suppressSelfComments) return entry
+    if (!bundled && selfComment && config.suppressSelfComments) return entry
     if (selfStatus && entry.event_type === 'ticket.status.changed') return entry
     if (entryUnrouted) unrouted += 1
     let next = entry
@@ -495,6 +503,17 @@ async function journalOwnerRoute(config, token, issue, body, deliveryId, observe
 
   const actorResult = await actorWaitingNotice(config, token, issue, { ...body, _deliveryId: deliveryId, _observedAt: observedAt }, items, ownerValue, redact, reads)
   if (actorResult.event) routedEvents.push(actorResult.event)
+  // A change can notify several dependency owners. Look up its caller only once.
+  if (body.changelog && !bundled && !checkStatus &&
+      routedEvents.some(entry => recipientNames(settings, entry.jiraOwnerRoute, now))) {
+    caller = await statusCaller(config, token, issue.id, body.changelog, reads)
+  }
+  if (Date.parse(settings?.until) > now && body.changelog?.historyMetadata?.type === 'tinstar.caller') {
+    caller = body.changelog.historyMetadata.extraData?.caller
+  }
+  if (typeof caller === 'string' && Date.parse(settings?.until) > now && redact(caller) === caller) {
+    for (const entry of routedEvents) entry.jiraCaller = caller
+  }
   return { events: routedEvents, unrouted, unmappedActors: actorResult.unmappedActors }
 }
 

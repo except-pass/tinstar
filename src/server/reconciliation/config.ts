@@ -141,6 +141,13 @@ const observerSource = z.object({
 }).strict()
 
 const eventerSchema = z.object({
+  cardNotices: z.object({
+    recipients: z.record(z.array(z.string().min(1)).min(1)),
+    alwaysAtOnce: z.array(z.string().min(1)),
+    signingAccountId: z.string().min(1),
+    atOncePhrases: z.array(z.string().min(1)).optional(),
+    until: z.string().datetime({ offset: true }),
+  }).optional(),
   publish: z.object({
     enabled: z.boolean().default(false),
     environments: z.array(eventerEnvironmentSchema).default([]),
@@ -205,11 +212,17 @@ export function loadReconciliationConfig(root = getConfigRoot()): Reconciliation
     const parsedWork = jiraWorkSchema.optional().safeParse(workMode ? credentials : undefined)
     const parsedWaits = workWaitSchema.optional().safeParse(raw.reconciliation?.workWaits)
     const parsedTend = tswTendSchema.optional().safeParse(raw.reconciliation?.tswTend)
-    let parsedEventer = eventerSchema.optional().safeParse(raw.reconciliation?.eventer)
+    let eventerInput = raw.reconciliation?.eventer
+    let parsedEventer = eventerSchema.optional().safeParse(eventerInput)
+    if (!parsedEventer.success && parsedEventer.error.issues.some(i => i.path[0] === 'cardNotices')) {
+      warnings.push('Invalid card notice settings. Inbox delivery remains immediate.')
+      eventerInput = { ...eventerInput, cardNotices: undefined }
+      parsedEventer = eventerSchema.safeParse(eventerInput)
+    }
     // A bad observer policy must fail closed without disabling existing watches.
     if (!parsedEventer.success && parsedEventer.error.issues.some(i => i.path[0] === 'publish')) {
       warnings.push('Publishing disabled because the Eventer publish settings are invalid')
-      parsedEventer = eventerSchema.safeParse({ ...raw.reconciliation.eventer, publish: undefined })
+      parsedEventer = eventerSchema.safeParse({ ...eventerInput, publish: undefined })
     }
     if (!parsedJira.success) warnings.push('Invalid Jira pilot settings; configure the authorized TSSPIKE site/project and credentials')
     if (!parsedWork.success) warnings.push('Invalid Jira work settings; check cloud/project, native field and issue type IDs, and the service token')
