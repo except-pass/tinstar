@@ -49,6 +49,8 @@ Cards appear as they become ready. The first usable list, even a saved copy, ope
 - **Individual** shows the agent’s note even without a clip. For cards placed here, read **You asked**, **You got**, **You are looking at**, any **Doubt**, then **Accept this?** Expand **more** for evidence. **Accept card** moves on immediately. **Skip** puts the card at the end of Individual. **Send Back** requires a written reason.
 - **Preparing** tracks new Snips and remakes. Tap **Make Snip** to take a card out of Bulk and request a narrated clip. The request survives a reload. Look in Individual when the automatic clip is ready or the review team places the updated note and any clip.
 
+In both **Bulk** and **Individual**, you can accept the next card or topic as soon as it’s ready. TinSnips ignores the second tap of a double tap in the same spot so you don’t accidentally accept the next item.
+
 The queue estimates the ready time in your time zone using the median duration of the last five successful requests (or fewer if available), counting new Snips and remakes together. Until there’s a measurement, it shows no time. If the estimate passes, you’ll see **Taking longer than usual**. For manual requests and remakes, **Waiting to start** gives way to the latest step the writer reports. Automatic clips show no step.
 
 Use **Rate** on a Bulk summary or the thumbs on an open card. Thumbs down opens the reasons and comment box. Feedback saves automatically. Accepting a card takes a separate tap.
@@ -57,7 +59,7 @@ If **Speak feedback** is available, tap it to record. Tap **Stop recording** to 
 
 Choose **Remake Snip** beside **Dismiss** to request a new version immediately using your selected reasons and typed comment. You can accept or move on while it’s pending. A remake leaves the card and your decision unchanged. Open [Snip quality](docs/snip-quality.md) from the queue to compare versions or see rating trends.
 
-If you lose your connection, TinSnips pauses new decisions. A saved list may still be visible. Wait for TinSnips to reconnect and confirm the list before deciding.
+If TinSnips can’t reach the server to read the list, it shows **No connection** even if your device is online. A saved list may still be visible. New decisions and **Try again** for failed decisions stay paused until TinSnips gets a fresh list.
 
 **Saving** means a decision is still pending, even after the last card. TinSnips keeps pending **Accept** taps in your browser if the connection drops. If you close the page, reopen it in the same browser on the same device. When online, TinSnips checks what reached the server and sends any missing Accepts. If asked, keep the page open until the decision saves.
 
