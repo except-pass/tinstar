@@ -264,8 +264,11 @@ the same repository and path must agree on the branch, including omission.
 Each tick starts with one Jira wait census, checks each distinct named
 attempt once, and dispatches it by the verified repository and workflow
 path. The exact reads renew freshness for old completions named by active
-waits. The tick then reads up to two list pages and checks up to eight queued
-historical attempts per configured workflow. The journal persists the next
+waits. Each tick reads the first page and follows new runs until it finds a known run
+or reaches the end. An hourly sweep advances up to two pages per tick through
+the first page entirely older than 31 days by creation time. It catches runs
+that finish after leaving the first page. Each tick also checks up to eight
+queued historical attempts per configured workflow. The journal persists the next
 page, the last completed scan watermark, and the outstanding attempt ranges
 across restarts. A new sweep starts at page one and can traverse retained
 history again. A failed historical attempt stays pending and holds its run's

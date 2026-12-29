@@ -302,12 +302,19 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
         return seen
       }
 
-      let { page } = scan
-      const scanStarted = page === 1 ? startedAt : scan.started_at
+      let next = scan.page
+      const due = next > 1 || !watermark || Date.parse(startedAt) - Date.parse(scan.started_at) >= hour
+      const scanStarted = due && next === 1 ? startedAt : scan.started_at
+      let remaining = due ? pagesPerTick : 0
+      const known = new Set(pages[0]?.value.map(run => run.ref.id))
+      let first
+      let catchingUp = true
       let caughtUp = false
       let reason = activeReason
       const filename = path.split('/').at(-1)
-      for (let count = 0; count < pagesPerTick; count++, page++) {
+      // Follow new runs from the head independently of the journaled hourly sweep.
+      for (let page = 1; catchingUp || remaining; page = catchingUp ? page + 1 : next) {
+        if (signal?.aborted) return false
         const previous = pages[page - 1]
         let runs
         try {
@@ -319,10 +326,11 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
               return body.workflow_runs.map(run => {
                 const ref = identity(run, repository)
                 if (ref.path !== path) throw new GitHubReadError('unverified workflow run response')
-                return { ref, sample: completion(run, ref, repository) }
+                return { ref, sample: completion(run, ref, repository), created: Date.parse(run.created_at) }
               })
             }, signal)
-          if (page <= cachedPages) pages[page - 1] = response
+          if (page === 1) first = response
+          else if (page <= cachedPages) pages[page - 1] = response
           runs = response.value
         } catch (error) {
           noteReadFailure(error)
@@ -336,16 +344,16 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
             await retryBusy(() => journal.queueWorkflowAttempts(sourceId, ref.id, ref.attempt - 1))
           }
         }
-        if (runs.length < pageSize) {
-          pages.length = Math.min(page, cachedPages)
-          caughtUp = true
-          break
-        }
-        // A small insertion shifts the following pages. Resume there next tick.
-        const priorHead = previous?.value[0]?.ref.id
-        if (page === 1 && priorHead && runs.slice(1).some(run => run.ref.id === priorHead)) {
-          page++
-          break
+        catchingUp = catchingUp && pages[0] !== undefined && runs.length === pageSize &&
+          !runs.some(run => known.has(run.ref.id))
+        if (remaining && page === next) {
+          remaining--
+          next++
+          if (runs.length < pageSize || runs.every(run => run.created < Date.parse(scanStarted) - rerunWindow)) {
+            pages.length = Math.min(page, cachedPages)
+            caughtUp = true
+            remaining = 0
+          }
         }
       }
 
@@ -371,7 +379,9 @@ export function workflowRunObserver(workflows, reader, { now = () => new Date(),
         startedAt, observedAt: now().toISOString(), generatedAt: caughtUp ? scanStarted : undefined,
         maxAgeMs: 3 * workflowInterval * 1000, samples: [...samples.values()], reason, partial: reason !== null, emptyHealthy: true,
       }))
-      await retryBusy(() => journal.completeWorkflowScan(sourceId, scanStarted, caughtUp ? 1 : page, checked, startedAt))
+      await retryBusy(() => journal.completeWorkflowScan(sourceId, first ? scanStarted : scan.started_at, caughtUp ? 1 : next, checked, startedAt))
+      // Keep the old overlap boundary if a burst was interrupted before a familiar run.
+      if (!catchingUp) pages[0] = first
       return accepted
     }
 
