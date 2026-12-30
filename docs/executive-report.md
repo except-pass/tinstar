@@ -58,6 +58,20 @@ initiative order. Change `revision` with each manual edit. The
 `executive` and `product` fields select built-in views. Labels match exactly.
 Conflicting assignments appear in Ungrouped until corrected.
 
+On a complete, verified owner report read, active epics carrying an exact
+lowercase `initiative-` prefix with a nonempty hyphen-separated alphanumeric
+slug are reconciled once per snapshot under the registry lock without writing
+back to Jira. Existing exact labels match first and preserve custom display
+names, order, icons, audience settings, and explicit mappings. Otherwise, if
+all explicitly mapped active epics carrying the label sit in one manual group
+with no label rule of its own and no competing claim, the label is added to
+that group; otherwise a new initiative is created with a title derived from the
+suffix and creation defaults (`executive: false`, `product: false`), making it
+available in **All initiatives** and **Choose initiatives** without altering
+curated audience views. No-op refreshes do not rewrite the registry or advance
+`revision`. Unknown or additional registry fields are preserved. Incomplete,
+stale, failed, or wrong-project reads never mutate the registry.
+
 To show a brand on the report, add a top-level `brand` object with `name` and
 `logoUrl` to the private registry. Registry edits preserve these settings.
 Reports omit `brand` when the registry leaves it out.

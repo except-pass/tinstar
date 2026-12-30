@@ -1,4 +1,4 @@
-import { commitRegistry, type RegistryPatch } from './reportRegistry'
+import { commitRegistry, discoverInitiatives, type RegistryPatch } from './reportRegistry'
 import { inventoryProblem, projectReport, readRegistry, registryPath, ReportUnavailable, type InventoryIssue, type ReportInventory } from './executiveReport'
 import type { ExecutiveReport } from '../../shared/executiveReport'
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -589,6 +589,7 @@ export class JiraWork extends JiraClient {
   // Bind report-only fields to the exact accepted census, never to merged or
   // superseded rows. WorkData and its consumers keep the ordinary card shape.
   private readonly inventories = new WeakMap<WorkData, ReportInventory | string>()
+  private readonly discoveredInventories = new WeakSet<ReportInventory>()
   private lastReport?: ReportInventory
 
   async reportInventory(refresh = false): Promise<ReportInventory> {
@@ -603,8 +604,11 @@ export class JiraWork extends JiraClient {
   }
 
   private checkReportSource(source: ReportInventory) {
-    const data = this.observation.peek()?.data
-    if (!data || this.inventories.get(data) !== source) throw new ReportUnavailable('Work project changed. Refresh the report.')
+    const observation = this.observation.peek()
+    if (!observation?.data || observation.status !== 'fresh' || observation.coverage !== 'complete' ||
+      this.inventories.get(observation.data) !== source) {
+      throw new ReportUnavailable('Work project changed. Refresh the report.')
+    }
   }
 
   get reportAccessDenied() {
@@ -615,6 +619,17 @@ export class JiraWork extends JiraClient {
     try {
       const source = await this.reportInventory(refresh)
       this.checkReportSource(source)
+      if (!this.discoveredInventories.has(source)) {
+        const release = await acquireLock(registryPath())
+        try {
+          this.checkReportSource(source)
+          if (!this.discoveredInventories.has(source)) {
+            const { report } = discoverInitiatives(source)
+            this.discoveredInventories.add(source)
+            return report
+          }
+        } finally { await release() }
+      }
       return projectReport(source, readRegistry())
     } catch (error) {
       if (!(error instanceof ReportUnavailable) || !this.lastReport) throw error
