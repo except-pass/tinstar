@@ -75,7 +75,14 @@ function identity({ id, key, title, url }: ReportIssue) {
 
 const issueOrder = new Intl.Collator('en', { numeric: true })
 
-export function validatedInventoryIssues(source: ReportInventory): InventoryIssue[] {
+export function isOpenEpic(row: InventoryIssue): boolean {
+  return row.kind === 'Epic' && row.status !== 'Done' && row.status !== 'Canceled'
+}
+
+export function validatedInventoryIssues(source: ReportInventory, registry: ReportRegistry): InventoryIssue[] {
+  if (registry.siteId !== source.siteId || registry.projectId !== source.projectId) {
+    throw new ReportUnavailable('Reporting registry belongs to a different work project.')
+  }
   const issues = [...new Map(source.issues.map(row => [row.id, row])).values()]
     .sort((a, b) => issueOrder.compare(a.id, b.id))
   const problem = inventoryProblem(issues)
@@ -85,11 +92,8 @@ export function validatedInventoryIssues(source: ReportInventory): InventoryIssu
 
 export function projectReport(source: ReportInventory, registry: ReportRegistry): ExecutiveReport {
   const { siteId, projectId, observedAt } = source
-  if (registry.siteId !== siteId || registry.projectId !== projectId) {
-    throw new ReportUnavailable('Reporting registry belongs to a different work project.')
-  }
+  const issues = validatedInventoryIssues(source, registry)
   const asOf = easternDate(observedAt)
-  const issues = validatedInventoryIssues(source)
   const children = new Map<string, ReportTask[]>()
   const ungrouped: Ungrouped = { noEpic: [], epics: [], openCount: 0 }
   const warnings: string[] = []
@@ -112,7 +116,7 @@ export function projectReport(source: ReportInventory, registry: ReportRegistry)
   for (const epic of issues) {
     if (epic.kind !== 'Epic') continue
     const tasks = children.get(epic.id)!
-    const closed = epic.status === 'Done' || epic.status === 'Canceled'
+    const closed = !isOpenEpic(epic)
     const labels = registry.initiatives.filter(group => group.labels.some(label => epic.labels.includes(label)))
     const explicit = registry.initiatives.filter(group => group.epicIds.includes(epic.id))
     const group = labels[0] ?? explicit[0]

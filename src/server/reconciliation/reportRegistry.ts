@@ -2,11 +2,11 @@ import { randomUUID } from 'node:crypto'
 import { renameSync, rmSync, writeFileSync } from 'node:fs'
 import { z } from 'zod'
 import type { ExecutiveReport } from '../../shared/executiveReport'
-import { projectReport, readRegistry, registryPath, ReportUnavailable, validatedInventoryIssues,
+import { isOpenEpic, projectReport, readRegistry, registryPath, validatedInventoryIssues,
   type InventoryIssue, type ReportInventory, type ReportRegistry } from './executiveReport'
 
 const name = z.string().trim().min(1)
-const initiativeLabelPattern = /^initiative-([a-z0-9]+(?:-[a-z0-9]+)*)$/
+const initiativeLabelPattern = /^initiative-[a-z0-9]+(?:-[a-z0-9]+)*$/
 export const registryPatch = z.object({
   revision: name,
   changes: z.array(z.discriminatedUnion('op', [
@@ -38,12 +38,6 @@ function publishRegistry(source: ReportInventory, registry: ReportRegistry) {
   } finally {
     rmSync(temporary, { force: true })
   }
-}
-
-function titleFromInitiativeLabel(label: string): string | null {
-  const match = initiativeLabelPattern.exec(label)
-  if (!match) return null
-  return match[1]!.split('-').map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ')
 }
 
 function findCompatibleManualGroup(
@@ -79,11 +73,7 @@ function findCompatibleManualGroup(
 // the current on-disk registry and avoid writing when nothing changes.
 export function discoverInitiatives(source: ReportInventory): ExecutiveReport | undefined {
   const registry = readRegistry()
-  if (registry.siteId !== source.siteId || registry.projectId !== source.projectId) {
-    throw new ReportUnavailable('Reporting registry belongs to a different work project.')
-  }
-  const issues = validatedInventoryIssues(source)
-  const activeEpics = issues.filter(row => row.kind === 'Epic' && row.status !== 'Done' && row.status !== 'Canceled')
+  const activeEpics = validatedInventoryIssues(source, registry).filter(isOpenEpic)
   const activeEpicsById = new Map(activeEpics.map(epic => [epic.id, epic]))
   const epicInitiativeLabels = new Map<InventoryIssue, string[]>()
   const discoveredLabels = new Set<string>()
@@ -105,8 +95,7 @@ export function discoverInitiatives(source: ReportInventory): ExecutiveReport | 
       changed = true
       continue
     }
-    const derivedName = titleFromInitiativeLabel(label)
-    if (!derivedName) continue
+    const derivedName = label.split('-').slice(1).map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ')
     groups.push(createInitiative(derivedName, [label]))
     changed = true
   }
