@@ -142,7 +142,15 @@ The facade serves `/mcp` only on `127.0.0.1`. Its default port is 5296. The exam
 By default, authenticated callers can read and make shared workflow changes even though the startup line says `(read only)`.
 Add `--allow-view` explicitly to authorize `present_view` and `next_queue_item`; these change presentation only.
 
-For a read-only gateway, add `--read-only` to the command above. The facade lists and forwards only the available tools among `search_work`, `get_work`, `get_card_context`, `get_workflow_rules`, `next_decision`, `list_prs`, `get_pr` and `get_release_status`. It rejects all other tools locally. It excludes `get_work_views` because it can complete pending decisions and handoffs. Callers cannot change a card, claim, lease, decision, review or handoff, or start a write. As with reads by any caller, the server still records board observations, clears resolved waits and removes moved issues from local tracking. `--read-only` and `--allow-view` cannot be combined.
+For a read-only gateway, start the facade with `--read-only` and check for `(restricted --read-only)` in the startup line.
+
+```sh
+TINSTAR_CONFIG_HOME=/absolute/private/tinstar-config node bin/tinstar-mcp-tunnel.js \
+  --read-only --upstream-port 5281 --port 5297 \
+  --caller-id gateway --caller-token-file /absolute/private/facade-caller-header
+```
+
+In this mode, the facade lists and forwards only the available tools among `search_work`, `get_work`, `get_card_context`, `get_workflow_rules`, `next_decision`, `list_prs`, `get_pr` and `get_release_status`. It rejects all other tools locally. It excludes `get_work_views` because it can complete pending decisions and handoffs. Callers cannot change a card, claim, lease, decision, review or handoff, or start a write. As with reads by any caller, the server still records board observations, clears resolved waits and removes moved issues from local tracking. `--read-only` and `--allow-view` cannot be combined.
 
 The approved caller boundary is the private org tunnel. Generate a separate opaque random token of at least 32 non-whitespace characters. Store the full Authorization header value in a single owner-only file shared by the facade and tunnel-client: `Bearer <opaque-random-token>` on one line, with an optional trailing newline. Raw tokens, extra lines and double prefixes are rejected by the CLI. Normal ChatGPT needs no extra authentication; tunnel-client injects the header from this file.
 Both credential files must be owned by the runtime user with no group/other permissions (normally 0600).

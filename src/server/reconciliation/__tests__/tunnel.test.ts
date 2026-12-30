@@ -438,7 +438,7 @@ it('starts from the shared Authorization file and rejects invalid caller values'
         const client = new Client({ name: 'cli-test', version: '1' }); clients.push(client)
         await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), { requestInit: { headers: { Authorization: value.trim() } } }))
         const { tools } = await client.listTools()
-        expect(output).toContain(`Tin Star MCP facade listening on 127.0.0.1:${port} (read only)`)
+        expect(output).toContain(`Tin Star MCP facade listening on 127.0.0.1:${port} (${readOnly ? 'restricted --read-only' : 'read only'})`)
         if (readOnly) {
           expect(tools.map(tool => tool.name).sort()).toEqual(readTools.filter(name => name !== 'next_decision'))
           const work = tools.find(tool => tool.name === 'get_work')!
