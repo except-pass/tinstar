@@ -26,6 +26,6 @@ async function main() {
     caller: { id: values['caller-id'], token: privateCredential(values['caller-token-file'], true), allowView: values['allow-view']! },
   })
   await facade.listen(port)
-  console.log(`Tin Star MCP facade listening on 127.0.0.1:${port} (${values['read-only'] ? 'read only' : values['allow-view'] ? 'read + workflow + view' : 'read + workflow'})`)
+  console.log(`Tin Star MCP facade listening on 127.0.0.1:${port} (${values['allow-view'] ? 'read + view' : 'read only'})`)
 }
 main().catch(() => { console.error('Tin Star MCP facade failed; check private credential files, caller policy and loopback ports'); process.exitCode = 1 })

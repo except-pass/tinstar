@@ -113,7 +113,7 @@ export function createTunnelFacade(options: TunnelOptions) {
           if (!restrictRefresh(tool.name)) continue
           if (tool.inputSchema.properties) delete tool.inputSchema.properties.refresh
           if (tool.name === 'get_work') {
-            tool.description = 'Read a card with optional details and implementation contract.'
+            tool.description = tool.description?.replace('Explicit refresh reconciles previously recorded source decision answers. ', '')
             tool.annotations = { ...tool.annotations, readOnlyHint: true }
           }
         }

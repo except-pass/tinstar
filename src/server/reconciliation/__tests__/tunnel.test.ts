@@ -92,6 +92,7 @@ it.each(['2026-07-28', '2025-11-25'])('enforces the read-only catalog before con
   expect(requests).not.toHaveBeenCalled()
   const listed: Tool[] = (await (await post(url, 'tools/list', version)).json()).result.tools
   expect(listed.map(tool => tool.name).sort()).toEqual(readTools)
+  expect(listed.find(tool => tool.name === 'get_work')!.description).toContain('Jira tickets accept card_id, details and optional implementation_contract.')
   expect(listed.find(tool => tool.name === 'search_work')!.inputSchema.properties).not.toHaveProperty('refresh')
   expect(parse(await call('next_decision'))).toMatchObject({ outcome: 'empty' })
   expect(parse(await call('search_work', { refresh: false }))).toEqual({ outcome: 'unavailable' })
@@ -437,12 +438,14 @@ it('starts from the shared Authorization file and rejects invalid caller values'
         const client = new Client({ name: 'cli-test', version: '1' }); clients.push(client)
         await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), { requestInit: { headers: { Authorization: value.trim() } } }))
         const { tools } = await client.listTools()
-        expect(output).toContain(readOnly ? '(read only)' : '(read + workflow)')
+        expect(output).toContain(`Tin Star MCP facade listening on 127.0.0.1:${port} (read only)`)
         if (readOnly) {
           expect(tools.map(tool => tool.name).sort()).toEqual(readTools.filter(name => name !== 'next_decision'))
           const work = tools.find(tool => tool.name === 'get_work')!
           expect(work.inputSchema.properties).not.toHaveProperty('refresh')
           expect(work.description).not.toMatch(/refresh/i)
+          expect(work.description).toContain('follow next_offset, concatenate chunks, verify manifest SHA-256')
+          expect(work.description).toContain('Keep lease_token')
         } else {
           expect(tools).toHaveLength(31)
           expect(tools.find(tool => tool.name === 'get_work')!.inputSchema.properties).toHaveProperty('refresh')
