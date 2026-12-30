@@ -36,6 +36,14 @@ Longer views break between cards.
 
 ## Shared reporting map
 
+Give active Jira epics the same label, such as `initiative-release-planning`,
+to group them and roll up their child tasks on the next complete report
+refresh. No manual assignment is needed. After `initiative-`, use one or more
+groups of lowercase ASCII letters or digits separated by single hyphens.
+Labels on tasks or on Done or Canceled epics alone never create initiatives.
+Removing or changing a label updates membership but leaves explicit assignments
+and the initiative itself in place.
+
 In **Ungrouped**, assign whole epics under **Unmapped epics** or open
 **Manage initiatives** to create or rename initiatives and change explicit
 assignments. These changes affect the shared report across private views.
@@ -58,16 +66,17 @@ initiative order. Change `revision` with each manual edit. The
 `executive` and `product` fields select built-in views. Labels match exactly.
 Conflicting assignments appear in Ungrouped until corrected.
 
-On a complete, verified owner report read, active epics carrying an exact
-lowercase `initiative-` prefix with a nonempty hyphen-separated alphanumeric
-slug are reconciled once per snapshot under the registry lock without writing
-back to Jira. Existing exact labels match first and preserve custom display
+On a complete, verified owner report read, the server reconciles
+[initiative labels](#shared-reporting-map) once per snapshot under the registry
+lock without writing back to Jira. It matches by exact label first, never by
+title. It preserves custom display
 names, order, icons, audience settings, and explicit mappings. A new label
 joins a manual group when exactly one group explicitly maps active epics
 carrying it, the group has no label rule, and none of its active mapped epics
 has a competing label claim. Unmapped epics with competing claims appear in
 Ungrouped without blocking that match. If no group qualifies, discovery creates
-an initiative with a title derived from the suffix and creation defaults (`executive: false`, `product: false`), making it
+an initiative with a title derived from the suffix and creation defaults
+(`executive: false`, `product: false`), making it
 available in **All initiatives** and **Choose initiatives** without altering
 curated audience views. No-op refreshes do not rewrite the registry or advance
 `revision`. Unknown or additional registry fields are preserved. Incomplete,
