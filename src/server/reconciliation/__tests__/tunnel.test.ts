@@ -12,6 +12,9 @@ import { once } from 'node:events'
 import { randomBytes } from 'node:crypto'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { loadApprovedTools } from '../../../../scripts/deploy/post-deploy-smoke.mjs'
+import type { JiraWork } from '../jiraWork'
+import { jiraWorkIdSchema } from '../jiraWorkRules'
 import { ReconciliationMcp } from '../mcp'
 import { createTunnelFacade } from '../tunnel'
 import { EventerService } from '../../eventer/service'
@@ -28,7 +31,7 @@ afterEach(async () => {
   for (const eventer of eventers.splice(0)) eventer.stop()
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
 })
-async function setup(allowView = true, withEventer = false) {
+async function setup(allowView = true, withEventer = false, readOnly = false, jiraWork?: JiraWork) {
   const root = await mkdtemp(join(tmpdir(), 'tinstar-tunnel-')); roots.push(root)
   const callerTokenFile = join(root, 'caller-header')
   await writeFile(callerTokenFile, `Bearer ${callerToken}\n`, { mode: 0o600 })
@@ -47,7 +50,7 @@ async function setup(allowView = true, withEventer = false) {
     delivery: { maxAttempts: 5, initialBackoffMs: 1000, maxBackoffMs: 60_000, timeoutMs: 15_000 },
   }, { configRoot: root }) : undefined
   if (eventer) eventers.push(eventer)
-  const mcp = new ReconciliationMcp({ updateWork, scene: async () => scene, card: async () => ({ outcome: 'unavailable' }),
+  const mcp = new ReconciliationMcp({ jiraWork, updateWork, scene: async () => scene, card: async () => ({ outcome: 'unavailable' }),
     queue: async () => ({ outcome: 'queue-source-unavailable', message: 'Source unavailable' }),
     workerLinkReport: async () => buildWorkerLinkReport(fixtureSources()),
   }, root, undefined, undefined, undefined, eventer)
@@ -55,13 +58,13 @@ async function setup(allowView = true, withEventer = false) {
   await new Promise<void>(resolve => backend.listen(0, '127.0.0.1', resolve))
   const backendUrl = new URL(`http://127.0.0.1:${(backend.address() as { port: number }).port}/api/reconciliation/mcp`)
   const installToken = (await readFile(join(root, 'mcp-token'), 'utf8')).trim()
-  const options = { configRoot: root, upstreamPort: (backend.address() as { port: number }).port, installToken, caller: { id: 'owner-chatgpt', token: callerToken, allowView } }
+  const options = { readOnly, configRoot: root, upstreamPort: (backend.address() as { port: number }).port, installToken, caller: { id: 'owner-chatgpt', token: callerToken, allowView } }
   const facade = createTunnelFacade(options); servers.push(facade.server)
   await facade.listen(0)
   const url = new URL(`http://127.0.0.1:${(facade.server.address() as { port: number }).port}/mcp`)
   const client = new Client({ name: 'tunnel-test', version: '1' }); clients.push(client)
   await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { Authorization: `Bearer ${callerToken}` } } }))
-  return { mcp, scene, url, backendUrl, client, options, updateWork }
+  return { mcp, scene, url, backend, backendUrl, client, options, updateWork }
 }
 async function post(url: URL, method: string, version = '2026-07-28', params: Record<string, unknown> = {}, headers: Record<string, string> = {}) {
   return fetch(url, { method: 'POST', headers: {
@@ -69,6 +72,43 @@ async function post(url: URL, method: string, version = '2026-07-28', params: Re
     'Mcp-Protocol-Version': version, 'Mcp-Method': method, ...(typeof params.name === 'string' ? { 'Mcp-Name': params.name } : {}), ...headers,
   }, body: JSON.stringify({ jsonrpc: '2.0', id: 7, method, params: { _meta: { 'io.modelcontextprotocol/protocolVersion': version }, ...params } }) })
 }
+const readTools = ['get_card_context', 'get_pr', 'get_release_status', 'get_work', 'get_workflow_rules', 'list_prs', 'next_decision', 'search_work']
+it.each(['2026-07-28', '2025-11-25'])('enforces the read-only catalog before connecting upstream on %s', async version => {
+  const jira: Partial<JiraWork> = { cardIdSchema: jiraWorkIdSchema, nextDecision: async () => ({ outcome: 'empty', card: null, open_questions: [] }) }
+  const { url, backend } = await setup(false, false, true, jira as JiraWork)
+  const connections = vi.fn(), requests = vi.fn()
+  backend.on('connection', connections)
+  backend.on('request', requests)
+  const call = async (name: string, args = {}) => (await (await post(url, 'tools/call', version, { name, arguments: args })).json()).result
+  const { base, jiraTools } = await loadApprovedTools()
+  for (const name of [...base, ...jiraTools, 'unknown_tool']) {
+    if (readTools.includes(name)) continue
+    expect(await call(name), name).toMatchObject({ isError: true, content: [{ type: 'text', text: 'Tool outside configured caller scope' }] })
+  }
+  for (const name of ['search_work', 'get_work']) {
+    expect(await call(name, { refresh: true })).toMatchObject({ isError: true, content: [{ text: expect.stringContaining('refresh=true') }] })
+  }
+  expect(connections).not.toHaveBeenCalled()
+  expect(requests).not.toHaveBeenCalled()
+  const listed: Tool[] = (await (await post(url, 'tools/list', version)).json()).result.tools
+  expect(listed.map(tool => tool.name).sort()).toEqual(readTools)
+  expect(listed.find(tool => tool.name === 'get_work')!.description).toContain('Jira tickets accept card_id, details and optional implementation_contract.')
+  expect(listed.find(tool => tool.name === 'search_work')!.inputSchema.properties).not.toHaveProperty('refresh')
+  expect(parse(await call('next_decision'))).toMatchObject({ outcome: 'empty' })
+  expect(parse(await call('search_work', { refresh: false }))).toEqual({ outcome: 'unavailable' })
+  expect(parse(await call('list_prs', { view: 'owner-ready', recheck: true }))).toMatchObject({ outcome: 'unauthorized' })
+  expect(connections).toHaveBeenCalled()
+  expect(requests).toHaveBeenCalled()
+}, 20_000)
+
+it('rejects conflicting tunnel modes before reading credentials', async () => {
+  const child = spawn(process.execPath, ['--import', 'tsx', 'src/server/reconciliation/tunnelMain.ts', '--read-only', '--allow-view'])
+  let error = ''
+  child.stderr.on('data', chunk => { error += chunk })
+  expect((await once(child, 'close'))[0]).toBe(1)
+  expect(error).toContain('--read-only cannot be combined with --allow-view')
+}, 20_000)
+
 it.each(['2026-07-28', '2025-11-25'])('carries explicit probe tokens and metadata over independent stateless %s requests without card or UI changes', async version => {
   const { url, mcp, options, scene, updateWork } = await setup(false)
   const before = JSON.stringify(scene)
@@ -303,7 +343,7 @@ it('requires explicit separate caller auth and rejects forwarded identities and 
   expect((await client.listTools()).tools.map(tool => tool.name)).toHaveLength(33)
   for (const name of ['echo', 'server_info', 'dispatch_worker', 'openExternal']) expect((await client.callTool({ name, arguments: {} })).isError).toBe(true)
 })
-it('read scope cannot call view tools, even by guessing a hidden name', async () => {
+it('default scope cannot call view tools, even by guessing a hidden name', async () => {
   const { client, mcp } = await setup(false)
   const session = mcp.sessions.register(initialPresentation())
   expect((await client.listTools()).tools.map(tool => tool.name)).not.toContain('present_view')
@@ -381,7 +421,8 @@ it('starts from the shared Authorization file and rejects invalid caller values'
   await new Promise<void>(resolve => reservation.close(() => resolve()))
   for (const value of [`Bearer ${callerToken}`, `Bearer ${callerToken}\n`, callerToken, `Bearer Bearer ${callerToken}`, `Bearer ${callerToken}\nextra`, `Bearer short`]) {
     await writeFile(callerFile, value, { mode: 0o600 })
-    const child = spawn(process.execPath, ['--import', 'tsx', 'src/server/reconciliation/tunnelMain.ts', '--port', String(port), '--upstream-port', String(options.upstreamPort), '--caller-id', 'owner-chatgpt', '--caller-token-file', callerFile], { env: { ...process.env, TINSTAR_CONFIG_HOME: root }, stdio: ['ignore', 'pipe', 'pipe'] })
+    const readOnly = value === `Bearer ${callerToken}\n`
+    const child = spawn(process.execPath, ['--import', 'tsx', 'src/server/reconciliation/tunnelMain.ts', ...(readOnly ? ['--read-only'] : []), '--port', String(port), '--upstream-port', String(options.upstreamPort), '--caller-id', 'owner-chatgpt', '--caller-token-file', callerFile], { env: { ...process.env, TINSTAR_CONFIG_HOME: root }, stdio: ['ignore', 'pipe', 'pipe'] })
     const exited = once(child, 'exit')
     let output = ''
     child.stdout.on('data', chunk => { output += chunk })
@@ -396,7 +437,19 @@ it('starts from the shared Authorization file and rejects invalid caller values'
         })
         const client = new Client({ name: 'cli-test', version: '1' }); clients.push(client)
         await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), { requestInit: { headers: { Authorization: value.trim() } } }))
-        expect((await client.listTools()).tools).toHaveLength(31)
+        const { tools } = await client.listTools()
+        expect(output).toContain(`Tin Star MCP facade listening on 127.0.0.1:${port} (${readOnly ? 'restricted --read-only' : 'read only'})`)
+        if (readOnly) {
+          expect(tools.map(tool => tool.name).sort()).toEqual(readTools.filter(name => name !== 'next_decision'))
+          const work = tools.find(tool => tool.name === 'get_work')!
+          expect(work.inputSchema.properties).not.toHaveProperty('refresh')
+          expect(work.description).not.toMatch(/refresh/i)
+          expect(work.description).toContain('follow next_offset, concatenate chunks, verify manifest SHA-256')
+          expect(work.description).toContain('Keep lease_token')
+        } else {
+          expect(tools).toHaveLength(31)
+          expect(tools.find(tool => tool.name === 'get_work')!.inputSchema.properties).toHaveProperty('refresh')
+        }
         await client.close()
       } else {
         expect((await exited)[0]).toBe(1)
