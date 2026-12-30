@@ -39,7 +39,7 @@ test('workflow catch-up resumes bounded pages and retries attempts independently
   const sources = workflows.map(workflowRunSource)
   const [source] = sources
   journal.registerSources([...sources, workflowScanSource])
-  const initial = '2026-01-02T03:00:00.000Z'
+  const initial = '2026-01-02T02:00:00.000Z'
   const updated = '2026-01-02T03:04:05.000Z'
   const old = { ...completed(39, '2026-01-01T00:00:00Z'), name: 'Evening checks' }
   const olderRelease = { ...old, id: 38, path: release }
@@ -88,6 +88,7 @@ test('workflow catch-up resumes bounded pages and retries attempts independently
   requested.length = 0
   equal(await observe(), false)
   deepEqual(requested.filter(url => url.includes('/deploy.yml/')), [
+    `repos/${repository}/actions/workflows/deploy.yml/runs?per_page=100&page=1`,
     `repos/${repository}/actions/workflows/deploy.yml/runs?per_page=100&page=3`,
   ])
   equal(journal.providerWatermark(source.source_id), '2026-01-02T03:05:30.000Z')
@@ -437,4 +438,208 @@ test('quiet scans renew health, report failures and respect GitHub backoff witho
   equal(frames[0].observed_at, '2026-01-02T12:00:00.000Z')
   equal(frames[0].fresh_until, '2026-01-02T12:03:00.000Z')
   equal(frames[1].observed_at, '2026-01-02T12:01:00.000Z')
+})
+
+async function runLists(t, size, count = 1) {
+  const dir = await mkdtemp(join(tmpdir(), 'workflow-lists-'))
+  const journal = new Journal(join(dir, 'journal.sqlite'))
+  t.after(async () => {
+    journal.close()
+    await rm(dir, { recursive: true, force: true })
+  })
+  const workflows = Array.from({ length: count }, (_, i) => ({
+    repository, path: `.github/workflows/build-${i}.yml`, latestOnBranch: 'trunk',
+  }))
+  journal.registerSources([...workflows.flatMap(workflowRunSources), workflowScanSource])
+  let time = Date.parse('2026-02-10T12:00:00Z')
+  const now = () => new Date(time)
+  const old = '2026-02-09T12:00:00Z'
+  const run = (id, updated = now().toISOString()) => ({
+    ...completed(id, updated), head_branch: 'trunk', created_at: updated,
+  })
+  const lists = new Map(workflows.map(({ path }, i) => [path,
+    Array.from({ length: size }, (_, j) => run(i * 10000 + size - j, old))]))
+  const runs = lists.get(workflows[0].path)
+  const requests = []
+  const counted = []
+  const reader = githubReader({ now, get: async (endpoint, mark) => {
+    const { pathname, searchParams } = new URL(endpoint, 'https://example.test')
+    const headers = new Map([['x-ratelimit-remaining', '4000']])
+    if (pathname.includes('/attempts/')) {
+      return { status: 200, headers, body: JSON.stringify({ ...run(Number(pathname.split('/').at(-3)), old), path: workflows[0].path }) }
+    }
+    const path = '.github/workflows/' + pathname.split('/').at(-2)
+    const list = lists.get(path)
+    const page = Number(searchParams.get('page'))
+    const key = (searchParams.has('branch') ? 'branch' : 'runs') + page
+    requests.push(key)
+    if (key === fixture.fail) return { status: fixture.status, headers, body: '' }
+    if (key === fixture.stop) fixture.controller.abort()
+    const body = JSON.stringify({ total_count: list.length,
+      workflow_runs: list.slice((page - 1) * 100, page * 100).map(run => ({ ...run, path })) })
+    const etag = digest(body)
+    headers.set('etag', etag)
+    if (mark === etag) return { status: 304, headers, body: '' }
+    counted.push(key)
+    return { status: 200, headers, body }
+  } })
+  const observer = () => workflowRunObserver(workflows, reader, { now, activeWaits: async () => [] })
+  let observe = observer()
+  const source = workflowDeploymentSource(workflows[0]).source_id
+  const fixture = {
+    runs, run, requests, counted,
+    latest: () => journal.providerEvidence(source, source).source_reference.workflow_run_id,
+    completions: () => journal.events({ type: 'workflow', limit: 1000 })
+      .map(event => event.stateObservation.topic).filter(topic => /\.\d+\.\d+$/.test(topic)),
+    restart: () => { observe = observer() },
+    async poll(minutes = 1) {
+      time += minutes * 60_000
+      requests.length = counted.length = 0
+      fixture.controller = new AbortController()
+      return observe(journal, fixture.controller.signal)
+    },
+  }
+  return fixture
+}
+
+test('unchanged pages cost no calls and a cold observer reuses journaled completions', async t => {
+  const f = await runLists(t, 1)
+  await f.poll()
+  await f.poll()
+  deepEqual(f.counted, [])
+  f.runs.unshift(f.run(2))
+  await f.poll()
+  f.restart()
+  await f.poll()
+  deepEqual(f.completions(), [prefix + '.2.1'])
+  equal(f.latest(), 2)
+})
+
+test('restart finds the newest success on page two even when all runs are old', async t => {
+  const f = await runLists(t, 201)
+  for (const run of f.runs) run.created_at = run.updated_at = '2025-12-01T00:00:00Z'
+  await f.poll()
+  Object.assign(f.runs[100], { run_attempt: 2, updated_at: '2025-12-15T00:00:00Z' })
+  f.restart()
+  equal(await f.poll(), true)
+  deepEqual(f.requests, ['runs1', 'runs3', 'branch1', 'branch2', 'branch3'])
+  equal(f.latest(), 101)
+  await f.poll(60)
+  deepEqual(f.requests, ['runs1', 'branch1', 'branch2', 'branch3'])
+})
+
+test('a page-two completion during a 40-day outage is published once', async t => {
+  const f = await runLists(t, 101)
+  const pending = f.runs[100]
+  Object.assign(pending, { status: 'in_progress', conclusion: null })
+  await f.poll()
+  Object.assign(pending, { status: 'completed', conclusion: 'success', updated_at: '2026-02-11T12:00:00Z' })
+  f.restart()
+  equal(await f.poll(40 * 24 * 60), true)
+  deepEqual(f.completions(), [prefix + '.1.1'])
+  await f.poll(60)
+  deepEqual(f.completions(), [prefix + '.1.1'])
+})
+
+test('one merge across 20 workflows with five pages each over 60 rounds', async t => {
+  const f = await runLists(t, 401, 20)
+  for (let tick = 0; tick < 3; tick++) equal(await f.poll(), true)
+  f.runs.unshift(f.run(402))
+  let counted = 0
+  for (let tick = 0; tick < 60; tick++) {
+    equal(await f.poll(), true)
+    counted += f.counted.length
+    equal(f.requests.filter(key => key === 'branch2').length, tick === 57 ? 20 : 0)
+    if (tick === 0) equal(f.latest(), 402)
+  }
+  t.diagnostic(`60 rounds after one merge counted ${counted} calls`)
+  equal(counted, 10)
+  deepEqual(f.completions(), [prefix + '.402.1'])
+})
+
+test('new runs spanning multiple pages include a later completion beyond the first page', async t => {
+  const f = await runLists(t, 101)
+  await f.poll()
+  f.runs.unshift(...Array.from({ length: 205 }, (_, i) => f.run(306 - i)))
+  f.runs[201].updated_at = '2026-02-10T12:01:30Z'
+  await f.poll()
+  deepEqual(f.requests, ['runs1', 'runs2', 'runs3', 'branch1', 'branch2', 'branch3'])
+  equal(f.latest(), 105)
+  await f.poll()
+  await f.poll()
+  equal(f.latest(), 105)
+  deepEqual(f.completions().sort(), f.runs.slice(0, 205).map(run => `${prefix}.${run.id}.1`).sort())
+})
+
+for (const interruption of [503, 429, 'abort']) {
+  test(`hourly pass retries after ${interruption} and finds the page three rerun once`, async t => {
+    const f = await runLists(t, 401)
+    for (const run of f.runs.slice(300)) run.created_at = '2026-01-01T00:00:00Z'
+    await f.poll()
+    deepEqual(f.requests.slice(2), ['branch1', 'branch2', 'branch3', 'branch4', 'branch5'])
+    Object.assign(f.runs[200], { run_attempt: 2, updated_at: '2026-02-10T12:01:30Z' })
+    await f.poll()
+    equal(f.latest(), 401)
+    deepEqual(f.requests, ['runs1', 'runs3', 'runs4', 'branch1'])
+    if (interruption === 'abort') f.stop = 'branch2'
+    else {
+      f.fail = 'branch2'
+      f.status = interruption
+    }
+    equal(await f.poll(59), false)
+    equal(f.latest(), 401)
+    f.stop = f.fail = null
+    equal(await f.poll(interruption === 429 ? 5 : 1), true)
+    deepEqual(f.requests.slice(-5), ['branch1', 'branch2', 'branch3', 'branch4', 'branch5'])
+    equal(f.latest(), 201)
+    await f.poll()
+    equal(f.latest(), 201)
+    deepEqual(f.completions(), [prefix + '.201.2'])
+  })
+}
+
+test('new completions arrive during a long sweep and restart resumes its saved page', async t => {
+  const f = await runLists(t, 601)
+  Object.assign(f.runs[450], { updated_at: '2026-02-10T12:01:00Z' })
+  await f.poll()
+  f.runs.unshift(f.run(602))
+  await f.poll()
+  deepEqual(f.requests, ['runs1', 'runs3', 'runs4', 'branch1'])
+  deepEqual(f.completions(), [prefix + '.602.1'])
+  f.restart()
+  await f.poll()
+  deepEqual(f.requests.slice(0, 3), ['runs1', 'runs5', 'runs6'])
+  await f.poll()
+  await f.poll()
+  deepEqual(f.completions(), [prefix + '.602.1', prefix + '.151.1'])
+})
+
+test('a run finishing off the first page is picked up once on the next hourly sweep', async t => {
+  const f = await runLists(t, 101)
+  const pending = f.runs[99]
+  Object.assign(pending, { status: 'in_progress', conclusion: null })
+  await f.poll()
+  f.runs.unshift(f.run(102))
+  await f.poll()
+  deepEqual(f.counted, ['runs1', 'branch1'])
+  Object.assign(pending, { status: 'completed', conclusion: 'success', updated_at: '2026-02-10T12:02:00Z' })
+  await f.poll(58)
+  deepEqual(f.requests, ['runs1', 'branch1'])
+  deepEqual(f.completions(), [prefix + '.102.1'])
+  await f.poll()
+  await f.poll(60)
+  deepEqual(f.completions(), [prefix + '.102.1', prefix + '.2.1'])
+})
+
+test('a burst after an empty list retries an interrupted overlap search without duplicates', async t => {
+  const f = await runLists(t, 0)
+  await f.poll()
+  f.runs.push(...Array.from({ length: 105 }, (_, i) => f.run(105 - i)))
+  f.fail = 'runs2'
+  f.status = 503
+  equal(await f.poll(), false)
+  equal(f.completions().length, 100)
+  f.fail = null
+  equal(await f.poll(), true)
+  deepEqual(f.completions().sort(), f.runs.map(run => `${prefix}.${run.id}.1`).sort())
 })

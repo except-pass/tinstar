@@ -264,8 +264,14 @@ the same repository and path must agree on the branch, including omission.
 Each tick starts with one Jira wait census, checks each distinct named
 attempt once, and dispatches it by the verified repository and workflow
 path. The exact reads renew freshness for old completions named by active
-waits. The tick then reads up to two list pages and checks up to eight queued
-historical attempts per configured workflow. The journal persists the next
+waits. Each tick reads the first page. Once the publisher has cached that
+page, it follows new runs until it sees a run from the previous first page
+or reaches the end. Both workflow list readers send cached page ETags when
+available. An hourly sweep advances up to two pages per tick through
+the first page where every run was created more than 31 days before the last
+completed sweep’s watermark. Without a watermark it reads to the end. This
+catches runs that finish after leaving the first page. Each tick also checks up to eight
+queued historical attempts per configured workflow. The journal persists the next
 page, the last completed scan watermark, and the outstanding attempt ranges
 across restarts. A new sweep starts at page one and can traverse retained
 history again. A failed historical attempt stays pending and holds its run's
@@ -279,10 +285,12 @@ fresh for three minutes. The workflow relay forwards every report so a queued
 recovery cannot hide an earlier failure. Scan frames carry the source ID
 `github:workflow-completion` and omit provider evidence.
 
-With `latestOnBranch`, a separate scan reads all returned pages of successful
-runs on that branch. Each poll reaffirms the completed success with the latest
-update time, including reruns of older runs. The branch topic first appears
-once the publisher observes a success.
+With `latestOnBranch`, a separate scan reads the first page of successful
+runs on that branch and continues until it finds a known run or reaches the end.
+At startup and every hour it reads all pages. It detects a successful rerun
+of a run no longer on the first page within an hour and all other successful
+updates within a minute. The branch topic first appears once the publisher
+observes a success.
 Failed, cancelled, skipped and timed-out runs never advance the revision.
 The repository, path and branch tokens in the [subject table](#state-publishers)
 are lowercase hexadecimal SHA-256 digests of the lowercase
