@@ -27,6 +27,10 @@ export const tinsnipsConfigSchema = z.object({
   owner_devices: z.array(z.string()).catch([]),
   test_identity: testIdentitySchema.optional().catch(undefined),
   results: z.string().trim().min(1).optional(),
+  animation_pilot: z.object({
+    input_ids: z.array(z.string().min(1)),
+    folder: z.string().trim().min(1),
+  }).optional().catch(undefined),
   intake: z.boolean().default(false),
   review_size_ceiling: z.number().int().positive().catch(120_000),
   model_command: z.string().trim().min(1).optional(),
@@ -43,6 +47,7 @@ export interface LoadedTinsnipsConfig {
   /** Only the test copy (pilot.ts) uses it. */
   testIdentity: TestIdentity | null
   results: string | null
+  animationPilot?: TinsnipsConfig['animation_pilot']
   intake: boolean
   reviewSizeCeiling: number
   modelCommand: string | null
@@ -64,6 +69,7 @@ function parseLoadedConfig(raw: Record<string, unknown>): LoadedTinsnipsConfig {
     ownerDevices: parsed.owner_devices,
     testIdentity: parsed.test_identity ?? null,
     results: parsed.results ?? null,
+    animationPilot: parsed.animation_pilot,
     intake: parsed.intake === true,
     reviewSizeCeiling: parsed.review_size_ceiling,
     modelCommand: parsed.model_command ?? process.env.TINSNIPS_MODEL_COMMAND?.trim() ?? null,

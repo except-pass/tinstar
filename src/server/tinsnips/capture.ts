@@ -34,6 +34,19 @@ export function step(stage: string, final: unknown, files?: Record<string, strin
     outcome, payload: { deterministic: true, revision: job.revision, final } }, files)
 }
 
+// A pilot plan is authored, not a model call. Keep it restricted and ineligible
+// for training, with the actual files pinned before clip-work is removed.
+export function captureAnimation(version: string, context: unknown, final: unknown, files: Record<string, string> & { clip: string }) {
+  const job = current.getStore()
+  if (!job) return
+  const parent = randomUUID()
+  const base = { schema: 1 as const, card: job.card, at: now(), version, outcome: 'success' }
+  job.corpus.enqueue({ ...base, id: parent, kind: 'attempt', stage: 'animation', end: now(),
+    payload: { deterministic: true, revision: job.revision, context, final } }, files)
+  job.corpus.enqueue({ ...base, id: randomUUID(), parent, kind: 'event', stage: 'render',
+    payload: { deterministic: true, revision: job.revision, final } }, { clip: files.clip })
+}
+
 interface Request {
   prompt: string
   schema: unknown

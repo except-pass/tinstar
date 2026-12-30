@@ -1,0 +1,12 @@
+{
+  "name": "tinsnips-animation-renderer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "gsap": "3.15.0",
+    "hyperframes": "0.6.91",
+    "ffprobe-static": "3.1.0",
+    "puppeteer-core": "24.43.1"
+  }
+}

@@ -577,6 +577,7 @@ export class IntakeWorker {
       chapters: this.chapters,
       dir: `${root}/tinsnips/chapters`,
       resultVersion: job.result_version,
+      animationPilot: cardKind === 'hard' ? loadTinsnipsConfigSync(root).animationPilot : undefined,
       modelCommand: this.options.modelCommand,
       invokePlanner: this.options.invokeClipPlanner,
       invokeVerifier: this.options.invokeClipVerifier,
@@ -649,7 +650,7 @@ export class IntakeWorker {
     // Retry render failures once (max 2 total attempts); no verified proof moves straight to written review fallback.
     const latest = this.store.clipJob(job.job_key)
     const noProof = outcome.noProof === true || outcome.error === 'no_verified_proof' || outcome.error === 'no_renderable_stills'
-    if (!noProof && (latest?.attempts ?? job.attempts) < 2) {
+    if (!noProof && !outcome.writtenFallback && (latest?.attempts ?? job.attempts) < 2) {
       this.store.requeueClipJob(job.job_key, outcome.error ?? 'Render failed', nowIso())
       return
     }

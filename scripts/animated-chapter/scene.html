@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; media-src 'self' blob:; img-src data: blob:; connect-src 'self'">
+<script src="./gsap.min.js"></script>
+<style>
+html,body,#root {margin:0;width:720px;height:768px;background:#f9f8f3;overflow:hidden}
+text {font-family:"Liberation Sans",sans-serif;fill:#142f40;font-size:32px;font-weight:600}
+.kicker{font-size:25px;letter-spacing:2px;fill:#466275}.tag{font-size:26px;fill:#496273}
+.title{font-size:48px;letter-spacing:-1px}.small{font-size:28px}.muted{fill:#466275}
+.teal{fill:#00695e}.rust{fill:#a64119}.center{text-anchor:middle}.right{text-anchor:end}
+</style></head><body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="@@duration@@" data-width="720" data-height="768">
+<svg id="scene" viewBox="0 0 720 768" width="720" height="768" xmlns="http://www.w3.org/2000/svg" role="img">
+@@scene@@
+</svg>
+<audio id="narration" class="clip" src="./voice.wav" data-start="0" data-duration="@@duration@@" data-track-index="2"></audio>
+</div>
+<script>
+const tl = gsap.timeline({paused:true}), cues = @@cues@@
+const at = n => cues[n-1].start, dur = n => cues[n-1].dur
+function show(id,n,d=.25) { tl.to(id,{opacity:1,duration:d},at(n)) }
+function hide(id,n) { tl.set(id,{opacity:0},at(n)) }
+@@timeline@@
+tl.to({},{duration:@@duration@@},0)
+window.__timelines = { main: tl }
+</script></body></html>

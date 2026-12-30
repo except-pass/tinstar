@@ -29,6 +29,7 @@ import {
   type TokenUsage,
 } from '../../inspector/reviewer/runner'
 import type { OpenedImageAttachment } from '../../inspector/reviewer/types'
+import type { LoadedTinsnipsConfig } from '../config'
 import type { CardFacts, CardSource } from '../source'
 import type { SecondLookResult } from '../secondLook'
 import { isRecording, isUnstatedBuild, proofBuildProvenance, type ProofBuildProvenance } from './plan'
@@ -750,6 +751,7 @@ export type ClipVerifierInvoker = (input: {
 export interface RunClipJobResult {
   ok: boolean
   noProof?: boolean
+  writtenFallback?: boolean
   quotaRefused?: boolean
   superseded?: boolean
   kind: 'before_after' | 'walkthrough' | null
@@ -1103,6 +1105,7 @@ export async function runClipJobForCard(input: {
   cardKind: 'visual' | 'hard' | 'simple' | null
   chapters: ChapterService
   dir: string
+  animationPilot?: LoadedTinsnipsConfig['animationPilot']
   resultVersion: string
   model?: string
   modelCommand?: string
@@ -1160,6 +1163,23 @@ export async function runClipJobForCard(input: {
           // Missing/unreadable attachment handled during verification
         }
       }
+    }
+
+    // Never displace a screen review, even when its recording failed to download.
+    const pilot = input.animationPilot
+    const inputId = packet.card_key + '@' + packet.packet_version
+    if (cardKind === 'hard' && pilot?.input_ids.includes(inputId)
+      && !media.some(item => isRecording(item) || isPicture(item))
+      && !packet.evidence.some(item => item.media.some(m => m.kind === 'video' || m.kind === 'image'))) {
+      const { makeAnimation } = await import('./animation')
+      return await makeAnimation({
+        packet, verdict, chapters, dir, workDir, speak, nowIso, resultVersion: input.resultVersion,
+        inputDir: join(pilot.folder, encodeURIComponent(inputId)), isStillCurrent: input.isStillCurrent,
+        proof: media.filter(item => item.current && item.access === 'available' && isTextFile(item)
+          && downloaded.has(item.media_id) && textByMediaId[item.media_id]?.trim()
+          && proofBuildProvenance({ packet, verdict, secondLook: input.secondLook, media, item }).relation !== 'different')
+          .map(item => ({ item, path: downloaded.get(item.media_id)!, text: textByMediaId[item.media_id]! })),
+      })
     }
 
     const cardCorpus = [
