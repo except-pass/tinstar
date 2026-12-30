@@ -198,8 +198,11 @@ export function DetailView({
   const cue = !silent ? activeChapter?.narrationCues.find(atTime)?.text : null
   const inChapter = activeChapter && containsTime(activeChapter, timeS)
   const preparedClip = activeChapter?.id === 'prepared'
-  const spoken = recording || (!inChapter && activeChapter)
-    ? null : cue ?? caption ?? silent?.reason ?? (preparedClip ? null : activeChapter?.decisiveMoment ?? card.media.caption)
+  const generatedClip = playback === 'clip' && Boolean(activeChapter && clipSrc && clipSrc !== originalSrc)
+  // A gap in timed captions is intentional. Showing the decisive moment here can reveal the ending.
+  const captionFallback = activeChapter?.captions.length ? null
+    : silent?.reason ?? (preparedClip ? null : activeChapter?.decisiveMoment ?? card.media.caption)
+  const spoken = recording || (!inChapter && activeChapter) ? null : cue ?? caption ?? captionFallback
   const subtitle = player === 'blocked' ? 'Press Play to listen.' : spoken
   const captionShownText = card.media.kind === 'video' && mediaSrc
     ? subtitle ?? activeChapter?.captions.map(c => c.text).join(' ') ?? activeChapter?.decisiveMoment ?? ''
@@ -253,17 +256,17 @@ export function DetailView({
     : pictures.length > 1 && card.media.kind === 'image' ? 'Picture' : card.media.label
   const shot = still ?? leadPictures[picture] ?? leadPictures[0]
   const shotSrc = sameOriginMediaUrl(shot?.src ?? null)
-  const measuredSize = preparedClip && !recording && videoSize?.src === mediaSrc ? videoSize : null
+  const measuredSize = generatedClip && videoSize?.src === mediaSrc ? videoSize : null
   const sizedSource = [
+    measuredSize,
     playback === 'clip' ? activeChapter : null,
     still,
     card.media,
-    measuredSize,
   ].find(item => Boolean(item?.width && item.width > 0 && item.height && item.height > 0))
   const videoAspectRatio = sizedSource?.width && sizedSource?.height
     ? `${sizedSource.width} / ${sizedSource.height}`
     : '16 / 10'
-  const tallClip = Boolean(preparedClip && !recording && sizedSource?.width && sizedSource?.height && sizedSource.height > sizedSource.width)
+  const tallClip = Boolean(generatedClip && sizedSource?.width && sizedSource?.height && sizedSource.height > sizedSource.width)
   const hasVisual = mediaSrc || shotSrc || formatBlocks.some(block =>
     block.format !== 'measurement' && block.format !== 'sequence')
   const missing = 'No recording or picture on this card.'
@@ -517,8 +520,8 @@ export function DetailView({
                       aria-label={card.media.label}
                       onLoadedMetadata={event => {
                         const { videoWidth, videoHeight } = event.currentTarget
-                        if (preparedClip && !recording && mediaSrc && videoWidth > 0 && videoHeight > 0) {
-                          setVideoSize(videoHeight > videoWidth ? { src: mediaSrc, width: videoWidth, height: videoHeight } : null)
+                        if (generatedClip && mediaSrc && videoWidth > 0 && videoHeight > 0) {
+                          setVideoSize({ src: mediaSrc, width: videoWidth, height: videoHeight })
                         }
                       }}
                       onTimeUpdate={event => sync(event.currentTarget.currentTime)}

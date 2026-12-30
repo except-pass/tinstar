@@ -515,7 +515,7 @@ describe('prepared clip availability and framing', () => {
     expect(screen.getByText('This source is stale.')).toBeVisible()
   })
 
-  it('uses measured dimensions only for tall prepared clips', () => {
+  it('uses the loaded clip dimensions and keeps the original recording framing', () => {
     const preparedMapped = mapCardAnswer(makeMediaCardAnswer({
       chapters: [makePreparedChapter()],
       media: [],
@@ -534,7 +534,7 @@ describe('prepared clip availability and framing', () => {
     Object.defineProperty(video, 'videoWidth', { configurable: true, value: 1920 })
     Object.defineProperty(video, 'videoHeight', { configurable: true, value: 1080 })
     fireEvent.loadedMetadata(video)
-    expect(video.style.aspectRatio).toBe('16 / 10')
+    expect(video.style.aspectRatio).toBe('1920 / 1080')
     expect(video.classList.contains('tall')).toBe(false)
 
     cleanup()
@@ -542,6 +542,7 @@ describe('prepared clip availability and framing', () => {
     const attachmentClip = mapCardAnswer(makeMediaCardAnswer({
       chapters: [makePreparedChapter({
         chapter_id: 'ch-1',
+        captions: [{ start_s: 1, end_s: 2, text: 'Saving changes.' }],
         media_url: '/api/tinsnips/media/DEMO-950/clip-1',
         original_url: '/api/tinsnips/media/DEMO-950/att-1',
       })],
@@ -562,6 +563,18 @@ describe('prepared clip availability and framing', () => {
     const nonPreparedVideo = document.querySelector('video')!
     Object.defineProperty(nonPreparedVideo, 'videoWidth', { configurable: true, value: 1080 })
     Object.defineProperty(nonPreparedVideo, 'videoHeight', { configurable: true, value: 1350 })
+    fireEvent.loadedMetadata(nonPreparedVideo)
+    expect(nonPreparedVideo.style.aspectRatio).toBe('1080 / 1350')
+    expect(nonPreparedVideo.classList.contains('tall')).toBe(true)
+    const subtitle = document.querySelector('.caption-room')!
+    expect(subtitle).toBeEmptyDOMElement()
+    fireEvent.timeUpdate(nonPreparedVideo, { target: { currentTime: 1 } })
+    expect(subtitle).toHaveTextContent('Saving changes.')
+    fireEvent.timeUpdate(nonPreparedVideo, { target: { currentTime: 2 } })
+    expect(subtitle).toBeEmptyDOMElement()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Original recording' }))
+    expect(nonPreparedVideo.getAttribute('src')).toBe('/api/tinsnips/media/DEMO-950/att-1')
     fireEvent.loadedMetadata(nonPreparedVideo)
     expect(nonPreparedVideo.style.aspectRatio).toBe('16 / 10')
     expect(nonPreparedVideo.classList.contains('tall')).toBe(false)

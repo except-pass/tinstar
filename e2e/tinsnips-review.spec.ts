@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
 import { createServer } from 'vite'
+import { execFileSync } from 'node:child_process'
+import ffmpeg from 'ffmpeg-static'
 import { emptyFeedback } from '../src/shared/snipFeedback'
 import { SnapshotKeeper } from '../src/server/tinsnips/snapshot'
 import { MemoryCardSource } from '../src/server/tinsnips/source'
@@ -7,6 +9,42 @@ import { intakeVersionKey, TinsnipsStore } from '../src/server/tinsnips/store'
 import { TINSNIPS_API_FIXTURE_V1 as fixture } from '../src/shared/tinsnipsApi.fixture'
 
 test.use({ viewport: { width: 390, height: 844 }, hasTouch: true })
+
+test('a generated portrait chapter fills the phone viewer without revealing the result before speech', async ({ page }) => {
+  const server = await createServer({ server: { host: '127.0.0.1', port: 0, hmr: false } })
+  const detail = structuredClone(fixture.cards[0]!)
+  const chapter = detail.chapters[0]!
+  chapter.original_url = null
+  chapter.original_start_s = null
+  chapter.captions = [{ start_s: 0.28, end_s: 1, text: 'Saving changes.' }]
+  chapter.narration_cues = []
+  detail.media = []
+  const clip = execFileSync(ffmpeg!, [
+    '-v', 'error', '-f', 'lavfi', '-i', 'color=s=720x768:r=2:d=2', '-c:v', 'libvpx', '-f', 'webm', 'pipe:1',
+  ])
+  await page.route('**/api/**', route => {
+    const path = new URL(route.request().url()).pathname
+    if (path === chapter.media_url) return route.fulfill({ contentType: 'video/webm', body: clip })
+    if (path.endsWith('/queue')) return route.fulfill({ json: { ok: true, data: fixture.queue } })
+    if (path.endsWith('/card/' + detail.packet.card_key)) return route.fulfill({ json: { ok: true, data: detail } })
+    return route.fulfill({ status: 404 })
+  })
+  try {
+    await server.listen()
+    await page.goto(server.resolvedUrls!.local[0] + 'tinsnips.html?scope=isolated')
+    await page.getByRole('button', { name: detail.packet.card_title }).click()
+    const viewer = page.locator('.viewer.clip')
+    const film = viewer.locator('video')
+    await expect(film).toHaveClass('tall')
+    await expect(viewer.locator('.caption-room')).toBeEmpty()
+    // With object-fit: contain the video element can be full width while the picture is letterboxed.
+    const pictureWidth = await film.evaluate((video: HTMLVideoElement) => Math.min(video.clientWidth,
+      video.clientHeight * video.videoWidth / video.videoHeight))
+    expect(pictureWidth).toBeCloseTo(await viewer.evaluate(element => element.clientWidth), 0)
+  } finally {
+    await server.close()
+  }
+})
 
 test('opens all twelve individual reviews while a picture is pending and after it fails', async ({ page }) => {
   const server = await createServer({ server: { host: '127.0.0.1', port: 0, hmr: false } })
