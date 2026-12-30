@@ -624,9 +624,11 @@ export class JiraWork extends JiraClient {
         try {
           this.checkReportSource(source)
           if (!this.discoveredInventories.has(source)) {
-            const { report } = discoverInitiatives(source)
-            this.discoveredInventories.add(source)
-            return report
+            const report = discoverInitiatives(source)
+            if (report) {
+              this.discoveredInventories.add(source)
+              return report
+            }
           }
         } finally { await release() }
       }

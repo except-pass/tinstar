@@ -19,12 +19,22 @@ export const registryPatch = z.object({
 export type RegistryPatch = z.infer<typeof registryPatch>
 export class InvalidRegistryChange extends Error {}
 
-function writeRegistry(registry: ReportRegistry) {
+function createInitiative(name: string, labels: string[], purpose = '', icon = 'layers') {
+  return { id: randomUUID(), name, purpose, icon, labels, epicIds: [], executive: false, product: false }
+}
+
+function publishRegistry(source: ReportInventory, registry: ReportRegistry) {
+  const expected = registry.revision
+  registry.revision = randomUUID()
+  const report = projectReport(source, registry)
   const path = registryPath()
   const temporary = path + '.' + registry.revision
   try {
     writeFileSync(temporary, JSON.stringify(registry, null, 2) + '\n', { mode: 0o600 })
+    const { revision } = readRegistry()
+    if (revision !== expected) return { revision }
     renameSync(temporary, path)
+    return { report }
   } finally {
     rmSync(temporary, { force: true })
   }
@@ -45,8 +55,6 @@ function findCompatibleManualGroup(
 ) {
   let target: ReportRegistry['initiatives'][number] | undefined
   for (const epic of carrying) {
-    if (epicInitiativeLabels.get(epic)!.some(other => other !== label)) return undefined
-    if (groups.some(group => group.labels.some(existing => epic.labels.includes(existing)))) return undefined
     const explicit = groups.filter(group => group.epicIds.includes(epic.id))
     if (explicit.length > 1) return undefined
     if (explicit.length === 1) {
@@ -62,13 +70,14 @@ function findCompatibleManualGroup(
     const mappedEpic = activeEpicsById.get(epicId)
     if (!mappedEpic) continue
     if (epicInitiativeLabels.get(mappedEpic)!.some(other => other !== label)) return undefined
+    if (groups.some(group => group.labels.some(existing => mappedEpic.labels.includes(existing)))) return undefined
   }
   return target
 }
 
 // Called under the private registry lock. Reconcile active epic labels against
 // the current on-disk registry and avoid writing when nothing changes.
-export function discoverInitiatives(source: ReportInventory): { report: ExecutiveReport; changed: boolean } {
+export function discoverInitiatives(source: ReportInventory): ExecutiveReport | undefined {
   const registry = readRegistry()
   if (registry.siteId !== source.siteId || registry.projectId !== source.projectId) {
     throw new ReportUnavailable('Reporting registry belongs to a different work project.')
@@ -98,24 +107,11 @@ export function discoverInitiatives(source: ReportInventory): { report: Executiv
     }
     const derivedName = titleFromInitiativeLabel(label)
     if (!derivedName) continue
-    groups.push({
-      id: randomUUID(),
-      name: derivedName,
-      purpose: '',
-      icon: 'layers',
-      executive: false,
-      product: false,
-      labels: [label],
-      epicIds: [],
-    })
+    groups.push(createInitiative(derivedName, [label]))
     changed = true
   }
 
-  if (!changed) return { report: projectReport(source, registry), changed: false }
-  registry.revision = randomUUID()
-  const report = projectReport(source, registry)
-  writeRegistry(registry)
-  return { report, changed: true }
+  return changed ? publishRegistry(source, registry).report : projectReport(source, registry)
 }
 
 // Called under the private registry lock. Validate and project the entire batch
@@ -131,8 +127,7 @@ export function commitRegistry(source: ReportInventory, patch: RegistryPatch) {
   }
   for (const change of patch.changes) {
     if (change.op === 'create') {
-      groups.push({ id: randomUUID(), name: change.name, purpose: change.purpose, icon: change.icon,
-        labels: [], epicIds: [], executive: false, product: false })
+      groups.push(createInitiative(change.name, [], change.purpose, change.icon))
     } else if (change.op === 'rename') {
       initiative(change.initiativeId).name = change.name
     } else {
@@ -146,8 +141,5 @@ export function commitRegistry(source: ReportInventory, patch: RegistryPatch) {
       if (target && !labeled.length) target.epicIds.push(epic.id)
     }
   }
-  registry.revision = randomUUID()
-  const report = projectReport(source, registry)
-  writeRegistry(registry)
-  return { report }
+  return publishRegistry(source, registry)
 }

@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { writeFileSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -7,6 +8,7 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 import { handleReconciliationRequest, type ReconciliationSources } from '..'
 import type { JiraWorkConfig } from '../config'
 import { handleExecutiveViews } from '../../executive/views'
+import * as projection from '../executiveReport'
 import { JiraWork } from '../jiraWork'
 
 const observedAt = '2031-03-14T18:00:00Z'
@@ -373,6 +375,65 @@ it('preserves an owner Manage initiatives edit saved while a concurrent refresh 
   const disk = JSON.parse(await readFile(path, 'utf8'))
   expect(disk.initiatives.find((g: { id: string }) => g.id === 'mcg')?.name).toBe('MCG Owner Edit')
 })
+
+it('preserves direct edits during discovery and owner publication and retries unfinished discovery', async () => {
+  const { path, pages, jira } = await setup()
+  pages.push({ issues: [rawEpic('1201', ['initiative-solar'])], isLast: true })
+  const project = projection.projectReport
+  const spy = vi.spyOn(projection, 'projectReport')
+  onTestFinished(() => { spy.mockRestore() })
+  function editDuringProjection(revision: string) {
+    spy.mockImplementationOnce((source, registry) => {
+      const current = projection.readRegistry()
+      current.revision = revision
+      current.initiatives[1]!.name = 'Edited directly'
+      writeFileSync(path, JSON.stringify(current))
+      return project(source, registry)
+    })
+  }
+
+  editDuringProjection('direct-1')
+  const first = await jira.executiveReport(true)
+  expect(first.registryRevision).toBe('direct-1')
+  expect(first.initiatives.find(group => group.id === 'lantern')?.name).toBe('Edited directly')
+  expect(projection.readRegistry().initiatives[1]!.labels).toEqual([])
+
+  const retried = await jira.executiveReport()
+  expect(retried.registryRevision).not.toBe('direct-1')
+  expect(projection.readRegistry().initiatives[1]!.labels).toEqual(['initiative-solar'])
+
+  editDuringProjection('direct-2')
+  expect(await jira.updateReportRegistry({
+    revision: retried.registryRevision,
+    changes: [{ op: 'rename', initiativeId: 'lantern', name: 'Concurrent rename' }],
+  })).toEqual({ revision: 'direct-2' })
+  expect(projection.readRegistry().initiatives[1]!.name).toBe('Edited directly')
+})
+
+it.each(['initiative-other', 'initiative-meadow-crest', 'existing-rule'])(
+  'keeps manual adoption independent of an unmapped epic carrying %s', async competing => {
+    const registry = baseRegistry()
+    registry.initiatives[0]!.labels.push('existing-rule')
+    const { pages, jira } = await setup(registry)
+    const mapped = rawEpic('1201', ['initiative-solar'])
+    pages.push(
+      { issues: [mapped, rawEpic('1205', ['initiative-solar', competing])], isLast: true },
+      { issues: [mapped, rawEpic('1205', ['initiative-solar'])], isLast: true },
+    )
+    const first = await jira.executiveReport(true)
+    expect(first.initiatives.find(group => group.id === 'lantern')?.epics.map(epic => epic.id)).toEqual(['1201'])
+    expect(first.ungrouped?.epics).toMatchObject([{ id: '1205', reason: 'conflict' }])
+    expect(first.warnings).toContain('Conflicting initiative assignments for DEMO-1205.')
+    expect(projection.readRegistry().initiatives.filter(group => group.labels.includes('initiative-solar')))
+      .toMatchObject([{ id: 'lantern' }])
+
+    const resolved = await jira.executiveReport(true)
+    expect(resolved.registryRevision).toBe(first.registryRevision)
+    expect(resolved.initiatives.find(group => group.id === 'lantern')?.epics.map(epic => epic.id).sort())
+      .toEqual(['1201', '1205'])
+    expect(resolved.warnings).toEqual([])
+  },
+)
 
 it('handles conflicts, label lifecycle, title non-guessing, and malformed or failed inputs', async () => {
   const initial = {

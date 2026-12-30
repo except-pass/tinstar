@@ -62,11 +62,12 @@ On a complete, verified owner report read, active epics carrying an exact
 lowercase `initiative-` prefix with a nonempty hyphen-separated alphanumeric
 slug are reconciled once per snapshot under the registry lock without writing
 back to Jira. Existing exact labels match first and preserve custom display
-names, order, icons, audience settings, and explicit mappings. Otherwise, if
-all explicitly mapped active epics carrying the label sit in one manual group
-with no label rule of its own and no competing claim, the label is added to
-that group; otherwise a new initiative is created with a title derived from the
-suffix and creation defaults (`executive: false`, `product: false`), making it
+names, order, icons, audience settings, and explicit mappings. A new label
+joins a manual group when exactly one group explicitly maps active epics
+carrying it, the group has no label rule, and none of its active mapped epics
+has a competing label claim. Unmapped epics with competing claims appear in
+Ungrouped without blocking that match. If no group qualifies, discovery creates
+an initiative with a title derived from the suffix and creation defaults (`executive: false`, `product: false`), making it
 available in **All initiatives** and **Choose initiatives** without altering
 curated audience views. No-op refreshes do not rewrite the registry or advance
 `revision`. Unknown or additional registry fields are preserved. Incomplete,
