@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { renameSync, rmSync, writeFileSync } from 'node:fs'
 import { z } from 'zod'
-import { projectReport, readRegistry, registryPath, type ReportInventory } from './executiveReport'
+import type { ExecutiveReport } from '../../shared/executiveReport'
+import { isOpenEpic, projectReport, readRegistry, registryPath, validatedInventoryIssues,
+  type InventoryIssue, type ReportInventory, type ReportRegistry } from './executiveReport'
 
 const name = z.string().trim().min(1)
+const initiativeLabelPattern = /^initiative-[a-z0-9]+(?:-[a-z0-9]+)*$/
 export const registryPatch = z.object({
   revision: name,
   changes: z.array(z.discriminatedUnion('op', [
@@ -15,6 +18,90 @@ export const registryPatch = z.object({
 })
 export type RegistryPatch = z.infer<typeof registryPatch>
 export class InvalidRegistryChange extends Error {}
+
+function createInitiative(name: string, labels: string[], purpose = '', icon = 'layers') {
+  return { id: randomUUID(), name, purpose, icon, labels, epicIds: [], executive: false, product: false }
+}
+
+function publishRegistry(source: ReportInventory, registry: ReportRegistry) {
+  const expected = registry.revision
+  registry.revision = randomUUID()
+  const report = projectReport(source, registry)
+  const path = registryPath()
+  const temporary = path + '.' + registry.revision
+  try {
+    writeFileSync(temporary, JSON.stringify(registry, null, 2) + '\n', { mode: 0o600 })
+    const { revision } = readRegistry()
+    if (revision !== expected) return { revision }
+    renameSync(temporary, path)
+    return { report }
+  } finally {
+    rmSync(temporary, { force: true })
+  }
+}
+
+function findCompatibleManualGroup(
+  carrying: InventoryIssue[],
+  label: string,
+  groups: ReportRegistry['initiatives'],
+  epicInitiativeLabels: Map<InventoryIssue, string[]>,
+  activeEpicsById: Map<string, InventoryIssue>,
+) {
+  let target: ReportRegistry['initiatives'][number] | undefined
+  for (const epic of carrying) {
+    const explicit = groups.filter(group => group.epicIds.includes(epic.id))
+    if (explicit.length > 1) return undefined
+    if (explicit.length === 1) {
+      const candidate = explicit[0]!
+      if (candidate.labels.length > 0) return undefined
+      if (target && target !== candidate) return undefined
+      target = candidate
+    }
+  }
+  if (!target) return undefined
+  // Leave the manual group untouched if another active epic mapped to it carries a competing initiative label.
+  for (const epicId of target.epicIds) {
+    const mappedEpic = activeEpicsById.get(epicId)
+    if (!mappedEpic) continue
+    if (epicInitiativeLabels.get(mappedEpic)!.some(other => other !== label)) return undefined
+    if (groups.some(group => group.labels.some(existing => mappedEpic.labels.includes(existing)))) return undefined
+  }
+  return target
+}
+
+// Called under the private registry lock. Reconcile active epic labels against
+// the current on-disk registry and avoid writing when nothing changes.
+export function discoverInitiatives(source: ReportInventory): ExecutiveReport | undefined {
+  const registry = readRegistry()
+  const activeEpics = validatedInventoryIssues(source, registry).filter(isOpenEpic)
+  const activeEpicsById = new Map(activeEpics.map(epic => [epic.id, epic]))
+  const epicInitiativeLabels = new Map<InventoryIssue, string[]>()
+  const discoveredLabels = new Set<string>()
+  for (const epic of activeEpics) {
+    const valid = [...new Set(epic.labels)].filter(label => initiativeLabelPattern.test(label))
+    epicInitiativeLabels.set(epic, valid)
+    for (const label of valid) discoveredLabels.add(label)
+  }
+
+  let changed = false
+  const groups = registry.initiatives
+  const sortedLabels = [...discoveredLabels].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+  for (const label of sortedLabels) {
+    if (groups.some(group => group.labels.includes(label))) continue
+    const carrying = activeEpics.filter(epic => epicInitiativeLabels.get(epic)!.includes(label))
+    const compatible = findCompatibleManualGroup(carrying, label, groups, epicInitiativeLabels, activeEpicsById)
+    if (compatible) {
+      compatible.labels.push(label)
+      changed = true
+      continue
+    }
+    const derivedName = label.split('-').slice(1).map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ')
+    groups.push(createInitiative(derivedName, [label]))
+    changed = true
+  }
+
+  return changed ? publishRegistry(source, registry).report : projectReport(source, registry)
+}
 
 // Called under the private registry lock. Validate and project the entire batch
 // before publishing so an invalid edit cannot leave a partially updated file.
@@ -29,8 +116,7 @@ export function commitRegistry(source: ReportInventory, patch: RegistryPatch) {
   }
   for (const change of patch.changes) {
     if (change.op === 'create') {
-      groups.push({ id: randomUUID(), name: change.name, purpose: change.purpose, icon: change.icon,
-        labels: [], epicIds: [], executive: false, product: false })
+      groups.push(createInitiative(change.name, [], change.purpose, change.icon))
     } else if (change.op === 'rename') {
       initiative(change.initiativeId).name = change.name
     } else {
@@ -44,15 +130,5 @@ export function commitRegistry(source: ReportInventory, patch: RegistryPatch) {
       if (target && !labeled.length) target.epicIds.push(epic.id)
     }
   }
-  registry.revision = randomUUID()
-  const report = projectReport(source, registry)
-  const path = registryPath()
-  const temporary = path + '.' + registry.revision
-  try {
-    writeFileSync(temporary, JSON.stringify(registry, null, 2) + '\n', { mode: 0o600 })
-    renameSync(temporary, path)
-  } finally {
-    rmSync(temporary, { force: true })
-  }
-  return { report }
+  return publishRegistry(source, registry)
 }
