@@ -729,6 +729,32 @@ export const tinsnipsPlaceAnswerSchema = z.object({
 export type TinsnipsPlaceAnswer = z.infer<typeof tinsnipsPlaceAnswerSchema>
 export const tinsnipsPlaceOkSchema = tinsnipsOkSchema(tinsnipsPlaceAnswerSchema)
 
+export const SNIP_WORD_LIMIT = 40
+const countWords = (text: string) => text.split(/\s+/).filter(Boolean).length
+
+/** The text file of one finished Snip. The clip and the captions travel beside it. */
+export const tinsnipsUploadSchema = z.object({
+  card: z.string().regex(/^[A-Z][A-Z0-9_]*-[1-9]\d*$/, 'Use a Jira key such as TSW-1.'),
+  title: z.string().trim().min(1).max(80),
+  question: z.literal('Accept this?'),
+  asked: reviewText,
+  got: reviewText,
+  /** One honest line on what is imperfect or untested. Say null when there is nothing. */
+  missing: reviewText.nullable(),
+  more: reviewText,
+  /** What the clip was recorded on. */
+  where: reviewText,
+  destination: tinsnipsDestinationSchema,
+  /** When the writer read the card. A later change on the card refuses the Snip. */
+  read_at: isoDateTime,
+}).strict().superRefine((value, ctx) => {
+  const words = countWords(value.asked) + countWords(value.got)
+  if (words > SNIP_WORD_LIMIT) {
+    ctx.addIssue({ code: 'custom', path: ['got'], message: `asked and got have ${words} words together. The limit is ${SNIP_WORD_LIMIT}.` })
+  }
+})
+export type TinsnipsUpload = z.infer<typeof tinsnipsUploadSchema>
+
 export const tinsnipsTokenCountsSchema = z.object({
   input: z.number().int().min(0),
   output: z.number().int().min(0),

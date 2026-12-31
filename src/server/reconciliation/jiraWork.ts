@@ -277,6 +277,8 @@ export interface JiraAttachmentSummary {
   size: number
   created_at: string | null
   author: string | null
+  /** The Jira account. A person can change the display name in author. */
+  author_id?: string
 }
 export type JiraWorkCard = ReturnType<JiraWork['view']>
 export type JiraHistoryCursor = { total: number; last: string | null }
@@ -3440,7 +3442,8 @@ export class JiraWork extends JiraClient {
           : typeof authorObj.accountId === 'string' && authorObj.accountId.trim()
             ? authorObj.accountId
             : null
-        return { id: attachmentId, filename, mime_type: mimeType, size, created_at: createdAt, author }
+        return { id: attachmentId, filename, mime_type: mimeType, size, created_at: createdAt, author,
+          ...(typeof authorObj.accountId === 'string' && authorObj.accountId ? { author_id: authorObj.accountId } : {}) }
       })
   }
 

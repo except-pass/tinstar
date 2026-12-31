@@ -169,6 +169,8 @@ export function startServer(opts: ServerOptions) {
   reconciliation.onWorkChanged = () => {
     void tinsnips.refreshIntakeFromBoard()
   }
+  const snipTimer = setInterval(() => { void tinsnips.uploads.pickUp() }, 60_000)
+  snipTimer.unref()
   const prepTimer = setInterval(() => { void reconciliation.preparation.replenish() }, 5_000)
   prepTimer.unref()
   void reconciliation.preparation.replenish()

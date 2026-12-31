@@ -222,6 +222,9 @@ export class TinsnipsStore {
       CREATE TABLE IF NOT EXISTS placement_history (
         seq INTEGER PRIMARY KEY, payload TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS snip_uploads (
+        id TEXT PRIMARY KEY, card_key TEXT NOT NULL, at TEXT NOT NULL, answer TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS snip_history (
         seq INTEGER PRIMARY KEY, operation_id TEXT UNIQUE, card_key TEXT,
         review_cycle_id TEXT, snip_version TEXT, packet_version TEXT, requested_at TEXT
@@ -656,6 +659,17 @@ export class TinsnipsStore {
       this.db.exec('ROLLBACK TO placement; RELEASE placement')
       throw error
     }
+  }
+
+  /** The answer an upload already got, so that sending it again changes nothing. */
+  snipUpload(id: string): Record<string, unknown> | null {
+    const row = this.db.prepare('SELECT answer FROM snip_uploads WHERE id = ?').get(id)
+    return row ? JSON.parse(String(row.answer)) : null
+  }
+
+  saveSnipUpload(id: string, cardKey: string, answer: Record<string, unknown>) {
+    this.db.prepare('INSERT OR REPLACE INTO snip_uploads (id, card_key, at, answer) VALUES (?, ?, ?, ?)')
+      .run(id, cardKey, new Date().toISOString(), JSON.stringify(answer))
   }
 
   completeIntakeResult(input: {

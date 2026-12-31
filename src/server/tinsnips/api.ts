@@ -13,7 +13,7 @@ import { ZodError } from 'zod'
 import { legacyFeedbackRequest } from '../../shared/snipFeedback'
 import { saveFeedback, saveRecording } from './feedback'
 import { ok, fail } from '../api/envelope'
-import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsStepSchema, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsPlaceAnswerSchema, tinsnipsPlaceRequestSchema, tinsnipsQueueQuerySchema, type TinsnipsHold, type TinsnipsMediaDescriptor, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
+import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsStepSchema, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsPlaceAnswerSchema, tinsnipsPlaceRequestSchema, tinsnipsQueueQuerySchema, type TinsnipsHold, type TinsnipsMediaDescriptor, type TinsnipsPlaceRequest, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders } from './identity'
 import { authorizeMcpBearer, installToken } from '../reconciliation/mcp'
@@ -40,8 +40,14 @@ import { Posters } from './poster'
 import { LiveClips } from './chapters/live'
 import { openPreparedFile, preparedClip } from './prepared'
 import { refreshSavedResults } from './savedResults'
+import { readUpload, refused, SnipUploads, type Placed, type PlacedSnip } from './upload'
 
 const BASE = '/api/tinsnips'
+
+function callerName(req: IncomingMessage, fallback: string) {
+  const raw = req.headers['x-tinstar-caller']
+  return typeof raw === 'string' && raw.trim() ? raw.trim().slice(0, 128) : fallback
+}
 
 function leftReview(hold: TinsnipsHold | null | undefined) {
   return hold?.kind === 'other' && hold.text === 'Card left review'
@@ -132,6 +138,7 @@ export class TinsnipsApi {
   readonly corpus: Corpus
   readonly clips: LiveClips
   readonly intake: IntakeWorker | null
+  readonly uploads: SnipUploads
   private readonly posters: Posters
   private readonly refuseWrite: (req: IncomingMessage) => Promise<string | null>
 
@@ -155,6 +162,8 @@ export class TinsnipsApi {
     const liveSource = wrapPlacedLiveSource(rawLiveSource, store)
     this.liveSource = liveSource
     this.posters = new Posters(store)
+    this.uploads = new SnipUploads(store, rawLiveSource, root ?? getConfigRoot(),
+      (data, caller, snip) => this.placeCard(data, caller, undefined, snip))
     const gate = new WriteGate(options.whois)
     this.refuseWrite = async req => options.test ? null : gate.refusal(req, (await loadTinsnipsConfig(root)).ownerDevices)
     this.clips = new LiveClips(liveSource, store, root ?? getConfigRoot())
@@ -287,11 +296,16 @@ export class TinsnipsApi {
     if (!originAllowed(req)) return fail(res, 'FORBIDDEN', 'Origin not allowed', { headers })
     if (req.method === 'OPTIONS') { res.writeHead(204, headers); res.end(); return true }
     const object = url.pathname.match(/^\/api\/tinsnips\/corpus\/objects\/([a-f0-9]{64})$/)
-    if (url.pathname === `${BASE}/place` || url.pathname === `${BASE}/corpus` || object) {
+    if (url.pathname === `${BASE}/place` || url.pathname === `${BASE}/upload` || url.pathname === `${BASE}/corpus` || object) {
       if (req.method !== 'POST') return fail(res, 'BAD_REQUEST', 'Use POST', { headers, status: 405 })
       const token = (() => { try { return installToken(this.root ?? getConfigRoot()) } catch { return null } })()
       if (!authorizeMcpBearer(req, res, token, headers)) return true
       if (url.pathname === `${BASE}/place`) return await this.handlePlace(req, res, headers)
+      if (url.pathname === `${BASE}/upload`) {
+        const files = await readUpload(req)
+        const answer = files.ok ? await this.uploads.accept(files.data, callerName(req, 'Snip upload')) : files
+        return answer.ok ? ok(res, answer.data, { headers }) : fail(res, answer.code, answer.message, { headers, status: answer.status })
+      }
       try {
         const parts: Buffer[] = []
         for await (const chunk of req) parts.push(chunk)
@@ -639,8 +653,7 @@ export class TinsnipsApi {
       return fail(res, 'BAD_REQUEST', parsed.error.issues[0]?.message ?? 'The request is not valid', { headers })
     }
     const data = parsed.data
-    const rawCaller = req.headers['x-tinstar-caller']
-    const caller = typeof rawCaller === 'string' && rawCaller.trim() ? rawCaller.trim().slice(0, 128) : 'MCP Client'
+    const caller = callerName(req, 'MCP Client')
     const loggedAt = new Date().toISOString()
 
     if (data.remake_request_id) {
@@ -670,16 +683,22 @@ export class TinsnipsApi {
       return ok(res, tinsnipsPlaceAnswerSchema.parse({ card_key: data.card_key, place: 'off', logged_at: loggedAt }), { headers })
     }
 
+    const placed = await this.placeCard(data, caller, loggedAt)
+    return placed.ok ? ok(res, placed.data, { headers }) : fail(res, placed.code, placed.message, { headers })
+  }
+
+  /** The one way onto the live page. An uploaded Snip brings its clip, which is linked before the page shows the card. */
+  private async placeCard(data: TinsnipsPlaceRequest, caller: string, loggedAt = new Date().toISOString(), snip?: PlacedSnip): Promise<Placed> {
     const target = await resolveCardTarget(this.rawLiveSource, data.card_key).catch(() => undefined)
     if (target === undefined) {
-      return fail(res, 'BACKEND_UNAVAILABLE', 'The card could not be read completely.', { headers })
+      return refused('BACKEND_UNAVAILABLE', 'The card could not be read completely.')
     }
     if (!target) {
       const listed = await this.rawLiveSource.listReviewCards().catch(() => null)
       if (!listed || !listed.complete) {
-        return fail(res, 'BACKEND_UNAVAILABLE', 'The card could not be read completely.', { headers })
+        return refused('BACKEND_UNAVAILABLE', 'The card could not be read completely.')
       }
-      return fail(res, 'CONFLICT', 'Card is not in review.', { headers })
+      return refused('CONFLICT', 'Card is not in review.')
     }
 
     let packet: ReviewPacket
@@ -689,33 +708,42 @@ export class TinsnipsApi {
     try {
       packet = await this.rawLiveSource.readPacket(target)
       if (!this.rawLiveSource.readFacts || !this.rawLiveSource.listMedia) {
-        return fail(res, 'BACKEND_UNAVAILABLE', 'The card could not be read completely.', { headers })
+        return refused('BACKEND_UNAVAILABLE', 'The card could not be read completely.')
       }
       ownHold = await this.rawLiveSource.readHold?.(target)
       facts = await this.rawLiveSource.readFacts(target)
       media = await this.rawLiveSource.listMedia(target, packet)
     } catch {
-      return fail(res, 'BACKEND_UNAVAILABLE', 'The card could not be read completely.', { headers })
+      return refused('BACKEND_UNAVAILABLE', 'The card could not be read completely.')
     }
     const hold = cardHold(packet, ownHold)
     if (!readComplete(packet, hold, facts, this.rawLiveSource) || !hasAllComments(packet)) {
-      return fail(res, 'BAD_REQUEST', 'The card could not be read completely.', { headers })
+      return { ...refused('BAD_REQUEST', 'The card could not be read completely.'), retry: true }
     }
 
-    if (hold) return fail(res, 'CONFLICT', hold.text, { headers })
+    if (hold) return refused('CONFLICT', hold.text)
+
+    if (snip?.attached) {
+      // The Snip's own files are not proof on the card.
+      const own = new Set(snip.attached.ids)
+      packet.evidence = packet.evidence.filter(item => !(item.source.kind === 'jira_attachment' && item.source.id && own.has(item.source.id)))
+      media = media.filter(item => !own.has(item.media_id))
+    }
 
     const readAtMs = Date.parse(data.read_at!)
+    // Attaching the files also counts as an edit of the card.
+    const editedAfterMs = snip?.attached ? Math.max(readAtMs, snip.attached.untilMs) : readAtMs
     const packetExt = packet as ReviewPacket & { card_updated_at?: string }
     const newerComment = (packet.comment_marks ?? []).some(mark => Date.parse(mark.at) > readAtMs)
     const targetLastEdited = (target as { lastEdited?: string | null }).lastEdited
     const newerChange = Boolean(
-      (targetLastEdited && Date.parse(targetLastEdited) > readAtMs)
-      || (packetExt.card_updated_at && Date.parse(packetExt.card_updated_at) > readAtMs)
+      (targetLastEdited && Date.parse(targetLastEdited) > editedAfterMs)
+      || (packetExt.card_updated_at && Date.parse(packetExt.card_updated_at) > editedAfterMs)
       || (packet.submitted_at && Date.parse(packet.submitted_at) > readAtMs)
       || packet.evidence.some(item => Date.parse(item.captured_at) > readAtMs),
     )
     if (newerComment || newerChange) {
-      return fail(res, 'CONFLICT', newerComment ? 'The card has a comment newer than read_at.' : 'The card changed after read_at.', { headers })
+      return refused('CONFLICT', newerComment ? 'The card has a comment newer than read_at.' : 'The card changed after read_at.')
     }
 
     const { store } = this.actions.scopes.live
@@ -766,8 +794,10 @@ export class TinsnipsApi {
       nowIso: loggedAt,
     })
     if (!saved) {
-      return fail(res, 'CONFLICT', 'The card changed while placing it.', { headers })
+      return refused('CONFLICT', 'The card changed while placing it.')
     }
+    let linked = true
+    try { snip?.link(loggedAt) } catch { linked = false }
     this.cards.live.drop([data.card_key])
     await this.snapshots.live.updatePlacement(this.liveSource, data.card_key, target)
     const snapshotId = this.snapshots.live.latestId('live')
@@ -779,11 +809,12 @@ export class TinsnipsApi {
       caller,
       logged_at: loggedAt,
     })
-    return ok(res, tinsnipsPlaceAnswerSchema.parse({
+    if (!linked) return refused('INTERNAL', 'The text is on the page, but its clip could not be saved. Send the Snip again.')
+    return { ok: true, data: tinsnipsPlaceAnswerSchema.parse({
       card_key: data.card_key,
       place: data.place,
       logged_at: loggedAt,
       result_version: version,
-    }), { headers })
+    }) }
   }
 }
