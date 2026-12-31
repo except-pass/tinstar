@@ -653,7 +653,7 @@ use the separate source scopes described above.
 npm test
 ```
 
-## Hourly card notices
+## Card notices every 15 minutes
 
 The optional `cardNotices` object belongs in the private Owner routing file.
 Point the Jira publisher, owner relays and Jira fact relay at the same file with
@@ -686,6 +686,6 @@ The Jira fact relay adds an optional `card_notice` with per-route decisions
 and a display line for held notices. It omits immediate routes, comment text
 and account IDs. Only a configured agent caller appears in the display line.
 
-Each owner relay sends pending lines at the next UTC hour and catches up
+Each owner relay sends pending lines at the next UTC quarter hour and catches up
 on startup. Removing the setting or reaching `until` releases pending lines
-and restores normal routing. Eventer has a [separate setting](../docs/features/eventer-service.md#hourly-card-notices).
+and restores normal routing. Eventer has a [separate setting](../docs/features/eventer-service.md#card-notices-every-15-minutes).

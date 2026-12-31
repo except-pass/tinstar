@@ -104,7 +104,8 @@ export const noticeSchema = `
 `
 
 export function holdNotice(db, id, destination, route, notice, now) {
-  const due = (Math.floor(now / 3600000) + 1) * 3600000
+  const quarterHour = 15 * 60 * 1000
+  const due = (Math.floor(now / quarterHour) + 1) * quarterHour
   db.prepare('INSERT OR IGNORE INTO card_notices(id,destination,route,due,notice) VALUES (?,?,?,?,?)')
     .run(id, destination, route, due, JSON.stringify(notice))
 }
@@ -127,7 +128,7 @@ export function prepareNotices(db, destination, enabled, now, eligible) {
     let lastCard
     const flush = () => {
       if (!ids.length) return
-      const body = [ids.length + ' card notices of the last hour', ...lines].join('\n')
+      const body = [ids.length + ' card notices of the last 15 minutes', ...lines].join('\n')
       db.prepare('UPDATE card_notices SET batch=? WHERE id IN (SELECT value FROM json_each(?))').run(ids[0], JSON.stringify(ids))
       db.prepare('UPDATE card_notices SET body=? WHERE id=?').run(body, ids[0])
       ids = []
