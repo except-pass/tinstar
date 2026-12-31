@@ -13,7 +13,7 @@ it('keeps urgent Jira matches immediate and durably combines ordinary inbox matc
   const publisher = { recipients: { fern: ['Fern'], oak: ['Oak'] }, alwaysAtOnce: ['Lead*'],
     signingAccountId: 'writer', until: '2030-01-01T12:20:00Z' }
   const settings = { routes: ['fern'], until: publisher.until }
-  let now = Date.parse('2030-01-01T11:30:00Z')
+  let now = Date.parse('2030-01-01T12:00:01Z')
   const options = { dbPath: join(dir, 'listeners.sqlite'), now: () => now }
   let store = new EventerStore({ ...options, cardNotices: settings })
   const recipient = { kind: 'mate' as const, mate: 'fern', home: dir, target_id: 'target:fern', display_name: 'Fern' }
@@ -80,7 +80,10 @@ it('keeps urgent Jira matches immediate and durably combines ordinary inbox matc
     expect([...sent].sort()).toEqual(['sample-1', 'sample-2', 'sample-3', 'sample-4', 'sample-5', 'sample-6'])
     store.close()
     store = new EventerStore({ ...options, cardNotices: settings })
-    now = Date.parse('2030-01-01T12:00:00Z')
+    now = Date.parse('2030-01-01T12:14:59.999Z')
+    await drain()
+    expect(sent).toHaveLength(6)
+    now = Date.parse('2030-01-01T12:15:00Z')
     loseAck = true
     await drain()
     expect(requests).toHaveLength(1)
@@ -91,7 +94,7 @@ it('keeps urgent Jira matches immediate and durably combines ordinary inbox matc
     expect(requests).toEqual([requests[0], requests[0]])
     await drain()
     expect(sent).toHaveLength(7)
-    expect(sent[6]).toMatch(/^2 card notices of the last hour/)
+    expect(sent[6]).toMatch(/^2 card notices of the last 15 minutes/)
     expect(sent[6]).toContain('Open → Active · Oak')
     expect(sent[6]).toContain('comment · Oak')
     expect(sent[6]?.split('/browse/')).toHaveLength(2)

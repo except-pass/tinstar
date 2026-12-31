@@ -420,7 +420,7 @@ test('upgrading a pre-accounting journal sets accounting_from_seq and counts pos
   equal(journal.totalEventCount(afterStatus.sequence, afterStatus.accounting_from_seq), 1)
 })
 
-test('owner relay sends urgent notices now and retries a frozen hourly note after restart', async t => {
+test('owner relay sends urgent notices now and retries a frozen 15-minute note after restart', async t => {
   const path = join(await tempDirectory(t), 'journal.sqlite')
   let journal = new Journal(path)
   t.after(() => journal.close())
@@ -430,7 +430,7 @@ test('owner relay sends urgent notices now and retries a frozen hourly note afte
   const relay = { kind: 'jira-owner', name: 'owner.fern', mate: 'fern', stream: 'INBOX', cardNotices: settings }
   const sent = []
   const js = { publish: async (_, data, options) => sent.push({ ...JSON.parse(data), id: options.msgID }) }
-  let now = Date.parse('2030-01-01T11:30:00Z')
+  let now = Date.parse('2030-01-01T12:00:01Z')
   const run = () => publishPage(journal, relay, js, journal.registerRelay(relay), signal, () => now)
   const add = (id, type, caller, change) => record(journal, id, 'ticket.' + type, {
     source: { ...source, site: 'https://example.invalid' }, jiraOwnerRoute: 'fern', jiraCaller: caller,
@@ -453,7 +453,10 @@ test('owner relay sends urgent notices now and retries a frozen hourly note afte
   equal(sent[6].event_type, 'ticket.decision.answered')
   journal.close()
   journal = new Journal(path)
-  now = Date.parse('2030-01-01T12:00:00Z')
+  now = Date.parse('2030-01-01T12:14:59.999Z')
+  await run()
+  equal(sent.length, 7)
+  now = Date.parse('2030-01-01T12:15:00Z')
   const publish = js.publish
   js.publish = async (...args) => { await publish(...args); throw new Error('lost ack') }
   await rejects(run(), /publish failed/)
@@ -464,7 +467,7 @@ test('owner relay sends urgent notices now and retries a frozen hourly note afte
   await run()
   equal(sent.length, 9)
   deepEqual(sent[7], sent[8])
-  match(sent[8].body, /^2 card notices of the last hour\nDEMO-1 · Open → Active · Oak .*\nDEMO-1 · comment · Oak /)
+  match(sent[8].body, /^2 card notices of the last 15 minutes\nDEMO-1 · Open → Active · Oak .*\nDEMO-1 · comment · Oak /)
   equal(sent[8].body.split('/browse/').length, 2)
   equal(sent[8].body.includes('Private detail'), false)
   add('expiring', 'status.changed', 'Oak')
