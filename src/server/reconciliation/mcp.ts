@@ -60,25 +60,22 @@ export function privatePeer(address = '') {
   const match = /^100\.(\d+)\.\d+\.\d+$/.exec(ip)
   return !!match && Number(match[1]) >= 64 && Number(match[1]) <= 127 || /^fd7a:115c:a1e0:/i.test(ip)
 }
+type BearerRefusal = { code: 'FORBIDDEN' | 'CONFIG_UNAVAILABLE'; message: string; status?: number }
+export function mcpBearerRefusal(req: IncomingMessage, token: string | null): BearerRefusal | null {
+  if (!privatePeer(req.socket.remoteAddress)) return { code: 'FORBIDDEN', message: 'Unauthorized private interface' }
+  if (!token) return { code: 'CONFIG_UNAVAILABLE', message: 'MCP token unavailable; check private config permissions' }
+  if (!secretEquals(String(req.headers.authorization ?? ''), `Bearer ${token}`)) return { code: 'FORBIDDEN', message: 'unauthorized', status: 401 }
+  return null
+}
 export function authorizeMcpBearer(
   req: IncomingMessage,
   res: ServerResponse,
   token: string | null,
   headers: Record<string, string>,
 ): boolean {
-  if (!privatePeer(req.socket.remoteAddress)) {
-    fail(res, 'FORBIDDEN', 'Unauthorized private interface', { headers })
-    return false
-  }
-  if (!token) {
-    fail(res, 'CONFIG_UNAVAILABLE', 'MCP token unavailable; check private config permissions', { headers })
-    return false
-  }
-  if (!secretEquals(String(req.headers.authorization ?? ''), `Bearer ${token}`)) {
-    fail(res, 'FORBIDDEN', 'unauthorized', { headers, status: 401 })
-    return false
-  }
-  return true
+  const refusal = mcpBearerRefusal(req, token)
+  if (refusal) fail(res, refusal.code, refusal.message, { headers, status: refusal.status })
+  return !refusal
 }
 function isLoopbackAddress(ip: string): boolean {
   return ip === '::1' || (isIP(ip) === 4 && ip.startsWith('127.'))

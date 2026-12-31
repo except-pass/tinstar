@@ -1,11 +1,14 @@
 import { execFileSync } from 'node:child_process'
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import ffmpegStatic from 'ffmpeg-static'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { tinsnipsCardOkSchema, tinsnipsErrorSchema } from '../../../shared/tinsnipsApi'
+import { discardBody } from '../../api/readBody'
 import type { JiraAttachmentSummary } from '../../reconciliation/jiraWork'
 import { SNIP_CLIP_MAX_BYTES } from '../upload'
 import { makeInventedPacket, removePlaceRoots, setupPlaceEnv } from './placeEnv'
@@ -43,6 +46,33 @@ async function send(env: Env, parts: Parts = {}, token: string | null = env.toke
   if (all.snip !== undefined) form.append('snip', new Blob([typeof all.snip === 'string' ? all.snip : JSON.stringify(all.snip)]), 'DEMO-901.json')
   const res = await fetch(env.base + 'upload', { method: 'POST', body: form, headers: token ? { Authorization: `Bearer ${token}` } : {} })
   return { status: res.status, json: await res.json() }
+}
+/** Sends one file in 50 steps over a plain socket, and says which part was sent when the answer came. */
+function sendSlowly(url: string, token: string | null, field: string, size: number) {
+  const { host, port, pathname } = new URL(url)
+  const form = Buffer.from(`--cut\r\nContent-Disposition: form-data; name="${field}"; filename="a"\r\n\r\n${'x'.repeat(size)}\r\n--cut--\r\n`)
+  return new Promise<{ status?: string; body: string; sentWhenAnswered: number }>((resolve, reject) => {
+    const socket = connect(Number(port), '127.0.0.1')
+    let body = ''
+    let sent = 0
+    let sentWhenAnswered = 0
+    socket.on('data', data => {
+      body += data
+      sentWhenAnswered ||= Math.min(1, sent / form.length)
+      if (body.includes('"ok":')) { socket.destroy(); resolve({ status: body.split(' ')[1], body, sentWhenAnswered }) }
+    })
+    socket.on('error', reject)
+    socket.on('close', () => reject(new Error(`Closed after ${sent} of ${form.length} bytes`)))
+    socket.write([`POST ${pathname} HTTP/1.1`, `Host: ${host}`, 'Content-Type: multipart/form-data; boundary=cut', `Content-Length: ${form.length}`,
+      ...token ? [`Authorization: Bearer ${token}`] : [], '', ''].join('\r\n'))
+    const step = Math.ceil(form.length / 50)
+    const next = () => {
+      if (sent >= form.length || socket.destroyed) return
+      socket.write(form.subarray(sent, sent += step))
+      setTimeout(next, 5)
+    }
+    next()
+  })
 }
 const stored = (env: Env) => { try { return readdirSync(join(env.root, 'prepared-clips')) } catch { return [] } }
 async function withEnv(run: (env: Env) => Promise<void>, ...args: Parameters<typeof setupPlaceEnv>) {
@@ -113,6 +143,30 @@ describe('POST /api/tinsnips/upload', () => {
     expect(env.liveStore.placedCardKeys()).toEqual([])
   }, [makeInventedPacket()]))
 
+  // The answer must wait for the sender. A server that answers first closes the connection under it.
+  it.each<[string, string | null, string, number, string]>([
+    ['no token', null, 'clip', 200_000, '401'],
+    ['a wrong token', 'wrong', 'clip', 200_000, '401'],
+    ['captions that are too large', 'right', 'captions', 200_000, '413'],
+    ['a file that does not belong', 'right', 'other', 200_000, '400'],
+  ])('lets a slow sender finish before it refuses %s', (_name, token, field, size, status) => withEnv(async env => {
+    const answer = await sendSlowly(env.base + 'upload', token === 'right' ? env.token : token, field, size)
+    expect(answer).toMatchObject({ status, sentWhenAnswered: 1 })
+    expect(answer.body).toMatch(/"ok":false/)
+  }, [makeInventedPacket()]))
+
+  it.each([{ bytes: 50_000, ms: 60_000 }, { bytes: 1e9, ms: 100 }])('stops reading a refused request at %o', async limits => {
+    const server = createServer((req, res) => void discardBody(req, limits).then(() => { res.writeHead(401); res.end('{"ok":false}') }))
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const { port } = server.address() as { port: number }
+      expect((await sendSlowly(`http://127.0.0.1:${port}/`, null, 'clip', 2_000_000)).sentWhenAnswered).toBeLessThan(1)
+    } finally {
+      server.closeAllConnections()
+      await new Promise(resolve => server.close(resolve))
+    }
+  })
+
   it('refuses the wrong shape, length and codec and a cut-off file', () => withEnv(async env => {
     const reasons: string[] = []
     for (const bad of [
@@ -125,7 +179,7 @@ describe('POST /api/tinsnips/upload', () => {
       expect.stringMatching(/uses mpeg4/), expect.stringMatching(/not a complete MP4/),
     ])
     expect(stored(env)).toEqual([])
-  }, [makeInventedPacket()]))
+  }, [makeInventedPacket()]), 30_000)
 
   it('passes on the hold of a card', () => withEnv(async env => {
     const sent = await send(env)

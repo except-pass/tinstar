@@ -295,6 +295,8 @@ then applies every rule of an [agent placement](#agent-placement): the card is i
 review, has no hold and did not change after `read_at`. A refusal says what to
 fix and stores nothing. Sending the same three files again returns the first
 answer with `repeated: true`; `on_page` says whether that Snip still shows.
+A refusal goes out once the sender has finished, or after another 32 MB or 10
+seconds. The server then closes the connection.
 
 #### From outside the private network
 
