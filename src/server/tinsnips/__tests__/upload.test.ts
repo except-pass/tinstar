@@ -119,7 +119,7 @@ describe('POST /api/tinsnips/upload', () => {
       make('wide.mp4', '200x160', 16), make('short.mp4', '160x200', 5), make('long.mp4', '160x200', 40),
       make('old.mp4', '160x200', 16, ['-c:v', 'mpeg4']),
       make('fast.mp4', '160x200', 16, ['-c:v', 'libx264', '-movflags', '+faststart']).subarray(0, -20_000),
-    ]) reasons.push((await send(env, { clip: bad, captions: 'WEBVTT\n\n00:00.000 --> 00:02.000\nHi\n' })).json.error.message)
+    ]) reasons.push((await send(env, { clip: bad, captions: 'WEBVTT\n\n00:00.000 --> 00:02.000\nHi\n' })).json.error?.message ?? 'accepted')
     expect(reasons).toEqual([
       expect.stringMatching(/200x160\. Use a 4:5/), expect.stringMatching(/5\.0 seconds long/), expect.stringMatching(/40\.0 seconds long/),
       expect.stringMatching(/uses mpeg4/), expect.stringMatching(/not a complete MP4/),

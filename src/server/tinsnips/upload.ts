@@ -117,7 +117,7 @@ function lastCaptionEnd(bytes: Buffer): number | null {
 /** Decodes the whole clip once, so a cut-off file never reaches the page. */
 async function checkClip(path: string, captionsEnd: number, lockFilePath: string): Promise<{ ok: true; voice: boolean } | Refusal> {
   const run = createMemoryLimitedFfmpegExecutor({ lockFilePath })
-  const read = await run(['-hide_banner', '-nostats', '-threads', '2', '-xerror', '-i', path, '-map', '0:v:0', '-map', '0:a?', '-f', 'null', '-'])
+  const read = await run(['-hide_banner', '-nostats', '-stats_period', '30', '-progress', 'pipe:2', '-threads', '2', '-xerror', '-i', path, '-map', '0:v:0', '-map', '0:a?', '-f', 'null', '-'])
   if (read.busy || read.timedOut) return refused('BACKEND_UNAVAILABLE', 'The clip could not be checked just now. Send it again.')
   const video = /Stream #[^\n]*Video: (\w+)[^\n]*?\b(\d{2,5})x(\d{2,5})\b/.exec(read.stderr)
   const length = /Duration: (\d+):(\d+):([\d.]+)/.exec(read.stderr)
@@ -132,6 +132,11 @@ async function checkClip(path: string, captionsEnd: number, lockFilePath: string
   const seconds = Number(length[1]) * 3600 + Number(length[2]) * 60 + Number(length[3])
   if (seconds < SNIP_CLIP_SECONDS.min || seconds > SNIP_CLIP_SECONDS.max) {
     return refused('BAD_REQUEST', `The clip is ${seconds.toFixed(1)} seconds long. Use ${SNIP_CLIP_SECONDS.min} to ${SNIP_CLIP_SECONDS.max}.`)
+  }
+  // Some ffmpeg builds end a cut-off file without an error, so the decoded length decides.
+  const end = [...read.stderr.matchAll(/out_time=(\d+):(\d+):([\d.]+)/g)].at(-1)
+  if (!end || Number(end[1]) * 3600 + Number(end[2]) * 60 + Number(end[3]) < seconds - 0.5) {
+    return refused('BAD_REQUEST', 'The clip is not a complete MP4 video.')
   }
   if (captionsEnd > seconds + 0.5) return refused('BAD_REQUEST', 'The captions run past the end of the clip.')
   return { ok: true, voice: /Stream #[^\n]*Audio:/.test(read.stderr) }
