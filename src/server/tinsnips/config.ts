@@ -25,6 +25,7 @@ export const tinsnipsConfigSchema = z.object({
   source: z.enum(['jira', 'remote', 'isolated']).default('jira'),
   remote: remoteSourceSchema.optional().catch(undefined),
   owner_devices: z.array(z.string()).catch([]),
+  snip_uploaders: z.array(z.string().trim().min(1)).catch([]),
   test_identity: testIdentitySchema.optional().catch(undefined),
   results: z.string().trim().min(1).optional(),
   intake: z.boolean().default(false),
@@ -40,6 +41,8 @@ export interface LoadedTinsnipsConfig {
   ownerLogins: string[]
   /** Network names of devices that may decide. */
   ownerDevices: string[]
+  /** Jira account IDs whose attached Snips are placed. Empty turns the pickup off. */
+  snipUploaders: string[]
   /** Only the test copy (pilot.ts) uses it. */
   testIdentity: TestIdentity | null
   results: string | null
@@ -62,6 +65,7 @@ function parseLoadedConfig(raw: Record<string, unknown>): LoadedTinsnipsConfig {
     remote: parsed.remote ?? null,
     ownerLogins,
     ownerDevices: parsed.owner_devices,
+    snipUploaders: parsed.snip_uploaders,
     testIdentity: parsed.test_identity ?? null,
     results: parsed.results ?? null,
     intake: parsed.intake === true,

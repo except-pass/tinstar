@@ -258,6 +258,58 @@ when sampling images. If the earlier view is missing, the narration says so.
 Complex topics get explanations with sources. Routine cards get a short
 summary unless the owner requests a clip.
 
+### Upload a finished Snip
+
+`POST /api/tinsnips/upload` puts one finished Snip on the page without an agent.
+It takes the same private bearer as placement, and the same network rules apply.
+Send one multipart form with three files:
+
+```bash
+curl -H "Authorization: Bearer $(cat "$TINSTAR_CONFIG_HOME/mcp-token")" \
+  -F clip=@TSW-1.mp4 -F captions=@TSW-1.vtt -F snip=@TSW-1.json \
+  http://127.0.0.1:5281/api/tinsnips/upload
+```
+
+- **clip**: a complete H.264 MP4 of 15 to 32 seconds in 4:5, up to 10 MB.
+- **captions**: WebVTT that ends with the clip.
+- **snip**: the text, as in the [upload schema](../../src/shared/tinsnipsApi.ts).
+
+```json
+{
+  "card": "TSW-1",
+  "title": "Up to 80 characters",
+  "question": "Accept this?",
+  "asked": "What the owner asked for.",
+  "got": "What is there now. With asked, at most 40 words.",
+  "missing": "One honest line on what is imperfect or untested, or null.",
+  "more": "The detail behind the Snip.",
+  "where": "What the clip was recorded on.",
+  "destination": "Waiting for Prod Release",
+  "read_at": "2026-12-31T15:00:00Z"
+}
+```
+
+`destination` is the status after Accept: `Done` or `Waiting for Prod Release`.
+`read_at` is when the writer read the card. The server checks the files first and
+then applies every rule of an [agent placement](#agent-placement): the card is in
+review, has no hold and did not change after `read_at`. A refusal says what to
+fix and stores nothing. Sending the same three files again returns the first
+answer with `repeated: true`; `on_page` says whether that Snip still shows.
+
+#### From outside the private network
+
+A maker that cannot reach the server can attach the same three files to the Jira
+card as `TSW-1.mp4`, `TSW-1.vtt` and, last, `TSW-1.json`. Once a minute the server
+looks at cards in review that were edited, runs the same upload and answers with
+one note on the card. It needs no new address, key or network rule, because the
+server already reads Jira.
+
+The pickup is off by default. To turn it on, list the Jira account IDs that may
+deliver Snips in `tinsnips.snip_uploaders`. Files from other accounts are
+ignored. Each text file is used once. To replace a Snip, attach new files. Edits
+of the card between `read_at` and the attached files are not noticed; comments,
+new proof and a new review round are.
+
 ### Prepared media and owner controls
 
 For prepared media, put the [clip metadata](../../src/server/tinsnips/prepared.ts)
