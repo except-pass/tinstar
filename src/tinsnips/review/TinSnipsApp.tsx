@@ -907,9 +907,9 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
         setOpenTopic(nextTopicName(openTopic, allGroups))
       } else if (currentGroup) {
         touchedTopicsRef.current.add(openTopic)
+        // The pending request already removes the row. Retain its place if Make Snip fails.
         setFrozenOpenTopic(prev => prev?.topic === openTopic
-          ? { topic: openTopic, ids: new Set([...prev.ids].filter(id => id !== entry.cardId)) }
-          : { topic: openTopic, ids: new Set(currentGroup.cards.filter(card => card.id !== entry.cardId).map(card => card.id)) })
+          ? prev : { topic: openTopic, ids: new Set(currentGroup.cards.map(card => card.id)) })
       }
     }
     if (liveQueue.manualSnips) {
