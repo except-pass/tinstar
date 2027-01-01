@@ -260,3 +260,58 @@ it('repairs an HTTP 429 rejection of the return reason without repeating the mov
   expect(attempts).toBe(2)
   expect(source.writes).toEqual([request.card_key])
 })
+
+async function holdRequest(call: Call) {
+  const queue = tinsnipsQueueOkSchema.parse(await call('queue?scope=isolated&wait=1')).data
+  return {
+    operation_id: 'review-hold', confirmed: true, destination: 'Done',
+    selection: { ...fixture.requests.selection, purpose: 'single', filter: null,
+      snapshot_id: queue.snapshot_id, items: [fixture.requests.selection.items[0]!] },
+  }
+}
+
+it('cancels before dispatch, including Undo racing the original request and a repeated POST', async () => {
+  const { start, source } = await setup()
+  const call = await start()
+  const held = await holdRequest(call)
+  const undo = { scope: 'isolated', operation_id: held.operation_id }
+  expect(await call('hold-approval', held)).toMatchObject({ data: { working: true, reconciled: false } })
+  expect(await call('undo-approval', undo)).toMatchObject({ data: { cancelled: true } })
+  expect(await call('hold-approval', held)).toMatchObject({ data: { cancelled: true, working: false } })
+  const next = await start()
+  expect(await next('undo-approval', { ...undo, operation_id: 'late' })).toMatchObject({ data: { cancelled: true } })
+  expect(await next('hold-approval', { ...held, operation_id: 'late' })).toMatchObject({ data: { cancelled: true } })
+  expect(await next('operation/review-hold')).toMatchObject({ data: { cancelled: true } })
+  expect(source.writes).toEqual([])
+})
+
+it('restarts from a held decision, applies it once without a browser and refuses late Undo', async () => {
+  const { start, source, store } = await setup()
+  const call = await start()
+  const held = await holdRequest(call)
+  const posts = await Promise.all([call('hold-approval', held), call('hold-approval', held)])
+  expect(posts.every(row => row.data?.working)).toBe(true)
+  expect(source.writes).toEqual([])
+  // Simulate a restart after the deadline, before the old process timer could fire.
+  store.db.prepare('UPDATE approval_holds SET due=0').run()
+  const restarted = await start()
+  await expect.poll(() => source.writes).toEqual(['DEMO-202'])
+  await expect.poll(async () => (await restarted('operation/review-hold')).data?.items[0]?.result).toBe('accepted')
+  expect(await restarted('undo-approval', { scope: 'isolated', operation_id: held.operation_id })).toMatchObject({ error: { code: 'CONFLICT' } })
+  expect(await restarted('hold-approval', held)).toMatchObject({ data: { items: [{ result: 'accepted' }] } })
+  expect(source.writes).toEqual(['DEMO-202'])
+})
+
+it.each(['changed', 'refused'])('reports an approval %s during the Undo interval without confirming it', async failure => {
+  const { start, source, store, packets } = await setup()
+  const call = await start()
+  const held = await holdRequest(call)
+  await call('hold-approval', held)
+  if (failure === 'changed') packets.find(item => item.card_key === 'DEMO-202')!.packet_version += '-new'
+  else source.failures.add('DEMO-202')
+  store.db.prepare('UPDATE approval_holds SET due=0').run()
+  const restarted = await start()
+  await expect.poll(async () => (await restarted('operation/review-hold')).data?.items[0]?.result)
+    .toBe(failure === 'changed' ? 'skipped' : 'failed')
+  expect(source.writes).toEqual([])
+})

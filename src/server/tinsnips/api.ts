@@ -15,7 +15,7 @@ import { saveFeedback, saveRecording } from './feedback'
 import { ok, fail } from '../api/envelope'
 import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsStepSchema, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsPlaceAnswerSchema, tinsnipsPlaceRequestSchema, tinsnipsQueueQuerySchema, type TinsnipsHold, type TinsnipsMediaDescriptor, type TinsnipsPlaceRequest, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
-import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders } from './identity'
+import { type ReviewOrigin, authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders } from './identity'
 import { installToken, mcpBearerRefusal } from '../reconciliation/mcp'
 import { log } from '../logger'
 import { faultLine, TinsnipsNotFoundError, TinsnipsReadError } from './errors'
@@ -140,7 +140,7 @@ export class TinsnipsApi {
   readonly intake: IntakeWorker | null
   readonly uploads: SnipUploads
   private readonly posters: Posters
-  private readonly refuseWrite: (req: IncomingMessage) => Promise<string | null>
+  private readonly refuseWrite: (req: ReviewOrigin) => Promise<string | null>
 
   private readonly rawLiveSource: CardSource
   private readonly liveSource: CardSource

@@ -71,6 +71,8 @@ describe('chapter service', () => {
     expect(silent!.start_s).toBe(chapter!.original_offset_s)
     expect(silent!.end_s - silent!.start_s).toBeCloseTo(chapter!.original_end_s! - chapter!.original_start_s!, 2)
     expect(chapter!.narration_cues).toHaveLength(4)
+    expect(chapter).toMatchObject({ clean_media: true, media_revision: chapter!.media_id,
+      narration_text: chapter!.narration_cues.map(cue => cue.text).join(' ') })
     for (const cue of chapter!.narration_cues) {
       expect(cue.end_s <= silent!.start_s || cue.start_s >= silent!.end_s).toBe(true)
       expect(chapter!.captions).toContainEqual({ start_s: cue.start_s, end_s: cue.end_s, text: cue.text })

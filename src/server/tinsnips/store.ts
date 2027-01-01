@@ -1706,6 +1706,8 @@ export class TinsnipsStore {
           LEFT JOIN operations USING (operation_id)
           WHERE json_extract(selections.payload, '$.snapshot_id') IS NOT NULL
             AND json_extract(operations.payload, '$.answer.reconciled') IS NOT 1
+          UNION SELECT json_extract(payload, '$.request.selection.snapshot_id')
+          FROM approval_holds WHERE payload IS NOT NULL
         ) LIMIT 20
       )
     `).run(new Date(now - DAY_MS).toISOString())

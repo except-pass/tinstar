@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import type { IncomingMessage } from 'node:http'
+import type { ReviewOrigin } from './identity'
 import { isIP } from 'node:net'
 import { promisify } from 'node:util'
 import { log } from '../logger'
@@ -25,7 +25,7 @@ export class WriteGate {
   constructor(private readonly whois: Whois = tailscaleWhois) {}
 
   /** The sentence for the person at the page, or null when this device may decide. */
-  async refusal(req: IncomingMessage, ownerDevices: string[]): Promise<string | null> {
+  async refusal(req: ReviewOrigin, ownerDevices: string[]): Promise<string | null> {
     const allowed = ownerDevices.map(name => name.trim().toLowerCase()).filter(Boolean)
     if (!allowed.length && !this.warned) {
       log.warn('tinsnips', 'No device is named for decisions yet. Set tinsnips.owner_devices.')

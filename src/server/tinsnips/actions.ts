@@ -1,7 +1,6 @@
 import { snipProgress } from './snipProgress'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import type { IncomingMessage } from 'node:http'
 import {
   APPROVAL_UNDO_MS, heldApprovalSchema, undoApprovalSchema, LIVE_ACTIONS_OFF_MESSAGE, tinsnipsApproveRequestSchema, tinsnipsOperationAnswerSchema,
   tinsnipsQueueAnswerSchema, tinsnipsSelectionAnswerSchema, tinsnipsSelectionRequestSchema,
@@ -15,7 +14,7 @@ import type { JiraTransition } from '../reconciliation/jiraWorkRules'
 import { loadTinsnipsConfig, loadTinsnipsConfigSync } from './config'
 import type { TestIdentity } from './config'
 import { testActor, writeAs } from './testIdentity'
-import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed } from './identity'
+import { type ReviewOrigin, authorizeTinsnipsOwner, hasUiHandshake, originAllowed } from './identity'
 import { log } from '../logger'
 import { approvalDestination } from './hold'
 import { cardHold, clipResult, isCardReadComplete, rankCard, resultVersion, resolveCardTarget, reviewedPacket, staleReason } from './queue'
@@ -41,7 +40,7 @@ export interface Scope {
   store: TinsnipsStore
   target?: JiraWork
   /** The sentence for a device that may not decide, or null. Asked again before every change. */
-  refuseWrite(req: IncomingMessage): Promise<string | null>
+  refuseWrite(req: ReviewOrigin): Promise<string | null>
   /** Set only in the test copy. Changes are then written as this identity. */
   test?: TestIdentity
   invalidate(keys: string[]): void
@@ -124,14 +123,14 @@ export class Actions {
     return null
   }
 
-  private async authorizeOwner(req: IncomingMessage, login: string) {
+  private async authorizeOwner(req: ReviewOrigin, login: string) {
     if ((await authorizeTinsnipsOwner(req, this.root))?.login !== login)
       throw new AuthRefused('Owner access changed.')
     if (!originAllowed(req) || !hasUiHandshake(req))
       throw new Refused('Owner access changed.')
   }
 
-  private async authorize(scope: Scope, req: IncomingMessage, login: string) {
+  private async authorize(scope: Scope, req: ReviewOrigin, login: string) {
     await this.authorizeOwner(req, login)
     if (scope.source.kind === 'live') {
       const config = await loadTinsnipsConfig(this.root)
@@ -157,7 +156,7 @@ export class Actions {
   }
 
   /** Puts a card that the owner skipped back on the list. The same rules as for the skip itself. */
-  async restoreSkip(scope: Scope, cardKey: string, skipId: string, login: string, req: IncomingMessage) {
+  async restoreSkip(scope: Scope, cardKey: string, skipId: string, login: string, req: ReviewOrigin) {
     await this.authorize(scope, req, login)
     await this.assertLiveCard(scope, cardKey)
     if (!scope.store.clearSkip(cardKey, skipId)) throw new Conflict(changed)
@@ -168,7 +167,7 @@ export class Actions {
   }
 
   /** Saves one Make Snip request per card result version; sending twice makes one request. */
-  async requestSnip(body: unknown, login: string, req: IncomingMessage): Promise<TinsnipsSnipAnswer> {
+  async requestSnip(body: unknown, login: string, req: ReviewOrigin): Promise<TinsnipsSnipAnswer> {
     const request = tinsnipsSnipRequestSchema.parse(body)
     const scope = this.scopes[request.scope]
     await this.authorize(scope, req, login)
@@ -260,7 +259,7 @@ export class Actions {
 
   /** One request enters the durable queue, even if the page closes during selection.
    * Keep only the facts needed to repeat the original owner and device checks. */
-  async hold(body: unknown, login: string, req: IncomingMessage) {
+  async hold(body: unknown, login: string, req: ReviewOrigin) {
     const request = heldApprovalSchema.parse(body)
     const { operation_id: id, selection } = request
     const scope = this.scopes[selection.scope]
@@ -268,11 +267,15 @@ export class Actions {
     const db = scope.store.db
     const previous = this.held(id)
     if (previous) {
-      if (previous.login !== login || (previous.payload && !isDeepStrictEqual(JSON.parse(previous.payload).request, request)))
+      if (previous.scope !== scope || previous.login !== login || (previous.payload && !isDeepStrictEqual(JSON.parse(previous.payload).request, request)))
         throw new Conflict('This operation ID was already used for a different request.')
       return this.read(id, login, req)
     }
-    if (this.lookup(id) || this.running.has(id)) throw new Conflict('This operation ID was already used.')
+    // A retry can arrive after dispatch and before the client has seen the receipt.
+    const saved = this.lookup(id)
+    if (saved && saved.scope === scope && saved.entry.login === login && saved.entry.answer.kind === 'approve'
+        && saved.entry.answer.items[0]?.card_key === selection.items[0]!.card_key) return this.read(id, login, req)
+    if (saved || this.running.has(id)) throw new Conflict('This operation ID was already used.')
     const payload = JSON.stringify({ request, peer: req.socket.remoteAddress,
       address: req.headers['x-forwarded-for'], origin: req.headers.origin })
     const due = Date.now() + APPROVAL_UNDO_MS
@@ -281,12 +284,12 @@ export class Actions {
     return this.read(id, login, req)
   }
 
-  async undo(body: unknown, login: string, req: IncomingMessage) {
+  async undo(body: unknown, login: string, req: ReviewOrigin) {
     const { operation_id: id, scope: name } = undoApprovalSchema.parse(body)
     const scope = this.scopes[name]
     await this.authorize(scope, req, login)
     const row = this.held(id)
-    if (row && row.login !== login) throw new Conflict('Approval unavailable.')
+    if (row && (row.login !== login || row.scope !== scope)) throw new Conflict('Approval unavailable.')
     if (this.lookup(id) || this.running.has(id)) throw new Conflict('Already sending. Check the result.')
     // Undo can reach the server before the original POST. Keep the cancellation
     // against that operation ID so late delivery and retries cannot resurrect it.
@@ -302,7 +305,7 @@ export class Actions {
   private held(id: string) {
     for (const scope of Object.values(this.scopes)) {
       const row = scope.store.db.prepare('SELECT * FROM approval_holds WHERE operation_id=?').get(id)
-      if (row) return row as { login: string; state: string; payload: string | null }
+      if (row) return { scope, login: String(row.login), state: String(row.state), payload: row.payload as string | null }
     }
     return null
   }
@@ -323,8 +326,8 @@ export class Actions {
     const { request, peer, address, origin } = JSON.parse(String(row.payload))
     const { selection, destination } = heldApprovalSchema.parse(request)
     const expected = selection.items[0]!
-    const req = { socket: { remoteAddress: peer }, headers: { origin, 'x-forwarded-for': address,
-      'tailscale-user-login': login, 'x-tinstar-ui': '1' } } as IncomingMessage
+    const req: ReviewOrigin = { socket: { remoteAddress: peer }, headers: { origin, 'x-forwarded-for': address,
+      'tailscale-user-login': login, 'x-tinstar-ui': '1' } }
     try {
       const result = tinsnipsSelectionAnswerSchema.parse(await this.submit('selection', selection, login, req))
       const item = result.items[0]
@@ -347,7 +350,7 @@ export class Actions {
     db.prepare('DELETE FROM approval_holds WHERE operation_id=?').run(id)
   }
 
-  async read(id: string, login: string, req: IncomingMessage) {
+  async read(id: string, login: string, req: ReviewOrigin) {
     const pending = this.running.get(id)
     if (pending) {
       const current = this.lookup(id)
@@ -393,7 +396,7 @@ export class Actions {
     return tinsnipsOperationAnswerSchema.parse(entry.answer)
   }
 
-  async submit(kind: Exclude<Operation['kind'], 'review'>, body: unknown, login: string, req: IncomingMessage, dispatch = false) {
+  async submit(kind: Exclude<Operation['kind'], 'review'>, body: unknown, login: string, req: ReviewOrigin, dispatch = false) {
     const input = kind === 'selection' ? tinsnipsSelectionRequestSchema.parse(body)
       : kind === 'skip' ? tinsnipsSkipRequestSchema.parse(body) : tinsnipsApproveRequestSchema.parse(body)
     const id = input.operation_id
@@ -772,7 +775,7 @@ export class Actions {
     }
   }
 
-  private async execute(kind: Operation['kind'], input: { operation_id: string }, login: string, req: IncomingMessage) {
+  private async execute(kind: Operation['kind'], input: { operation_id: string }, login: string, req: ReviewOrigin) {
     const { test } = this.scopes.live
     const answer = operation(input.operation_id, kind, test ? testActor(test) : login)
     const entry: RecordEntry = { request: input, answer, login, writes: {} }
@@ -992,7 +995,7 @@ export class Actions {
     return tinsnipsOperationAnswerSchema.parse(answer)
   }
 
-  private async skip(scope: Scope, request: TinsnipsSkipRequest, entry: RecordEntry, req: IncomingMessage) {
+  private async skip(scope: Scope, request: TinsnipsSkipRequest, entry: RecordEntry, req: ReviewOrigin) {
     const { answer } = entry
     const target = await resolveCardTarget(scope.source, request.card_key)
     if (!target) throw new Conflict(changed)
@@ -1037,7 +1040,7 @@ export class Actions {
     return tinsnipsOperationAnswerSchema.parse(answer)
   }
 
-  private async move(scope: Scope, entry: RecordEntry, item: Item, write: JiraTransition, check: () => Promise<void>, req: IncomingMessage, readBack = false) {
+  private async move(scope: Scope, entry: RecordEntry, item: Item, write: JiraTransition, check: () => Promise<void>, req: ReviewOrigin, readBack = false) {
     if (!scope.target) throw new Refused('No transition target is configured.')
     entry.writes[item.card_key] = write
     item.receipt = write.operation_id

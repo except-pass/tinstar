@@ -3,7 +3,13 @@ import { currentOriginAllowlist } from '../api/originAllowlist'
 import { resolveCorsHeaders } from '../api/cors'
 import { loadTinsnipsConfig } from './config'
 
-export function tinsnipsHeaders(req: IncomingMessage): Record<string, string> {
+// Also used for queued writes, which outlive their original HTTP connection.
+export interface ReviewOrigin {
+  socket: Pick<IncomingMessage['socket'], 'remoteAddress'>
+  headers: IncomingMessage['headers']
+}
+
+export function tinsnipsHeaders(req: ReviewOrigin): Record<string, string> {
   const origin = req.headers.origin
   const allowlist = currentOriginAllowlist()
   return {
@@ -16,19 +22,19 @@ export function tinsnipsHeaders(req: IncomingMessage): Record<string, string> {
   }
 }
 
-export function originAllowed(req: IncomingMessage): boolean {
+export function originAllowed(req: ReviewOrigin): boolean {
   const origin = req.headers.origin
   if (!origin) return true
   return currentOriginAllowlist().includes(origin)
 }
 
-export function isLoopbackPeer(req: IncomingMessage): boolean {
+export function isLoopbackPeer(req: ReviewOrigin): boolean {
   const peer = (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '')
   return peer === '::1' || peer.startsWith('127.')
 }
 
 export async function authorizeTinsnipsOwner(
-  req: IncomingMessage,
+  req: ReviewOrigin,
   root?: string,
 ): Promise<{ login: string } | null> {
   if (!isLoopbackPeer(req)) return null
@@ -39,6 +45,6 @@ export async function authorizeTinsnipsOwner(
   return { login }
 }
 
-export function hasUiHandshake(req: IncomingMessage): boolean {
+export function hasUiHandshake(req: ReviewOrigin): boolean {
   return req.headers['x-tinstar-ui'] === '1'
 }
