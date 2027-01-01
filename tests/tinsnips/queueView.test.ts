@@ -44,7 +44,8 @@ describe('queue presentation', () => {
       const groups = arrange(cards, { ...defaultView, group })
       expect(groups.flatMap(g => g.cards.map(card => Number(card.id))).sort((a, b) => a - b)).toEqual(cards.map((_, i) => i))
       if (group === 'nested') {
-        expect(groups.filter(g => g.parent).map(g => g.parent?.total)).toEqual([35, 35, 34, 18])
+        // First appearances in descending wait order are 121, 120, 119 (no parent), then 118.
+        expect(groups.filter(g => g.parent).map(g => g.parent?.total)).toEqual([35, 35, 18, 34])
         expect(groups[0]?.cards[0]?.id).toBe('121')
         expect(groups.some(g => g.label === 'Ungrouped')).toBe(true)
       } else expect(groups).toHaveLength({ topics: 4, none: 1, initiative: 4, epic: 7 }[group])

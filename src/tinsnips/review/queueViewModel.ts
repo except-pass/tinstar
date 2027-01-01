@@ -47,6 +47,9 @@ export function sections<T extends Item>(items: T[], rows: Map<string, QueueCard
   topic: (card: T) => string | undefined, order?: Map<string, number>) {
   const meta = (item: T) => rows.get(item.id)?.metadata
   const sorted = [...items].sort((a, b) => {
+    // Skipped cards remain available for an explicit reopen, after active reviews.
+    const skipped = Number(rows.get(a.id)?.group === 'skipped') - Number(rows.get(b.id)?.group === 'skipped')
+    if (skipped) return skipped
     const pinned = (order?.get(a.id) ?? Infinity) - (order?.get(b.id) ?? Infinity)
     if (pinned) return pinned
     const x = value(meta(a), view.sort), y = value(meta(b), view.sort)
@@ -80,7 +83,7 @@ export function sections<T extends Item>(items: T[], rows: Map<string, QueueCard
 }
 
 export function queueView(answer: QueueAnswer, view: View, order?: Map<string, number>) {
-  const rows = new Map([...answer.takenOut ?? [], ...answer.cards].map(row => [row.id, row]))
+  const rows = new Map([...(answer.takenOut ?? []), ...answer.cards].map(row => [row.id, row]))
   const topics = new Map<string, string>()
   const bulk = bulkGroups(answer).flatMap(group => {
     for (const row of group.cards) topics.set(row.id, group.name)

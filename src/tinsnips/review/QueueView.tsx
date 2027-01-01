@@ -22,6 +22,7 @@ export interface FailedSaveNotice {
 }
 
 interface QueueViewProps {
+  currentId?: string
   model?: QueueViewModel
   view?: View
   onChangeView?: (value: View) => void
@@ -54,6 +55,7 @@ interface QueueViewProps {
 
 export function QueueView({
   answer,
+  currentId,
   view = defaultView,
   model = queueView(answer, view),
   onChangeView,
@@ -85,6 +87,12 @@ export function QueueView({
   const [ratingCard, setRatingCard] = useState<string>()
   const bulkList = model.bulk
   const [expanded, setExpanded] = useState<{ tab: QueueTab; view: View; name: string | null }>()
+  // Crossing a group boundary in continuous review must also move the list behind the viewer.
+  useEffect(() => {
+    if (!currentId) return
+    const section = model.single.find(group => group.cards.some(card => card.id === currentId))
+    if (section) setExpanded({ tab: 'single', view, name: section.name })
+  }, [currentId, model.single, view])
   const label = (id: string) => rowLabel(model.rows.get(id)?.metadata, view.sort)
   const bulkCount = bulkList.reduce((sum, group) => sum + group.cards.length, 0)
   const individualList = individualCards(answer)

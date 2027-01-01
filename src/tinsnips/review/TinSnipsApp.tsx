@@ -2147,6 +2147,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
         <QueueView
           answer={liveQueue}
           model={model ?? undefined}
+          currentId={current?.id}
           view={view}
           onChangeView={changeView}
           tab={tab}

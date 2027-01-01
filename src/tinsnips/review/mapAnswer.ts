@@ -109,7 +109,9 @@ function mapTopicCard(card: TinsnipsTopicCard) {
 
 export function mapQueueAnswer(answer: TinsnipsQueueAnswer): QueueAnswer {
   const cards = answer.cards.map(card => ({
-    ...mapQueueCard(card), metadata: { ...card.queue_meta, touched: card.source_last_edited },
+    ...mapQueueCard(card),
+    metadata: card.queue_meta || card.source_last_edited
+      ? { ...card.queue_meta, touched: card.source_last_edited } : undefined,
   }))
   const topics = (answer.topics ?? []).map(group => ({ name: group.name, cards: group.cards.map(mapTopicCard), reading: group.reading }))
   const topicLines = new Map<string, string>()
