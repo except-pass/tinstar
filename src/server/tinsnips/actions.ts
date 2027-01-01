@@ -1151,7 +1151,8 @@ export class Actions {
           if (!noteOnly && !readBack) return
           if ((await scope.target.repairTransitionAudit(write, actor, beforeAudit)).outcome !== 'saved') return
         }
-        delete item.note_pending
+        // The store merges this item into both receipt copies. Deleting the key leaves a stale pending flag.
+        item.note_pending = false
         item.read_back_at = now()
         item.result = write.verb === 'Reject Review' ? 'skipped' : 'accepted'
         item.reason = typeof item.approval_text === 'string' ? item.approval_text : write.reason ?? null

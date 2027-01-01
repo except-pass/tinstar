@@ -334,7 +334,7 @@ it('delivers a return in the background after a worker starts, preserving newer 
   expect(await call('skip', request)).toMatchObject({ data: { working: true, reconciled: false } })
   store.db.prepare("UPDATE demo_status SET status='In Progress' WHERE card_key=?").run(request.card_key)
   await expect.poll(() => store.operation(request.operation_id), { timeout: 4500 })
-    .toMatchObject({ answer: { reconciled: true, skip: { result: 'skipped', reason: request.reason } } })
+    .toMatchObject({ answer: { reconciled: true, skip: { result: 'skipped', reason: request.reason, note_pending: false } } })
   expect(source.status(request.card_key)).toBe('In Progress')
   expect(notes.get(request.card_key)).toHaveLength(1)
   expect(JSON.stringify(notes.get(request.card_key))).toContain('Use fifteen minutes.')
@@ -365,7 +365,10 @@ it.each([['DEMO-202', 'Done'], ['DEMO-203', 'Waiting for Prod Release']] as cons
   const reopened = await start()
   const read = () => reopened('approve', request)
   await Promise.all([read(), read(), call('approve', request)])
-  expect(store.operation(request.operation_id)).toMatchObject({ answer: { reconciled: true, items: [{ result: 'accepted' }] } })
+  expect(store.operation(request.operation_id)).toMatchObject({ answer: {
+    reconciled: true, items: [{ result: 'accepted', note_pending: false }],
+    approval: { items: [{ result: 'accepted', note_pending: false }] },
+  } })
   expect(notes.get(key)).toHaveLength(1)
   expect(JSON.stringify(notes.get(key))).toContain('Accepted on the review page.')
   expect(source.status(key)).toBe(destination)
