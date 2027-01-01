@@ -497,6 +497,7 @@ export class Actions {
       const pending = answer.items.filter(item => item.note_pending)
       answer.working = pending.length > 0 && entry.delivery.attempts < noteDelays.length
       if (!pending.length) {
+        delete answer.working
         delete entry.delivery
         clearTimeout(this.deliveries.get(answer.operation_id))
         this.deliveries.delete(answer.operation_id)
