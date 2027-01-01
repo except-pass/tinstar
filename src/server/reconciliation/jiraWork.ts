@@ -836,7 +836,10 @@ export class JiraWork extends JiraClient {
   async reviewMetadata(cardIds: string[]) {
     const signal = AbortSignal.timeout(12_000)
     const result = await reviewQueueMetadata(cardIds.map(id => this.id(id)), this.config.projectId, this.epicIssueTypeId,
-      body => this.request('search/jql', 'POST', body, signal))
+      async body => {
+        const page = await this.request('search/jql', 'POST', body, signal)
+        return { issues: page.issues, nextPageToken: page.nextPageToken }
+      })
     return new Map([...result].map(([id, meta]) => [this.qualified(id), jiraWorkReadback(meta)]))
   }
 

@@ -66,7 +66,7 @@ export function sections<T extends Item>(items: T[], rows: Map<string, QueueCard
     const label = view.group === 'topics' ? name : view.group === 'none' ? 'All cards' : source?.name
     const groups = parents.get(parent) ?? new Map<string, Section<T>>()
     parents.set(parent, groups)
-    const section = groups.get(name) ?? { name, label: label || 'Ungrouped', cards: [] as T[] }
+    const section: Section<T> = groups.get(name) ?? { name, label: label || 'Ungrouped', cards: [] as T[] }
     if (nested) {
       const heading = headings.get(parent) ?? { label: initiative?.name ?? 'Ungrouped', total: 0 }
       if (!groups.size) section.parent = heading
@@ -80,14 +80,17 @@ export function sections<T extends Item>(items: T[], rows: Map<string, QueueCard
 }
 
 export function queueView(answer: QueueAnswer, view: View, order?: Map<string, number>) {
-  const rows = new Map(answer.cards.map(row => [row.id, row]))
+  const rows = new Map([...answer.takenOut ?? [], ...answer.cards].map(row => [row.id, row]))
   const topics = new Map<string, string>()
   const bulk = bulkGroups(answer).flatMap(group => {
     for (const row of group.cards) topics.set(row.id, group.name)
     return group.cards
   })
+  // Keep a legacy cached queue in its existing review order until its first enriched response.
+  const legacy = view.sort === 'ready' && !answer.cards.some(card => card.metadata)
   const arrange = <T extends Item>(cards: T[]) => sections(cards, rows, view, card =>
-    topics.get(card.id) ?? rows.get(card.id)?.topicName ?? rows.get(card.id)?.topic ?? undefined, order)
+    topics.get(card.id) ?? rows.get(card.id)?.topicName ?? rows.get(card.id)?.topic ?? undefined,
+    legacy ? new Map(cards.map((card, i) => [card.id, i])) : order)
   return { rows, topics, arrange, bulk: arrange<TopicCard>(bulk), single: arrange(individualCards(answer)) }
 }
 export type QueueViewModel = ReturnType<typeof queueView>

@@ -383,8 +383,13 @@ dialog.film-review[open]{display:block;overflow:hidden;background:#0c1016;--mint
   .review-queue nav button{font-size:14px;padding:0 0 4px;gap:5px}
   .review-queue article{margin:10px 0}
   .review-queue .row .grow{flex-basis:calc(100% - 40px)}
-  .review-queue .row .meta{padding-right:110px;gap:0}
-  .review-queue .rate-summary{padding:0;font-size:12px}
+  .review-queue .row .meta{position:relative;padding-right:110px;gap:0;min-height:36px}
+  .review-queue .row > .snip{margin:-44px 0 -4px auto}
+  .review-queue .rate-summary{position:absolute;left:-39px;bottom:-4px;padding:0;color:var(--d);width:32px;min-width:32px;min-height:36px}
+  .review-queue .rate-summary svg{width:16px;height:16px}
+  .review-queue .rate-summary[aria-expanded=true]{color:var(--m)}
+  .review-queue .check{min-height:36px}
+  .review-queue .feedback-row{padding:0;font-size:13px}
   .view-picker{margin:auto auto 0;width:100%;max-width:100%;border-radius:22px 22px 0 0;padding:15px 16px max(20px,env(safe-area-inset-bottom))}
   .view-picker .opts button{padding:0 9px;font-size:13px}
 }

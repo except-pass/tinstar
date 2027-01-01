@@ -6,7 +6,7 @@ import { SnipTime, waitingStep } from './SnipTime'
 import { FeedbackContext } from './Feedback'
 import { displayedVersion, Feedback } from './Feedback'
 import { Fragment, useContext, useEffect, useState, type ReactNode } from 'react'
-import { ProtoIcon } from './icons'
+import { Icon, ProtoIcon } from './icons'
 import { ignoreKeyRepeat } from './tapGuard'
 import { acceptedVersionKey } from './pendingDecisions'
 import { cardDisplayTitle, emptyQueue, individualCards, initialQueueTab, preparingCards, readingTopics, topicVisual } from './queue'
@@ -239,7 +239,6 @@ export function QueueView({
         {tab === 'bulk' && bulkList.length > 0 ? (
           <>
             <div className="queue-description">
-              <span className="mint flex"><ProtoIcon id="shield" /></span>
               Inspector recommends {bulkCount} for bulk approval.
             </div>
             {bulkList.map(group => {
@@ -277,10 +276,10 @@ export function QueueView({
                             </button>
                             <div className="grow">
                               <div className="title">{card.line}</div>
-                              <div className="meta"><span>{card.id} · {label(card.id)}</span>
-                                {feedbackQueue && <button type="button" className="rate-summary" aria-expanded={ratingOpen}
+                              <div className="meta"><span><span>{card.id}</span> · {label(card.id)}</span>
+                                {feedbackQueue && <button type="button" className="rate-summary" title="Rate summary" aria-expanded={ratingOpen}
                                   aria-label={'Rate summary ' + card.id} onClick={() => setRatingCard(ratingOpen ? undefined : card.id)}>
-                                  {ratingOpen ? 'Hide rating' : 'Rate'}
+                                  <Icon id="thumb" />
                                 </button>}
                               </div>
                             </div>
