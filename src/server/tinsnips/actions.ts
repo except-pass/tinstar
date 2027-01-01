@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { IncomingMessage } from 'node:http'
 import {
-  LIVE_ACTIONS_OFF_MESSAGE, tinsnipsApproveRequestSchema, tinsnipsOperationAnswerSchema,
+  APPROVAL_UNDO_MS, heldApprovalSchema, undoApprovalSchema, LIVE_ACTIONS_OFF_MESSAGE, tinsnipsApproveRequestSchema, tinsnipsOperationAnswerSchema,
   tinsnipsQueueAnswerSchema, tinsnipsSelectionAnswerSchema, tinsnipsSelectionRequestSchema,
   tinsnipsSkipRequestSchema, tinsnipsSnipAnswerSchema, tinsnipsSnipRequestSchema, type TinsnipsHold, type TinsnipsOperationAnswer, type TinsnipsScope,
   type TinsnipsSelectionAnswer, type TinsnipsSkipRequest, type TinsnipsSnipAnswer,
@@ -88,7 +88,16 @@ export class Actions {
     isolated: new Map(),
   }
   constructor(readonly scopes: Record<TinsnipsScope, Scope>, private root?: string, _reviewer?: Reviewer) {
-    for (const scope of Object.values(scopes)) scope.store.interruptChecks()
+    for (const scope of Object.values(scopes)) {
+      scope.store.interruptChecks()
+      // A recorded operation has its own reconciliation path. Never dispatch it twice.
+      scope.store.db.exec(`
+        DELETE FROM approval_holds WHERE operation_id IN (SELECT operation_id FROM operations);
+        UPDATE approval_holds SET state='waiting' WHERE state='sending';
+      `)
+      for (const row of scope.store.db.prepare("SELECT operation_id, due FROM approval_holds WHERE state='waiting'").all())
+        this.schedule(scope, String(row.operation_id), Number(row.due))
+    }
   }
 
   decidingKeys(scope: TinsnipsScope): ReadonlySet<string> {
@@ -249,6 +258,95 @@ export class Actions {
     }
   }
 
+  /** One request enters the durable queue, even if the page closes during selection.
+   * Keep only the facts needed to repeat the original owner and device checks. */
+  async hold(body: unknown, login: string, req: IncomingMessage) {
+    const request = heldApprovalSchema.parse(body)
+    const { operation_id: id, selection } = request
+    const scope = this.scopes[selection.scope]
+    await this.authorize(scope, req, login)
+    const db = scope.store.db
+    const previous = this.held(id)
+    if (previous) {
+      if (previous.login !== login || (previous.payload && !isDeepStrictEqual(JSON.parse(previous.payload).request, request)))
+        throw new Conflict('This operation ID was already used for a different request.')
+      return this.read(id, login, req)
+    }
+    if (this.lookup(id) || this.running.has(id)) throw new Conflict('This operation ID was already used.')
+    const payload = JSON.stringify({ request, peer: req.socket.remoteAddress,
+      address: req.headers['x-forwarded-for'], origin: req.headers.origin })
+    const due = Date.now() + APPROVAL_UNDO_MS
+    db.prepare("INSERT INTO approval_holds VALUES (?, ?, ?, 'waiting', ?)").run(id, login, due, payload)
+    this.schedule(scope, id, due)
+    return this.read(id, login, req)
+  }
+
+  async undo(body: unknown, login: string, req: IncomingMessage) {
+    const { operation_id: id, scope: name } = undoApprovalSchema.parse(body)
+    const scope = this.scopes[name]
+    await this.authorize(scope, req, login)
+    const row = this.held(id)
+    if (row && row.login !== login) throw new Conflict('Approval unavailable.')
+    if (this.lookup(id) || this.running.has(id)) throw new Conflict('Already sending. Check the result.')
+    // Undo can reach the server before the original POST. Keep the cancellation
+    // against that operation ID so late delivery and retries cannot resurrect it.
+    const result = scope.store.db.prepare(`
+      INSERT INTO approval_holds VALUES (?, ?, 0, 'cancelled', NULL)
+      ON CONFLICT(operation_id) DO UPDATE SET state='cancelled', payload=NULL
+      WHERE login=? AND state IN ('waiting','cancelled')
+    `).run(id, login, login)
+    if (!result.changes) throw new Conflict('Already sending. Check the result.')
+    return { cancelled: true }
+  }
+
+  private held(id: string) {
+    for (const scope of Object.values(this.scopes)) {
+      const row = scope.store.db.prepare('SELECT * FROM approval_holds WHERE operation_id=?').get(id)
+      if (row) return row as { login: string; state: string; payload: string | null }
+    }
+    return null
+  }
+
+  private schedule(scope: Scope, id: string, due: number) {
+    setTimeout(() => {
+      void this.dispatch(scope, id).catch(error => log.error('tinsnips', 'Could not process pending approval', { error: String(error) }))
+    }, Math.max(0, due - Date.now())).unref()
+  }
+
+  private async dispatch(scope: Scope, id: string) {
+    const db = scope.store.db
+    // The conditional update is the boundary between Undo and the first write.
+    const row = db.prepare(`UPDATE approval_holds SET state='sending'
+      WHERE operation_id=? AND state='waiting' RETURNING login, payload`).get(id)
+    if (!row) return
+    const login = String(row.login)
+    const { request, peer, address, origin } = JSON.parse(String(row.payload))
+    const { selection, destination } = heldApprovalSchema.parse(request)
+    const expected = selection.items[0]!
+    const req = { socket: { remoteAddress: peer }, headers: { origin, 'x-forwarded-for': address,
+      'tailscale-user-login': login, 'x-tinstar-ui': '1' } } as IncomingMessage
+    try {
+      const result = tinsnipsSelectionAnswerSchema.parse(await this.submit('selection', selection, login, req))
+      const item = result.items[0]
+      if (result.scope !== selection.scope || result.snapshot_id !== selection.snapshot_id ||
+          result.items.length !== 1 || !item || item.card_key !== expected.card_key ||
+          item.packet_version !== expected.packet_version || item.destination !== destination ||
+          item.verdict_at !== expected.verdict_at || (item.question ?? null) !== expected.question ||
+          (expected.result_version !== undefined && item.result_version !== expected.result_version) ||
+          (expected.text_version !== undefined && item.text_version !== expected.text_version)) throw new Conflict(changed)
+      await this.submit('approve', { operation_id: id, confirmed: true, selection_id: result.selection_id }, login, req, true)
+    } catch (error) {
+      // Never overwrite an existing Jira receipt, including an uncertain one.
+      if (!this.lookup(id)) {
+        const answer = operation(id, 'approve', login)
+        answer.items.push({ card_key: expected.card_key, card_title: expected.card_key, destination,
+          result: error instanceof Conflict ? 'skipped' : 'failed', reason: refusal(error), receipt: null, read_back_at: null })
+        scope.store.saveOperation(id, { answer, request, login, writes: {} })
+      }
+    }
+    db.prepare('DELETE FROM approval_holds WHERE operation_id=?').run(id)
+  }
+
   async read(id: string, login: string, req: IncomingMessage) {
     const pending = this.running.get(id)
     if (pending) {
@@ -263,6 +361,13 @@ export class Actions {
       await pending.catch(() => {})
     }
     const found = this.lookup(id)
+    if (!found) {
+      const row = this.held(id)
+      if (row?.login === login) {
+        const cancelled = row.state === 'cancelled'
+        return { ...operation(id, 'approve', login), cancelled, working: !cancelled, reconciled: cancelled }
+      }
+    }
     if (!found || found.entry.login !== login) throw new TinsnipsNotFoundError('Operation not found')
     const { scope, entry } = found
     if (!entry.answer.reconciled) {
@@ -288,10 +393,11 @@ export class Actions {
     return tinsnipsOperationAnswerSchema.parse(entry.answer)
   }
 
-  async submit(kind: Exclude<Operation['kind'], 'review'>, body: unknown, login: string, req: IncomingMessage) {
+  async submit(kind: Exclude<Operation['kind'], 'review'>, body: unknown, login: string, req: IncomingMessage, dispatch = false) {
     const input = kind === 'selection' ? tinsnipsSelectionRequestSchema.parse(body)
       : kind === 'skip' ? tinsnipsSkipRequestSchema.parse(body) : tinsnipsApproveRequestSchema.parse(body)
     const id = input.operation_id
+    if (!dispatch && this.held(id)) throw new Conflict('This operation ID belongs to a pending approval.')
     const pending = this.running.get(id)
     if (pending) await pending.catch(() => {})
     const previous = this.lookup(id)

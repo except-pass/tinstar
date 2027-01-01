@@ -316,6 +316,7 @@ export const tinsnipsChapterSchema = z.object({
   fallback_text: nullableText.optional(),
   captions: z.array(tinSnipCaptionSchema),
   narration_cues: z.array(tinsnipsNarrationCueSchema),
+  clean_media: z.boolean().optional(),
   silent_stretches: z.array(tinsnipsSilentStretchSchema),
   voice_available: z.boolean(),
   current: z.boolean(),
@@ -533,6 +534,16 @@ export const tinsnipsSelectionAnswerSchema = batchSelectionSchema.extend({
 }).passthrough()
 export type TinsnipsSelectionAnswer = z.infer<typeof tinsnipsSelectionAnswerSchema>
 
+export const APPROVAL_UNDO_MS = 6000
+export const undoApprovalSchema = z.object({ operation_id: operationIdSchema, scope: tinsnipsScopeSchema })
+export const heldApprovalSchema = z.object({
+  operation_id: operationIdSchema,
+  confirmed: z.literal(true),
+  destination: shortLabel,
+  selection: tinsnipsSelectionRequestSchema,
+}).refine(({ selection, operation_id }) => selection.items.length === 1 && selection.purpose !== 'batch'
+  && selection.operation_id !== operation_id, 'Hold one review at a time.')
+
 export const tinsnipsApproveRequestSchema = z.object({
   operation_id: operationIdSchema,
   selection_id: shortLabel,
@@ -586,6 +597,7 @@ export const tinsnipsOperationAnswerSchema = z.object({
   reconciled: z.boolean(),
   /** This server process still works on it. Without this the answer is final. */
   working: z.boolean().optional(),
+  cancelled: z.boolean().optional(),
   live_write: z.boolean(),
   approval: approvalRecordSchema.nullable(),
   skip: tinsnipsSkipReceiptSchema.nullable(),

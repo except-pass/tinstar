@@ -140,6 +140,7 @@ export interface ChapterView {
   criterionIds: string[]
   captions: TimedText[]
   narrationCues: TimedText[]
+  cleanMedia?: boolean
   silentStretches: Array<{ startS: number; endS: number; reason: string }>
   blocks: PresentationBlock[]
 }

@@ -202,6 +202,10 @@ export class TinsnipsStore {
         selection_id TEXT PRIMARY KEY,
         payload TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS approval_holds (
+        operation_id TEXT PRIMARY KEY, login TEXT NOT NULL, due INTEGER NOT NULL,
+        state TEXT NOT NULL, payload TEXT
+      );
       CREATE TABLE IF NOT EXISTS operations (
         operation_id TEXT PRIMARY KEY,
         payload TEXT NOT NULL

@@ -1,4 +1,8 @@
 const shapes = {
+  sendBack: <path d="M10 5L3 12L10 19M3 12H15Q21 12 21 19" />,
+  skip: <path d="M5 5L16 12L5 19Z M19 5V19" />,
+  sound: <path d="M3 9H7L12 5V19L7 15H3Z M16 9Q19 12 16 15 M19 6Q25 12 19 18" />,
+  muted: <path d="M3 9H7L12 5V19L7 15H3Z M16 9L22 15M22 9L16 15" />,
   microphone: <path d="M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0zM5 10v1a7 7 0 0 0 14 0v-1M12 18v4M9 22h6" />,
   thumb: <path d="M7 10v11H3V10h4l5-8c2 0 3 1.5 2.5 4L14 9h5a2 2 0 0 1 2 2.5l-1.7 7.7A2.4 2.4 0 0 1 17 21H7" />,
   search: (

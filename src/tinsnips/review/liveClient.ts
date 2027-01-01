@@ -1,5 +1,5 @@
 import { apiFetch } from '../../apiClient'
-import { SelectionChanged, UnknownOutcome } from './client'
+import { ApprovalCancelled, SelectionChanged, UnknownOutcome } from './client'
 import {
   TINSNIPS_API_BASE,
   tinsnipsCardOkSchema,
@@ -143,6 +143,7 @@ function asResult(value: string): ActionResult {
 }
 
 function receiptsFrom(operation: TinsnipsOperationAnswer): CardReceipt[] {
+  if (operation.cancelled) throw new ApprovalCancelled()
   const recordedAt = operation.recorded_at
   if (operation.kind === 'skip' && operation.skip) {
     return [skipReceiptFrom(operation, operation.skip.card_key)]
@@ -315,6 +316,16 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     })
   }
 
+  async undoApproval(id: string) {
+    const response = await apiFetch(`${TINSNIPS_API_BASE}/undo-approval`, {
+      method: 'POST', keepalive: true, headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: this.scope, operation_id: id }),
+    })
+    await readOk(response, value => {
+      if (!(value as { data?: { cancelled?: boolean } }).data?.cancelled) throw new UnknownOutcome()
+    })
+  }
+
   async approve(
     items: ApproveItem[],
     snapshotId: string,
@@ -322,21 +333,38 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     purpose: 'single' | 'batch' | 'topic',
     onProgress?: (progress: ApproveProgress) => void,
   ): Promise<CardReceipt[]> {
+    const selectionRequest = {
+      scope: this.scope,
+      operation_id: intent.selectionOperationId,
+      snapshot_id: snapshotId,
+      purpose,
+      items: items.map((item) => ({ card_key: item.id, packet_version: item.packetVersion,
+        snip_version: item.snipVersion, result_version: item.resultVersion, text_version: item.textVersion, comment_marks: item.commentMarks,
+        verdict_at: item.verdictAt, question: item.ownerQuestion })),
+      filter: purpose === 'batch' ? { filter: 'recommended' } : purpose === 'topic' ? { purpose: 'topic' } : null,
+    }
+    if (intent.undoUntil) {
+      const id = intent.approveOperationId
+      const post = async () => {
+        const response = await apiFetch(`${TINSNIPS_API_BASE}/hold-approval`, {
+          method: 'POST', keepalive: true, headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ operation_id: id, confirmed: true, selection: selectionRequest, destination: items[0]?.destination }),
+        })
+        return (await readOk(response, value => tinsnipsOperationOkSchema.parse(value))).data
+      }
+      const read = () => this.waitForOperation(id, onProgress, undefined, true)
+      const answer = await writeWithReadBack(id, post, read)
+      if (!answer.working) return receiptsFrom(answer)
+      const finished = await read()
+      if (!finished) throw new UnknownOutcome(MAY_HAVE_ARRIVED)
+      return receiptsFrom(finished)
+    }
     return withWriteSlot(async () => {
       const select = async () => {
         const selectionResponse = await apiFetch(`${TINSNIPS_API_BASE}/selection`, {
           method: 'POST',
           headers: { ...UI_HEADERS, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            scope: this.scope,
-            operation_id: intent.selectionOperationId,
-            snapshot_id: snapshotId,
-            purpose,
-            items: items.map((item) => ({ card_key: item.id, packet_version: item.packetVersion,
-              snip_version: item.snipVersion, result_version: item.resultVersion, text_version: item.textVersion, comment_marks: item.commentMarks,
-              verdict_at: item.verdictAt, question: item.ownerQuestion })),
-            filter: purpose === 'batch' ? { filter: 'recommended' } : purpose === 'topic' ? { purpose: 'topic' } : null,
-          }),
+          body: JSON.stringify(selectionRequest),
         })
         return readOk(selectionResponse, (value) => tinsnipsSelectionOkSchema.parse(value))
       }

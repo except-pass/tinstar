@@ -1,3 +1,4 @@
+import { APPROVAL_UNDO_MS } from '../../shared/tinsnipsApi'
 import { useAppBadge, waitingCount } from './appBadge'
 import { QualityPage } from './QualityPage'
 import { FeedbackContext } from './Feedback'
@@ -5,7 +6,7 @@ import { VoiceWarning } from './VoiceFeedback'
 import { FeedbackQueue } from './feedbackQueue'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { QUESTION_INCOMPLETE } from '../../shared/ownerDecision'
-import { SelectionChanged, UnknownOutcome, type ApproveIntent, type ApproveProgress, type TinSnipsClient } from './client'
+import { ApprovalCancelled, SelectionChanged, UnknownOutcome, type ApproveIntent, type ApproveProgress, type TinSnipsClient } from './client'
 import { DetailView, type PlaybackSnapshot } from './DetailView'
 import { Icon } from './icons'
 import { errorMessage, neverArrived, newOperationId, NOT_READ } from './operationId'
@@ -1646,10 +1647,15 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
         return
       }
 
-      settleApprovals(currentTargets, nextReceipts)
+      settleApprovals(openGroup(opId), nextReceipts)
       void refreshQueue()
     } catch (err: unknown) {
       if (gen !== authGen.current) return
+      if (err instanceof ApprovalCancelled) {
+        replacePendingEntries(currentTargets, () => null)
+        void refreshQueue()
+        return
+      }
       if (isAuthError(err)) {
         applyAuthClearIfNeeded(err, isSkip ? 'Skip was refused.' : 'Approval was refused.')
         return
@@ -1708,7 +1714,36 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     }
   }
 
-  const runApprove = () => {
+  const undoCards = useRef(new Map<string, QueueCard[]>())
+  const [undoTime, setUndoTime] = useState(Date.now)
+  const undoable = pending.filter(entry => entry.state === 'saving' && (entry.intent.undoUntil ?? 0) > undoTime)
+  const expires = Math.min(...undoable.map(entry => entry.intent.undoUntil!))
+  useEffect(() => {
+    if (!Number.isFinite(expires)) return
+    const timer = setTimeout(() => {
+      setUndoTime(Date.now())
+      for (const entry of undoable) if (entry.intent.undoUntil! <= Date.now()) undoCards.current.delete(entry.intent.approveOperationId)
+    }, Math.max(0, expires - Date.now()))
+    return () => clearTimeout(timer)
+  }, [expires])
+
+  const undoAccept = async (entry: PendingDecision) => {
+    const id = entry.intent.approveOperationId
+    const cards = undoCards.current.get(id)
+    if (!client.undoApproval) return
+    try {
+      if (entry.sent) await client.undoApproval(id)
+      replacePendingEntry(entry, null)
+      undoCards.current.delete(id)
+      if (cards) openFlow(cards, cards.findIndex(card => card.id === entry.cardId))
+      void refreshQueue()
+      addMessage(entry.cardId + ' acceptance cancelled.')
+    } catch {
+      addMessage('Could not confirm Undo. Check the decision status.')
+    }
+  }
+
+  const runApprove = (undo = false) => {
     if (!liveQueue || !detail || !current || !detailReady || detail.id !== current.id) return
     if (!actionsEnabled || detail.gathering || detail.stale || detail.hold) return
     if (!detail.destination) {
@@ -1726,12 +1761,13 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       snapshotId: liveQueue.snapshotId,
       purpose: fromTopic ? 'topic' : 'single',
       item: { ...approvalItem(detail), reviewCycleId: detail.reviewCycleId },
-      intent: approvalIds(),
+      intent: { ...approvalIds(), ...(undo && client.undoApproval ? { undoUntil: Date.now() + APPROVAL_UNDO_MS } : {}) },
       createdAt: Date.now(),
       state: 'saving',
       ...(offline ? { waitingOffline: true } : { sent: true }),
     }
     if (!startDecision([detail.id], [frozen])) return
+    if (frozen.intent.undoUntil) undoCards.current.set(frozen.intent.approveOperationId, flow)
     advance(true)
     void sendApproval([frozen], 'send')
   }
@@ -1822,7 +1858,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
   }
 
   const runSkip = (path: 'later' | 'request_changes', note: string | null) => {
-    if (!liveQueue || !actionsEnabled || modalBusy || !detail || !current) return
+    if (!liveQueue || !actionsEnabled || modalBusy || !detail || !current || (path === 'request_changes' && !note?.trim())) return
     if (!guardSend()) return
     navigation.current++
     const action: PendingAction = path === 'request_changes' ? 'send_back' : 'skip'
@@ -2030,10 +2066,15 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     ) : null}
   </>
 
-  const singlePending = pending.filter(entry => !entry.runId)
-  const detailPendingBanner = (savingDecisions(singlePending).length > 0 || failedDecisions(singlePending).length > 0) ? (
+  const undoButtons = undoable.map(entry => (
+    <button type="button" className="undo-approval" key={entry.intent.approveOperationId}
+      onKeyDown={ignoreKeyRepeat} onClick={() => void undoAccept(entry)}>Undo Accept · {entry.cardId}</button>
+  ))
+  const singlePending = pending.filter(entry => !entry.runId && !undoable.includes(entry))
+  const detailPendingBanner = (undoable.length || savingDecisions(singlePending).length > 0 || failedDecisions(singlePending).length > 0) ? (
     <div className="pending-strip">
       <div className="wrap">
+        {undoButtons}
         <PendingStatus
           persisted={persisted}
           pending={singlePending}
@@ -2052,6 +2093,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
 
   return (
     <>
+      {!current && undoButtons}
       {!current && liveQueue.sample && <TestRecordsBand />}
       {!current && finished ? (() => {
         const saving = savingDecisions(pending)

@@ -393,6 +393,12 @@ export class TinsnipsApi {
         else await pipeline(Readable.fromWeb(opened.body as import('node:stream/web').ReadableStream<Uint8Array>), res)
         return true
       }
+      if (req.method === 'POST' && (route === 'hold-approval' || route === 'undo-approval')) {
+        const body = JSON.parse(await readBody(req))
+        const answer = route === 'hold-approval' ? await this.actions.hold(body, owner.login, req)
+          : await this.actions.undo(body, owner.login, req)
+        return ok(res, answer, { headers })
+      }
       if (await refreshSavedResults(this.actions.scopes.live.store, this.root ?? getConfigRoot())) {
         this.snapshots.live.invalidate('live')
       }

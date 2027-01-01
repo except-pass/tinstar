@@ -23,7 +23,10 @@ export interface MakeSnipInput {
   operationId: string
 }
 
+export class ApprovalCancelled extends Error {}
+
 export interface ApproveIntent {
+  undoUntil?: number
   selectionOperationId: string
   approveOperationId: string
 }
@@ -55,6 +58,7 @@ export interface TinSnipsClient {
   skip(input: SkipInput, onProgress?: (progress: ApproveProgress) => void): Promise<CardReceipt>
   restoreSkip(cardId: string, skipId: string): Promise<void>
   makeSnip?(input: MakeSnipInput): Promise<{ state: 'preparing' | 'ready' | 'fallback'; snipReadyAt?: string; snipStep?: string }>
+  undoApproval?(id: string): Promise<void>
   approve(
     items: ApproveItem[],
     snapshotId: string,

@@ -382,6 +382,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
       }),
       clipSrc: item.current ? item.media_url : null,
       narrated: item.voice_available,
+      cleanMedia: item.clean_media,
       poster: item.poster_url ?? null,
       fallbackText: item.fallback_reason === 'missing_media' ? null : supplied(item.fallback_text)
         ?? (item.fallback_reason === 'render_failed' ? 'Clip generation failed.' : null),
