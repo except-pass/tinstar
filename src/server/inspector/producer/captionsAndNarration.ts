@@ -193,3 +193,12 @@ export function buildChapterCaptionsAndNarration(
   timed_captions.sort((a, b) => a.start_s - b.start_s)
   return { timed_captions, narration_cues, silent_stretches: silentStretches }
 }
+
+/** Keep the identity and script beside the exact timed track that belongs to this render. */
+export function narrationMetadata<T extends { text: string }>(cardKey: string, title: string, revision: string, cues: T[]) {
+  return {
+    card_key: cardKey, title, media_revision: revision,
+    narration_text: cues.map(cue => cue.text).join(' '),
+    narration_cues: cues,
+  }
+}

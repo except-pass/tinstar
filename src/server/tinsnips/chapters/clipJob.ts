@@ -13,6 +13,7 @@ import {
   createMemoryLimitedFfmpegExecutor,
   extractPosterFrame,
   makeSegmentedClip,
+  narrationMetadata,
   probeRecording,
   toPlainCaptionSentence,
   type ClipJobRunOptions,
@@ -68,6 +69,7 @@ export const modelClipSentenceSchema = z.object({
   media_id: z.string().trim().min(1).max(256).nullable().optional(),
   start_s: z.number().min(0).nullable().optional(),
   end_s: z.number().min(0).nullable().optional(),
+  focus: z.object({ x: z.number(), y: z.number(), width: z.number(), height: z.number() }).nullish(),
   quote: z.string().trim().min(1).max(400).nullable().optional(),
   diagram: explanationDiagramSchema.nullable().optional(),
 })
@@ -137,13 +139,17 @@ export const CLIP_PLAN_JSON_SCHEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['text', 'side', 'media_id', 'start_s', 'end_s', 'quote', 'diagram'],
+        required: ['text', 'side', 'media_id', 'start_s', 'end_s', 'focus', 'quote', 'diagram'],
         properties: {
           text: { type: 'string' },
           side: { type: 'string', enum: ['before', 'after', 'none'] },
           media_id: { type: ['string', 'null'] },
           start_s: { type: ['number', 'null'] },
           end_s: { type: ['number', 'null'] },
+          focus: {
+            type: ['object', 'null'], additionalProperties: false, required: ['x', 'y', 'width', 'height'],
+            properties: { x: { type: 'number' }, y: { type: 'number' }, width: { type: 'number' }, height: { type: 'number' } },
+          },
           quote: { type: ['string', 'null'] },
           diagram: {
             type: ['object', 'null'],
@@ -185,6 +191,7 @@ export interface VerifiedSentence {
   text: string
   side: 'before' | 'after' | 'none'
   sideConfirmed: boolean
+  focus?: ModelClipSentence['focus']
   proofKind: 'recording' | 'picture' | 'quote'
   media: TinsnipsMediaDescriptor | null
   startS: number | null
@@ -376,6 +383,7 @@ export function verifyClipPlan(input: {
         side,
         sideConfirmed: false,
         proofKind: 'recording',
+        focus: raw.focus,
         media: item,
         startS: raw.start_s,
         endS: Math.min(endS, probe.duration_s),
@@ -1021,6 +1029,7 @@ function buildClipPlannerPrompt(input: {
     '2. Set side per sentence ("before", "after", or "none") ONLY when the image or card notes genuinely identify that file/time as before vs after. Never guess a before state.',
     '   Every sentence MUST stand alone and name its version/side itself (for example "Before, ..." / "Now, ..." or "The earlier version ..." / "The new version ..."), because any surrounding sentence may be dropped. Never use a pronoun such as "It" alone as the subject referring back to another sentence.',
     '3. Every sentence MUST cite real proof on this card:',
+    'For recordings, set focus to the small region named by the sentence when it stays visible during the shot. Use fractions of the full frame from 0 to 1 for left x, top y, width and height. Use null for a whole-page view, moving target, uncertain location or other proof.',
     '   - For before_after: ONLY cite recordings (media_id + finite start_s & end_s inside duration) or pictures (media_id). No diagrams.',
     '   - For walkthrough: cite pictures (media_id), recordings (media_id + start_s/end_s), verbatim whole-line quotes from attached text or card text (quote), and optionally a simple explanation diagram (heading, 2-4 boxes, exact arrows between existing boxes). For a sequence of steps or a flow, prefer an Explanation diagram over a text quote.',
     '4. Never invent file names, timestamps, measurements, private customer details, or quotes.',
@@ -1512,6 +1521,9 @@ export async function runClipJobForCard(input: {
         segments.push({
           kind: 'recording',
           path: downloaded.get(s.media.media_id)!,
+          // A different aspect ratio adds padding, so source coordinates no longer match.
+          callouts: s.focus && probe.width && probe.height && Math.abs(probe.width / probe.height - clipDimensions.width / clipDimensions.height) < 0.01
+            ? [{ ...s.focus, startS: 0.25, endS: segDur - 0.25 }] : undefined,
           startS,
           endS,
           hasVideo: probe.width !== null,
@@ -1696,8 +1708,8 @@ export async function runClipJobForCard(input: {
     const proposedAction = (verdict?.recommendation.action ?? packet.recommendation.action) as string | null
     const chapter: CardChapter = {
       chapter_id: clipId,
-      card_key: packet.card_key,
-      title: verified.title,
+      ...narrationMetadata(packet.card_key, verified.title, clipId,
+        cues.map(({ cue_id, start_s, end_s, text }) => ({ cue_id, start_s, end_s, text }))),
       criterion_ids: packet.plan.map(p => p.criterion_id),
       open_question: verdict
         ? (ownerDecision(verdict)?.question ?? (typeof verdict.open_question === 'string' && verdict.open_question.trim() ? verdict.open_question : null))
@@ -1723,8 +1735,6 @@ export async function runClipJobForCard(input: {
       duration_s: durationS,
       media_id: clipId,
       clean_media: true,
-      media_revision: clipId,
-      narration_text: cues.map(cue => cue.text).join(' '),
       media_url: `/api/tinsnips/media/${encodeURIComponent(packet.card_key)}/${encodeURIComponent(clipId)}`,
       poster_url: `/api/tinsnips/media/${encodeURIComponent(packet.card_key)}/${encodeURIComponent(`${clipId}-poster`)}`,
       original_url: firstProof?.media_url ?? null,
@@ -1732,7 +1742,6 @@ export async function runClipJobForCard(input: {
       original_end_s: singleRec ? recordings[0]!.endS : null,
       original_offset_s: 0,
       captions,
-      narration_cues: cues.map(({ cue_id, start_s, end_s, text }) => ({ cue_id, start_s, end_s, text })),
       silent_stretches: [],
       voice_available: true,
       current: true,

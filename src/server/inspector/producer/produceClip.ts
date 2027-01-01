@@ -17,6 +17,7 @@ import {
   buildChapterCaptionsAndNarration,
   computeChapterDurationS,
   formatWebVtt,
+  narrationMetadata,
 } from './captionsAndNarration'
 import {
   ClipJobBusyError,
@@ -272,11 +273,7 @@ async function produceLocked(options: ProduceClipOptions): Promise<ProduceClipRe
         {
           clip_key: artifactKey,
           chapter_id: chapterDir.chapter_id,
-          card_key: chapterDir.card_key,
-          title: chapterDir.title,
-          media_revision: artifactKey,
-          narration_text: narration_cues.map(cue => cue.text).join(' '),
-          narration_cues,
+          ...narrationMetadata(chapterDir.card_key, chapterDir.title, artifactKey, narration_cues),
           silent_stretches,
           voice_open_point: chapterDir.narrated?.voice.length ? null : NARRATION_VOICE_OPEN_POINT,
         },

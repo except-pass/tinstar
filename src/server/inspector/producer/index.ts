@@ -9,6 +9,7 @@ export {
   buildChapterCaptionsAndNarration,
   computeChapterDurationS,
   formatWebVtt,
+  narrationMetadata,
   stripCuesInSilentStretches,
   toPlainCaptionSentence,
 } from './captionsAndNarration'

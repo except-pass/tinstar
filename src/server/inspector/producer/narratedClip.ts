@@ -130,7 +130,39 @@ export async function makeNarratedClip(params: {
   }
 }
 
+/** Fractions of the uncropped recording, with time relative to this scene. */
+export interface RecordingCallout {
+  x: number
+  y: number
+  width: number
+  height: number
+  startS: number
+  endS: number
+}
+
+function calloutFilters(piece: SegmentedRecordingPiece, width: number, height: number, duration: number) {
+  const effects: string[] = []
+  for (const mark of piece.callouts ?? []) {
+    const { x, y, width: w, height: h } = mark
+    const start = Math.max(0, mark.startS)
+    const end = Math.min(duration, mark.endS)
+    if (!(x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= 1.001 && y + h <= 1.001 && end > start)) continue
+    const box = [x * width, y * height, w * width, h * height].map(Math.round).join(':')
+    effects.push(`drawbox=${box}:0xe08a00:t=2:enable='between(t,${start},${end})'`)
+    // Start and end on the full page. Keep the complete target in view even at an edge.
+    const zoom = Math.min(3.5, 0.94 / Math.max(w, h))
+    if (width <= height || zoom <= 1 || end - start < 1) continue
+    const ramp = Math.min(0.45, (end - start) / 3)
+    const t = `clip(min(on/${FPS}-${start},${end}-on/${FPS})/${ramp},0,1)`
+    const z = `1+${zoom - 1}*(1-cos(PI*${t}))/2`
+    const axis = (size: string, center: number) => `clip(${size}*(${center}-0.5/zoom),0,${size}*(1-1/zoom))`
+    effects.push(`zoompan=z='${z}':x='${axis('iw', x + w / 2)}':y='${axis('ih', y + h / 2)}':d=1:s=${width}x${height}:fps=${FPS}`)
+  }
+  return effects.map(effect => ',' + effect).join('')
+}
+
 export interface SegmentedRecordingPiece {
+  callouts?: RecordingCallout[]
   kind: 'recording'
   path: string
   startS: number
@@ -199,7 +231,8 @@ export async function makeSegmentedClip(params: {
           `[${inputIndex}:v:0]fps=${FPS}:start_time=0,`
           + `scale=${width}:${height}:force_original_aspect_ratio=decrease,`
           + `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=0x101a23,setsar=1,format=yuv420p,`
-          + `${padEnd}trim=0:${durStr},setpts=PTS-STARTPTS[s${idx}]`,
+          + `${padEnd}trim=0:${durStr},setpts=PTS-STARTPTS`
+          + calloutFilters(seg, width, height, segDur) + `[s${idx}]`,
         )
       }
 

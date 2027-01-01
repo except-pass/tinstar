@@ -403,6 +403,7 @@ it.each([[390, 844], [960, 720]])('keeps recording geometry and voice without bu
     segments: [{
       kind: 'recording', startS: 2, endS: 7, path: 'source.webm', hasVideo: true,
       hasAudio: true, monoAudio: true, voicePath: 'voice.wav', voiceDurS: 4, label: 'Unwanted label',
+      callouts: [{ x: 0.7, y: 0.12, width: 0.25, height: 0.2, startS: 0.3, endS: 4.5 }],
     }],
   })
   const [sound, movie] = ffmpegExec.mock.calls.map(([args]) => args.join(' '))
@@ -410,5 +411,7 @@ it.each([[390, 844], [960, 720]])('keeps recording geometry and voice without bu
   expect(sound).toContain('adelay=150')
   expect(movie).toContain(`scale=${width}:${height}:force_original_aspect_ratio=decrease`)
   expect(movie).toContain(`pad=${width}:${height}:`)
+  expect(movie).toContain('drawbox=')
+  expect(movie?.includes('zoompan=')).toBe(width > height)
   expect(movie).not.toMatch(/subtitles=|drawtext=|crop=|Unwanted label/)
 })
