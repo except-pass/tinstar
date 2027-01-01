@@ -335,3 +335,13 @@ dialog.film-review[open]{display:block;overflow:hidden;background:#0c1016;--mint
 .film-progress::-moz-range-thumb{opacity:0}
 .film-hint{background:#121925;font-size:13px}
 .undo-approval{color:var(--mint);background:#19222e;padding:0 12px}
+.pending-fail .reopen-card{padding:0;color:var(--mint);text-align:left;text-decoration:underline}
+.film-rail .film-size{display:none}
+@media (orientation:landscape) and (max-height:500px){
+  .film-rail{gap:0;padding-block:env(safe-area-inset-top) env(safe-area-inset-bottom)}
+  .film-rail button{min-height:44px;padding:2px 0;gap:1px}
+  .film-rail .film-size{display:grid;font-size:13px}
+  .mobile-film.fit-width{height:auto;min-height:calc(100% - 44px);width:100%}
+  .film-info{padding:6px 12px;font-size:15px}
+  .reading .film-info p{margin-top:2px}
+}

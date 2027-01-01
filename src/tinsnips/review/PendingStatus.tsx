@@ -52,7 +52,10 @@ export function PendingStatus({
         return (
           <div className="pending-fail" key={`${entry.intent.approveOperationId}:${entry.cardId}`}>
             <div className="pending-fail-text">
-              <strong>{entry.cardTitle}</strong> <small className="card-key">{entry.cardId}</small>
+              {entry.intent.undoUntil && entry.failureKind === 'retryable'
+                ? <button className="reopen-card" type="button" onKeyDown={ignoreKeyRepeat}
+                    onClick={() => onLookAgain(entry)}>Review {entry.cardId} again</button>
+                : <><strong>{entry.cardTitle}</strong> <small className="card-key">{entry.cardId}</small></>}
               <p className="action-error">{entry.error ?? 'Could not save this decision.'}</p>
             </div>
             <button

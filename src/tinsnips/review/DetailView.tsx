@@ -108,11 +108,14 @@ export function DetailView({
   soundMuted = false,
   onSoundChange,
 }: DetailViewProps) {
-  const [phone, setPhone] = useState(() => window.matchMedia?.('(max-width: 620px)').matches ?? false)
+  const phoneQuery = '(max-width: 620px), (max-width: 960px) and (max-height: 500px) and (orientation: landscape)'
+  const [phone, setPhone] = useState(() => window.matchMedia?.(phoneQuery).matches ?? false)
+  const [fitWidth, setFitWidth] = useState(false)
+  const [ratio, setRatio] = useState(0)
   const [cc, setCC] = useState(true)
   const [duration, setDuration] = useState(0)
   useEffect(() => {
-    const query = window.matchMedia?.('(max-width: 620px)')
+    const query = window.matchMedia?.(phoneQuery)
     const resize = () => setPhone(query.matches)
     query?.addEventListener?.('change', resize)
     return () => query?.removeEventListener?.('change', resize)
@@ -441,6 +444,7 @@ export function DetailView({
       onLoadedMetadata={event => {
         setDuration(event.currentTarget.duration)
         const { videoWidth, videoHeight } = event.currentTarget
+        setRatio(videoWidth / videoHeight)
         if (preparedClip && !recording && mediaSrc && videoWidth > 0 && videoHeight > 0) {
           setVideoSize(videoHeight > videoWidth ? { src: mediaSrc, width: videoWidth, height: videoHeight } : null)
         }
@@ -502,6 +506,10 @@ export function DetailView({
     >
       {receiptMessage}
       {mobile ? <FilmRail close={onClose} captions={cc} toggleCC={track.length ? () => setCC(value => !value) : undefined}
+        fitWidth={fitWidth} toggleWidth={ratio > 1 ? () => {
+          setFitWidth(value => !value)
+          dialogRef.current?.querySelector('.body')?.scrollTo({ top: 0 })
+        } : undefined}
         muted={soundMuted} toggleSound={() => onSoundChange?.(!soundMuted)}
         accept={accept} skip={actionsEnabled && !busy ? skip : undefined} sendBack={sendBack} /> : <nav>
         {sample && <TestRecordsBand />}
@@ -514,12 +522,13 @@ export function DetailView({
       </nav>}
       {pendingBanner}
       <section className="wrap body" onScroll={event => {
-        if (mobile && event.currentTarget.scrollTop > event.currentTarget.clientHeight * 0.6) videoRef.current?.pause()
+        const video = videoRef.current
+        if (mobile && video && event.currentTarget.scrollTop > video.offsetHeight * 0.7) video.pause()
       }} onClickCapture={event => {
         if (!(event.target as Element).closest('.feedback') && (event.target as Element).closest('button, summary, video')) onOpenEvidence?.()
       }}>
         {mobile && <>
-          <MobileFilm title={card.preparedTitle || card.title} identity={topLine} outcome={actionsNotice || outcome}
+          <MobileFilm widthRatio={fitWidth && ratio > 1 ? ratio : undefined} title={card.preparedTitle || card.title} identity={topLine} outcome={actionsNotice || outcome}
             paused={paused} time={timeS} duration={duration} caption={cc ? currentCaption : null}
             toggle={() => {
               const video = videoRef.current

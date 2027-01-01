@@ -4,6 +4,7 @@ import { ignoreKeyRepeat } from './tapGuard'
 
 interface FilmProps {
   children: ReactNode
+  widthRatio?: number
   title: string
   identity: string
   outcome: ReactNode
@@ -43,7 +44,7 @@ export function MobileFilm(props: FilmProps) {
   }
 
   return <>
-    <div className="mobile-film"
+    <div className={props.widthRatio ? "mobile-film fit-width" : "mobile-film"} style={props.widthRatio ? { aspectRatio: props.widthRatio } : undefined}
       onPointerDown={event => {
         if (drag.current || !event.isPrimary || event.button !== 0 ||
           (event.target as Element).closest('button,input,a') || window.getSelection()?.isCollapsed === false) return cancel()
@@ -81,17 +82,19 @@ export function MobileFilm(props: FilmProps) {
     </div>
     <button type="button" className="film-more" onClick={event => {
       const body = event.currentTarget.parentElement!
-      body.scrollTo({ top: body.clientHeight, behavior: 'smooth' })
+      body.scrollTo({ top: event.currentTarget.offsetTop + event.currentTarget.offsetHeight, behavior: 'smooth' })
     }}>Full write-up <ProtoIcon id="down" /></button>
   </>
 }
 
-export function FilmRail({ close, captions, toggleCC, muted, toggleSound, accept, sendBack, skip }: {
+export function FilmRail({ close, captions, toggleCC, muted, toggleSound, fitWidth, toggleWidth, accept, sendBack, skip }: {
   close: () => void
   captions: boolean
   toggleCC?: () => void
   muted: boolean
   toggleSound: () => void
+  fitWidth: boolean
+  toggleWidth?: () => void
   accept?: () => void
   sendBack?: () => void
   skip?: () => void
@@ -103,6 +106,8 @@ export function FilmRail({ close, captions, toggleCC, muted, toggleSound, accept
     <button type="button" onKeyDown={ignoreKeyRepeat} aria-label={muted ? 'Unmute' : 'Mute'} onClick={toggleSound}>
       <Icon id={muted ? 'muted' : 'sound'} />
     </button>
+    {toggleWidth && <button className="film-size" type="button" onClick={toggleWidth}
+      aria-label={fitWidth ? 'Fit whole video' : 'Fit video to width'}>{fitWidth ? 'Fit' : 'Width'}</button>}
     <div />
     <button type="button" onKeyDown={ignoreKeyRepeat} disabled={!sendBack} onClick={sendBack}><Icon id="sendBack" size={22} />Send Back</button>
     <button type="button" onKeyDown={ignoreKeyRepeat} disabled={!skip} onClick={skip}><Icon id="skip" size={22} />Skip</button>
