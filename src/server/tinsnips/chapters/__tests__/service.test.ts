@@ -15,6 +15,7 @@ import { demoComment, demoContext, demoMedia, demoPacket, demoVerdict } from './
 let dir: string
 let renders: string[]
 let failRender: boolean
+let videoArgs: string
 
 /** Answers header reads like ffmpeg and writes a small file for every other job. */
 const ffmpegExec: FfmpegExecutor = async args => {
@@ -26,6 +27,7 @@ const ffmpegExec: FfmpegExecutor = async args => {
   }
   if (output.endsWith('.mp4')) {
     if (failRender) return { exitCode: 1, stderr: 'broken' }
+    videoArgs = args.join(' ')
     renders.push(output)
   }
   writeFileSync(output, '0123456789')
@@ -70,6 +72,8 @@ describe('chapter service', () => {
     const [silent] = chapter!.silent_stretches
     expect(silent!.start_s).toBe(chapter!.original_offset_s)
     expect(silent!.end_s - silent!.start_s).toBeCloseTo(chapter!.original_end_s! - chapter!.original_start_s!, 2)
+    expect(videoArgs).toContain('scale=1920:1080')
+    expect(videoArgs).not.toMatch(/subtitles=|drawtext=|crop=|,pad=/)
     expect(chapter!.narration_cues).toHaveLength(4)
     expect(chapter).toMatchObject({ clean_media: true, media_revision: chapter!.media_id,
       narration_text: chapter!.narration_cues.map(cue => cue.text).join(' ') })

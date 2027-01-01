@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { clipFrame, makeSegmentedClip } from '../narratedClip'
 import { findNarrationSilentOverlaps } from '../../../../tinsnips/presentation'
 import {
   FileClipRegistry,
@@ -108,6 +109,14 @@ describe('Inspector TinSnips producer (step b)', () => {
     const cuesPath = first.record.chapters[0]!.narration_cues_path!
     expect(existsSync(vttPath)).toBe(true)
     expect(existsSync(cuesPath)).toBe(true)
+    const cues = JSON.parse(readFileSync(cuesPath, 'utf8'))
+    expect(cues).toMatchObject({
+      card_key: directions.card_key,
+      title: directions.chapters[0]!.title,
+      media_revision: first.record.chapters[0]!.artifact_key,
+      narration_cues: first.record.chapters[0]!.chapter.blocks[0]!.narration_cues,
+    })
+    expect(cues.narration_text).toBe(cues.narration_cues.map((cue: { text: string }) => cue.text).join(' '))
     const vttText = readFileSync(vttPath, 'utf8')
     expect(vttText).toContain('WEBVTT')
     expect(vttText).toContain('Keep speech going while switching charts and answer about the latest chart.')
@@ -380,4 +389,26 @@ describe('Chapter production boundaries', () => {
       expect(script.timed_captions).toContainEqual({ start_s, end_s, text })
     }
   })
+})
+
+it.each([[390, 844], [960, 720]])('keeps recording geometry and voice without burning labels at %i × %i', async (width, height) => {
+  const frame = clipFrame(width, height)
+  expect(frame).toEqual({ width, height })
+  const ffmpegExec = vi.fn<FfmpegExecutor>(async args => {
+    writeFileSync(args.at(-1)!, 'placeholder')
+    return { exitCode: 0, stderr: '' }
+  })
+  await makeSegmentedClip({
+    frame, outputPath: join(makeTempDir(), 'evidence.mp4'), ffmpegExec,
+    segments: [{
+      kind: 'recording', startS: 2, endS: 7, path: 'source.webm', hasVideo: true,
+      hasAudio: true, monoAudio: true, voicePath: 'voice.wav', voiceDurS: 4, label: 'Unwanted label',
+    }],
+  })
+  const [sound, movie] = ffmpegExec.mock.calls.map(([args]) => args.join(' '))
+  expect(sound).toContain('voice.wav')
+  expect(sound).toContain('adelay=150')
+  expect(movie).toContain(`scale=${width}:${height}:force_original_aspect_ratio=decrease`)
+  expect(movie).toContain(`pad=${width}:${height}:`)
+  expect(movie).not.toMatch(/subtitles=|drawtext=|crop=|Unwanted label/)
 })
