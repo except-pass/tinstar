@@ -5,6 +5,7 @@ import type { IncomingMessage } from 'node:http'
 import { join } from 'node:path'
 import Busboy from 'busboy'
 import type { ErrorCode } from '../../domain/api'
+import { discardBody } from '../api/readBody'
 import { tinsnipsUploadSchema, type TinsnipsPlaceRequest, type TinsnipsUpload } from '../../shared/tinsnipsApi'
 import { createMemoryLimitedFfmpegExecutor, writeFileAtomic } from '../inspector/producer/ffmpegRunner'
 import { log } from '../logger'
@@ -53,10 +54,8 @@ export function readUpload(req: IncomingMessage): Promise<{ ok: true; data: Snip
       if (settled) return
       settled = true
       clearTimeout(timer)
-      // Let the rest of the request drain, so that the sender can read the refusal.
       req.unpipe()
-      req.resume()
-      resolve(answer)
+      void discardBody(req).then(() => resolve(answer))
     }
     const timer = setTimeout(() => finish(refused('BAD_REQUEST', 'The upload took longer than 60 seconds.', 408)), UPLOAD_TIMEOUT_MS)
     const form = 'Send one multipart form with the files clip, captions and snip.'

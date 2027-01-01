@@ -16,7 +16,7 @@ import { ok, fail } from '../api/envelope'
 import { LIVE_ACTIONS_OFF_MESSAGE, tinsnipsStepSchema, tinsnipsClipUsageAnswerSchema, tinsnipsFollowUpListSchema, tinsnipsPlaceAnswerSchema, tinsnipsPlaceRequestSchema, tinsnipsQueueQuerySchema, type TinsnipsHold, type TinsnipsMediaDescriptor, type TinsnipsPlaceRequest, type TinsnipsQueueAnswer } from '../../shared/tinsnipsApi'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../shared/reviewPacket'
 import { authorizeTinsnipsOwner, hasUiHandshake, originAllowed, tinsnipsHeaders } from './identity'
-import { authorizeMcpBearer, installToken } from '../reconciliation/mcp'
+import { installToken, mcpBearerRefusal } from '../reconciliation/mcp'
 import { log } from '../logger'
 import { faultLine, TinsnipsNotFoundError, TinsnipsReadError } from './errors'
 import { cardHasReadyClip, cardHold, clipResult, readComplete, playbackMedia, resolveCardTarget } from './queue'
@@ -32,7 +32,7 @@ import { IntakeWorker, type IntakeWorkerOptions } from './intake'
 import { WriteGate, type Whois } from './writeGate'
 import { join } from 'node:path'
 import { getConfigRoot } from '../configRoot'
-import { readBody } from '../api/readBody'
+import { discardBody, readBody } from '../api/readBody'
 import type { Reviewer } from './review'
 import { Actions, AuthRefused, Conflict, Refused } from './actions'
 import { mediaResponseHeaders } from './mediaHeaders'
@@ -299,7 +299,11 @@ export class TinsnipsApi {
     if (url.pathname === `${BASE}/place` || url.pathname === `${BASE}/upload` || url.pathname === `${BASE}/corpus` || object) {
       if (req.method !== 'POST') return fail(res, 'BAD_REQUEST', 'Use POST', { headers, status: 405 })
       const token = (() => { try { return installToken(this.root ?? getConfigRoot()) } catch { return null } })()
-      if (!authorizeMcpBearer(req, res, token, headers)) return true
+      const refusal = mcpBearerRefusal(req, token)
+      if (refusal) {
+        await discardBody(req)
+        return fail(res, refusal.code, refusal.message, { headers, status: refusal.status })
+      }
       if (url.pathname === `${BASE}/place`) return await this.handlePlace(req, res, headers)
       if (url.pathname === `${BASE}/upload`) {
         const files = await readUpload(req)
