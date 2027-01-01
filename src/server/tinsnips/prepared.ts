@@ -11,6 +11,8 @@ const preparedClipSchema = z.object({
   video: z.string().trim().min(1),
   captions: z.string().trim().min(1),
   voice_available: z.boolean().optional(),
+  clean_media: z.boolean().optional(),
+  media_revision: z.string().min(1).optional(),
   poster: z.string().trim().min(1).optional(),
   title: z.string().optional(),
 }).passthrough()
@@ -20,6 +22,8 @@ export interface PreparedClip {
   video: string
   captions: string
   voice_available?: boolean
+  clean_media?: boolean
+  media_revision?: string
   poster?: string
   title?: string
   videoPath: string
@@ -63,7 +67,6 @@ export function preparedClip(
     const captionsPath = join(folder, parsed.captions)
     const posterPath = posterName ? join(folder, posterName) : null
     if (!statSync(videoPath, { throwIfNoEntry: false })?.isFile()) return null
-    if (!statSync(captionsPath, { throwIfNoEntry: false })?.isFile()) return null
     if (posterPath && !statSync(posterPath, { throwIfNoEntry: false })?.isFile()) {
       return { ...parsed, poster: undefined, title, videoPath, captionsPath, posterPath: null }
     }
@@ -98,12 +101,18 @@ export function captionsFromVtt(text: string): TinsnipsChapter['captions'] {
 }
 
 export function preparedChapter(cardKey: string, clip: PreparedClip): TinsnipsChapter {
-  const captions = captionsFromVtt(readFileSync(clip.captionsPath, 'utf8'))
+  let captions: TinsnipsChapter['captions'] = []
+  try { captions = captionsFromVtt(readFileSync(clip.captionsPath, 'utf8')) }
+  catch { /* A missing sidecar must not take down the recording or the write-up. */ }
+  const revision = clip.media_revision ?? clip.result_at
   const duration = captions.reduce((end, item) => Math.max(end, item.end_s), 1)
   return {
     chapter_id: 'prepared',
     card_key: cardKey,
-    title: 'Clip',
+    title: clip.title ?? 'Clip',
+    clean_media: clip.clean_media,
+    media_revision: revision,
+    narration_text: captions.map(cue => cue.text).join(' '),
     start_s: 0,
     end_s: duration,
     duration_s: duration,
@@ -112,13 +121,14 @@ export function preparedChapter(cardKey: string, clip: PreparedClip): TinsnipsCh
     proposed_action: null,
     request: 'Watch the clip.',
     decisive_moment: 'Prepared clip',
-    media_url: `/api/tinsnips/media/${encodeURIComponent(cardKey)}/prepared`,
+    media_url: `/api/tinsnips/media/${encodeURIComponent(cardKey)}/prepared`
+      + (clip.clean_media ? `?revision=${encodeURIComponent(revision)}` : ''),
     original_url: null,
     original_start_s: null,
     media_id: 'prepared',
     poster_url: clip.posterPath ? preparedPosterUrl(cardKey) : null,
     captions,
-    narration_cues: [],
+    narration_cues: clip.clean_media ? captions.map((cue, index) => ({ ...cue, cue_id: `cue-${index + 1}` })) : [],
     silent_stretches: [],
     voice_available: clip.voice_available === true,
     current: true,

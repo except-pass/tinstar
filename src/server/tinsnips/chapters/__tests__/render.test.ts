@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { probeRecording, resolveFfmpegBinary } from '../../../inspector/producer'
-import { labelStrip } from '../../../inspector/producer/narratedClip'
 import { ChapterService } from '../service'
 import { wavSeconds, type Speak } from '../voice'
 import { demoContext, demoMedia, demoPacket } from './demo'
@@ -49,14 +48,13 @@ describe('real clips from generated media', () => {
     expect(chapter).toMatchObject({ current: true, fallback_text: null })
     const clip = made.clipPath('DEMO-1', chapter!.media_id!)!
     const probe = await probeRecording(clip, { lockFilePath: join(dir, 'job.lock') })
-    expect(probe).toMatchObject({ width: 320, height: 180 + labelStrip(320), has_audio: true })
+    expect(probe).toMatchObject({ width: 320, height: 180, has_audio: true })
     expect(Math.abs(probe.duration_s - chapter!.duration_s)).toBeLessThan(0.1)
 
     const { start_s, end_s } = chapter!.silent_stretches[0]!
-    // The label stands above the picture, so its corner is still the original.
-    const strip = labelStrip(320)
+    // The top corner of the recording is the top corner of the rendered clip.
     const alike = (at: number, original: number) => Number(/All:([\d.]+)/.exec(ffmpeg('-ss', String(at), '-i', clip,
-      '-ss', String(original), '-i', join(dir, 'lamp.mp4'), '-filter_complex', `[0:v]crop=96:24:0:${strip}[a];[1:v]fps=30,crop=96:24:0:0[b];[a][b]ssim`, '-frames:v', '1', '-f', 'null', '-'))![1])
+      '-ss', String(original), '-i', join(dir, 'lamp.mp4'), '-filter_complex', `[0:v]crop=96:24:0:0[a];[1:v]fps=30,crop=96:24:0:0[b];[a][b]ssim`, '-frames:v', '1', '-f', 'null', '-'))![1])
     expect(alike(0.5, chapter!.original_start_s!)).toBeGreaterThan(0.9)
 
     const voiceBand = 'highpass=f=2000,highpass=f=2000'
@@ -76,6 +74,6 @@ describe('real clips from generated media', () => {
     const made = service()
     const [chapter] = (await made.make({ packet: demoPacket({ card_key: 'DEMO-2' }), media: [demoMedia('1', 'step.png', { card_key: 'DEMO-2' })] }, fetchMedia)).chapters
     expect(chapter).toMatchObject({ current: true, fallback_text: null })
-    expect(await probeRecording(made.clipPath('DEMO-2', chapter!.media_id!)!, { lockFilePath: join(dir, 'job.lock') })).toMatchObject({ width: 720, height: 1280 + labelStrip(720) })
+    expect(await probeRecording(made.clipPath('DEMO-2', chapter!.media_id!)!, { lockFilePath: join(dir, 'job.lock') })).toMatchObject({ width: 720, height: 1280 })
   }, 60_000)
 })

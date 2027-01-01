@@ -5,12 +5,11 @@ import {
   MAX_OUTPUT_CLIP_DURATION_S,
   createMemoryLimitedFfmpegExecutor,
   runAtomicFfmpegOutputJob,
-  writeFileAtomic,
   type ClipJobRunOptions,
 } from './ffmpegRunner'
 import type { NarratedClipSpec } from './types'
 
-const LONG_SIDE = 1280
+const LONG_SIDE = 1920
 const FPS = 30
 
 export interface RecordingProbe {
@@ -21,7 +20,7 @@ export interface RecordingProbe {
   mono: boolean
 }
 
-/** Largest even frame inside 1280 pixels on the long side, never enlarged. */
+/** Largest even frame inside 1920 pixels on the long side, never enlarged. */
 export function clipFrame(width: number, height: number): { width: number; height: number } {
   const scale = Math.min(1, LONG_SIDE / Math.max(width, height))
   const even = (value: number) => Math.max(2, Math.round((value * scale) / 2) * 2)
@@ -59,37 +58,6 @@ export async function probeRecording(path: string, options: ClipJobRunOptions & 
   const width = video ? Number(video[turned ? 2 : 1]) : null
   const height = video ? Number(video[turned ? 1 : 2]) : null
   return { duration_s: duration, width, height, has_audio, mono }
-}
-
-function assTime(value: number): string {
-  const cs = Math.round(Math.max(0, value) * 100)
-  const two = (part: number) => String(part).padStart(2, '0')
-  return `${Math.floor(cs / 360000)}:${two(Math.floor(cs / 6000) % 60)}:${two(Math.floor(cs / 100) % 60)}.${two(cs % 100)}`
-}
-
-/** Height of the strip above the picture. The labels stand there, so they never cover the evidence. */
-export const labelStrip = (width: number) => Math.ceil(width * 0.045) * 2
-
-/** State labels, sized in mint so they stay readable when the clip is 390 pixels wide. */
-export function labelsAsAss(spec: Pick<NarratedClipSpec, 'labels' | 'frame'>): string {
-  const { width } = spec.frame
-  const height = spec.frame.height + labelStrip(width)
-  const size = Math.round(width * 0.044)
-  const edge = Math.round(width * 0.025)
-  return [
-    '[Script Info]', 'ScriptType: v4.00+', `PlayResX: ${width}`, `PlayResY: ${height}`, 'WrapStyle: 0', '',
-    '[V4+ Styles]',
-    'Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV',
-    `Style: State,DejaVu Sans,${size},&H00A8D936,&H00231A10,&H00231A10,1,3,${Math.round(size * 0.25)},0,7,${edge},${edge},${Math.round(edge / 2)}`, '',
-    '[Events]', 'Format: Layer, Start, End, Style, Text',
-    ...spec.labels.map(label => `Dialogue: 0,${assTime(label.start_s)},${assTime(label.end_s)},State,${label.text.replace(/[{}\\\r\n]/g, ' ')}`),
-    '',
-  ].join('\n')
-}
-
-/** Escapes a path once for the filter option and once for the filter graph. */
-function filterPath(path: string): string {
-  return path.replace(/[\\':]/g, '\\$&').replace(/[\\'[\],;]/g, '\\$&')
 }
 
 /**
@@ -133,7 +101,6 @@ export async function makeNarratedClip(params: {
     graph.push(`${stills.map((_, index) => `[s${index}]`).join('')}concat=n=${stills.length}:v=1:a=0[pic]`)
   }
 
-  const labels = `${params.outputPath}.ass`
   const sound = `${params.outputPath}.wav`
   mkdirSync(dirname(params.outputPath), { recursive: true })
   try {
@@ -145,8 +112,7 @@ export async function makeNarratedClip(params: {
       options: params,
       buildArgs: tempPath => ['-hide_banner', '-nostats', ...soundArgs(spec, source, playS, totalS), '-y', tempPath],
     })
-    writeFileAtomic(labels, labelsAsAss(spec))
-    graph.push(`[pic]pad=${width}:${height + labelStrip(width)}:0:${labelStrip(width)}:color=0x101a23,subtitles=filename=${filterPath(labels)},format=yuv420p[vid]`)
+    graph.push('[pic]format=yuv420p[vid]')
     await runAtomicFfmpegOutputJob({
       outputPath: params.outputPath,
       failureLabel: 'Narrated clip',
@@ -155,12 +121,11 @@ export async function makeNarratedClip(params: {
         '-hide_banner', '-nostats', '-threads', String(MAX_CLIP_THREADS), '-filter_complex_threads', String(MAX_CLIP_THREADS),
         ...inputs, '-i', sound,
         '-filter_complex', graph.join(';'), '-map', '[vid]', '-map', `${source ? 1 : stills.length}:a:0`, '-t', total,
-        '-threads', String(MAX_CLIP_THREADS), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24',
+        '-threads', String(MAX_CLIP_THREADS), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18',
         '-c:a', 'aac', '-b:a', '160k', '-map_metadata', '-1', '-movflags', '+faststart', '-y', tempPath,
       ],
     })
   } finally {
-    rmSync(labels, { force: true })
     rmSync(sound, { force: true })
   }
 }
@@ -210,7 +175,6 @@ export async function makeSegmentedClip(params: {
   let audioInputCount = 0
   const audioGraph: string[] = []
   const audioMixLabels: string[] = ['[base]']
-  const labels: Array<{ start_s: number; end_s: number; text: string }> = []
   const { width, height } = frame
   let at = 0
 
@@ -229,9 +193,8 @@ export async function makeSegmentedClip(params: {
       if (!seg.hasVideo) {
         videoGraph.push(`color=c=0x101a23:s=${width}x${height}:r=${FPS}:d=${durStr},setsar=1,format=yuv420p[s${idx}]`)
       } else {
-        const padEnd = extraHold > 0
-          ? `tpad=stop_mode=clone:stop_duration=${(extraHold + 0.25).toFixed(3)},`
-          : ''
+        // Cover fractional frame boundaries so later scenes stay on the voice timeline.
+        const padEnd = `tpad=stop_mode=clone:stop_duration=${(extraHold + 0.25).toFixed(3)},`
         videoGraph.push(
           `[${inputIndex}:v:0]fps=${FPS}:start_time=0,`
           + `scale=${width}:${height}:force_original_aspect_ratio=decrease,`
@@ -254,7 +217,6 @@ export async function makeSegmentedClip(params: {
         audioGraph.push(`[${vIdx}:a:0]aresample=48000,${plain},${fullLevel},adelay=${delayMs}:all=1[vo${idx}]`)
         audioMixLabels.push(`[vo${idx}]`)
       }
-      if (seg.label) labels.push({ start_s: segStart, end_s: Number((segStart + segDur).toFixed(3)), text: seg.label })
       at = Number((segStart + segDur).toFixed(3))
     } else {
       const segDur = Number(Math.max(1.0, seg.durationS).toFixed(3))
@@ -272,7 +234,6 @@ export async function makeSegmentedClip(params: {
         audioGraph.push(`[${vIdx}:a:0]aresample=48000,${plain},${fullLevel},adelay=${delayMs}:all=1[vo${idx}]`)
         audioMixLabels.push(`[vo${idx}]`)
       }
-      if (seg.label) labels.push({ start_s: segStart, end_s: Number((segStart + segDur).toFixed(3)), text: seg.label })
       at = Number((segStart + segDur).toFixed(3))
     }
   })
@@ -281,7 +242,6 @@ export async function makeSegmentedClip(params: {
     throw new Error(`Clip duration ${at.toFixed(2)}s must be above 0 and at most ${MAX_OUTPUT_CLIP_DURATION_S}s.`)
   }
   const total = at.toFixed(3)
-  const labelsPath = `${params.outputPath}.ass`
   const soundPath = `${params.outputPath}.wav`
   mkdirSync(dirname(params.outputPath), { recursive: true })
   try {
@@ -298,10 +258,8 @@ export async function makeSegmentedClip(params: {
       options: params,
       buildArgs: tempPath => ['-hide_banner', '-nostats', ...audioInputs, '-filter_complex', fullAudioGraph, '-map', '[snd]', '-t', total, '-c:a', 'pcm_s16le', '-y', tempPath],
     })
-    writeFileAtomic(labelsPath, labelsAsAss({ labels, frame }))
-    const concatPart = `${segments.map((_, idx) => `[s${idx}]`).join('')}concat=n=${segments.length}:v=1:a=0[pic]`
-    const padBurn = `[pic]pad=${width}:${height + labelStrip(width)}:0:${labelStrip(width)}:color=0x101a23,subtitles=filename=${filterPath(labelsPath)},format=yuv420p[vid]`
-    const fullVideoGraph = [...videoGraph, concatPart, padBurn].join(';')
+    const concatPart = `${segments.map((_, idx) => `[s${idx}]`).join('')}concat=n=${segments.length}:v=1:a=0[vid]`
+    const fullVideoGraph = [...videoGraph, concatPart].join(';')
     await runAtomicFfmpegOutputJob({
       outputPath: params.outputPath,
       failureLabel: 'Narrated clip',
@@ -310,13 +268,12 @@ export async function makeSegmentedClip(params: {
         '-hide_banner', '-nostats', '-threads', String(MAX_CLIP_THREADS), '-filter_complex_threads', String(MAX_CLIP_THREADS),
         ...inputs, '-i', soundPath,
         '-filter_complex', fullVideoGraph, '-map', '[vid]', '-map', `${segments.length}:a:0`, '-t', total,
-        '-threads', String(MAX_CLIP_THREADS), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24',
+        '-threads', String(MAX_CLIP_THREADS), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18',
         '-c:a', 'aac', '-b:a', '160k', '-map_metadata', '-1', '-movflags', '+faststart', '-y', tempPath,
       ],
     })
     return { durationS: at }
   } finally {
-    rmSync(labelsPath, { force: true })
     rmSync(soundPath, { force: true })
   }
 }

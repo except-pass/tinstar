@@ -459,7 +459,7 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
     resultVersion: answer.result_version,
     commentMarks: answer.comment_marks ?? packet.comment_marks,
     liveActionsNotice: answer.live_actions_notice,
-    revision: JSON.stringify([packet.review_cycle_id, packet.packet_version, answer.text_version, answer.result_version, answer.verdict?.logged_at, answer.verdict_currency, answer.verdict_stale_reason]),
+    revision: JSON.stringify([packet.review_cycle_id, packet.packet_version, answer.text_version, answer.result_version, answer.verdict?.logged_at, answer.verdict_currency, answer.verdict_stale_reason, chapters.map(item => item.media_revision)]),
     verdictAt: answer.verdict?.logged_at ?? null,
     ownerQuestion: answer.decision?.question ?? null,
     approvalText: answer.approval_text,

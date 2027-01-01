@@ -39,6 +39,8 @@ export interface ClipCacheKeyInput {
 export function computeClipCacheKey(input: ClipCacheKeyInput): string {
   const payload = JSON.stringify(
     canonicalize({
+      // Old recordings include a burned-in header and must not inherit a clean caption track.
+      rendering: 'clean-recording',
       card_key: input.card_key.trim(),
       review_cycle_id: input.review_cycle_id.trim(),
       build_revision: input.build_revision.trim(),

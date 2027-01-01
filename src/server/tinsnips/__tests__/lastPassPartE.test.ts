@@ -156,7 +156,6 @@ describe('Last pass Part E schemas and quote minting (E1-E2)', () => {
     const dir = makeRoot()
     const slidePng = join(dir, 'slide.png')
     await renderQuoteSlidePng(midSecondRowSpan, 'run.txt', slidePng, {
-      headline: 'The counter finished cleanly.',
       wholeLines: verified.kept[0]!.quoteLines,
       mintIndices: verified.kept[0]!.quoteMintIndices,
     })

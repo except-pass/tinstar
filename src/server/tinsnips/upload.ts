@@ -22,7 +22,6 @@ const SNIP_TEXT_MAX_BYTES = 64 * 1024
 const UPLOAD_TIMEOUT_MS = 60_000
 /** Writers aim for 15 to 30 seconds. The spare time covers the pause after the last word. */
 export const SNIP_CLIP_SECONDS = { min: 15, max: 32 }
-const SNIP_SHAPE = 4 / 5
 /** Jira stamps the card a moment after it stamps the attachment. */
 const ATTACH_SLACK_MS = 10_000
 /** Reading attachments costs one Jira request a card. */
@@ -123,11 +122,8 @@ async function checkClip(path: string, captionsEnd: number, lockFilePath: string
   if (read.exitCode !== 0 || !video || !length || !/Input #0, mov,mp4/.test(read.stderr)) {
     return refused('BAD_REQUEST', 'The clip is not a complete MP4 video.')
   }
-  const [, codec, width, height] = video
+  const [, codec] = video
   if (codec !== 'h264') return refused('BAD_REQUEST', `The clip uses ${codec}. Use H.264, which every phone plays.`)
-  if (Math.abs(Number(width) / Number(height) / SNIP_SHAPE - 1) > 0.01) {
-    return refused('BAD_REQUEST', `The clip is ${width}x${height}. Use a 4:5 picture, such as 1080x1350.`)
-  }
   const seconds = Number(length[1]) * 3600 + Number(length[2]) * 60 + Number(length[3])
   if (seconds < SNIP_CLIP_SECONDS.min || seconds > SNIP_CLIP_SECONDS.max) {
     return refused('BAD_REQUEST', `The clip is ${seconds.toFixed(1)} seconds long. Use ${SNIP_CLIP_SECONDS.min} to ${SNIP_CLIP_SECONDS.max}.`)
@@ -202,6 +198,7 @@ export class SnipUploads {
         link: loggedAt => {
           writeFileAtomic(join(folder, `${snip.card}.json`), JSON.stringify({
             result_at: loggedAt, video, captions, voice_available: clip.voice, title: snip.title,
+            clean_media: snip.clean_media, media_revision: id,
           }), 0o600)
           linked = true
         },

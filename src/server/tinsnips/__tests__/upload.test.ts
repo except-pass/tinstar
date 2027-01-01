@@ -167,15 +167,21 @@ describe('POST /api/tinsnips/upload', () => {
     }
   })
 
-  it('refuses the wrong shape, length and codec and a cut-off file', () => withEnv(async env => {
+  it('accepts a clean landscape upload with a separate caption file', () => withEnv(async env => {
+    const answer = await send(env, { clip: make('wide.mp4', '200x160', 16),
+      captions: 'WEBVTT\n\n00:00.000 --> 00:02.000\nHi\n', snip: { ...text, clean_media: true } })
+    expect(answer.status).toBe(200)
+  }, [makeInventedPacket()]), 30_000)
+
+  it('refuses the wrong length and codec and a cut-off file', () => withEnv(async env => {
     const reasons: string[] = []
     for (const bad of [
-      make('wide.mp4', '200x160', 16), make('short.mp4', '160x200', 5), make('long.mp4', '160x200', 40),
+      make('short.mp4', '160x200', 5), make('long.mp4', '160x200', 40),
       make('old.mp4', '160x200', 16, ['-c:v', 'mpeg4']),
       make('fast.mp4', '160x200', 16, ['-c:v', 'libx264', '-movflags', '+faststart']).subarray(0, -20_000),
     ]) reasons.push((await send(env, { clip: bad, captions: 'WEBVTT\n\n00:00.000 --> 00:02.000\nHi\n' })).json.error?.message ?? 'accepted')
     expect(reasons).toEqual([
-      expect.stringMatching(/200x160\. Use a 4:5/), expect.stringMatching(/5\.0 seconds long/), expect.stringMatching(/40\.0 seconds long/),
+      expect.stringMatching(/5\.0 seconds long/), expect.stringMatching(/40\.0 seconds long/),
       expect.stringMatching(/uses mpeg4/), expect.stringMatching(/not a complete MP4/),
     ])
     expect(stored(env)).toEqual([])

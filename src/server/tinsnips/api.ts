@@ -516,7 +516,9 @@ export class TinsnipsApi {
           if (!listed?.target_id) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
           const saved = this.actions.scopes.live.store.latestVerdict(cardKey, String(listed.target_id), true)
           const clip = preparedClip(cardKey, saved?.logged_at, this.root ?? getConfigRoot())
-          if (!clip) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
+          const revision = url.searchParams.get('revision')
+          if (!clip || (revision && revision !== (clip.media_revision ?? clip.result_at)))
+            return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
           if (mediaId === 'prepared-poster' && !clip.posterPath) return fail(res, 'NOT_FOUND', 'Media is not available', { headers })
           const range = typeof req.headers.range === 'string' ? req.headers.range : undefined
           const opened = mediaId === 'prepared'

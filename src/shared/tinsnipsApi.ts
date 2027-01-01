@@ -317,6 +317,8 @@ export const tinsnipsChapterSchema = z.object({
   captions: z.array(tinSnipCaptionSchema),
   narration_cues: z.array(tinsnipsNarrationCueSchema),
   clean_media: z.boolean().optional(),
+  media_revision: shortLabel.optional(),
+  narration_text: z.string().optional(),
   silent_stretches: z.array(tinsnipsSilentStretchSchema),
   voice_available: z.boolean(),
   current: z.boolean(),
@@ -746,6 +748,8 @@ const countWords = (text: string) => text.split(/\s+/).filter(Boolean).length
 
 /** The text file of one finished Snip. The clip and the captions travel beside it. */
 export const tinsnipsUploadSchema = z.object({
+  /** Only opt in when the original has no baked or embedded captions. */
+  clean_media: z.boolean().optional(),
   card: z.string().regex(/^[A-Z][A-Z0-9_]*-[1-9]\d*$/, 'Use a Jira key such as TSW-1.'),
   title: z.string().trim().min(1).max(80),
   question: z.literal('Accept this?'),

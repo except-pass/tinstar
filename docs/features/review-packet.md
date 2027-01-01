@@ -270,7 +270,7 @@ curl -H "Authorization: Bearer $(cat "$TINSTAR_CONFIG_HOME/mcp-token")" \
   http://127.0.0.1:5281/api/tinsnips/upload
 ```
 
-- **clip**: a complete H.264 MP4 of 15 to 32 seconds in 4:5, up to 10 MB.
+- **clip**: a complete H.264 MP4 of 15 to 32 seconds at the original aspect ratio, up to 10 MB. Keep titles and narration out of the picture. Set `clean_media` to `true` in the Snip JSON to enable the separate WebVTT track. Leave the field out for clips that already show captions.
 - **captions**: WebVTT that ends with the clip.
 - **snip**: the text, as in the [upload schema](../../src/shared/tinsnipsApi.ts).
 

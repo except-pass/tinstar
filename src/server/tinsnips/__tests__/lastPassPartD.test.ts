@@ -5,7 +5,6 @@ import { join } from 'node:path'
 import ffmpegStatic from 'ffmpeg-static'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ReviewPacket, ReviewerVerdictRef } from '../../../shared/reviewPacket'
-import { labelsAsAss } from '../../inspector/producer/narratedClip'
 import {
   extractWholeQuoteLines,
   renderQuoteSlidePng,
@@ -147,13 +146,10 @@ describe('Last pass Part D clip generation repairs (D1-D4)', () => {
       stateLabelForScene(1, 2, 'none', false),
     ]).toEqual(['What changed', 'Verified result'])
 
-    const ass = labelsAsAss({ frame: { width: 1280, height: 720 }, labels: [{ start_s: 0, end_s: 2, text: 'Before' }] })
-    expect(ass).toContain('&H00A8D936')
 
     const dir = makeRoot()
     const slidePng = join(dir, 'quote-slide.png')
     await renderQuoteSlidePng(proofText, 'sample-counter.txt', slidePng, {
-      headline: 'The updated counter skipped both repeats and finished with three.',
       wholeLines: ['Before: 5 events counted. Correct is 3.', 'Total: 3 events counted. PASS'],
       mintIndices: new Set([1]),
     })

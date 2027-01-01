@@ -1,5 +1,5 @@
 import { recorded, sources, step } from '../capture'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, createWriteStream, mkdirSync, openSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -644,26 +644,19 @@ export async function renderWalkthroughDiagramPng(
   }
 }
 
-/** Renders a dark card PNG slide readable on a 390px phone: >=60px headline, >=52px whole-line proof rows (repeated/decisive in mint), and small filename at bottom. */
+/** Keep the quoted proof and its source. The accompanying narration lives in the cues. */
 export async function renderQuoteSlidePng(
   quote: string,
   sourceLabel: string,
   outputPath: string,
   options: ClipJobRunOptions & {
     sourceKind?: 'proof' | 'card'
-    headline?: string
     wholeLines?: string[]
     mintIndices?: ReadonlySet<number>
   } = {},
 ): Promise<void> {
   const width = 1280
   const height = 720
-  const headlineText = (options.headline ?? quote).trim()
-  const headlineLines = wrapLines(headlineText, 28, 5)
-  const headlineFont = headlineLines.length >= 4 ? 60 : 64
-  const headlineStep = headlineFont + 6
-  const topY = headlineLines.length >= 4 ? 24 : 32
-
   const extracted = options.wholeLines?.length
     ? { lines: options.wholeLines.slice(0, 4), mintIndices: options.mintIndices ?? new Set<number>() }
     : extractWholeQuoteLines(quote, quote)
@@ -671,7 +664,7 @@ export async function renderQuoteSlidePng(
   const rowStep = 56
   // Keep bottom ~166px clear so Chrome's mobile video control bar never hides proof rows or filename.
   const sourceY = 508
-  const proofStartY = topY + headlineLines.length * headlineStep + 16
+  const proofStartY = 120
   const maxVisualRows = Math.max(1, Math.min(4, Math.floor((sourceY - 16 - proofStartY) / rowStep)))
   const wrappedRows: Array<{ text: string; mint: boolean }> = []
   for (let i = 0; i < extracted.lines.length && wrappedRows.length < maxVisualRows; i++) {
@@ -689,8 +682,6 @@ export async function renderQuoteSlidePng(
     ? 'From the card'
     : escAss(sourceLabel.slice(0, 56))
   const assEvents = [
-    ...headlineLines.map((line, idx) =>
-      `Dialogue: 0,0:00:00.00,0:00:05.00,Headline,{\\pos(64,${topY + idx * headlineStep})}${escAss(line)}`),
     ...wrappedRows.map((row, idx) => {
       const style = row.mint ? 'ProofMint' : 'Proof'
       return `Dialogue: 0,0:00:00.00,0:00:05.00,${style},{\\pos(64,${proofStartY + idx * rowStep})}${row.text}`
@@ -701,7 +692,6 @@ export async function renderQuoteSlidePng(
     '[Script Info]', 'ScriptType: v4.00+', `PlayResX: ${width}`, `PlayResY: ${height}`, '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, OutlineColour, BackColour, Bold, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV',
-    `Style: Headline,DejaVu Sans,${headlineFont},&H00FBF7F3,&H00000000,&H00000000,1,1,0,0,7,0,0,0`,
     `Style: Proof,DejaVu Sans Mono,${rowFont},&H00E6DDD6,&H00000000,&H00000000,0,1,0,0,7,0,0,0`,
     `Style: ProofMint,DejaVu Sans Mono,${rowFont},&H00A8D936,&H00000000,&H00000000,1,1,0,0,7,0,0,0`,
     'Style: Source,DejaVu Sans Mono,26,&H00B5A59A,&H00000000,&H00000000,0,1,0,0,7,0,0,0',
@@ -1491,7 +1481,8 @@ export async function runClipJobForCard(input: {
       ? clipFrame(firstProbe.width, firstProbe.height)
       : { width: 1280, height: 720 }
 
-    const clipId = `clip-${createHash('sha256').update(input.resultVersion).digest('hex').slice(0, 10)}`
+    // A remake may change narration and timings without changing the review result.
+    const clipId = `clip-${randomUUID()}`
     const clipsDir = join(dir, 'clips')
     mkdirSync(clipsDir, { recursive: true })
     const clipOutPath = join(clipsDir, `${packet.card_key}-${clipId}.mp4`)
@@ -1560,7 +1551,6 @@ export async function runClipJobForCard(input: {
           await renderQuoteSlidePng(s.quote, stepLabel, slidePath, {
             ...input.clipJobs,
             sourceKind: s.quoteSourceKind ?? 'proof',
-            headline: s.text,
             wholeLines: extracted.lines,
             mintIndices: extracted.mintIndices,
           })
@@ -1611,11 +1601,11 @@ export async function runClipJobForCard(input: {
           ...(voiceOnDiagramOnly ? { voicePath: voiceTrack.path, voiceDurS: lineDur } : {}),
           label: 'Explanation',
         })
-        captions.push({
+        if (voiceOnDiagramOnly) captions.push({
           start_s: Number((at + 0.15).toFixed(2)),
-          end_s: Number((at + (voiceOnDiagramOnly ? lineDur + 0.15 : diagDur - 0.15)).toFixed(2)),
-          text: voiceOnDiagramOnly ? s.text : `Explanation: ${s.diagram.heading}`,
-          role: voiceOnDiagramOnly ? 'takeaway' : 'context',
+          end_s: Number((at + lineDur + 0.15).toFixed(2)),
+          text: s.text,
+          role: 'takeaway',
         })
         steps.push({
           step_id: `exp-${steps.length + 1}`,
@@ -1732,6 +1722,9 @@ export async function runClipJobForCard(input: {
       end_s: durationS,
       duration_s: durationS,
       media_id: clipId,
+      clean_media: true,
+      media_revision: clipId,
+      narration_text: cues.map(cue => cue.text).join(' '),
       media_url: `/api/tinsnips/media/${encodeURIComponent(packet.card_key)}/${encodeURIComponent(clipId)}`,
       poster_url: `/api/tinsnips/media/${encodeURIComponent(packet.card_key)}/${encodeURIComponent(`${clipId}-poster`)}`,
       original_url: firstProof?.media_url ?? null,
