@@ -1,3 +1,4 @@
+import { reviewQueueMetadata } from './reviewQueueMeta'
 import { commitRegistry, discoverInitiatives, type RegistryPatch } from './reportRegistry'
 import { inventoryProblem, projectReport, readRegistry, registryPath, ReportUnavailable, type InventoryIssue, type ReportInventory } from './executiveReport'
 import type { ExecutiveReport } from '../../shared/executiveReport'
@@ -830,6 +831,13 @@ export class JiraWork extends JiraClient {
       const budget = batchesLeft === 1 ? signal : AbortSignal.any([signal, AbortSignal.timeout(share)])
       await Promise.all(ordered.slice(index, index + 4).map(row => project(row, budget)))
     }
+  }
+
+  async reviewMetadata(cardIds: string[]) {
+    const signal = AbortSignal.timeout(12_000)
+    const result = await reviewQueueMetadata(cardIds.map(id => this.id(id)), this.config.projectId, this.epicIssueTypeId,
+      body => this.request('search/jql', 'POST', body, signal))
+    return new Map([...result].map(([id, meta]) => [this.qualified(id), jiraWorkReadback(meta)]))
   }
 
   private id(cardId: string) {

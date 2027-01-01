@@ -1,3 +1,4 @@
+import { queueView, readView, type View } from './queueViewModel'
 import { APPROVAL_UNDO_MS } from '../../shared/tinsnipsApi'
 import { useAppBadge, waitingCount } from './appBadge'
 import { QualityPage } from './QualityPage'
@@ -42,7 +43,7 @@ import {
 } from './pendingDecisions'
 import { ContextAnchor } from './links'
 import { QueueView, type FailedSaveNotice, type QueueTab } from './QueueView'
-import { bulkGroups, cardDisplayTitle, emptyQueue, individualCards, initialQueueTab, needsInput, preparingCards, readingTopics, recommended, refreshFlow, reviewFlow } from './queue'
+import { cardDisplayTitle, emptyQueue, individualCards, initialQueueTab, needsInput, preparingCards, readingTopics, recommended, refreshFlow, reviewFlow } from './queue'
 import { clearCachedQueue, readCachedQueue, writeCachedQueue } from './queueCache'
 import { clearReturnState, loadReturnState, readingPlace, saveReturnState } from './returnState'
 import {
@@ -246,7 +247,18 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
   const [openTopic, setOpenTopic] = useState<string | null | undefined>(undefined)
   const [frozenOpenTopic, setFrozenOpenTopic] = useState<{ topic: string; ids: Set<string> } | null>(null)
   const touchedTopicsRef = useRef(new Set<string>())
-  const topicOrderRef = useRef<string[]>([])
+  const viewKey = ['tinsnips.view', client.sample ? 'sample' : 'live', queue?.reviewerId ?? ''].join('.')
+  const [choice, setChoice] = useState<{ key: string; value: View }>()
+  const view = useMemo(() => choice?.key === viewKey ? choice.value : readView(viewKey), [viewKey, choice])
+  const order = useRef<Map<string, number> | undefined>(undefined)
+  const changeView = (value: View) => {
+    order.current = undefined
+    setOpenTopic(undefined)
+    setFrozenOpenTopic(null)
+    touchedTopicsRef.current.clear()
+    setChoice({ key: viewKey, value })
+    try { localStorage.setItem(viewKey, JSON.stringify(value)) } catch { /* Keep the session view. */ }
+  }
   const tickKey = client.sample ? 'tinsnips.topicTicks.sample' : 'tinsnips.topicTicks'
   const [topicTicks, setTopicTicks] = useState<Record<string, Record<string, boolean>>>(() => {
     try { return JSON.parse(sessionStorage.getItem(tickKey) ?? '{}') ?? {} } catch { return {} }
@@ -405,24 +417,27 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
 
   const liveQueue = useMemo(() => {
     if (!queue) return null
-    const merged = withPending(withTakenOut(withSnipRequests(queue, snipRequests), taken), hiddenIds, pending)
-    if (!merged.topics.length && !frozenOpenTopic) return merged
-    const seen = topicOrderRef.current
-    const orderedNames = [...seen, ...merged.topics.map(group => group.name).filter(name => !seen.includes(name))]
-    const filteredTopics = orderedNames.flatMap(name => {
-      const group = merged.topics.find(item => item.name === name)
-      if (!group) return []
-      if (frozenOpenTopic && frozenOpenTopic.topic === group.name && frozenOpenTopic.ids.size > 0) {
-        const visibleCards = group.cards.filter(card => frozenOpenTopic.ids.has(card.id))
-        return visibleCards.length ? [{ ...group, cards: visibleCards }] : []
-      }
-      return [group]
-    })
-    const filteredCards = frozenOpenTopic && frozenOpenTopic.ids.size > 0
-      ? merged.cards.filter(card => card.topic !== frozenOpenTopic.topic || frozenOpenTopic.ids.has(card.id))
-      : merged.cards
-    return { ...merged, cards: filteredCards, topics: filteredTopics }
-  }, [queue, snipRequests, taken, hiddenIds, pending, frozenOpenTopic])
+    return withPending(withTakenOut(withSnipRequests(queue, snipRequests), taken), hiddenIds, pending)
+  }, [queue, snipRequests, taken, hiddenIds, pending])
+  const model = useMemo(() => {
+    if (!liveQueue) return null
+    const result = queueView(liveQueue, view, order.current)
+    // Never add a newly arrived card to an already inspected selection.
+    if (frozenOpenTopic) result.bulk = result.bulk.map(group => group.name !== frozenOpenTopic.topic
+      ? group : { ...group, cards: group.cards.filter(card => frozenOpenTopic.ids.has(card.id)) })
+      .filter(group => group.cards.length)
+    return result
+  }, [liveQueue, view, frozenOpenTopic])
+  useEffect(() => {
+    if (!model || !liveQueue || liveQueue.refreshing || readingTopics(liveQueue) || !listReady) return
+    const ranks = order.current ?? new Map<string, number>()
+    const cards = [...model.bulk, ...model.single, ...model.arrange(preparingCards(liveQueue))].flatMap(group => group.cards as { id: string }[])
+    for (const card of cards) if (!ranks.has(card.id)) ranks.set(card.id, ranks.size)
+    order.current = ranks
+  }, [model, liveQueue, listReady])
+  const bulkList = model?.bulk ?? []
+  const singleList = model?.single.flatMap(group => group.cards) ?? []
+  const ticksByCard = Object.assign({}, ...Object.values(topicTicks)) as Record<string, boolean>
 
   const offline = navigator.onLine === false
   const connectionNotice = offline ? OFFLINE
@@ -528,14 +543,12 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       updateSnips(saved => stillSnipRequested(saved, next))
     }
     if (!next.refreshing || !emptyQueue(next)) writeCachedQueue(next)
-    for (const group of next.topics) {
-      if (!topicOrderRef.current.includes(group.name)) topicOrderRef.current.push(group.name)
-    }
     queueRef.current = next
     setQueue(next)
     const visible = withPending(withTakenOut(withSnipRequests(next, snipRef.current), takenRef.current), currentHiddenIds(), pendingRef.current)
     const initial = initialQueueTab(visible)
-    if (initial) setTab(current => current ?? initial)
+    if (initial) setTab(current => current === 'prep' && !preparingCards(visible).length && !visible.pendingRemakes?.length
+      && individualCards(visible).length ? 'single' : current ?? initial)
     if (open) setFlow(items => refreshFlow(items, open, visible, complete))
   }
 
@@ -582,7 +595,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     restoringCardIds.current.clear()
     snipsInFlight.current.clear()
     inFlightApprovals.current.clear()
-    topicOrderRef.current = []
+    order.current = undefined
     touchedTopicsRef.current.clear()
     clearCachedQueue(client.sample)
     clearTakenOut(client.sample)
@@ -769,9 +782,6 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
 
   useEffect(() => {
     initialRead.current = client
-    for (const group of queue?.topics ?? []) {
-      if (!topicOrderRef.current.includes(group.name)) topicOrderRef.current.push(group.name)
-    }
     const gen = authGen.current
     const read = ++queueRead.current
     const active = client.loadQueue(queue ? undefined : setReadingCount)
@@ -798,7 +808,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
 
   const acceptTopicGroup = (group: TopicGroup) => {
     if (!liveQueue || connectionNotice) return
-    const ticks = topicTicks[group.name] ?? {}
+    const ticks = ticksByCard
     const chosen = group.cards.filter(card => ticks[card.id] !== false)
     const left = group.cards.filter(card => ticks[card.id] === false)
     if (!chosen.length) return
@@ -807,11 +817,12 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     updateAcceptedThisVisit(true)
 
     navigation.current++
-    if (left.length) takeOut(left, group.name)
-    const { [group.name]: _done, ...others } = topicTicks
-    saveTicks(others)
+    if (left.length) takeOut(left)
+    const remaining = { ...ticksByCard }
+    for (const card of group.cards) delete remaining[card.id]
+    saveTicks({ cards: remaining })
 
-    const allGroups = bulkGroups(liveQueue)
+    const allGroups = bulkList
     touchedTopicsRef.current.delete(group.name)
     setFrozenOpenTopic(null)
     setOpenTopic(nextTopicName(group.name, allGroups))
@@ -888,7 +899,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       closeDetail()
       dropCardHistory()
     } else if (openTopic) {
-      const allGroups = bulkGroups(liveQueue)
+      const allGroups = bulkList
       const currentGroup = allGroups.find(group => group.name === openTopic)
       if (currentGroup && currentGroup.cards.every(card => card.id === entry.cardId)) {
         touchedTopicsRef.current.delete(openTopic)
@@ -1017,7 +1028,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
   useEffect(() => {
     if (!liveQueue) return
     if (!current) {
-      const ahead = individualCards(liveQueue)
+      const ahead = singleList
         .filter(card => card.group !== 'skipped' && !hiddenIds.has(card.id))
         .slice(0, 2)
       void prefetchCards(ahead)
@@ -1832,7 +1843,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       const topic = topicCard(next, cardId)
       if (topic) takeOut([topic])
       const hydrated = withPending(withTakenOut(withSnipRequests(next, snipRef.current), takenRef.current), currentHiddenIds())
-      const flowItems = reviewFlow(hydrated, cardId)
+      const flowItems = reviewFlow(hydrated, cardId, queueView(hydrated, view, order.current).single.flatMap(group => group.cards))
       const items = flowItems.length ? flowItems : hydrated.cards.filter(card => card.id === cardId)
       const index = items.findIndex(card => card.id === cardId)
       if (index < 0) {
@@ -1951,7 +1962,6 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     })
   }
 
-  const bulkList = liveQueue ? bulkGroups(liveQueue) : []
   const seenBulkEmptyAfterAcceptRef = useRef(false)
   useEffect(() => {
     if (!acceptedThisVisit) {
@@ -2098,7 +2108,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
   return (
     <>
       {!current && undoButtons}
-      {!current && liveQueue.sample && <TestRecordsBand />}
+      {!current && finished && liveQueue.sample && <TestRecordsBand />}
       {!current && finished ? (() => {
         const saving = savingDecisions(pending)
         const failed = failedDecisions(pending)
@@ -2136,6 +2146,9 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       {!finished ? (
         <QueueView
           answer={liveQueue}
+          model={model ?? undefined}
+          view={view}
+          onChangeView={changeView}
           tab={tab}
           onTab={selectTab}
           acceptedCount={acceptedToday.length}
@@ -2155,17 +2168,14 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
             setFrozenOpenTopic(nextGroup && topicFreezeReady(liveQueue, nextGroup) ? { topic: nextGroup.name, ids: new Set(nextGroup.cards.map(c => c.id)) } : null)
             setOpenTopic(nextOpen)
           }}
-          topicTicks={topicTicks}
+          topicTicks={{ cards: ticksByCard }}
           onToggleTick={(topicName, cardId) => {
             touchedTopicsRef.current.add(topicName)
             const group = bulkList.find(item => item.name === topicName)
             if (group && group.cards.length > 0 && frozenOpenTopic?.topic !== topicName) {
               setFrozenOpenTopic({ topic: topicName, ids: new Set(group.cards.map(c => c.id)) })
             }
-            saveTicks({
-              ...topicTicks,
-              [topicName]: { ...topicTicks[topicName], [cardId]: topicTicks[topicName]?.[cardId] === false },
-            })
+            saveTicks({ cards: { ...ticksByCard, [cardId]: ticksByCard[cardId] === false } })
           }}
           onAcceptTopic={acceptTopicGroup}
           decisionsPaused={Boolean(connectionNotice)}
@@ -2176,7 +2186,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
               if (connectionNotice) return
               restoreSkip(card.id, card.skipId)
             }
-            const items = reviewFlow(liveQueue, card.id)
+            const items = reviewFlow(liveQueue, card.id, singleList)
             openFlow(items, items.findIndex(item => item.id === card.id))
           }}
           queueError={listNotice}

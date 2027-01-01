@@ -110,8 +110,7 @@ export function preparingCards(answer: QueueAnswer): QueueCard[] {
   return list
 }
 
-export function reviewFlow(answer: QueueAnswer, id: string): QueueCard[] {
-  const displayed = individualCards(answer)
+export function reviewFlow(answer: QueueAnswer, id: string, displayed = individualCards(answer)): QueueCard[] {
   const row = displayed.find(card => card.id === id)
   if (!row) return []
   const active = displayed.filter(card => card.group !== 'skipped')

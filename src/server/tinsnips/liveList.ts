@@ -43,6 +43,10 @@ export async function listLiveReviewCards(sources: ReconciliationSources): Promi
     }
   }
 
+  if (sources.jiraWork?.reviewMetadata && targets.length) {
+    const metadata = await sources.jiraWork.reviewMetadata(targets.map(target => target.id)).catch(() => null)
+    for (const target of targets) target.queueMeta = metadata?.get(target.id)
+  }
   return {
     targets,
     expected,

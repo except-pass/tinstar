@@ -108,7 +108,9 @@ function mapTopicCard(card: TinsnipsTopicCard) {
 }
 
 export function mapQueueAnswer(answer: TinsnipsQueueAnswer): QueueAnswer {
-  const cards = answer.cards.map(mapQueueCard)
+  const cards = answer.cards.map(card => ({
+    ...mapQueueCard(card), metadata: { ...card.queue_meta, touched: card.source_last_edited },
+  }))
   const topics = (answer.topics ?? []).map(group => ({ name: group.name, cards: group.cards.map(mapTopicCard), reading: group.reading }))
   const topicLines = new Map<string, string>()
   for (const group of topics) {
@@ -132,6 +134,7 @@ export function mapQueueAnswer(answer: TinsnipsQueueAnswer): QueueAnswer {
     }
   }
   return {
+    reviewerId: answer.reviewer_id,
     manualSnips: answer.manual_snips,
     pendingRemakes: answer.pending_remakes?.map(row => ({
       id: row.card_key, requestId: row.request_id, snipReadyAt: row.snip_ready_at, snipStep: row.snip_step,

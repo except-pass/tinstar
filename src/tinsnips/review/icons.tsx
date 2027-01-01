@@ -47,6 +47,7 @@ export function Icon({ id, size = 19 }: { id: keyof typeof shapes; size?: number
 }
 
 const protoPaths = {
+  sliders: 'M3 7h4m4 0h10M3 17h10m4 0h4M7 4h4v6H7zM13 14h4v6h-4z',
   logo: 'M2 5h13l-4 5H2z M2 14h8l-4 5H2z M14 12l8-6v12z',
   check: 'M5 12l5 5L20 7',
   down: 'M6 9l6 6 6-6',

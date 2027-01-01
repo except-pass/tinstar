@@ -1,3 +1,5 @@
+import { ViewPicker } from './ViewPicker'
+import { defaultView, queueView, rowLabel, type QueueViewModel, type Section, type View } from './queueViewModel'
 import { LIVE_ACTIONS_OFF_MESSAGE } from '../../shared/tinsnipsApi'
 import { navigateReview } from './links'
 import { SnipTime, waitingStep } from './SnipTime'
@@ -7,7 +9,7 @@ import { Fragment, useContext, useEffect, useState, type ReactNode } from 'react
 import { ProtoIcon } from './icons'
 import { ignoreKeyRepeat } from './tapGuard'
 import { acceptedVersionKey } from './pendingDecisions'
-import { bulkGroups, cardDisplayTitle, emptyQueue, individualCards, initialQueueTab, preparingCards, readingTopics, topicVisual } from './queue'
+import { cardDisplayTitle, emptyQueue, individualCards, initialQueueTab, preparingCards, readingTopics, topicVisual } from './queue'
 import type { QueueAnswer, QueueCard, TopicCard, TopicGroup } from './types'
 
 export type QueueTab = 'bulk' | 'single' | 'prep'
@@ -20,6 +22,9 @@ export interface FailedSaveNotice {
 }
 
 interface QueueViewProps {
+  model?: QueueViewModel
+  view?: View
+  onChangeView?: (value: View) => void
   answer: QueueAnswer
   tab: QueueTab | null
   onTab: (tab: QueueTab) => void
@@ -49,6 +54,9 @@ interface QueueViewProps {
 
 export function QueueView({
   answer,
+  view = defaultView,
+  model = queueView(answer, view),
+  onChangeView,
   tab: chosenTab,
   onTab,
   acceptedCount,
@@ -75,7 +83,9 @@ export function QueueView({
   pendingNotice = null,
 }: QueueViewProps) {
   const [ratingCard, setRatingCard] = useState<string>()
-  const bulkList = bulkGroups(answer)
+  const bulkList = model.bulk
+  const [expanded, setExpanded] = useState<{ tab: QueueTab; view: View; name: string | null }>()
+  const label = (id: string) => rowLabel(model.rows.get(id)?.metadata, view.sort)
   const bulkCount = bulkList.reduce((sum, group) => sum + group.cards.length, 0)
   const individualList = individualCards(answer)
   const preparingList = preparingCards(answer)
@@ -141,28 +151,53 @@ export function QueueView({
   const emptyActionLabel = tab !== 'single' && individualList.length > 0 ? 'Review individual cards' : 'Back to bulk'
   const showEmptyAction = tab !== 'bulk' || individualList.length > 0
 
+  function heading(group: Section<unknown>) {
+    return group.parent && <div className="initiative">{group.parent.label} · {group.parent.total}</div>
+  }
+  function toggle(group: Section<unknown>, open: boolean, click: () => void) {
+    const { icon, color } = topicVisual(group.label)
+    return <button type="button" className="top" onKeyDown={ignoreKeyRepeat} aria-expanded={open}
+      onClick={event => { if (event.detail) event.currentTarget.blur(); click() }}>
+      <span className="tile" style={{ color }}><ProtoIcon id={icon} /></span>
+      <span className="grow">{group.label}</span>
+      <small>{group.cards.length} {group.cards.length === 1 ? 'card' : 'cards'}</small>
+      <ProtoIcon id={open ? 'up' : 'down'} />
+    </button>
+  }
+  function renderGroups<T>(groups: Section<T>[], render: (item: T) => ReactNode) {
+    const chosen = expanded?.tab === tab && expanded.view === view ? expanded.name : undefined
+    const selected = chosen === null || groups.some(group => group.name === chosen) ? chosen : groups[0]?.name
+    return groups.map(group => {
+      const open = view.group === 'none' || group.name === selected
+      return <Fragment key={group.name}>
+        {heading(group)}
+        <article>
+          {view.group !== 'none' && toggle(group, open, () => setExpanded({ tab, view, name: open ? null : group.name }))}
+          {open && group.cards.map(render)}
+        </article>
+      </Fragment>
+    })
+  }
+
   const feedbackQueue = useContext(FeedbackContext)
   return (
-    <main>
+    <main className="review-queue">
       <header>
-        <div className="logo flex">
-          <ProtoIcon id="logo" />
-          TinSnips
+        <div>
+          <div className="logo flex"><ProtoIcon id="logo" />TinSnips</div>
+          {answer.sample && <div className="sample-mark">TEST RECORDS</div>}
         </div>
-        <a onClick={navigateReview} className="mint quality-link" href={answer.sample ? '?scope=isolated&quality' : '?quality'}>Snip quality</a>
+        <ViewPicker view={view} apply={value => onChangeView?.(value)} />
       </header>
-      <h1>Review queue</h1>
-      <p className="dim" id="summary">
-        {acceptedCount} of {totalCount} accepted · {savingCount} saving
-      </p>
+      <h1 className="queue-description">Review queue</h1>
       <nav aria-label="Review queue">
-        <button type="button" onKeyDown={ignoreKeyRepeat} className={tab === 'bulk' ? 'on' : undefined} onClick={() => onTab('bulk')}>
+        <button type="button" onKeyDown={ignoreKeyRepeat} className={tab === 'bulk' ? 'on' : undefined} onClick={() => { setExpanded(undefined); onTab('bulk') }}>
           Bulk <span className="count">{bulkCount}</span>
         </button>
-        <button type="button" onKeyDown={ignoreKeyRepeat} className={tab === 'single' ? 'on' : undefined} onClick={() => onTab('single')}>
+        <button type="button" onKeyDown={ignoreKeyRepeat} className={tab === 'single' ? 'on' : undefined} onClick={() => { setExpanded(undefined); onTab('single') }}>
           Individual <span className="count">{individualList.length}</span>
         </button>
-        <button type="button" onKeyDown={ignoreKeyRepeat} className={tab === 'prep' ? 'on' : undefined} onClick={() => onTab('prep')}>
+        <button type="button" onKeyDown={ignoreKeyRepeat} className={tab === 'prep' ? 'on' : undefined} onClick={() => { setExpanded(undefined); onTab('prep') }}>
           Preparing <span className="count">{progress.length}</span>
         </button>
       </nav>
@@ -196,21 +231,20 @@ export function QueueView({
                 </Fragment>
               ))}</> : '…'}
             </span>
-            <button type="button" onKeyDown={ignoreKeyRepeat} onClick={() => onTab('prep')}>View</button>
+            <button type="button" onKeyDown={ignoreKeyRepeat} onClick={() => { setExpanded(undefined); onTab('prep') }}>View</button>
           </div>
         ) : null}
       </div>
       <section id="list">
         {tab === 'bulk' && bulkList.length > 0 ? (
           <>
-            <div className="flex sub">
+            <div className="queue-description">
               <span className="mint flex"><ProtoIcon id="shield" /></span>
               Inspector recommends {bulkCount} for bulk approval.
             </div>
             {bulkList.map(group => {
-              const isOpen = openTopic === group.name
-              const { icon, color } = topicVisual(group.name)
-              const ticks = topicTicks[group.name] ?? {}
+              const isOpen = view.group === 'none' || openTopic === group.name
+              const ticks = topicTicks.cards ?? topicTicks[group.name] ?? {}
               const tickedCount = group.cards.filter(card => ticks[card.id] !== false).length
               const canAccept = Boolean(
                 tickedCount > 0 &&
@@ -218,29 +252,17 @@ export function QueueView({
                 (answer.sample || (answer.liveActionsEnabled && group.cards.every(card => ticks[card.id] === false || card.liveActionAllowed))),
               )
               return (
-                <article key={group.name}>
-                  <button
-                    type="button"
-                    className="top"
-                    onKeyDown={ignoreKeyRepeat}
-                    aria-expanded={isOpen}
-                    onClick={event => {
-                      if (event.detail) event.currentTarget.blur()
-                      onToggleTopic(group.name)
-                    }}
-                  >
-                    <span className="tile" style={{ color }}><ProtoIcon id={icon} /></span>
-                    <span className="grow">{group.name}</span>
-                    <small>{group.cards.length} {group.cards.length === 1 ? 'card' : 'cards'}</small>
-                    <ProtoIcon id={isOpen ? 'up' : 'down'} />
-                  </button>
+                <Fragment key={group.name}>
+                  {heading(group)}
+                  <article>
+                    {view.group !== 'none' && toggle(group, isOpen, () => onToggleTopic(group.name))}
                   {isOpen ? (
                     <>
                       {group.cards.map(card => {
                         const ticked = ticks[card.id] !== false
                         const ratingOpen = ratingCard === card.id
                         return (
-                          <div className="row" key={card.id}>
+                          <div className="row" data-card={card.id} key={card.id}>
                             <button
                               type="button"
                               className="check"
@@ -255,7 +277,7 @@ export function QueueView({
                             </button>
                             <div className="grow">
                               <div className="title">{card.line}</div>
-                              <div className="meta">{card.id}
+                              <div className="meta"><span>{card.id} · {label(card.id)}</span>
                                 {feedbackQueue && <button type="button" className="rate-summary" aria-expanded={ratingOpen}
                                   aria-label={'Rate summary ' + card.id} onClick={() => setRatingCard(ratingOpen ? undefined : card.id)}>
                                   {ratingOpen ? 'Hide rating' : 'Rate'}
@@ -268,7 +290,7 @@ export function QueueView({
                                 className="snip"
                                 disabled={decisionsPaused}
                                 onKeyDown={ignoreKeyRepeat}
-                                onClick={() => onMakeSnip(card, group.name)}
+                                onClick={() => onMakeSnip(card, model.topics.get(card.id) ?? group.label)}
                               >
                                 <ProtoIcon id="film" />
                                 Make Snip
@@ -279,7 +301,7 @@ export function QueueView({
                         )
                       })}
                       <Feedback subject={{
-                        type: 'group', topic: group.name, members: group.cards.map(card => displayedVersion(card, card.line)),
+                        type: 'group', topic: group.label, members: group.cards.map(card => displayedVersion(card, card.line)),
                       }} />
                       <div className="base">
                         <small>{tickedCount} of {group.cards.length} selected</small>
@@ -298,18 +320,19 @@ export function QueueView({
                       ) : null}
                     </>
                   ) : null}
-                </article>
+                  </article>
+                </Fragment>
               )
             })}
           </>
         ) : tab === 'single' && individualList.length > 0 ? (
-          individualList.map(card => {
+          renderGroups(model.single, card => {
             const title = cardDisplayTitle(card)
             const hasClip = Boolean(card.hasClip || card.snipState === 'ready')
             const busy = Boolean(card.skipId && restoring.includes(card.skipId))
             const fallbackRetryBar = Boolean(card.snipState === 'fallback' && card.fallbackLine && onRetrySnip)
             return (
-              <article key={card.id}>
+              <div className="queue-entry" data-card={card.id} key={card.id}>
                 <button type="button" onKeyDown={ignoreKeyRepeat} className="top" disabled={busy || (decisionsPaused && card.group === 'skipped')} onClick={() => onOpenCard(card)}>
                   <span className="tile" style={{ color: 'var(--m)' }}>
                     <ProtoIcon id={hasClip ? 'play' : 'check'} />
@@ -331,7 +354,7 @@ export function QueueView({
                       </>
                     ) : null}
                     <br />
-                    <small>{card.id} · {hasClip ? 'Narrated Snip' : 'Written review'}</small>
+                    <small>{card.id} · {hasClip ? 'Narrated Snip' : 'Written review'}</small> <small>· {label(card.id)}</small>
                   </span>
                 </button>
                 {fallbackRetryBar ? (
@@ -342,12 +365,12 @@ export function QueueView({
                     </button>
                   </div>
                 ) : null}
-              </article>
+              </div>
             )
           })
         ) : tab === 'prep' && progress.length > 0 ? (
-          progress.map(card => (
-            <article key={card.key}>
+          renderGroups(model.arrange(progress), card => (
+            <div className="queue-entry" data-card={card.id} key={card.key}>
               <button type="button" className={card.snipReadyAt || card.snipStep ? 'top manual-snip' : 'top'} disabled>
                 <span className="tile" style={{ color: 'var(--m)' }}>
                   <ProtoIcon id="play" />
@@ -356,10 +379,10 @@ export function QueueView({
                   {card.title}
                   <br />
                   <small>{card.id} · {card.snipReadyAt || card.snipStep
-                    ? <SnipTime readyAt={card.snipReadyAt} step={card.snipStep} /> : 'Preparing…'}</small>
+                    ? <SnipTime readyAt={card.snipReadyAt} step={card.snipStep} /> : 'Preparing…'}</small> <small>· {label(card.id)}</small>
                 </span>
               </button>
-            </article>
+            </div>
           ))
         ) : (
           <article className="empty">
@@ -367,7 +390,7 @@ export function QueueView({
             {showEmptyAction ? (
               <>
                 <br />
-                <button type="button" onKeyDown={ignoreKeyRepeat} className="mint" onClick={() => onTab(emptyTarget)}>
+                <button type="button" onKeyDown={ignoreKeyRepeat} className="mint" onClick={() => { setExpanded(undefined); onTab(emptyTarget) }}>
                   {emptyActionLabel}
                 </button>
               </>
@@ -375,6 +398,10 @@ export function QueueView({
           </article>
         )}
       </section>
+      <footer>
+        <p className="dim" id="summary" aria-live="polite">{acceptedCount} of {totalCount} accepted · {savingCount} saving</p>
+        <a onClick={navigateReview} className="mint quality-link" href={answer.sample ? '?scope=isolated&quality' : '?quality'}>Snip quality</a>
+      </footer>
     </main>
   )
 }

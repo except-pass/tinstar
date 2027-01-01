@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { waitingIds } from '../../shared/tinsnipsWaiting'
 import { clipFiles } from './clipDigest'
 import { pendingRemakes, saveSnipStep, snipProgress } from './snipProgress'
@@ -493,6 +494,7 @@ export class TinsnipsApi {
         ).size : 0
         return ok(res, {
           ...snapshot.answer,
+          reviewer_id: createHash('sha256').update(owner.login).digest('hex'),
           pending_remakes: pendingRemakes(store.db),
           ...(store.manualSnips ? { manual_snips: true } : {}),
           live_actions_enabled: liveOn && !refused,

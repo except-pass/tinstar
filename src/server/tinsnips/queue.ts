@@ -699,6 +699,7 @@ export async function buildQueueAnswer(input: {
       contract_version: packet?.contract_version ?? null,
       target_id: target.id,
       source_last_edited: target.lastEdited,
+      queue_meta: target.queueMeta,
       verdict_at: verdict?.logged_at ?? null,
       result_version: rv,
       area: facts?.area ? cardArea(facts.area) : '',

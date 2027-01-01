@@ -345,3 +345,51 @@ dialog.film-review[open]{display:block;overflow:hidden;background:#0c1016;--mint
   .film-info{padding:6px 12px;font-size:15px}
   .reading .film-info p{margin-top:2px}
 }
+
+/* The queue keeps two rows above the first group. */
+.review-queue header{height:62px;gap:6px}
+.review-queue .logo{font-size:21px;gap:6px}
+.review-queue .logo svg{width:24px}
+.sample-mark{font-size:10px;letter-spacing:.08em;color:var(--gold);font-weight:750}
+.queue-description{position:absolute;width:1px;height:1px;padding:0;margin:0;overflow:hidden;clip-path:inset(50%)}
+.review-queue .view-summary{color:#d0d7e0;padding:0 8px;gap:8px;white-space:nowrap}
+.view-summary svg{color:var(--m);width:17px}
+.view-summary i{color:#657180;font-style:normal}
+.review-queue nav{margin:0 0 12px;gap:28px}
+.review-queue nav button{padding:0 2px 7px;gap:7px;border-width:2px}
+.review-queue .on .count{background:#75e3bf19}
+.review-queue .count{border-radius:12px;font-size:12px}
+.review-queue .initiative{margin:16px 2px 10px;color:var(--m);font-weight:650;font-size:14px}
+.review-queue footer{margin-top:22px;border-top:1px solid var(--l);padding:12px 0}
+.review-queue .queue-entry{border-top:1px solid var(--l)}
+.review-queue .queue-entry .top{font-size:16px;font-weight:520;letter-spacing:-.2px}
+.review-queue .check{width:28px;justify-content:start}
+.view-picker{width:min(94vw,520px);border:1px solid #38424e;border-radius:20px;background:#191e25;max-height:93dvh;overflow:auto;padding:20px}
+.view-picker::backdrop{background:#07090ce0;backdrop-filter:none}
+.view-picker h2{margin:0;font-size:21px;letter-spacing:-.5px}
+.view-picker h3{font-size:13px;color:var(--d);margin:16px 0 8px;font-weight:550}
+.view-picker .opts{display:flex;flex-wrap:wrap;gap:7px}
+.view-picker .opts button{border:1px solid #39424f;padding:0 12px;font-size:14px;font-weight:500}
+.view-picker .opts button[aria-pressed=true]{color:var(--m);background:#75e3bf12;border-color:#65b7a0}
+.view-picker .order button{flex:1}
+.view-picker .primary{width:100%;margin-top:20px}
+@media(max-width:540px){
+  .review-queue header{height:52px}
+  .review-queue .logo{font-size:18px;gap:4px}
+  .review-queue .logo svg{width:21px}
+  .review-queue .view-summary{padding:0;gap:5px;font-size:12px}
+  .view-summary svg{width:15px}
+  .review-queue nav{justify-content:space-between;gap:0;margin-bottom:10px}
+  .review-queue nav button{font-size:14px;padding:0 0 4px;gap:5px}
+  .review-queue article{margin:10px 0}
+  .review-queue .row .grow{flex-basis:calc(100% - 40px)}
+  .review-queue .row .meta{padding-right:110px;gap:0}
+  .review-queue .rate-summary{padding:0;font-size:12px}
+  .view-picker{margin:auto auto 0;width:100%;max-width:100%;border-radius:22px 22px 0 0;padding:15px 16px max(20px,env(safe-area-inset-bottom))}
+  .view-picker .opts button{padding:0 9px;font-size:13px}
+}
+@media(max-width:355px){
+  .view-summary svg,.review-queue .logo svg{display:none}
+  .review-queue nav button{font-size:13px}
+  .review-queue .logo{font-size:16px}
+}

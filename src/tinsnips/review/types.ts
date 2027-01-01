@@ -6,6 +6,7 @@ export type ActionResult = 'accepted' | 'skipped' | 'failed' | 'uncertain'
 export type SnipState = 'preparing' | 'ready' | 'fallback'
 
 export interface QueueCard {
+  metadata?: import('../../shared/tinsnipsApi').ReviewQueueMeta & { touched?: string | null }
   id: string
   area: string
   title: string
@@ -68,6 +69,7 @@ export interface TopicGroup {
 }
 
 export interface QueueAnswer {
+  reviewerId?: string
   manualSnips?: boolean
   pendingRemakes?: { id: string; requestId: string; snipReadyAt?: string; snipStep?: string }[]
   snapshotId: string

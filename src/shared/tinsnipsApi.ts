@@ -85,7 +85,19 @@ export const tinsnipsMediaStatusSchema = z.enum([
 ])
 export type TinsnipsMediaStatus = z.infer<typeof tinsnipsMediaStatusSchema>
 
+const queueParent = z.object({ id: nonEmptyText, name: nonEmptyText })
+const reviewQueueMeta = z.object({
+  created: z.string().optional(),
+  ready: z.string().optional(),
+  priority: z.string().optional(),
+  initiative: queueParent.optional(),
+  epic: queueParent.optional(),
+})
+export type ReviewQueueMeta = z.infer<typeof reviewQueueMeta>
+
 export const tinsnipsQueueCardSchema = z.object({
+  queue_meta: reviewQueueMeta.optional(),
+  source_last_edited: z.string().nullish(),
   card_key: shortLabel,
   card_title: nonEmptyText,
   area: z.string().trim().max(256),
@@ -220,6 +232,7 @@ export const tinsnipsTopicSchema = z.object({
 export type TinsnipsTopic = z.infer<typeof tinsnipsTopicSchema>
 
 export const tinsnipsQueueAnswerSchema = z.object({
+  reviewer_id: z.string().optional(),
   schema: z.literal(TINSNIPS_API_SCHEMA),
   snapshot_id: shortLabel,
   taken_at: isoDateTime,

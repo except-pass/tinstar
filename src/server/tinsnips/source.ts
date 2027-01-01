@@ -24,7 +24,7 @@ export interface OpenedMedia {
 }
 
 export interface CardListResult {
-  targets: Array<InspectorCardTarget & { lastEdited?: string | null }>
+  targets: Array<InspectorCardTarget & { lastEdited?: string | null; queueMeta?: import('../../shared/tinsnipsApi').ReviewQueueMeta }>
   expected: number | null
   complete: boolean
   reason: string | null
