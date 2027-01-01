@@ -672,8 +672,9 @@ export async function renderQuoteSlidePng(
   const rowStep = 56
   // Keep bottom ~166px clear so Chrome's mobile video control bar never hides proof rows or filename.
   const sourceY = 508
-  const proofStartY = 120
-  const maxVisualRows = Math.max(1, Math.min(4, Math.floor((sourceY - 16 - proofStartY) / rowStep)))
+  // Keep the original two-line slide's proof positions without repeating the headline.
+  const proofStartY = 188
+  const maxVisualRows = 4
   const wrappedRows: Array<{ text: string; mint: boolean }> = []
   for (let i = 0; i < extracted.lines.length && wrappedRows.length < maxVisualRows; i++) {
     const line = extracted.lines[i]!.trim()
