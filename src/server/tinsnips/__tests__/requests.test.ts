@@ -353,10 +353,11 @@ it('finds the already delivered review note when the acknowledgement was lost', 
   expect(source.writes).toEqual([request.card_key])
 })
 
-it('recovers an acceptance comment after restart and concurrent reads without repeating the approval', async () => {
+it.each([['DEMO-202', 'Done'], ['DEMO-203', 'Waiting for Prod Release']] as const)(
+  'recovers the acceptance comment for %s in %s after restart and concurrent reads', async (key, destination) => {
   const { start, source, store } = await setup()
   const call = await start()
-  const selection = await select(call, 'isolated', 'DEMO-202')
+  const selection = await select(call, 'isolated', key)
   let posts = 0
   const notes = interceptNotes(source, async deliver => ++posts === 1 ? Response.json({}, { status: 403 }) : deliver())
   const request = { operation_id: 'recover-note', selection_id: selection.selection_id, confirmed: true }
@@ -365,9 +366,10 @@ it('recovers an acceptance comment after restart and concurrent reads without re
   const read = () => reopened('approve', request)
   await Promise.all([read(), read(), call('approve', request)])
   expect(store.operation(request.operation_id)).toMatchObject({ answer: { reconciled: true, items: [{ result: 'accepted' }] } })
-  expect(notes.get('DEMO-202')).toHaveLength(1)
-  expect(JSON.stringify(notes.get('DEMO-202'))).toContain('Accepted on the review page.')
-  expect(source.writes).toEqual(['DEMO-202'])
+  expect(notes.get(key)).toHaveLength(1)
+  expect(JSON.stringify(notes.get(key))).toContain('Accepted on the review page.')
+  expect(source.status(key)).toBe(destination)
+  expect(source.writes).toEqual([key])
   expect(posts).toBe(2)
 })
 
