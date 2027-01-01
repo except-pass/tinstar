@@ -382,7 +382,8 @@ export function mapCardAnswer(answer: TinsnipsCardAnswer): CardAnswer {
       }),
       clipSrc: item.current ? item.media_url : null,
       narrated: item.voice_available,
-      cleanMedia: item.clean_media,
+      // Older Inspector renders already have their captions in the pixels.
+      cleanMedia: item.clean_media ?? (item.media_id?.startsWith('clip-') ? false : undefined),
       poster: item.poster_url ?? null,
       fallbackText: item.fallback_reason === 'missing_media' ? null : supplied(item.fallback_text)
         ?? (item.fallback_reason === 'render_failed' ? 'Clip generation failed.' : null),

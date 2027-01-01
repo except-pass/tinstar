@@ -299,6 +299,7 @@ it('restarts from a held decision, applies it once without a browser and refuses
   await expect.poll(async () => (await restarted('operation/review-hold')).data?.items[0]?.result).toBe('accepted')
   expect(await restarted('undo-approval', { scope: 'isolated', operation_id: held.operation_id })).toMatchObject({ error: { code: 'CONFLICT' } })
   expect(await restarted('hold-approval', held)).toMatchObject({ data: { items: [{ result: 'accepted' }] } })
+  expect(await restarted('hold-approval', { ...held, destination: 'Changed' })).toMatchObject({ error: { code: 'CONFLICT' } })
   expect(source.writes).toEqual(['DEMO-202'])
 })
 

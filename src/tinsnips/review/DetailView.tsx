@@ -136,7 +136,7 @@ export function DetailView({
   const initialTime = restore?.timeS ?? (first?.clipSrc ? first.startS : first?.originalStartS ?? 0)
   const [timeS, setTimeS] = useState(initialTime)
   const [seek, setSeek] = useState<{ time: number; play: boolean; scroll?: boolean } | null>(
-    restore ? null : { time: initialTime, play: Boolean(sessionAutoplay && defaultFile === 'clip') },
+    restore ? null : { time: initialTime, play: !place?.scrollTop && (phone || (sessionAutoplay && defaultFile === 'clip')) },
   )
   const [player, setPlayer] = useState<'initial' | 'native' | 'blocked'>('initial')
   const [zoomed, setZoomed] = useState(false)
@@ -215,6 +215,9 @@ export function DetailView({
     : []
   const currentCaption = track.find(atTime)?.text
   const subtitle = player === 'blocked' ? 'Press Play to listen.' : spoken
+  const desktopCaption = playback !== 'clip' ? subtitle
+    : activeChapter?.cleanMedia ? currentCaption
+    : preparedClip || activeChapter?.cleanMedia === false ? null : subtitle
   const captionShownText = card.media.kind === 'video' && mediaSrc
     ? subtitle ?? activeChapter?.captions.map(c => c.text).join(' ') ?? activeChapter?.decisiveMoment ?? ''
     : ''
@@ -336,10 +339,8 @@ export function DetailView({
     const video = videoRef.current
     if (!video || !seek) return
     video.currentTime = seek.time
-    if (seek.scroll) video.closest('figure')?.scrollIntoView?.({ block: 'nearest' })
-    if (seek.play || (mobile && player === 'initial' && !restore && !place?.scrollTop && seek.scroll === undefined && video.currentTime === initialTime)) {
-      play(video)
-    }
+    if (seek.scroll) (video.closest('figure') ?? video).scrollIntoView?.({ block: 'nearest' })
+    if (seek.play) play(video)
     setSeek(null)
   }, [seek, mediaSrc])
 
@@ -596,7 +597,7 @@ export function DetailView({
                     {film}
                   </div>
                   {card.media.kind === 'video' && mediaSrc
-                    ? <div className="subtitle caption-room">{activeChapter?.cleanMedia ? currentCaption : preparedClip ? null : subtitle}</div>
+                    ? <div className="subtitle caption-room">{desktopCaption}</div>
                     : null}
                 </div>}
                 {card.chapters.length > 1 ? (

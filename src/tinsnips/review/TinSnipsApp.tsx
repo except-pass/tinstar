@@ -1508,6 +1508,8 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
         } else {
           nextReceipts = await client.followOperation(opId, onProgress, !isSkip)
           if (gen !== authGen.current) return
+          // A local Undo can remove an offline approval during this lookup.
+          if (decision.intent.undoUntil && !openGroup(opId).length) return
         }
         if (!nextReceipts && isSkip && mode === 'restore') {
           replacePendingEntry(decision, { ...decision, state: 'failed', failureKind: 'missing', error: 'Not saved yet.' })
@@ -1730,9 +1732,10 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
   const undoAccept = async (entry: PendingDecision) => {
     const id = entry.intent.approveOperationId
     const cards = undoCards.current.get(id)
-    if (!client.undoApproval) return
+    const latest = openGroup(id)[0]
+    if (!latest || !client.undoApproval) return
     try {
-      if (entry.sent) await client.undoApproval(id)
+      if (latest.sent) await client.undoApproval(id)
       replacePendingEntry(entry, null)
       undoCards.current.delete(id)
       if (cards) openFlow(cards, cards.findIndex(card => card.id === entry.cardId))

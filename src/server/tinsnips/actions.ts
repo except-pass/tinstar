@@ -56,7 +56,8 @@ export interface Scope {
 type Operation = TinsnipsOperationAnswer
 type Item = Operation['items'][number]
 type Selection = TinsnipsSelectionAnswer & { owner: string; purpose: 'single' | 'batch' | 'topic' }
-type RecordEntry = { request: unknown; login: string; answer: Operation; writes: Record<string, JiraTransition> }
+type HeldApproval = ReturnType<typeof heldApprovalSchema.parse>
+type RecordEntry = { request: unknown; heldRequest?: HeldApproval; login: string; answer: Operation; writes: Record<string, JiraTransition> }
 const now = () => new Date().toISOString()
 const changed = 'The card changed or is no longer eligible. Review it again.'
 const unread = 'The card could not be read. It stays on the list.'
@@ -274,7 +275,7 @@ export class Actions {
     // A retry can arrive after dispatch and before the client has seen the receipt.
     const saved = this.lookup(id)
     if (saved && saved.scope === scope && saved.entry.login === login && saved.entry.answer.kind === 'approve'
-        && saved.entry.answer.items[0]?.card_key === selection.items[0]!.card_key) return this.read(id, login, req)
+        && isDeepStrictEqual(saved.entry.heldRequest ?? saved.entry.request, request)) return this.read(id, login, req)
     if (saved || this.running.has(id)) throw new Conflict('This operation ID was already used.')
     const payload = JSON.stringify({ request, peer: req.socket.remoteAddress,
       address: req.headers['x-forwarded-for'], origin: req.headers.origin })
@@ -312,6 +313,8 @@ export class Actions {
 
   private schedule(scope: Scope, id: string, due: number) {
     setTimeout(() => {
+      // A closed store leaves the hold for recovery when the service reopens.
+      if (scope.store.db.isOpen === false) return
       void this.dispatch(scope, id).catch(error => log.error('tinsnips', 'Could not process pending approval', { error: String(error) }))
     }, Math.max(0, due - Date.now())).unref()
   }
@@ -337,7 +340,7 @@ export class Actions {
           item.verdict_at !== expected.verdict_at || (item.question ?? null) !== expected.question ||
           (expected.result_version !== undefined && item.result_version !== expected.result_version) ||
           (expected.text_version !== undefined && item.text_version !== expected.text_version)) throw new Conflict(changed)
-      await this.submit('approve', { operation_id: id, confirmed: true, selection_id: result.selection_id }, login, req, true)
+      await this.submit('approve', { operation_id: id, confirmed: true, selection_id: result.selection_id }, login, req, request)
     } catch (error) {
       // Never overwrite an existing Jira receipt, including an uncertain one.
       if (!this.lookup(id)) {
@@ -396,11 +399,11 @@ export class Actions {
     return tinsnipsOperationAnswerSchema.parse(entry.answer)
   }
 
-  async submit(kind: Exclude<Operation['kind'], 'review'>, body: unknown, login: string, req: ReviewOrigin, dispatch = false) {
+  async submit(kind: Exclude<Operation['kind'], 'review'>, body: unknown, login: string, req: ReviewOrigin, heldRequest?: HeldApproval) {
     const input = kind === 'selection' ? tinsnipsSelectionRequestSchema.parse(body)
       : kind === 'skip' ? tinsnipsSkipRequestSchema.parse(body) : tinsnipsApproveRequestSchema.parse(body)
     const id = input.operation_id
-    if (!dispatch && this.held(id)) throw new Conflict('This operation ID belongs to a pending approval.')
+    if (!heldRequest && this.held(id)) throw new Conflict('This operation ID belongs to a pending approval.')
     const pending = this.running.get(id)
     if (pending) await pending.catch(() => {})
     const previous = this.lookup(id)
@@ -424,7 +427,7 @@ export class Actions {
         }
       }
     }
-    const run = this.execute(kind, input, login, req)
+    const run = this.execute(kind, input, login, req, heldRequest)
     this.running.set(id, run)
     this.activeMeta.set(id, { login, kind })
     try { return await run } catch (error) {
@@ -775,10 +778,10 @@ export class Actions {
     }
   }
 
-  private async execute(kind: Operation['kind'], input: { operation_id: string }, login: string, req: ReviewOrigin) {
+  private async execute(kind: Operation['kind'], input: { operation_id: string }, login: string, req: ReviewOrigin, heldRequest?: HeldApproval) {
     const { test } = this.scopes.live
     const answer = operation(input.operation_id, kind, test ? testActor(test) : login)
-    const entry: RecordEntry = { request: input, answer, login, writes: {} }
+    const entry: RecordEntry = { request: input, heldRequest, answer, login, writes: {} }
     if (kind === 'selection') {
       const request = tinsnipsSelectionRequestSchema.parse(input)
       const scope = this.scopes[request.scope]

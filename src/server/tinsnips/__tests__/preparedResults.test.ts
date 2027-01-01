@@ -141,6 +141,25 @@ it('serves a matching prepared clip with ranges and skips clip generation', asyn
   expect(poster.headers.get('content-type')).toMatch(/image\/jpeg/)
   expect(await poster.text()).toBe('jpeg')
 
+  expect(card.chapters[0]!.narration_cues).toEqual([])
+  const remake = async (revision: string, text?: string) => {
+    const captions = revision + '.vtt'
+    if (text) await writeFile(join(root, 'prepared-clips', captions), 'WEBVTT\n\n00:00:00.000 --> 00:00:02.000\n' + text)
+    await writeFile(join(root, 'prepared-clips', 'DEMO-202.json'), JSON.stringify({
+      result_at: verdict.logged_at, video: 'clip.mp4', captions, clean_media: true, media_revision: revision,
+    }))
+    return tinsnipsCardOkSchema.parse(await (await call('card/DEMO-202?wait=1')).json()).data.chapters[0]
+  }
+  expect(await remake('first', 'First take')).toMatchObject({
+    media_url: '/api/tinsnips/media/DEMO-202/prepared?revision=first', narration_text: 'First take',
+  })
+  expect(await remake('second', 'New take')).toMatchObject({
+    media_revision: 'second', narration_cues: [{ start_s: 0, end_s: 2, text: 'New take' }],
+  })
+  expect((await call('media/DEMO-202/prepared?revision=first')).status).toBe(404)
+  expect(await remake('missing')).toMatchObject({ narration_cues: [], captions: [] })
+  expect((await call('media/DEMO-202/prepared?revision=missing')).status).toBe(200)
+
   let opened = 0
   source.openMedia = async () => {
     opened++
