@@ -384,7 +384,9 @@ it('stops automatic attempts on persistent refusal and repairs only the missing 
     working: false, reconciled: false, skip: { result: 'uncertain', reason: expect.stringContaining('Try again') },
   })
   refuse = false
-  expect((await call('operation/' + request.operation_id)).data).toMatchObject({ reconciled: true, skip: { reason: request.reason } })
+  expect((await call('operation/' + request.operation_id)).data).toMatchObject({ reconciled: false, working: false })
+  expect(notes.get(request.card_key)).toBeUndefined()
+  expect((await call('retry-comment/' + request.operation_id, {})).data).toMatchObject({ reconciled: true, skip: { reason: request.reason } })
   expect(notes.get(request.card_key)).toHaveLength(1)
   expect(source.writes).toEqual([request.card_key])
 })

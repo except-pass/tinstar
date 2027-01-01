@@ -401,9 +401,10 @@ export class Actions {
     }
     if (!found || found.entry.login !== login) throw new TinsnipsNotFoundError('Operation not found')
     const { scope, entry } = found
-    if (entry.answer.reconciled || (entry.answer.working && !retry)) return tinsnipsOperationAnswerSchema.parse(entry.answer)
     const active = this.checking.get(id)
     if (active) return active
+    // A status poll must not bypass the retry limit or hide an actionable failure.
+    if (entry.answer.reconciled || (entry.delivery && !retry)) return tinsnipsOperationAnswerSchema.parse(entry.answer)
     const check = this.reconcile(scope, entry, req)
     this.checking.set(id, check)
     try { return await check } finally { this.checking.delete(id) }
@@ -499,8 +500,7 @@ export class Actions {
         delete entry.delivery
         clearTimeout(this.deliveries.get(answer.operation_id))
         this.deliveries.delete(answer.operation_id)
-      }
-      else if (!answer.working) {
+      } else if (!answer.working) {
         for (const item of pending) item.reason = answer.kind === 'skip'
           ? reasonMissing : 'The card moved, but its acceptance comment is not confirmed. Try again to add it.'
       }

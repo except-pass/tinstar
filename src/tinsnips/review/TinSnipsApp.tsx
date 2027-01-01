@@ -1507,7 +1507,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           if (isSkip && mode === 'restore') return
           if (hadBeenSentBefore) throw new UnknownOutcome('The result is not known yet.')
         } else {
-          nextReceipts = await client.followOperation(opId, onProgress, !isSkip)
+          nextReceipts = await client.followOperation(opId, onProgress, !isSkip, mode === 'check')
           if (gen !== authGen.current) return
           // A local Undo can remove an offline approval during this lookup.
           if (decision.intent.undoUntil && !openGroup(opId).length) return

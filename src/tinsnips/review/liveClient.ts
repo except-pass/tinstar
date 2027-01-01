@@ -424,8 +424,14 @@ export class LiveTinSnipsClient implements TinSnipsClient {
     })
   }
 
-  async followOperation(id: string, onProgress: (progress: ApproveProgress) => void, stopOffline = false): Promise<CardReceipt[] | null> {
-    const found = await this.waitForOperation(id, onProgress, undefined, stopOffline)
+  async followOperation(id: string, onProgress: (progress: ApproveProgress) => void, stopOffline = false, retryComment = false): Promise<CardReceipt[] | null> {
+    let found = await this.waitForOperation(id, onProgress, undefined, stopOffline)
+    if (retryComment && found?.items.some(item => item.note_pending)) {
+      const response = await apiFetch(`${TINSNIPS_API_BASE}/retry-comment/${encodeURIComponent(id)}`, {
+        method: 'POST', headers: UI_HEADERS,
+      })
+      found = (await readOk(response, value => tinsnipsOperationOkSchema.parse(value))).data
+    }
     return found ? receiptsFrom(found) : null
   }
 

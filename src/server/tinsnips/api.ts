@@ -420,6 +420,9 @@ export class TinsnipsApi {
         this.forget(scope, [body.card_key])
         return ok(res, { card_key: body.card_key, restored: true }, { headers })
       }
+      if (req.method === 'POST' && route.startsWith('retry-comment/')) {
+        return ok(res, await this.actions.read(decodeURIComponent(route.slice('retry-comment/'.length)), owner.login, req, true), { headers })
+      }
       if (req.method === 'GET' && route.startsWith('operation/')) {
         return ok(res, await this.actions.read(decodeURIComponent(route.slice(10)), owner.login, req), { headers })
       }
