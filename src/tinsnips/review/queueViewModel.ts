@@ -83,8 +83,12 @@ export function sections<T extends Item>(items: T[], rows: Map<string, QueueCard
 }
 
 export function queueView(answer: QueueAnswer, view: View, order?: Map<string, number>) {
-  // A saved summary can outlive the corresponding source row. It has no current hierarchy.
   const rows = new Map(answer.cards.map(row => [row.id, row]))
+  // An active summary taken out of Bulk keeps its recommended topic alongside a requested Snip.
+  // After Skip, only the source can assign a topic to a card returning to the queue.
+  for (const card of answer.takenOut ?? []) {
+    if (!rows.has(card.id) && card.group !== 'skipped') rows.set(card.id, card)
+  }
   const topics = new Map<string, string>()
   const bulk = bulkGroups(answer).flatMap(group => {
     for (const row of group.cards) topics.set(row.id, group.name)
