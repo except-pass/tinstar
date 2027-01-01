@@ -1890,7 +1890,8 @@ export class JiraWork extends JiraClient {
       }
       const dispatched = !refused && prior?.jiraWork?.dispatched === true
       if (outcome && !(dispatched && outcome.outcome === 'partially-saved' && verb === 'transition'
-        && 'verb' in input && input.verb === 'Reject Review' && actor.startsWith('tinsnips-') && outcome.card_id === cardId)) return outcome
+        && 'verb' in input && ['Reject Review', 'Accept Final', 'Accept Review'].includes(input.verb)
+        && actor.startsWith('tinsnips-') && outcome.card_id === cardId)) return outcome
       let waitChangeReason = prior?.jiraWork?.waitChangeReason
       let destination = prior?.jiraWork?.destination
       let history = prior?.jiraWork?.history
@@ -2822,7 +2823,7 @@ export class JiraWork extends JiraClient {
     return move.entryId
   }
 
-  transition(input: JiraTransition, actor: string, beforeWrite?: BeforeWrite, deferAudit = false, handoffPreflight?: () => Promise<unknown>, preferredTransition?: { id?: string; name?: string }, options: { suppressWaitChangeHook?: boolean; blockSource?: string; beforeAudit?: BeforeWrite; ownerGrant?: typeof tinsnipsOwnerGrant; testGrant?: { grant: typeof tinsnipsTestGrant; cards: readonly string[] } } = {}) {
+  transition(input: JiraTransition, actor: string, beforeWrite?: BeforeWrite, deferAudit = false, handoffPreflight?: () => Promise<unknown>, preferredTransition?: { id?: string; name?: string }, options: { suppressWaitChangeHook?: boolean; blockSource?: string; beforeAudit?: BeforeWrite; reviewMoved?: () => void; ownerGrant?: typeof tinsnipsOwnerGrant; testGrant?: { grant: typeof tinsnipsTestGrant; cards: readonly string[] } } = {}) {
     const testCards = options.testGrant?.grant === tinsnipsTestGrant ? options.testGrant.cards : undefined
     if (Boolean(testCards) !== actor.startsWith('tinsnips-test:')) {
       return Promise.resolve({ outcome: 'not-saved' as const, code: 'invalid-work' as const, operation_id: input.operation_id,
@@ -2963,6 +2964,8 @@ export class JiraWork extends JiraClient {
       })
       const saved = await readDestination(to, history)
       if (!note) return attempt.confirm(saved, unmonitoredWarning)
+      // Persist the confirmed destination before the independent comment request.
+      if (writePolicy === 'review') options.reviewMoved?.()
       try {
         if (!await this.postTransitionAudit(id, note, deferAudit, options.beforeAudit && (async () => {
           const latest = await this.read(id)
@@ -2971,11 +2974,12 @@ export class JiraWork extends JiraClient {
           throw new JiraWorkUnconfirmed('Jira ticket was canceled before the audit comment could be posted')
         }
       } catch (error) {
-        if (error instanceof JiraAuditRejected && input.verb === 'Reject Review' && options.beforeAudit)
-          return attempt.confirm(saved, error.message)
+        if (writePolicy === 'review' && options.beforeAudit)
+          return attempt.confirm(saved, 'The review comment was not confirmed.')
         throw error
       }
-      const verifiedSaved = await readDestination(to, history)
+      // A worker may already have started. The review move and its note were both read back.
+      const verifiedSaved = writePolicy === 'review' ? saved : await readDestination(to, history)
       return attempt.confirm(verifiedSaved, unmonitoredWarning)
     }, writePolicy, handoffPreflight, async (cardId, warning): Promise<(ReturnType<JiraWork['saved']> & { message?: string }) |
       { outcome: 'saved'; code: 'already-saved'; message: string }> => {

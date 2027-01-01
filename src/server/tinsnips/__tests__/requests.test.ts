@@ -168,7 +168,7 @@ it('read-only operation route exposes reconciled historical skip without running
   expect(tinsnipsOperationOkSchema.parse(await call('operation/op-later-replay')).data.skip?.result).toBe('skipped')
 })
 
-it('confirms an unclear approval after live actions were switched off, without another write', async () => {
+it('keeps a missing acceptance comment pending while live writes are disabled', async () => {
   const { start, switchLive, other } = await setup(true)
   const call = await start()
   const selection = await select(call, 'live', 'DEMO-202')
@@ -176,7 +176,7 @@ it('confirms an unclear approval after live actions were switched off, without a
   const answer = tinsnipsOperationOkSchema.parse(await call('approve', { operation_id: 'approve', selection_id: selection.selection_id, confirmed: true })).data
   expect(answer.items[0]?.result).toBe('uncertain')
   await switchLive(false)
-  expect(tinsnipsOperationOkSchema.parse(await call('operation/approve')).data.items[0]?.result).toBe('accepted')
+  expect(tinsnipsOperationOkSchema.parse(await call('operation/approve')).data.items[0]).toMatchObject({ result: 'uncertain', note_pending: true })
   expect(other.writes).toEqual(['DEMO-202'])
 })
 
@@ -315,4 +315,74 @@ it.each(['changed', 'refused'])('reports an approval %s during the Undo interval
   await expect.poll(async () => (await restarted('operation/review-hold')).data?.items[0]?.result)
     .toBe(failure === 'changed' ? 'skipped' : 'failed')
   expect(source.writes).toEqual([])
+})
+
+function interceptNotes(source: IsolatedSource, post: (deliver: () => Promise<Response>) => Promise<Response>) {
+  const target = source.jiraTarget as unknown as { fetcher: (url: string, init?: RequestInit) => Promise<Response> }
+  const original = target.fetcher
+  target.fetcher = (url, init) => init?.method === 'POST' && url.endsWith('/comment')
+    ? post(() => original(url, init)) : original(url, init)
+  return (source as unknown as { notes: Map<string, unknown[]> }).notes
+}
+
+it('delivers a return in the background after a worker starts, preserving newer work and the exact reason', async () => {
+  const { start, store, source } = await setup()
+  const call = await start()
+  const request = { ...displayed(fixture.requests.skip_request_changes), reason: 'Keep both values.\nUse fifteen minutes.' }
+  let posts = 0
+  const notes = interceptNotes(source, async deliver => ++posts === 1 ? Response.json({}, { status: 429 }) : deliver())
+  expect(await call('skip', request)).toMatchObject({ data: { working: true, reconciled: false } })
+  store.db.prepare("UPDATE demo_status SET status='In Progress' WHERE card_key=?").run(request.card_key)
+  await expect.poll(() => store.operation(request.operation_id), { timeout: 4500 })
+    .toMatchObject({ answer: { reconciled: true, skip: { result: 'skipped', reason: request.reason } } })
+  expect(source.status(request.card_key)).toBe('In Progress')
+  expect(notes.get(request.card_key)).toHaveLength(1)
+  expect(JSON.stringify(notes.get(request.card_key))).toContain('Use fifteen minutes.')
+  expect(source.writes).toEqual([request.card_key])
+}, 9000)
+
+it('finds the already delivered review note when the acknowledgement was lost', async () => {
+  const { start, source } = await setup()
+  const call = await start()
+  const request = displayed(fixture.requests.skip_request_changes)
+  const notes = interceptNotes(source, async deliver => { await deliver(); throw new Error('Lost acknowledgement') })
+  await call('skip', request)
+  const answers = await Promise.all([call('skip', request), call('skip', request)])
+  for (const answer of answers) expect(answer.data.skip).toMatchObject({ result: 'skipped', reason: request.reason })
+  expect(notes.get(request.card_key)).toHaveLength(1)
+  expect(source.writes).toEqual([request.card_key])
+})
+
+it('recovers an acceptance comment after restart and concurrent reads without repeating the approval', async () => {
+  const { start, source, store } = await setup()
+  const call = await start()
+  const selection = await select(call, 'isolated', 'DEMO-202')
+  let posts = 0
+  const notes = interceptNotes(source, async deliver => ++posts === 1 ? Response.json({}, { status: 403 }) : deliver())
+  const request = { operation_id: 'recover-note', selection_id: selection.selection_id, confirmed: true }
+  expect(await call('approve', request)).toMatchObject({ data: { working: true, items: [{ result: 'uncertain', note_pending: true }] } })
+  const reopened = await start()
+  const read = () => reopened('approve', request)
+  await Promise.all([read(), read(), call('approve', request)])
+  expect(store.operation(request.operation_id)).toMatchObject({ answer: { reconciled: true, items: [{ result: 'accepted' }] } })
+  expect(notes.get('DEMO-202')).toHaveLength(1)
+  expect(JSON.stringify(notes.get('DEMO-202'))).toContain('Accepted on the review page.')
+  expect(source.writes).toEqual(['DEMO-202'])
+  expect(posts).toBe(2)
+})
+
+it('stops automatic attempts on persistent refusal and repairs only the missing reason on retry', async () => {
+  const { start, source } = await setup()
+  const call = await start()
+  const request = displayed(fixture.requests.skip_request_changes)
+  let refuse = true
+  const notes = interceptNotes(source, async deliver => refuse ? Response.json({}, { status: 403 }) : deliver())
+  for (let i = 0; i < 4; i++) await call('skip', request)
+  expect((await call('skip', request)).data).toMatchObject({
+    working: false, reconciled: false, skip: { result: 'uncertain', reason: expect.stringContaining('Try again') },
+  })
+  refuse = false
+  expect((await call('operation/' + request.operation_id)).data).toMatchObject({ reconciled: true, skip: { reason: request.reason } })
+  expect(notes.get(request.card_key)).toHaveLength(1)
+  expect(source.writes).toEqual([request.card_key])
 })

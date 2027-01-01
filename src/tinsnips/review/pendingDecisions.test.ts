@@ -198,3 +198,14 @@ it('formats offline and lost saving summaries without claiming nothing was chang
   expect(savingSummary([lost], true)).toContain('No connection. Still checking what was done.')
   expect(savingSummary([lost], true)).not.toContain('Nothing was changed')
 })
+
+it('keeps an undelivered reason across tab closure and removes it after delivery', () => {
+  const pending = makeApprove({ action: 'send_back', skipNote: 'Keep the line breaks.\nTwo lines.' })
+  writePendingDecisions(false, [pending])
+  sessionStorage.clear()
+  expect(readPendingDecisions(false)).toEqual([pending])
+  expect(savingSummary([{ ...pending, deliveringNote: true }], true)).toContain('Adding your reason')
+  writePendingDecisions(false, [{ ...pending, state: 'saved', skipNote: null }])
+  sessionStorage.clear()
+  expect(readPendingDecisions(false)).toEqual([])
+})

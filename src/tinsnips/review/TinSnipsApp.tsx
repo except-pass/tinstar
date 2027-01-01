@@ -15,6 +15,7 @@ import {
   acceptedVersionKey,
   approvalItem,
   isDurableAccept,
+  isDurableDecision,
   mergePending,
   readStorageList,
   clearPendingAndAccepted,
@@ -601,7 +602,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
     snipRef.current = {}
     setSnipRequests({})
     setFailedSnips({})
-    const kept = mergePending(readLocalPendingDecisions(client.sample), pendingRef.current.filter(isDurableAccept))
+    const kept = mergePending(readLocalPendingDecisions(client.sample), pendingRef.current.filter(isDurableDecision))
     pendingRef.current = kept
     setPending(kept)
     acceptedRef.current = []
@@ -967,8 +968,8 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       if (event.key !== pendingStoreKey(client.sample)) return
       const localOpen = readLocalPendingDecisions(client.sample)
       const previous = readStorageList(client.sample, () => event.oldValue)
-      const tabOnly = pendingRef.current.filter(entry => !isDurableAccept(entry))
-      const next = mergePending(tabOnly, mergePending(localOpen, pendingRef.current.filter(isDurableAccept), previous))
+      const tabOnly = pendingRef.current.filter(entry => !isDurableDecision(entry))
+      const next = mergePending(tabOnly, mergePending(localOpen, pendingRef.current.filter(isDurableDecision), previous))
       pendingRef.current = next
       setPending(next)
       if (!authRefusedRef.current) resumeRef.current()
@@ -1478,7 +1479,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
       if (gen !== authGen.current) return
       updatePending(list => list.map(entry =>
         entry.intent.approveOperationId === opId && entry.state === 'saving'
-          ? { ...entry, lost: progress.lost }
+          ? { ...entry, lost: progress.lost, deliveringNote: progress.deliveringNote }
           : entry,
       ))
     }
@@ -1633,7 +1634,7 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           } else {
             putBack(target.cardId)
           }
-          replacePendingEntry(target, { ...target, state: 'saved' })
+          replacePendingEntry(target, { ...target, state: 'saved', skipNote: null })
           void refreshQueue()
           return
         }

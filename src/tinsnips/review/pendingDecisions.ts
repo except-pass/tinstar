@@ -25,6 +25,7 @@ export interface PendingDecision {
   waitingOffline?: boolean
   error?: string
   failureKind?: FailureKind
+  deliveringNote?: boolean
   lost?: boolean
 }
 
@@ -45,6 +46,9 @@ const acceptedKey = (sample: boolean) => sample ? 'tinsnips.acceptedToday.sample
 
 export const isDurableAccept = (entry: PendingDecision) =>
   (!entry.action || entry.action === 'approve') && entry.state !== 'saved'
+
+export const isDurableDecision = (entry: PendingDecision) =>
+  isDurableAccept(entry) || (entry.action === 'send_back' && entry.state !== 'saved')
 
 export function acceptedVersionKey(
   cardId: string,
@@ -203,10 +207,10 @@ export function mergePending(next: PendingDecision[], other: PendingDecision[], 
 
 export function readPendingDecisions(sample: boolean): PendingDecision[] {
   const sessionAll = readStorageList(sample, () => sessionStorage.getItem(pendingStoreKey(sample)))
-  const sessionDurable = sessionAll.filter(isDurableAccept).map(entry =>
+  const sessionDurable = sessionAll.filter(isDurableDecision).map(entry =>
     entry.state === 'saving' && entry.sent === undefined ? { ...entry, sent: true } : entry)
   const legacyRuns = readLegacyTopicRuns(sample)
-  const tabOnly = sessionAll.filter(entry => !isDurableAccept(entry))
+  const tabOnly = sessionAll.filter(entry => !isDurableDecision(entry))
   const durable = mergePending(readLocalPendingDecisions(sample), [...sessionDurable, ...legacyRuns])
   if (sessionDurable.length > 0 || legacyRuns.length > 0) {
     try {
@@ -220,12 +224,12 @@ export function readPendingDecisions(sample: boolean): PendingDecision[] {
 }
 
 export function readLocalPendingDecisions(sample: boolean): PendingDecision[] {
-  return readStorageList(sample, () => localStorage.getItem(pendingStoreKey(sample))).filter(isDurableAccept)
+  return readStorageList(sample, () => localStorage.getItem(pendingStoreKey(sample))).filter(isDurableDecision)
 }
 
 export function writePendingDecisions(sample: boolean, list: PendingDecision[]): boolean {
-  const durable = list.filter(isDurableAccept)
-  const tabOnly = list.filter(entry => !isDurableAccept(entry))
+  const durable = list.filter(isDurableDecision)
+  const tabOnly = list.filter(entry => !isDurableDecision(entry))
   let localOk = true
   try {
     if (durable.length === 0) localStorage.removeItem(pendingStoreKey(sample))
@@ -283,6 +287,9 @@ export const savingDecisions = (list: PendingDecision[]) => list.filter(item => 
 export const failedDecisions = (list: PendingDecision[]) => list.filter(item => item.state === 'failed')
 
 export function savingSummary(saving: PendingDecision[], persisted: boolean): string {
+  if (saving.length === 1 && saving[0]?.deliveringNote && !saving[0].lost) {
+    return saving[0].action === 'send_back' ? 'Card returned. Adding your reason…' : 'Card moved. Adding the acceptance comment…'
+  }
   const base = saving.length === 1 ? 'Saving 1 card' : `Saving ${saving.length} cards`
   const message = saving.some(item => item.lost)
     ? `${base} · No connection. Still checking what was done.`

@@ -44,6 +44,7 @@ export interface ApproveItem {
 }
 
 export interface ApproveProgress {
+  deliveringNote?: boolean
   done: number
   total: number
   /** The last look at the server failed. The acceptance itself goes on. */

@@ -249,7 +249,10 @@ export class LiveTinSnipsClient implements TinSnipsClient {
           }),
         })
         const operation = await readOk(response, (value) => tinsnipsOperationOkSchema.parse(value))
-        return skipReceiptFrom(operation.data, input.cardId)
+        const answer = operation.data.working
+          ? await this.waitForOperation(input.operationId, onProgress) : operation.data
+        if (!answer) throw new UnknownOutcome(MAY_HAVE_ARRIVED)
+        return skipReceiptFrom(answer, input.cardId)
       }
       return writeWithReadBack(input.operationId, post, async () => {
         const found = await this.waitForOperation(input.operationId, onProgress)
@@ -446,7 +449,8 @@ export class LiveTinSnipsClient implements TinSnipsClient {
         done = countDone(read)
         total = read.items.length
       }
-      if (read) onProgress?.({ done, total, lost: read === 'lost' })
+      if (read) onProgress?.({ done, total, lost: read === 'lost',
+        ...(read !== 'lost' && read.items.some(item => item.note_pending) ? { deliveringNote: true } : {}) })
       await pause(1000)
     }
     return null

@@ -57,7 +57,9 @@ type Operation = TinsnipsOperationAnswer
 type Item = Operation['items'][number]
 type Selection = TinsnipsSelectionAnswer & { owner: string; purpose: 'single' | 'batch' | 'topic' }
 type HeldApproval = ReturnType<typeof heldApprovalSchema.parse>
-type RecordEntry = { request: unknown; heldRequest?: HeldApproval; login: string; answer: Operation; writes: Record<string, JiraTransition> }
+type NoteDelivery = { attempts: number; origin: ReviewOrigin }
+const noteDelays = [1500, 3500, 8000]
+type RecordEntry = { delivery?: NoteDelivery; request: unknown; heldRequest?: HeldApproval; login: string; answer: Operation; writes: Record<string, JiraTransition> }
 const now = () => new Date().toISOString()
 const changed = 'The card changed or is no longer eligible. Review it again.'
 const unread = 'The card could not be read. It stays on the list.'
@@ -80,6 +82,8 @@ export function operation(id: string, kind: Operation['kind'], login: string): O
 }
 
 export class Actions {
+  private readonly deliveries = new Map<string, NodeJS.Timeout>()
+  private readonly checking = new Map<string, Promise<Operation>>()
   private readonly running = new Map<string, Promise<unknown>>()
   private readonly activeMeta = new Map<string, { login: string; kind: Operation['kind'] }>()
   private readonly snipRunning = new Map<string, { cardKey: string; promise: Promise<TinsnipsSnipAnswer> }>()
@@ -90,6 +94,8 @@ export class Actions {
   constructor(readonly scopes: Record<TinsnipsScope, Scope>, private root?: string, _reviewer?: Reviewer) {
     for (const scope of Object.values(scopes)) {
       scope.store.interruptChecks()
+      for (const row of scope.store.db.prepare("SELECT payload FROM operations WHERE json_extract(payload, '$.answer.working') = 1").all())
+        this.scheduleDelivery(scope, JSON.parse(String(row.payload)))
       // A recorded operation has its own reconciliation path. Never dispatch it twice.
       scope.store.db.exec(`
         DELETE FROM approval_holds WHERE operation_id IN (SELECT operation_id FROM operations);
@@ -353,7 +359,26 @@ export class Actions {
     db.prepare('DELETE FROM approval_holds WHERE operation_id=?').run(id)
   }
 
-  async read(id: string, login: string, req: ReviewOrigin) {
+  private scheduleDelivery(scope: Scope, entry: RecordEntry) {
+    const id = entry.answer.operation_id
+    const delay = entry.delivery && noteDelays[entry.delivery.attempts]
+    if (!entry.answer.working || delay === undefined || this.deliveries.has(id)) return
+    const timer = setTimeout(async () => {
+      this.deliveries.delete(id)
+      if (scope.store.db.isOpen === false) return
+      const latest = scope.store.operation(id) as RecordEntry | null
+      if (!latest?.delivery || !latest.answer.working) return
+      if (this.running.has(id)) return this.scheduleDelivery(scope, latest)
+      try {
+        await this.read(id, latest.login, latest.delivery.origin, true)
+      } catch (error) {
+        log.warn('tinsnips', 'Review comment delivery interrupted', { error: String(error) })
+      }
+    }, delay)
+    this.deliveries.set(id, timer.unref())
+  }
+
+  async read(id: string, login: string, req: ReviewOrigin, retry = false): Promise<Operation> {
     const pending = this.running.get(id)
     if (pending) {
       const current = this.lookup(id)
@@ -376,8 +401,18 @@ export class Actions {
     }
     if (!found || found.entry.login !== login) throw new TinsnipsNotFoundError('Operation not found')
     const { scope, entry } = found
-    if (!entry.answer.reconciled) {
-      // Reading a receipt back moves nothing, so it also works after live actions were switched off.
+    if (entry.answer.reconciled || (entry.answer.working && !retry)) return tinsnipsOperationAnswerSchema.parse(entry.answer)
+    const active = this.checking.get(id)
+    if (active) return active
+    const check = this.reconcile(scope, entry, req)
+    this.checking.set(id, check)
+    try { return await check } finally { this.checking.delete(id) }
+  }
+
+  private async reconcile(scope: Scope, entry: RecordEntry, req: ReviewOrigin) {
+    const { login } = entry
+    if (entry.delivery) entry.delivery.attempts++
+    try {
       await this.authorizeOwner(req, login)
       for (const item of entry.answer.items) {
         if (item.result !== 'uncertain') continue
@@ -394,6 +429,7 @@ export class Actions {
           throw new Conflict('The change was not sent. Review the card again.')
         }, req, true)
       }
+    } finally {
       this.save(scope, entry)
     }
     return tinsnipsOperationAnswerSchema.parse(entry.answer)
@@ -411,7 +447,7 @@ export class Actions {
       if (previous.entry.login !== login || previous.entry.answer.kind !== kind || !isDeepStrictEqual(previous.entry.request, input))
         throw new Conflict('This operation ID was already used for a different request.')
       return kind === 'selection' ? previous.scope.store.selection(previous.entry.answer.selection_id!)
-        : this.read(id, login, req)
+        : this.read(id, login, req, true)
     }
     let releaseDeciding: (() => void) | null = null
     if (kind === 'skip') {
@@ -456,7 +492,21 @@ export class Actions {
   /** Stores the record and forgets the copies of the cards that changed. Without `changed` that is every card in it. */
   private save(scope: Scope, entry: RecordEntry, changed?: string[]) {
     const answer = entry.answer
+    if (entry.delivery) {
+      const pending = answer.items.filter(item => item.note_pending)
+      answer.working = pending.length > 0 && entry.delivery.attempts < noteDelays.length
+      if (!pending.length) {
+        delete entry.delivery
+        clearTimeout(this.deliveries.get(answer.operation_id))
+        this.deliveries.delete(answer.operation_id)
+      }
+      else if (!answer.working) {
+        for (const item of pending) item.reason = answer.kind === 'skip'
+          ? reasonMissing : 'The card moved, but its acceptance comment is not confirmed. Try again to add it.'
+      }
+    }
     scope.store.saveOperation(answer.operation_id, entry)
+    this.scheduleDelivery(scope, entry)
     if (answer.kind !== 'selection') scope.invalidate(changed ?? (answer.review ? [answer.review.review_run.card_key] : answer.items.map(item => item.card_key)))
   }
 
@@ -1047,22 +1097,45 @@ export class Actions {
     if (!scope.target) throw new Refused('No transition target is configured.')
     entry.writes[item.card_key] = write
     item.receipt = write.operation_id
-    const returned = item.reason === reasonMissing
+    const noteOnly = item.note_pending === true || (readBack && item.reason === reasonMissing)
     item.result = 'uncertain'
-    if (!returned) item.reason = 'Waiting for confirmation from the review workflow.'
+    if (!noteOnly) item.reason = 'Waiting for confirmation from the review workflow.'
     entry.answer.live_write = scope.source.kind === 'live'
     this.save(scope, entry, [])
     let stale: string | null = null
+    const moved = () => {
+      if (!item.note_pending) {
+        if (!noteOnly) scope.store.removePlacement(item.card_key)
+        item.read_back_at = now()
+        item.note_pending = true
+        item.reason = write.verb === 'Reject Review'
+          ? 'The card was returned, but your reason is not on it yet. Adding it…'
+          : 'The card moved. Adding the acceptance comment…'
+      }
+      // Save only the identity and device facts required to repeat authorization.
+      entry.delivery ??= { attempts: 0, origin: {
+        socket: { remoteAddress: req.socket.remoteAddress },
+        headers: { origin: req.headers.origin, 'x-forwarded-for': req.headers['x-forwarded-for'],
+          'tailscale-user-login': entry.login, 'x-tinstar-ui': '1' },
+      } }
+      this.save(scope, entry, [])
+    }
     const beforeAudit = async (current: { key: string; name: string; status: string }) => {
-      if (current.key !== item.card_key || current.status !== item.destination || (scope.test && !current.name.startsWith('TEST CARD'))
-        || entry.answer.approved_by !== (scope.test ? testActor(scope.test) : entry.login)) throw new Refused(changed)
+      // Only a confirmed move permits this comment. Placement is consumed by that move
+      // and the worker may have started already. Never transition the card again.
+      if (current.key !== item.card_key || current.status === 'Canceled' ||
+        entry.answer.approved_by !== (scope.test ? testActor(scope.test) : entry.login)) throw new Refused(changed)
       await this.authorize(scope, req, entry.login)
-      await this.assertLiveCard(scope, item.card_key)
+      if (scope.test) {
+        const test = (await loadTinsnipsConfig(this.root)).testIdentity
+        if (!current.name.startsWith('TEST CARD') || test?.name !== scope.test.name ||
+          !test.cards.includes(item.card_key)) throw new Refused(changed)
+      }
     }
     const test = scope.test && loadTinsnipsConfigSync(this.root).testIdentity
     const { actor, options } = writeAs(scope.test && { name: scope.test.name, cards: test?.cards ?? [] }, entry.login)
     try {
-      const result = returned ? { outcome: 'saved', message: reasonMissing } : await scope.target.transition(write, actor, async current => {
+      const result = noteOnly ? { outcome: 'saved', message: reasonMissing } : await scope.target.transition(write, actor, async current => {
         try {
           if (current.key !== item.card_key || current.status !== 'Ready for Review') {
             this.logRefusal('jira_status_changed', item.card_key)
@@ -1070,16 +1143,15 @@ export class Actions {
           }
           await check()
         } catch (error) { stale = refusal(error); throw error }
-      }, false, undefined, undefined, { ...options, beforeAudit })
+      }, false, undefined, undefined, { ...options, beforeAudit, reviewMoved: moved })
       if (result.outcome === 'saved') {
-        if (!returned) scope.store.removePlacement(item.card_key)
-        item.read_back_at = now()
-        // The move can succeed while its comment is lost. The worker then has no reason to act on.
-        if (write.verb === 'Reject Review' && 'message' in result && result.message) {
-          item.reason = reasonMissing
-          if ('code' in result && result.code === 'confirmed') return
+        if (!item.note_pending) moved()
+        if ('message' in result && result.message) {
+          if (!noteOnly && !readBack) return
           if ((await scope.target.repairTransitionAudit(write, actor, beforeAudit)).outcome !== 'saved') return
         }
+        delete item.note_pending
+        item.read_back_at = now()
         item.result = write.verb === 'Reject Review' ? 'skipped' : 'accepted'
         item.reason = typeof item.approval_text === 'string' ? item.approval_text : write.reason ?? null
         item.receipt = write.verb === 'Reject Review'
