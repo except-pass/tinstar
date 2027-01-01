@@ -83,7 +83,8 @@ export function sections<T extends Item>(items: T[], rows: Map<string, QueueCard
 }
 
 export function queueView(answer: QueueAnswer, view: View, order?: Map<string, number>) {
-  const rows = new Map([...(answer.takenOut ?? []), ...answer.cards].map(row => [row.id, row]))
+  // A saved summary can outlive the corresponding source row. It has no current hierarchy.
+  const rows = new Map(answer.cards.map(row => [row.id, row]))
   const topics = new Map<string, string>()
   const bulk = bulkGroups(answer).flatMap(group => {
     for (const row of group.cards) topics.set(row.id, group.name)

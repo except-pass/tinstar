@@ -2171,6 +2171,8 @@ function Review({ client, feedback }: { client: TinSnipsClient; feedback: Feedba
           }}
           topicTicks={{ cards: ticksByCard }}
           onToggleTick={(topicName, cardId) => {
+            // An initial partial list can be re-ranked when the remaining groups arrive.
+            setOpenTopic(topicName)
             touchedTopicsRef.current.add(topicName)
             const group = bulkList.find(item => item.name === topicName)
             if (group && group.cards.length > 0 && frozenOpenTopic?.topic !== topicName) {
