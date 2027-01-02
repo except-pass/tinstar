@@ -276,9 +276,9 @@ export class SnipUploads {
   /** False means that the card must be looked at again. */
   private async pickUpCard(jira: JiraWork, card: { id: string; key: string }, uploaders: Set<string>): Promise<boolean> {
     const named = (await jira.listAttachments(card.id)).filter(item => item.author_id && uploaders.has(item.author_id)
-      && NAMES.some(name => item.filename === fileName(card.key, name)))
+      && NAMES.some(name => isFile(item.filename, card.key, name)))
     const newest = (name: typeof NAMES[number], before = Infinity) => named
-      .filter(item => item.filename === fileName(card.key, name) && createdMs(item) <= before)
+      .filter(item => isFile(item.filename, card.key, name) && createdMs(item) <= before)
       .sort((a, b) => createdMs(b) - createdMs(a) || Number(b.id) - Number(a.id))[0]
     const text = newest('snip')
     if (!text) return true
@@ -326,4 +326,7 @@ export class SnipUploads {
 
 const EXTENSION = { clip: 'mp4', captions: 'vtt', snip: 'json' } as const
 const fileName = (cardKey: string, name: keyof typeof EXTENSION) => `${cardKey}.${EXTENSION[name]}`
+/** Jira adds an ID to a name that the card already has: `DEMO-1 (4f0c...).mp4`. */
+const isFile = (filename: string, cardKey: string, name: keyof typeof EXTENSION) =>
+  filename.replace(/ \([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\)(?=\.[^.]+$)/, '') === fileName(cardKey, name)
 const createdMs = (item: JiraAttachmentSummary) => Date.parse(item.created_at ?? '') || 0

@@ -329,7 +329,9 @@ server already reads Jira. For a review without a clip, attach only `TSW-1.json`
 
 The pickup is off by default. To turn it on, list the Jira account IDs that may
 deliver Snips in `tinsnips.snip_uploaders`. Files from other accounts are
-ignored. Each text file is used once. To replace a Snip, attach new files. Edits
+ignored. Each text file is used once. To replace a Snip, attach new files. When the
+card already has a file with that name, Jira adds an ID to the new name, such as
+`TSW-1 (4f0c...).mp4`. The server accepts that too. Edits
 of the card between `read_at` and the attached files are not noticed; comments,
 new proof and a new review round are.
 

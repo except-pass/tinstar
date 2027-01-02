@@ -301,6 +301,15 @@ describe('Snips attached to the Jira card', () => {
       }
     }, [makeInventedPacket()]))
 
+  it('reads files that Jira renamed because the card already has one with that name', () => withEnv(async env => {
+    const renamed = snipFiles().map(item => ({ ...item, filename: item.filename.replace('.', ' (a046307d-a5ff-450e-9bf9-29c541c0bc60).') }))
+    const older = { ...file('10', 'DEMO-901.mp4', Buffer.from('an earlier recording'), 0, 'somebody-else'), created_at: '2026-12-26T09:00:00Z' }
+    const jira = attach(env, [older, ...renamed])
+    await env.api.uploads.pickUp()
+    expect(jira.read.mock.calls.map(([, id]) => id)).toEqual(['13', '11', '12'])
+    expect(jira.notes()).toEqual(['This Snip is on the TinSnips page.'])
+  }, [makeInventedPacket()]))
+
   it('ignores files from anybody else', () => withEnv(async env => {
     const jira = attach(env, snipFiles().map(item => ({ ...item, author_id: 'somebody-else' })))
     await env.api.uploads.pickUp()
