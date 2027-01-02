@@ -755,6 +755,44 @@ export const tinsnipsUploadSchema = z.object({
 })
 export type TinsnipsUpload = z.infer<typeof tinsnipsUploadSchema>
 
+const textUploadFields = {
+  card: z.string().regex(/^[A-Z][A-Z0-9_]*-[1-9]\d*$/, 'Use a Jira key such as TSW-1.'),
+  destination: tinsnipsDestinationSchema,
+  read_at: isoDateTime,
+  /** Set to true to replace a review of this card that already waits for the owner. */
+  replace: z.boolean().default(false),
+}
+/** One review without a clip: a single card, or a card in a bulk topic. */
+export const tinsnipsTextUploadSchema = z.discriminatedUnion('place', [
+  z.object({
+    ...textUploadFields,
+    place: z.literal('individual'),
+    title: z.string().trim().min(1).max(80),
+    question: z.literal('Accept this?'),
+    asked: reviewText,
+    got: reviewText,
+    /** One honest line on what is imperfect or untested. Say null when there is nothing. */
+    missing: reviewText.nullable(),
+    more: reviewText,
+    /** What the proof is and where to look. */
+    where: reviewText,
+  }).strict(),
+  z.object({
+    ...textUploadFields,
+    place: z.literal('bulk'),
+    topic: shortLabel,
+    /** What changed for the user, in one or two sentences. */
+    line: reviewText,
+  }).strict(),
+]).superRefine((value, ctx) => {
+  if (value.place !== 'individual') return
+  const words = countWords(value.asked) + countWords(value.got)
+  if (words > SNIP_WORD_LIMIT) {
+    ctx.addIssue({ code: 'custom', path: ['got'], message: `asked and got have ${words} words together. The limit is ${SNIP_WORD_LIMIT}.` })
+  }
+})
+export type TinsnipsTextUpload = z.infer<typeof tinsnipsTextUploadSchema>
+
 export const tinsnipsTokenCountsSchema = z.object({
   input: z.number().int().min(0),
   output: z.number().int().min(0),

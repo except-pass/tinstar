@@ -751,6 +751,9 @@ export class TinsnipsApi {
     }
 
     const { store } = this.actions.scopes.live
+    if (snip?.keepWaiting && store.placement(target.key)?.packet.review_cycle_id === packet.review_cycle_id) {
+      return refused('CONFLICT', 'A review of this card already waits for the owner. Add "replace": true to replace it.')
+    }
     // Placement advances the cutoff for skips and requests. Capture the visible request first.
     const requested = store.manualSnips && store.preparingSnipInCycle(target.key, packet.review_cycle_id)
     const answeringSnip = requested && !store.skip(target.key, packet.review_cycle_id, packet.packet_version)
@@ -801,7 +804,7 @@ export class TinsnipsApi {
       return refused('CONFLICT', 'The card changed while placing it.')
     }
     let linked = true
-    try { snip?.link(loggedAt) } catch { linked = false }
+    try { snip?.link?.(loggedAt) } catch { linked = false }
     this.cards.live.drop([data.card_key])
     await this.snapshots.live.updatePlacement(this.liveSource, data.card_key, target)
     const snapshotId = this.snapshots.live.latestId('live')

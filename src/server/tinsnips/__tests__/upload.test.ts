@@ -36,6 +36,9 @@ const text = {
   missing: 'It was tried on a sample site only.', more: 'The number updates every minute.', where: 'The sample dashboard, recorded today.',
   destination: 'Waiting for Prod Release', read_at: '2026-12-27T10:10:00Z',
 }
+const { title, question, asked, got, missing, more, where, card: key, destination, read_at } = text
+const single = { card: key, place: 'individual', title, question, asked, got, missing, more, where, destination, read_at }
+const bulk = { card: key, place: 'bulk', topic: 'Battery tiles', line: 'The tile now shows the reserve in percent.', destination: 'Done', read_at }
 type Env = Awaited<ReturnType<typeof setupPlaceEnv>>
 type Parts = { clip?: Buffer; captions?: string; snip?: unknown }
 async function send(env: Env, parts: Parts = {}, token: string | null = env.token) {
@@ -188,6 +191,49 @@ describe('POST /api/tinsnips/upload', () => {
   }, [makeInventedPacket()], undefined, { 'DEMO-901': 'Waits for a part' }))
 })
 
+describe('reviews without a clip', () => {
+  const alone = (env: Env, snip: unknown) => send(env, { clip: undefined, captions: undefined, snip })
+
+  it('puts a bulk pick in its topic', () => withEnv(async env => {
+    expect((await alone(env, bulk)).json.data).toMatchObject({ card_key: 'DEMO-901', place: 'bulk' })
+    const queue = (await env.ownerCall('queue?scope=live&wait=1')).json.data
+    expect(queue.topics).toEqual([expect.objectContaining({ name: 'Battery tiles', cards: [expect.objectContaining({ line: bulk.line, destination: 'Done' })] })])
+    expect(stored(env)).toEqual([])
+  }, [makeInventedPacket()]))
+
+  it('puts a single review on the page with its title and text', () => withEnv(async env => {
+    expect((await alone(env, single)).json.data).toMatchObject({ card_key: 'DEMO-901', place: 'individual' })
+    expect((await card(env)).owner_note).toMatchObject({ asked_for: asked, got, looking_at: where, not_perfect: missing, more })
+    const queue = (await env.ownerCall('queue?scope=live&wait=1')).json.data
+    expect(queue.cards).toEqual([expect.objectContaining({ card_key: 'DEMO-901', owner_note: expect.objectContaining({ got }) })])
+    expect(stored(env)).toEqual([])
+  }, [makeInventedPacket()]))
+
+  it('leaves a waiting review alone unless the text says replace', () => withEnv(async env => {
+    await send(env)
+    const first = env.liveStore.placement('DEMO-901')!.logged_at
+    const kept = await alone(env, bulk)
+    expect([kept.status, kept.json.error.message]).toEqual([409, expect.stringMatching(/already waits for the owner/)])
+    expect(env.liveStore.placement('DEMO-901')!.logged_at).toBe(first)
+    expect((await alone(env, { ...bulk, replace: true })).status).toBe(200)
+    expect((await alone(env, { ...bulk, replace: true })).json.data).toMatchObject({ repeated: true, on_page: true })
+  }, [makeInventedPacket()]))
+
+  it.each<[string, unknown, Parts, RegExp]>([
+    ['a bulk pick with a doubt', { ...bulk, missing }, {}, /missing/],
+    ['a bulk pick without a topic', { ...bulk, topic: undefined }, {}, /topic: /],
+    ['a single review without proof', { ...single, where: undefined }, {}, /where: /],
+    ['too many words', { ...single, got: 'word '.repeat(40) }, {}, /The limit is 40/],
+    ['another place', { ...bulk, place: 'off' }, {}, /place: /],
+    ['a clip next to a place', bulk, { clip, captions }, /has no clip/],
+    ['a Snip that lost its clip', text, {}, /Missing or empty: clip, captions/],
+  ])('refuses %s', (_name, snip, parts, reason) => withEnv(async env => {
+    const sent = await send(env, { clip: undefined, captions: undefined, ...parts, snip })
+    expect([sent.status, sent.json.error.message]).toEqual([400, expect.stringMatching(reason)])
+    expect(env.liveStore.placedCardKeys()).toEqual([])
+  }, [makeInventedPacket()]))
+})
+
 describe('Snips attached to the Jira card', () => {
   const at = (second: number) => `2026-12-27T11:00:0${second}.000Z`
   const file = (id: string, filename: string, bytes: Buffer, second: number, author_id = 'will-account'): JiraAttachmentSummary & { bytes: Buffer } =>
@@ -238,6 +284,22 @@ describe('Snips attached to the Jira card', () => {
     expect(env.liveStore.placedCardKeys()).toEqual([])
     expect(jira.notes()).toHaveLength(1)
   }, [makeInventedPacket()]))
+
+  it.each([['a bulk pick', bulk, 'This bulk pick is on the TinSnips page.'], ['a single review', single, 'This Snip is on the TinSnips page.']])(
+    'places %s from its text file alone, also beside an older clip', (_name, snip, note) => withEnv(async env => {
+      const files = snipFiles(snip)
+      for (const attached of [files.slice(2), files]) {
+        const jira = attach(env, attached)
+        await env.api.uploads.pickUp()
+        expect(jira.read).toHaveBeenCalledTimes(1)
+        expect(jira.notes()).toEqual([note])
+        expect(env.liveStore.placement('DEMO-901')!.packet.evidence.map(item => item.evidence_id)).toEqual(['ev-1'])
+        vi.restoreAllMocks()
+        env.liveStore.db.exec('DELETE FROM snip_uploads')
+        await env.placeCall({ card_key: 'DEMO-901', place: 'off' })
+        ;(env.api.uploads as unknown as { looked: Map<string, unknown> }).looked.clear()
+      }
+    }, [makeInventedPacket()]))
 
   it('ignores files from anybody else', () => withEnv(async env => {
     const jira = attach(env, snipFiles().map(item => ({ ...item, author_id: 'somebody-else' })))

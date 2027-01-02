@@ -298,13 +298,34 @@ answer with `repeated: true`; `on_page` says whether that Snip still shows.
 A refusal goes out once the sender has finished, or after another 32 MB or 10
 seconds. The server then closes the connection.
 
+#### Without a clip
+
+A bulk pick or a single review whose proof is only text needs no clip. Send the
+**snip** file alone and name its `place`:
+
+```json
+{
+  "card": "TSW-1",
+  "place": "bulk",
+  "topic": "Test accounts",
+  "line": "What changed for the user, in one or two sentences.",
+  "destination": "Done",
+  "read_at": "2026-12-31T15:00:00Z"
+}
+```
+
+With `"place": "individual"`, use the fields of a Snip with a clip. `where` then
+says what the proof is and where to look. The server refuses a card that
+already has a review waiting for the owner in this round. Add `"replace": true`
+to replace that review.
+
 #### From outside the private network
 
 A maker that cannot reach the server can attach the same three files to the Jira
 card as `TSW-1.mp4`, `TSW-1.vtt` and, last, `TSW-1.json`. Once a minute the server
 looks at cards in review that were edited, runs the same upload and answers with
 one note on the card. It needs no new address, key or network rule, because the
-server already reads Jira.
+server already reads Jira. For a review without a clip, attach only `TSW-1.json`.
 
 The pickup is off by default. To turn it on, list the Jira account IDs that may
 deliver Snips in `tinsnips.snip_uploaders`. Files from other accounts are
