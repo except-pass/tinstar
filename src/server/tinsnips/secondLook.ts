@@ -19,7 +19,7 @@ import { extractRecordedOwnerDecisions, extractRelayedOwnerAnswers } from '../in
 import { buildCompactSecondLookPayloads, citedEvidence, trimCommentsForPrompt } from '../inspector/reviewer/promptTrim'
 import type { OpenedImageAttachment, OpenedTextAttachment, RawWorkComment } from '../inspector/reviewer/types'
 import { DEFAULT_MAX_ATTACHMENT_BYTES, MAX_PLANNER_IMAGES, readBoundedTextFile, samplePlannerVisuals, selectPlannerVisuals, streamMediaToFile } from './chapters/clipJob'
-import { buildRelation, isRecording, sourceBuild } from './chapters/plan'
+import { buildRelation, isRecording, isUnstatedBuild, sourceBuild } from './chapters/plan'
 import { isTextFile } from './chapters/written'
 import { DUPLICATE_CRITERION_NOTE } from './inspectorPlan'
 import type { CardSource } from './source'
@@ -135,7 +135,9 @@ export async function openSecondLookProof(
       || packet.evidence.some(e => e.source.kind === 'jira_comment' && e.observation && attachmentSentences(e.observation, item.filename).length > 0
         && (e.evidence_id === packet.submission_evidence_id || buildRelation(e.build_revision, packet.build.revision) === 'same'))
       || packet.plan.some(c => attachmentSentences(c.proof_required, item.filename).length > 0)
-    return eligible || isRecording(item) ? [{ ...item, priority: relation === 'same' ? 2 : eligible ? 1 : 0 }] : []
+    return eligible || isRecording(item) || isUnstatedBuild(packet.build.revision)
+      ? [{ ...item, priority: relation === 'same' ? 2 : eligible ? 1 : 0 }]
+      : []
   })
   const { pictures, recordings } = selectPlannerVisuals(candidates)
   const selected = [...pictures, ...recordings.slice(0, Math.ceil((MAX_PLANNER_IMAGES - pictures.length) / 2))]

@@ -420,6 +420,10 @@ export class IntakeWorker {
     return loadTinsnipsConfigSync(this.options.root ?? getConfigRoot()).reviewsPerHour
   }
 
+  private allowedIntakeCards(): string[] | null {
+    return loadTinsnipsConfigSync(this.options.root ?? getConfigRoot()).intakeCards
+  }
+
   private existingTopicNames(): string[] {
     return [...new Set(this.store.completedIntakeTopics())]
   }
@@ -447,7 +451,7 @@ export class IntakeWorker {
         let nextReview = null as IntakeJobRecord | null
         const hourlyLimit = this.reviewsPerHourLimit()
         if (reviewsEnabled && (!nextClip || this.lastJobKind !== 'review')) {
-          nextReview = this.store.claimNextIntakeJob(nowIso, hourlyLimit)
+          nextReview = this.store.claimNextIntakeJob(nowIso, hourlyLimit, this.allowedIntakeCards())
         }
         if (nextReview && (!nextClip || this.lastJobKind !== 'review')) {
           this.lastJobKind = 'review'
@@ -460,7 +464,7 @@ export class IntakeWorker {
           await this.processClipJob(nextClip)
           continue
         }
-        const fallbackReview = reviewsEnabled ? (nextReview ?? this.store.claimNextIntakeJob(nowIso, hourlyLimit)) : null
+        const fallbackReview = reviewsEnabled ? (nextReview ?? this.store.claimNextIntakeJob(nowIso, hourlyLimit, this.allowedIntakeCards())) : null
         if (!fallbackReview) break
         this.lastJobKind = 'review'
         await this.processJob(fallbackReview)

@@ -29,6 +29,7 @@ export const tinsnipsConfigSchema = z.object({
   test_identity: testIdentitySchema.optional().catch(undefined),
   results: z.string().trim().min(1).optional(),
   intake: z.boolean().default(false),
+  intake_cards: z.array(z.string().trim().min(1)).optional().catch([]),
   reviews_per_hour: z.number().int().min(0).max(1000).default(6),
   review_size_ceiling: z.number().int().positive().catch(120_000),
   snips_per_day: z.number().int().min(0).max(1000).default(20),
@@ -48,6 +49,7 @@ export interface LoadedTinsnipsConfig {
   testIdentity: TestIdentity | null
   results: string | null
   intake: boolean
+  intakeCards: string[] | null
   reviewsPerHour: number
   reviewSizeCeiling: number
   snipsPerDay: number
@@ -78,6 +80,7 @@ function parseLoadedConfig(raw: Record<string, unknown>): LoadedTinsnipsConfig {
     testIdentity: parsed.test_identity ?? null,
     results: parsed.results ?? null,
     intake: parsed.intake === true,
+    intakeCards: parsed.intake_cards ?? null,
     reviewsPerHour: parsed.reviews_per_hour,
     reviewSizeCeiling: parsed.review_size_ceiling,
     snipsPerDay: parsed.snips_per_day,
@@ -85,18 +88,25 @@ function parseLoadedConfig(raw: Record<string, unknown>): LoadedTinsnipsConfig {
   }
 }
 
+function fallbackLoadedConfig(error: unknown): LoadedTinsnipsConfig {
+  const code = (error as NodeJS.ErrnoException | null)?.code
+  const base = parseLoadedConfig({})
+  // An existing but unreadable/malformed config fails closed on intake_cards rather than claiming all cards.
+  return code === 'ENOENT' ? base : { ...base, intakeCards: [] }
+}
+
 export function loadTinsnipsConfigSync(root = getConfigRoot()): LoadedTinsnipsConfig {
   try {
     return parseLoadedConfig(JSON.parse(readFileSync(join(root, 'config.json'), 'utf8')) as Record<string, unknown>)
-  } catch {
-    return parseLoadedConfig({})
+  } catch (error) {
+    return fallbackLoadedConfig(error)
   }
 }
 
 export async function loadTinsnipsConfig(root = getConfigRoot()): Promise<LoadedTinsnipsConfig> {
   try {
     return parseLoadedConfig(JSON.parse(await readFile(join(root, 'config.json'), 'utf8')) as Record<string, unknown>)
-  } catch {
-    return parseLoadedConfig({})
+  } catch (error) {
+    return fallbackLoadedConfig(error)
   }
 }

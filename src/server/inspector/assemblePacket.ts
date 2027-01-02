@@ -814,7 +814,12 @@ export function assembleReviewPacket(input: AssembleReviewPacketInput, options: 
       const text = att.content_text ?? ''
       const parts = criterionParts(text, candidates, extractCriterionIds, att.criterion_ids != null)
       const criterionIds = parts.flatMap(part => part.criterionIds)
-      const attBuild = clampLabel(att.build_revision ?? inferBuildFromText(text).revision ?? ref?.build ?? 'unreported')
+      const attBuild = clampLabel(
+        att.build_revision
+        ?? (build.revision === 'unidentified' ? null : inferBuildFromText(text).revision)
+        ?? ref?.build
+        ?? 'unreported',
+      )
       const inferredEnv = inferEnvironment(text)
       const environment = clampLabel(att.environment ?? (inferredEnv === 'unspecified' ? ref?.environment ?? inferredEnv : inferredEnv))
       const role = clampLabel(att.role ?? ROLE_PATTERN.exec(text)?.[1] ?? ref?.role ?? (att.basis === 'independent' ? 'independent-reviewer' : 'worker'))

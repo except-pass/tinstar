@@ -503,7 +503,11 @@ export class TinsnipsStore {
     return { inserted, job: this.intakeJob(input.version_key)! }
   }
 
-  claimNextIntakeJob(nowIso = new Date().toISOString(), reviewsPerHour?: number): IntakeJobRecord | null {
+  claimNextIntakeJob(
+    nowIso = new Date().toISOString(),
+    reviewsPerHour?: number,
+    allowedCards?: readonly string[] | null,
+  ): IntakeJobRecord | null {
     const pausedUntil = this.getQuotaPausedUntil()
     if (pausedUntil && pausedUntil > nowIso) return null
     if (pausedUntil && pausedUntil <= nowIso) this.setQuotaPausedUntil(null)
@@ -511,18 +515,22 @@ export class TinsnipsStore {
       if (reviewsPerHour <= 0) return null
       if (this.nextHourlySlotAt(reviewsPerHour, nowIso) !== null) return null
     }
+    const keys = allowedCards != null ? [...new Set(allowedCards)] : null
+    if (keys && keys.length === 0) return null
     const running = this.db.prepare("SELECT version_key FROM intake_jobs WHERE state = 'running' LIMIT 1").get()
     if (running) return null
+    const whereClause = keys ? 'card_key IN (SELECT value FROM json_each(?)) AND ' : ''
+    const params = keys ? [JSON.stringify(keys), nowIso] : [nowIso]
     const candidate = this.db.prepare(`
       SELECT * FROM intake_jobs
-      WHERE state = 'queued' OR (state = 'retry_wait' AND (next_retry_at IS NULL OR next_retry_at <= ?))
+      WHERE ${whereClause}(state = 'queued' OR (state = 'retry_wait' AND (next_retry_at IS NULL OR next_retry_at <= ?)))
       ORDER BY priority DESC,
         CASE WHEN last_edited IS NULL OR trim(last_edited) = '' THEN 1 ELSE 0 END ASC,
         last_edited DESC,
         created_at ASC,
         rowid ASC
       LIMIT 1
-    `).get(nowIso) as IntakeJobRecord | undefined
+    `).get(...params) as IntakeJobRecord | undefined
     if (!candidate) return null
     const updated = this.db.prepare(`
       UPDATE intake_jobs SET state = 'running', attempts = attempts + 1, next_retry_at = NULL, updated_at = ?

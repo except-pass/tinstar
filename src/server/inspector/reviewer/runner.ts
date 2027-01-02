@@ -771,6 +771,10 @@ function resolveAttachmentBuildRevision(input: {
   packet: ReviewPacket
   context: ReviewerPacketContext
 }): string {
+  // Never guess or inherit a version from proof text/filenames/comments when the card itself names no version.
+  if (isUnstatedBuild(input.packet.build.revision)) {
+    return 'unreported'
+  }
   if (!isUnstatedBuild(input.orig?.build_revision)) {
     return input.orig!.build_revision.trim()
   }
@@ -820,20 +824,40 @@ function openedInspectorEvidenceIds(
     if (!item.reported_by.startsWith('inspector:')) return false
     if (item.access.status !== 'available') return false
     if (!item.criterion_ids.includes(criterionId)) return false
-    const relation = buildRelation(item.build_revision, packet.build.revision)
-    if (relation === 'different') return false
-    if (isUnstatedBuild(item.build_revision)) {
-      const attachmentScope = item.opened_scope === 'image_attachment_readback' || item.opened_scope === 'text_attachment_readback'
+    const attachmentScope = item.opened_scope === 'image_attachment_readback' || item.opened_scope === 'text_attachment_readback'
+    if (isUnstatedBuild(packet.build.revision)) {
       if (!allowUnstatedBuild || !attachmentScope) return false
-      if (isUnstatedBuild(packet.build.revision)) return false
-    } else if (isEvidenceStaleForBuild(item, packet.build.revision) && relation !== 'same') {
-      return false
+    } else {
+      const relation = buildRelation(item.build_revision, packet.build.revision)
+      if (relation === 'different') return false
+      if (isUnstatedBuild(item.build_revision)) {
+        if (!allowUnstatedBuild || !attachmentScope) return false
+      } else if (isEvidenceStaleForBuild(item, packet.build.revision) && relation !== 'same') {
+        return false
+      }
     }
     if (forPass && (item.opened_scope === 'pr_metadata_only' || item.proves_behavior === false)) {
       return false
     }
     return true
   })
+}
+
+function isRunnerCriterionProven(
+  packet: ReviewPacket,
+  criterionId: string,
+  allowUnstatedBuild: boolean,
+): boolean {
+  if (isCriterionProven(packet, criterionId)) return true
+  if (!allowUnstatedBuild || !isUnstatedBuild(packet.build.revision)) return false
+  const criterion = packet.plan.find(item => item.criterion_id === criterionId)
+  if (!criterion) return false
+  const finding = packet.findings.find(item => item.criterion_id === criterionId)
+  if (!finding || finding.state !== 'pass' || finding.basis !== 'independent' || finding.evidence_ids.length === 0) {
+    return false
+  }
+  const accepted = new Set(openedInspectorEvidenceIds(packet, criterionId, finding.evidence_ids, true, true))
+  return finding.evidence_ids.every(id => accepted.has(id))
 }
 
 const CARD_KEY_PATTERN = /\b[A-Z][A-Z0-9_]*-[1-9]\d*\b/g
@@ -2031,7 +2055,7 @@ export async function reviewSinglePacket(
   const unmetIds = packet.plan
     .filter(c => !contextCriterionIds.has(c.criterion_id)
       && !settledByRecordedDecisionIds.has(c.criterion_id)
-      && !isCriterionProven(updatedPacket, c.criterion_id))
+      && !isRunnerCriterionProven(updatedPacket, c.criterion_id, Boolean(context.allowUnstatedBuildProof)))
     .map(c => c.criterion_id)
   const freeTextOverflow = (packet.plan[0] as (ReviewPacket['plan'][number] & {
     free_text_overflow?: { total: number; cap: number }
