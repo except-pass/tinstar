@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import Busboy from 'busboy'
 import type { ErrorCode } from '../../domain/api'
 import { discardBody } from '../api/readBody'
-import { tinsnipsUploadSchema, type TinsnipsPlaceRequest, type TinsnipsUpload } from '../../shared/tinsnipsApi'
+import { tinsnipsTextUploadSchema, tinsnipsUploadSchema, type TinsnipsPlaceRequest, type TinsnipsTextUpload, type TinsnipsUpload } from '../../shared/tinsnipsApi'
 import { createMemoryLimitedFfmpegExecutor, writeFileAtomic } from '../inspector/producer/ffmpegRunner'
 import { log } from '../logger'
 import type { JiraAttachmentSummary, JiraWork } from '../reconciliation/jiraWork'
@@ -28,10 +28,13 @@ const ATTACH_SLACK_MS = 10_000
 /** Reading attachments costs one Jira request a card. */
 const PICKUP_CARDS_PER_RUN = 25
 
-export interface SnipFiles { clip: Buffer; captions: Buffer; snip: Buffer }
+/** A review without a clip is the text file alone. */
+export interface SnipFiles { clip?: Buffer; captions?: Buffer; snip: Buffer }
 export interface PlacedSnip {
   /** Links the stored clip to the placement with this time. */
-  link(loggedAt: string): void
+  link?(loggedAt: string): void
+  /** Refuse the card when a review of it already waits for the owner. */
+  keepWaiting?: boolean
   /** Set when the files came as attachments of the card itself. */
   attached?: { ids: string[]; untilMs: number }
 }
@@ -41,7 +44,10 @@ export type Placed = { ok: true; data: Record<string, unknown> } | Refusal
 export const refused = (code: ErrorCode, message: string, status?: number): Refusal => ({ ok: false, code, message, status })
 
 const NAMES = ['clip', 'captions', 'snip'] as const
+const missing = (files: Partial<SnipFiles>) =>
+  refused('BAD_REQUEST', `Missing or empty: ${NAMES.filter(name => !files[name]?.length).join(', ')}. ${FORM}`)
 const megabytes = (bytes: number) => `${Math.floor(bytes / 1024 / 1024)} MB`
+const FORM = 'Send one multipart form with the files clip, captions and snip.'
 const tooLarge = (name: typeof NAMES[number]) =>
   refused('BAD_REQUEST', name === 'clip' ? `The clip is larger than ${megabytes(SNIP_CLIP_MAX_BYTES)}.` : `The ${name} file is larger than 64 KB.`, 413)
 
@@ -58,20 +64,19 @@ export function readUpload(req: IncomingMessage): Promise<{ ok: true; data: Snip
       void discardBody(req).then(() => resolve(answer))
     }
     const timer = setTimeout(() => finish(refused('BAD_REQUEST', 'The upload took longer than 60 seconds.', 408)), UPLOAD_TIMEOUT_MS)
-    const form = 'Send one multipart form with the files clip, captions and snip.'
     let busboy: ReturnType<typeof Busboy>
     try {
       busboy = Busboy({ headers: req.headers, limits: { fileSize: SNIP_CLIP_MAX_BYTES + 1, files: 4, fields: 1 } })
     } catch {
-      finish(refused('BAD_REQUEST', form))
+      finish(refused('BAD_REQUEST', FORM))
       return
     }
-    busboy.on('field', () => finish(refused('BAD_REQUEST', form)))
+    busboy.on('field', () => finish(refused('BAD_REQUEST', FORM)))
     busboy.on('file', (field, stream) => {
       const name = NAMES.find(item => item === field)
       if (!name || files[name]) {
         stream.resume()
-        finish(refused('BAD_REQUEST', form))
+        finish(refused('BAD_REQUEST', FORM))
         return
       }
       const limit = name === 'clip' ? SNIP_CLIP_MAX_BYTES : SNIP_TEXT_MAX_BYTES
@@ -88,8 +93,8 @@ export function readUpload(req: IncomingMessage): Promise<{ ok: true; data: Snip
     })
     busboy.on('close', () => {
       const { clip, captions, snip } = files
-      if (clip?.length && captions?.length && snip?.length) finish({ ok: true, data: { clip, captions, snip } })
-      else finish(refused('BAD_REQUEST', `Missing or empty: ${NAMES.filter(name => !files[name]?.length).join(', ')}. ${form}`))
+      if (snip?.length) finish({ ok: true, data: { clip, captions, snip } })
+      else finish(missing(files))
     })
     busboy.on('error', () => finish(refused('BAD_REQUEST', 'The upload could not be read.')))
     req.on('aborted', () => finish(refused('BAD_REQUEST', 'The upload ended early.')))
@@ -97,10 +102,14 @@ export function readUpload(req: IncomingMessage): Promise<{ ok: true; data: Snip
   })
 }
 
-function readText(bytes: Buffer): { ok: true; snip: TinsnipsUpload } | Refusal {
-  let value: unknown
-  try { value = JSON.parse(bytes.toString('utf8')) } catch { return refused('BAD_REQUEST', 'The snip file is not valid JSON.') }
-  const parsed = tinsnipsUploadSchema.safeParse(value)
+const parseText = (bytes: Buffer): unknown => { try { return JSON.parse(bytes.toString('utf8')) } catch { return undefined } }
+/** A text that names its place comes without a clip. */
+const withoutClip = (value: unknown) => typeof value === 'object' && value !== null && 'place' in value
+
+function readText(bytes: Buffer): { ok: true; snip: TinsnipsUpload | TinsnipsTextUpload } | Refusal {
+  const value = parseText(bytes)
+  if (value === undefined) return refused('BAD_REQUEST', 'The snip file is not valid JSON.')
+  const parsed = withoutClip(value) ? tinsnipsTextUploadSchema.safeParse(value) : tinsnipsUploadSchema.safeParse(value)
   if (parsed.success) return { ok: true, snip: parsed.data }
   return refused('BAD_REQUEST', parsed.error.issues
     .map(issue => issue.path.length ? `${issue.path.join('.')}: ${issue.message}` : issue.message).join('; '))
@@ -173,15 +182,17 @@ export class SnipUploads {
     if (!text.ok) return text
     const { snip } = text
     if (expectedCard && snip.card !== expectedCard) return refused('BAD_REQUEST', `The snip file names ${snip.card}, but it is attached to ${expectedCard}.`)
+    if ('place' in snip) {
+      if (files.clip || files.captions) return refused('BAD_REQUEST', 'A review with a place has no clip. Send the snip file alone, or leave out place.')
+      return this.takeText(snip, caller, attached)
+    }
+    if (!files.clip?.length || !files.captions?.length) return missing(files)
     const captionsEnd = lastCaptionEnd(files.captions)
     if (captionsEnd === null) return refused('BAD_REQUEST', 'The captions file has no WebVTT captions.')
 
     const id = hash(JSON.stringify(snip), files.clip, files.captions)
-    const earlier = this.store.snipUpload(id)
-    if (earlier) {
-      const on_page = this.store.placement(snip.card)?.logged_at === earlier.logged_at
-      return { ok: true, data: { ...earlier, repeated: true, on_page } }
-    }
+    const earlier = this.repeated(id, snip.card)
+    if (earlier) return earlier
 
     const folder = join(this.root, 'prepared-clips')
     const video = `${snip.card}-${id.slice(0, 16)}.mp4`
@@ -216,6 +227,24 @@ export class SnipUploads {
     }
   }
 
+  private async takeText(snip: TinsnipsTextUpload, caller: string, attached?: PlacedSnip['attached']): Promise<Placed> {
+    const id = hash(JSON.stringify(snip))
+    const earlier = this.repeated(id, snip.card)
+    if (earlier) return earlier
+    const shared = { card_key: snip.card, read_at: snip.read_at, destination: snip.destination }
+    const answer = await this.place(snip.place === 'bulk'
+      ? { ...shared, place: 'bulk', topic: snip.topic, line: snip.line, asked_for: null, got: null, looking_at: null, doubt: null, more: null }
+      : { ...shared, place: 'individual', topic: null, line: snip.title, asked_for: snip.asked, got: snip.got, looking_at: snip.where, doubt: snip.missing, more: snip.more },
+    caller, { attached, keepWaiting: !snip.replace })
+    if (answer.ok) this.store.saveSnipUpload(id, snip.card, answer.data)
+    return answer
+  }
+
+  private repeated(id: string, card: string): Placed | null {
+    const earlier = this.store.snipUpload(id)
+    return earlier && { ok: true, data: { ...earlier, repeated: true, on_page: this.store.placement(card)?.logged_at === earlier.logged_at } }
+  }
+
   /**
    * Places Snips that a named Jira account attached to a card in review, for makers outside the private network.
    * The text file goes last and completes the Snip. The answer is a note on the card.
@@ -247,9 +276,9 @@ export class SnipUploads {
   /** False means that the card must be looked at again. */
   private async pickUpCard(jira: JiraWork, card: { id: string; key: string }, uploaders: Set<string>): Promise<boolean> {
     const named = (await jira.listAttachments(card.id)).filter(item => item.author_id && uploaders.has(item.author_id)
-      && NAMES.some(name => item.filename === fileName(card.key, name)))
+      && NAMES.some(name => isFile(item.filename, card.key, name)))
     const newest = (name: typeof NAMES[number], before = Infinity) => named
-      .filter(item => item.filename === fileName(card.key, name) && createdMs(item) <= before)
+      .filter(item => isFile(item.filename, card.key, name) && createdMs(item) <= before)
       .sort((a, b) => createdMs(b) - createdMs(a) || Number(b.id) - Number(a.id))[0]
     const text = newest('snip')
     if (!text) return true
@@ -258,7 +287,8 @@ export class SnipUploads {
     const parts = { snip: text, clip: newest('clip', createdMs(text)), captions: newest('captions', createdMs(text)) }
     const answer = await this.readAttached(jira, card, parts, named)
     if (retryLater(answer)) return false
-    const note = answer.ok ? 'This Snip is on the TinSnips page.' : `This Snip is not on the TinSnips page. ${answer.message}`
+    const what = answer.ok && answer.data.place === 'bulk' ? 'bulk pick' : 'Snip'
+    const note = answer.ok ? `This ${what} is on the TinSnips page.` : `This ${what} is not on the TinSnips page. ${answer.message}`
     // The operation ID stays the same, so a lost reply cannot leave two notes.
     const written = await jira.edit({ kind: 'jira_edit', card_id: card.id, operation_id: `snip-upload-${text.id}`, note }, 'tinsnips-upload')
     if (written.outcome !== 'saved') {
@@ -271,18 +301,23 @@ export class SnipUploads {
 
   private async readAttached(jira: JiraWork, card: { id: string; key: string },
     parts: Record<typeof NAMES[number], JiraAttachmentSummary | undefined>, named: JiraAttachmentSummary[]): Promise<Placed> {
-    const missing = NAMES.filter(name => !parts[name])
-    if (missing.length) {
-      return refused('BAD_REQUEST', `Attach ${missing.map(name => fileName(card.key, name)).join(' and ')} first and ${fileName(card.key, 'snip')} last.`)
+    const text = parts.snip!
+    if (text.size > SNIP_TEXT_MAX_BYTES) return tooLarge('snip')
+    const files: SnipFiles = { snip: (await jira.readAttachmentContent(card.id, text.id, SNIP_TEXT_MAX_BYTES)).content }
+    // A clip from an earlier Snip can still be on the card, so only the text decides.
+    if (!withoutClip(parseText(files.snip))) {
+      const absent = NAMES.filter(name => !parts[name])
+      if (absent.length) {
+        return refused('BAD_REQUEST', `Attach ${absent.map(name => fileName(card.key, name)).join(' and ')} first and ${fileName(card.key, 'snip')} last.`)
+      }
+      for (const name of ['clip', 'captions'] as const) {
+        const item = parts[name]!
+        const limit = name === 'clip' ? SNIP_CLIP_MAX_BYTES : SNIP_TEXT_MAX_BYTES
+        if (item.size > limit) return tooLarge(name)
+        files[name] = (await jira.readAttachmentContent(card.id, item.id, limit)).content
+      }
     }
-    const files: Partial<SnipFiles> = {}
-    for (const name of NAMES) {
-      const item = parts[name]!
-      const limit = name === 'clip' ? SNIP_CLIP_MAX_BYTES : SNIP_TEXT_MAX_BYTES
-      if (item.size > limit) return tooLarge(name)
-      files[name] = (await jira.readAttachmentContent(card.id, item.id, limit)).content
-    }
-    return this.accept(files as SnipFiles, `Jira attachment (${parts.snip!.author ?? 'unknown'})`.slice(0, 128), {
+    return this.accept(files, `Jira attachment (${text.author ?? 'unknown'})`.slice(0, 128), {
       ids: named.map(item => item.id),
       untilMs: Math.max(...named.map(createdMs)) + ATTACH_SLACK_MS,
     }, card.key)
@@ -291,4 +326,7 @@ export class SnipUploads {
 
 const EXTENSION = { clip: 'mp4', captions: 'vtt', snip: 'json' } as const
 const fileName = (cardKey: string, name: keyof typeof EXTENSION) => `${cardKey}.${EXTENSION[name]}`
+/** Jira adds an ID to a name that the card already has: `DEMO-1 (4f0c...).mp4`. */
+const isFile = (filename: string, cardKey: string, name: keyof typeof EXTENSION) =>
+  filename.replace(/ \([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\)(?=\.[^.]+$)/, '') === fileName(cardKey, name)
 const createdMs = (item: JiraAttachmentSummary) => Date.parse(item.created_at ?? '') || 0
