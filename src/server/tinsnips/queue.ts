@@ -411,11 +411,24 @@ export async function buildCardAnswer(input: {
   const saved = await matchSavedInput(input.source, input.store, target, raw, input.store.latestVerdict(target.key, target.id, released))
   const note = releasedNote(target.key, saved, released, live)
   const verdict = live && !note ? null : saved
-  const hidden = live && !note
+  const holdNow = cardHold(raw, await input.source.readHold?.(target))
+  const skipNow = input.store.skip(target.key, raw.review_cycle_id, raw.packet_version)
+  const rankedNow = rankCard({
+    packet: raw, readStatus: 'found', verdict, hold: holdNow?.text ?? null, release: input.open?.[target.key],
+  })
+  const root = input.root ?? getConfigRoot()
+  const topicFile = topicsForScope(input.source.kind, root,
+    input.source instanceof IsolatedSource ? input.source.sampleTopics : undefined)
+  const inTopic = belongsToTopic({
+    packet: raw, readStatus: 'found', hold: holdNow, skipped: Boolean(skipNow),
+    ownerQuestion: rankedNow.decision?.question ?? null,
+    released: Boolean(live && released?.[target.key]), entry: topicFile[target.key],
+  })
+  const hidden = live && !note && !inTopic
   const packet: ReviewPacket = hidden ? { ...raw, recommendation: { ...raw.recommendation, action: 'gathering',
     eligible: false, destination: null, remaining_question: null, intent: 'Still gathering evidence.', blockers: [] } }
     : reviewedPacket(raw, verdict, input.store.requests(target.key, raw.review_cycle_id))
-  const hold = hidden ? null : cardHold(raw, await input.source.readHold?.(target))
+  const hold = hidden ? null : holdNow
   const facts = input.source.readFacts ? await input.source.readFacts(target) : null
   const ranked = rankCard({
     packet,
@@ -477,7 +490,7 @@ export async function buildCardAnswer(input: {
     verdict_stale_reason: staleReason(packet, verdict),
     bucket: hidden ? 'gathering' : skip?.path === 'later' ? 'skipped' : skipped ? 'needs_input' : ranked.bucket,
     eligible: !hidden && !skipped && ranked.eligible,
-    destination: skip?.path === 'later' ? null : approvalDestination(ranked.destination),
+    destination: skip?.path === 'later' ? null : inTopic ? topicFile[target.key]!.destination : approvalDestination(ranked.destination),
     hold,
     decision: ranked.decision,
     owner_note: ranked.verdict_currency === 'current' ? note : null,

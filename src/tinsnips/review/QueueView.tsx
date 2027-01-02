@@ -119,6 +119,27 @@ export function QueueView({
           ))}
         </section>
       ) : null}
+      {(answer.takenOut ?? []).length > 0 ? (
+        <section className="taken-out" aria-label="Taken out of a topic">
+          <h2>Taken out of a topic</h2>
+          {(answer.takenOut ?? []).map(card => (
+            <button key={card.id} className="row" type="button" onClick={() => onOpenCard(card)}>
+              <CardThumb card={card} sample={answer.sample} />
+              <span>
+                <span className="meta">
+                  <span className="card-key gold">{card.id}</span>
+                  {card.area && card.area !== 'Not recorded' && <span className="area">· {card.area}</span>}
+                </span>
+                <h3>{card.title}</h3>
+              </span>
+              <span className="status gold">
+                <Icon id="ask" size={16} />
+                Needs input
+              </span>
+            </button>
+          ))}
+        </section>
+      ) : null}
       {readyCount === 0 && (answer.topics ?? []).length === 0 && !answer.topicsReading && !(answer.topicUnread ?? []).length ? <p className="empty">Nothing needs you right now.</p> : null}
       {(answer.sample || answer.liveActionsEnabled) && selectedCount < rec.length && <button className="mint" type="button" onClick={onResetSelection}>
         Select all {rec.length} recommended cards

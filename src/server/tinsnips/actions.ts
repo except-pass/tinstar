@@ -26,6 +26,7 @@ import type { CardSource } from './source'
 import type { TinsnipsStore } from './store'
 import { TinsnipsNotFoundError } from './errors'
 import { getConfigRoot } from '../configRoot'
+import { runWithConcurrency } from '../inspector/reader'
 
 export class Conflict extends Error {}
 export class Refused extends Error {}
@@ -168,10 +169,18 @@ export class Actions {
     } finally { this.running.delete(id) }
   }
 
+  private saveTail = Promise.resolve()
+
   private save(scope: Scope, entry: RecordEntry) {
     const answer = entry.answer
     scope.store.saveOperation(answer.operation_id, entry)
     if (answer.kind !== 'selection') scope.invalidate(answer.review ? [answer.review.review_run.card_key] : answer.items.map(item => item.card_key))
+  }
+
+  private enqueueSave(scope: Scope, entry: RecordEntry) {
+    const run = this.saveTail.then(() => { this.save(scope, entry) })
+    this.saveTail = run.then(() => {}, () => {})
+    return run
   }
 
   private topicFile(scope: Scope) {
@@ -318,7 +327,10 @@ export class Actions {
     answer.approval = { operation_id: request.operation_id, selection_id: selection.selection_id, approved_by: answer.approved_by!,
       recommended_by: fromTopic ? 'review page' : 'Inspector', approved_at: now(), items: selection.items.map((item, index) => ({ ...answer.items[index]!, ...item })) }
     this.save(scope, entry)
-    for (const [index, frozen] of selection.items.entries()) {
+    // Live Jira moves share jira-work-writes.lock, and that lock gives up after 5 s
+    // while one live move takes about 8 s, so live stays one card at a time.
+    const limit = scope.source.kind === 'live' ? 1 : 4
+    await runWithConcurrency(selection.items.map((frozen, index) => ({ frozen, index })), limit, async ({ frozen, index }) => {
       const item = answer.items[index]!
       const check = async () => {
         await this.checkApproval(scope, frozen, selection.purpose)
@@ -341,8 +353,9 @@ export class Actions {
         item.result = 'skipped'
         item.reason = refusal(error)
       }
-      this.save(scope, entry)
-    }
+      await this.enqueueSave(scope, entry)
+    })
+    await this.saveTail
     return tinsnipsOperationAnswerSchema.parse(answer)
   }
 
@@ -374,7 +387,39 @@ export class Actions {
       await this.assertLiveCard(scope, request.card_key)
       return packet
     }
+    const topicEntry = this.topicFile(scope)[request.card_key]
+    const live = scope.source.kind === 'live'
+    const released = live ? releasedResults(this.root) : undefined
+    const topicOnly = Boolean(topicEntry) && !(live && released?.[request.card_key])
+    if (request.path === 'more_evidence' && topicOnly) throw new Conflict('This card is on a finished list.')
+    if (request.path === 'request_changes' && topicOnly) {
+      const frozen = {
+        card_key: request.card_key, target_id: target.id, text_version: request.text_version,
+        comment_marks: request.comment_marks, packet_version: request.packet_version,
+        topic: topicEntry!.topic, line: topicEntry!.line, destination: topicEntry!.destination,
+      } as Selection['items'][number]
+      const packet = await scope.source.readPacket(target)
+      await this.checkTopicApproval(scope, frozen)
+      await this.authorize(scope, req, entry.login)
+      await this.assertLiveCard(scope, request.card_key)
+      return this.finishSkip(scope, request, entry, req, target, packet, async () => {
+        const fresh = await scope.source.readPacket(target)
+        await this.checkTopicApproval(scope, frozen)
+        await this.authorize(scope, req, entry.login)
+        await this.assertLiveCard(scope, request.card_key)
+        return fresh
+      })
+    }
     const packet = await check()
+    return this.finishSkip(scope, request, entry, req, target, packet, check)
+  }
+
+  private async finishSkip(
+    scope: Scope, request: TinsnipsSkipRequest, entry: RecordEntry, req: IncomingMessage,
+    target: { key: string; id: string }, packet: Awaited<ReturnType<CardSource['readPacket']>>,
+    check: () => Promise<Awaited<ReturnType<CardSource['readPacket']>>>,
+  ) {
+    const { answer } = entry
     const laterReceipt = `${target.key} stays in Ready for Review. Show it again to put it back on your list.`
     const item: Item = { card_key: target.key, card_title: packet.card_title, result: request.path === 'more_evidence' ? 'uncertain' : 'skipped',
       reason: request.reason ?? request.path, receipt: request.path === 'later' ? laterReceipt : request.operation_id, destination: null, read_back_at: now() }
@@ -416,7 +461,7 @@ export class Actions {
     item.result = 'uncertain'
     if (!returned) item.reason = 'Waiting for confirmation from the review workflow.'
     entry.answer.live_write = scope.source.kind === 'live'
-    this.save(scope, entry)
+    await this.enqueueSave(scope, entry)
     let stale: string | null = null
     const beforeAudit = async (current: { key: string; name: string; status: string }) => {
       if (current.key !== item.card_key || current.status !== item.destination || (scope.test && !current.name.startsWith('TEST CARD'))

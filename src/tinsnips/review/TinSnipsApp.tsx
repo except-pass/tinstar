@@ -15,7 +15,64 @@ import { SkipSheet } from './SkipSheet'
 import type { CardDetail, CardReceipt, QueueAnswer, QueueCard, QueueFilter, TopicGroup } from './types'
 
 const TOPIC_OP = 'tinsnips.topicOperation'
+const TAKEN_OUT = 'tinsnips.takenOut'
 import './tinsnips.css'
+
+type TakenOut = Record<string, { textVersion: string; line: string; destination: 'Done' | 'Waiting for Prod Release'; title: string }>
+
+function readTakenOut(): TakenOut {
+  try { return JSON.parse(localStorage.getItem(TAKEN_OUT) ?? '{}') as TakenOut } catch { return {} }
+}
+
+function writeTakenOut(value: TakenOut) {
+  localStorage.setItem(TAKEN_OUT, JSON.stringify(value))
+}
+
+function applyTakenOut(answer: QueueAnswer): QueueAnswer {
+  const taken = readTakenOut()
+  const next = { ...taken }
+  const takenOut: QueueCard[] = []
+  const topics = (answer.topics ?? []).map(group => ({
+    ...group,
+    cards: group.cards.filter(card => {
+      const saved = taken[card.id]
+      if (!saved) return true
+      if (saved.textVersion !== (card.textVersion ?? '')) {
+        delete next[card.id]
+        return true
+      }
+      const row = answer.cards.find(item => item.id === card.id)
+      takenOut.push({
+        id: card.id, area: row?.area ?? '', title: card.title, group: 'needs_input',
+        cardUrl: card.cardUrl, readReason: null, held: false, evidenceRequested: false,
+        destination: card.destination, batchEligible: false, poster: row?.poster ?? null,
+        textVersion: card.textVersion, resultVersion: card.resultVersion, verdictAt: card.verdictAt ?? null,
+        ownerQuestion: card.ownerQuestion ?? null, packetVersion: card.packetVersion,
+        liveActionAllowed: card.liveActionAllowed, commentMarks: card.commentMarks, topic: null,
+      })
+      return false
+    }),
+  })).filter(group => group.cards.length)
+  for (const id of Object.keys(next)) {
+    if (!(answer.topics ?? []).some(group => group.cards.some(card => card.id === id))
+      && !answer.cards.some(card => card.id === id && card.topic)) delete next[id]
+  }
+  writeTakenOut(next)
+  const takenIds = new Set(takenOut.map(card => card.id))
+  const cards = answer.cards.map(card => takenIds.has(card.id)
+    ? { ...card, topic: null, group: 'needs_input' as const, destination: takenOut.find(item => item.id === card.id)?.destination ?? card.destination }
+    : card)
+  return { ...answer, topics, cards, takenOut }
+}
+
+function overlayTakenOut(card: CardDetail, taken: TakenOut[string] | undefined): CardDetail {
+  if (!taken || taken.textVersion !== (card.textVersion ?? '')) return card
+  return {
+    ...card, gathering: false, stale: false, destination: taken.destination, batchEligible: false,
+    ownerNote: { askedFor: card.askedFor === 'Not recorded' ? taken.line : card.askedFor, got: taken.line, notPerfect: null, question: '', more: '' },
+    approvalText: null, approvalBlocker: null,
+  }
+}
 
 function intentFor<T>(ref: { current: { key: string; value: T } | null }, input: unknown, create: () => T) {
   const key = JSON.stringify(input)
@@ -98,13 +155,14 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
   const prefetched = useRef(false)
 
   const applyQueue = (next: QueueAnswer) => {
+    const shown = applyTakenOut(next)
     setQueue(previous => {
-      const topics = next.topicsReading && previous?.topics?.length && !(next.topics ?? []).length
+      const topics = shown.topicsReading && previous?.topics?.length && !(shown.topics ?? []).length
         ? previous.topics
-        : next.topics
-      return { ...next, topics }
+        : shown.topics
+      return { ...shown, topics }
     })
-    setFlow(items => items.map(item => next.cards.find(card => card.id === item.id) ?? item))
+    setFlow(items => items.map(item => shown.cards.find(card => card.id === item.id) ?? shown.takenOut?.find(card => card.id === item.id) ?? item))
   }
 
   const queueRead = useRef(0)
@@ -146,7 +204,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       const topics = (previous.topics ?? []).map(group => ({
         ...group, cards: group.cards.filter(card => !ids.includes(card.id)),
       })).filter(group => group.cards.length)
-      return { ...previous, cards, topics, counts: {
+      const takenOut = (previous.takenOut ?? []).filter(card => !ids.includes(card.id))
+      return { ...previous, cards, topics, takenOut, counts: {
         ...previous.counts, needs: needsInput(cards).length, recommended: recommended(cards).length,
       } }
     })
@@ -156,11 +215,14 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     detailCache.current.set(card.id, card)
   }
 
+  const shownCard = (card: CardDetail) => overlayTakenOut(card, readTakenOut()[card.id])
+
   const reloadCard = async (cardId: string) => {
     const answer = await client.loadCard(cardId)
-    rememberCard(answer.card)
-    if (currentRef.current?.id === cardId) setDetail(answer.card)
-    return answer.card
+    const card = shownCard(answer.card)
+    rememberCard(card)
+    if (currentRef.current?.id === cardId) setDetail(card)
+    return card
   }
 
   const reloadBoth = async (cardId: string) => {
@@ -220,7 +282,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     prefetched.current = true
     for (const card of ready) {
       void client.loadCard(card.id).then((answer) => {
-        rememberCard(answer.card)
+        rememberCard(shownCard(answer.card))
       }).catch(() => {})
     }
   }, [client, queue])
@@ -368,9 +430,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       try {
         const answer = await client.loadCard(detail.id)
         if (cancelled) return
-        if (detail.packetVersion !== answer.card.packetVersion) setChangedMeanwhile(true)
-        setDetail(answer.card)
-        if (answer.card.reviewRun.state !== 'running') {
+        const card = shownCard(answer.card)
+        if (detail.packetVersion !== card.packetVersion) setChangedMeanwhile(true)
+        setDetail(card)
+        if (card.reviewRun.state !== 'running') {
           await refreshQueue()
           return
         }
@@ -389,21 +452,22 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
       if (document.visibilityState !== 'visible') return
       void client.loadCard(current.id).then((answer) => {
         if (currentRef.current?.id !== current.id) return
+        const card = shownCard(answer.card)
         const saved = loadReturnState()
         if (saved?.cardId === current.id) {
           clearReturnState()
-          if (saved.revision === revision(answer.card)) setRestore(saved)
+          if (saved.revision === revision(card)) setRestore(saved)
           else setChangedMeanwhile(true)
         }
-        rememberCard(answer.card)
+        rememberCard(card)
         setDetail((previous) => {
-          if (previous && previous.id === answer.card.id && revision(previous) !== revision(answer.card)) {
+          if (previous && previous.id === card.id && revision(previous) !== revision(card)) {
             setChangedMeanwhile(true)
           }
-          return answer.card
+          return card
         })
         const queued = queue?.cards.find((item) => item.id === current.id) ?? current
-        if (versionsDiffer(queued, answer.card)) setChangedMeanwhile(true)
+        if (versionsDiffer(queued, card)) setChangedMeanwhile(true)
       }).catch((err: unknown) => {
         if (currentRef.current?.id === current.id) setCardError(errorMessage(err, 'Could not load this card.'))
       })
@@ -443,15 +507,16 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
     }
     void client.loadCard(cardId).then(async (answer) => {
       if (cancelled) return
-      rememberCard(answer.card)
+      const card = shownCard(answer.card)
+      rememberCard(card)
       const saved = returning.current
       returning.current = null
       if (saved?.cardId === cardId) {
-        if (saved.revision === revision(answer.card)) setRestore(saved)
+        if (saved.revision === revision(card)) setRestore(saved)
         else setChangedMeanwhile(true)
       }
       const queued = currentRef.current
-      if (queued && versionsDiffer(queued, answer.card)) {
+      if (queued && versionsDiffer(queued, card)) {
         setChangedMeanwhile(true)
         if (versionReloadFor.current !== cardId) {
           versionReloadFor.current = cardId
@@ -459,7 +524,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           return
         }
       }
-      setDetail(answer.card)
+      setDetail(card)
     }).catch((err: unknown) => {
       if (!cancelled && !detailCache.current.get(cardId)) setCardError(errorMessage(err, 'Could not load this card.'))
     })
@@ -542,11 +607,14 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         items,
         liveQueue.snapshotId,
         intent,
-        'single',
+        readTakenOut()[detail.id] ? 'topic' : 'single',
       )
       const item = nextReceipts.find((receipt) => receipt.id === detail.id)
       if (item?.result === 'accepted') {
         approveIntent.current = null
+        const taken = readTakenOut()
+        delete taken[item.id]
+        writeTakenOut(taken)
         markHandled([item.id])
         const text = (item.receipt && /Jira/.test(item.receipt)
           ? item.receipt
@@ -609,6 +677,9 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
         return
       }
       skipIntent.current = null
+      const taken = readTakenOut()
+      delete taken[detail.id]
+      writeTakenOut(taken)
       markHandled([detail.id])
       const savedReason = (receipt.reason ?? reason)?.trim().replace(/\.+$/, '').replace(/\.{2,}/g, '.')
       const text = sendBack
@@ -724,7 +795,7 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           })
         }}
         onOpenCard={(card) => {
-          if (card.group === 'gathering') return openFlow([card])
+          if (liveQueue.takenOut?.some(item => item.id === card.id) || card.group === 'gathering') return openFlow([card])
           const items = card.group === 'needs_input'
             ? needsInput(liveQueue.cards)
             : recommended(liveQueue.cards)
@@ -773,7 +844,8 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           key={`detail-${detail.id}-${revision(detail)}`}
           card={detail}
           sample={liveQueue.sample}
-          gathering={current?.group === 'gathering' || detail.gathering}
+          gathering={!readTakenOut()[detail.id] && (current?.group === 'gathering' || detail.gathering)}
+          fromTopic={Boolean(readTakenOut()[detail.id])}
           actionsEnabled={actionsEnabled}
           actionsNotice={liveQueue.liveActionsNotice === LIVE_ACTIONS_OFF_MESSAGE ? null : liveQueue.liveActionsNotice}
           position={pos + 1}
@@ -802,9 +874,10 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
             void client.refreshEvidence(detail.id, operationId).then((answer) => {
               if (currentRef.current?.id !== detail.id) return
               refreshIntent.current = null
-              if (answer.card.packetVersion !== detail.packetVersion) setChangedMeanwhile(true)
-              setDetail(answer.card)
-              if (answer.card.reviewRun.state !== 'running') void refreshQueue()
+              const card = shownCard(answer.card)
+              if (card.packetVersion !== detail.packetVersion) setChangedMeanwhile(true)
+              setDetail(card)
+              if (card.reviewRun.state !== 'running') void refreshQueue()
             }).catch((err: unknown) => {
               if (currentRef.current?.id !== detail.id) return
               setCardError(errorMessage(err, 'Could not refresh evidence.'))
@@ -948,8 +1021,16 @@ export function TinSnipsApp({ client }: { client: TinSnipsClient }) {
           }}
           onConfirm={() => {
             const chosen = topic.cards.filter(card => topicTicks[topic.name]?.[card.id] !== false)
+            const leftOut = topic.cards.filter(card => topicTicks[topic.name]?.[card.id] === false)
             if (!chosen.length) return
             if (!(liveQueue.sample || (liveQueue.liveActionsEnabled && chosen.every(card => card.liveActionAllowed !== false)))) return
+            if (leftOut.length) {
+              const taken = readTakenOut()
+              for (const card of leftOut) taken[card.id] = {
+                textVersion: card.textVersion ?? '', line: card.line, destination: card.destination, title: card.title,
+              }
+              writeTakenOut(taken)
+            }
             const items = chosen.map(card => ({
               resultVersion: card.resultVersion, textVersion: card.textVersion, commentMarks: card.commentMarks ?? [],
               id: card.id, packetVersion: card.packetVersion!, destination: card.destination,
